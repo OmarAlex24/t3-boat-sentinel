@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BoatExecResult, BoatSandbox, ResumeResult } from "./boat.ts";
 import type { SentinelConfig } from "./config.ts";
-import { SOCKET_FRAME_PART_BYTES, splitSocketFrame } from "./hub.ts";
+import { SOCKET_FRAME_PART_BYTES, SOCKET_FRAME_PART_PREFIX, splitSocketFrame } from "./hub.ts";
 import { createSentinelServer } from "./index.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -21,8 +21,8 @@ function joinSocketFrameParts(frames: string[]): { decoded: string[]; pongs: num
   const decoded: string[] = [];
   let pongs = 0;
   for (const frame of frames) {
-    if (frame.startsWith(".")) {
-      pending += frame.slice(1);
+    if (frame.startsWith(SOCKET_FRAME_PART_PREFIX)) {
+      pending += frame.slice(SOCKET_FRAME_PART_PREFIX.length);
       pongs += 1;
       continue;
     }
@@ -164,7 +164,7 @@ describe("splitSocketFrame", () => {
     const parts = splitSocketFrame(payload, 256);
     expect(parts.length).toBeGreaterThan(5);
     for (let i = 0; i < parts.length - 1; i++) {
-      expect(parts[i]!.startsWith(".")).toBe(true);
+      expect(parts[i]!.startsWith(SOCKET_FRAME_PART_PREFIX)).toBe(true);
       expect(Buffer.byteLength(parts[i]!, "utf8")).toBeLessThanOrEqual(256);
       // No lone UTF-16 surrogates inside any part (UTF-8 round-trip replaces lone surrogates with U+FFFD)
       expect(Buffer.from(parts[i]!, "utf8").toString("utf8")).toBe(parts[i]!);
@@ -174,9 +174,9 @@ describe("splitSocketFrame", () => {
     expect(decoded).toEqual([payload]);
   });
 
-  test("escapes a final segment that begins with a dot so joinSocketFrameParts terminates cleanly", () => {
-    // 10-byte budget -> 9 bytes of payload per `.`-prefixed part; 10th char is `.`
-    const payload = "123456789.tail";
+  test("escapes a final segment that begins with the record separator so joinSocketFrameParts terminates cleanly", () => {
+    // 10-byte budget -> 9 bytes of payload per `\u001e`-prefixed part; 10th char is `\u001e`
+    const payload = `123456789${SOCKET_FRAME_PART_PREFIX}tail`;
     const parts = splitSocketFrame(payload, 10);
     expect(parts[parts.length - 1]).toBe("");
     const { decoded } = joinSocketFrameParts(parts);
@@ -214,21 +214,21 @@ describe("Hub WebSocket slow-network resilience", () => {
     const base = `http://127.0.0.1:${handle.server.port}`;
     const token = await pairOwnerToken(base, cfg);
 
-    // 1. Client with ?frameParts=1 receives multiple `.`-prefixed chunks + terminating frame
+    // 1. Client with ?frameParts=1 receives multiple `\u001e`-prefixed chunks + terminating frame
     const wsChunked = await openHubSocket(base, cfg, token, "frameParts=1");
     const rawChunked: string[] = [];
     const chunkedDone = new Promise<void>((resolve) => {
       wsChunked.addEventListener("message", (ev) => {
         const text = String(ev.data);
         rawChunked.push(text);
-        if (!text.startsWith(".")) resolve();
+        if (!text.startsWith(SOCKET_FRAME_PART_PREFIX)) resolve();
       });
     });
     wsChunked.send(JSON.stringify({ _tag: "Request", id: 1, tag: "orchestration.subscribeShell", payload: {}, headers: [] }));
     await chunkedDone;
 
     expect(rawChunked.length).toBeGreaterThan(2);
-    expect(rawChunked.slice(0, -1).every((f) => f.startsWith("."))).toBe(true);
+    expect(rawChunked.slice(0, -1).every((f) => f.startsWith(SOCKET_FRAME_PART_PREFIX))).toBe(true);
     const { decoded, pongs } = joinSocketFrameParts(rawChunked);
     expect(pongs).toBe(rawChunked.length - 1);
     expect(decoded).toHaveLength(1);
@@ -244,7 +244,7 @@ describe("Hub WebSocket slow-network resilience", () => {
     });
     wsPlain.send(JSON.stringify({ _tag: "Request", id: 2, tag: "orchestration.subscribeShell", payload: {}, headers: [] }));
     const rawPlain = await plainMsg;
-    expect(rawPlain.startsWith(".")).toBe(false);
+    expect(rawPlain.startsWith(SOCKET_FRAME_PART_PREFIX)).toBe(false);
     const parsedPlain = JSON.parse(rawPlain) as { _tag: string; requestId: number; values: Array<{ snapshot: { threads: unknown[] } }> };
     expect(parsedPlain._tag).toBe("Chunk");
     expect(parsedPlain.requestId).toBe(2);

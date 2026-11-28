@@ -8189,19 +8189,21 @@ export function decodeRpcFrames<T>(raw: string): T[] {
 /**
  * Target UTF-8 byte budget per chunk when a T3 client connects with `?frameParts=1`.
  * Smaller than T3's 48 KiB default so each chunk arrives well within the client's 15 s
- * liveness window even on degraded/high-latency links (each `.`-prefixed part emits a
+ * liveness window even on degraded/high-latency links (each `\u001e`-prefixed part emits a
  * client-side Pong tick in T3's `joinSocketFrameParts`).
  */
 export const SOCKET_FRAME_PART_BYTES = 16_384;
-const SOCKET_FRAME_PART_PREFIX = ".";
+// Matches T3 Code's `packages/shared/src/socketFrameParts.ts`: ASCII Record Separator (0x1E),
+// which RFC 8259 forbids unescaped in JSON.
+export const SOCKET_FRAME_PART_PREFIX = "\u001e";
 /** Minimum JSON frame size (chars) before enabling permessage-deflate on a WebSocket frame. */
 const RPC_COMPRESS_MIN_CHARS = 1024;
 
 /**
  * Splits a large outgoing RPC JSON frame into T3 `frameParts=1` chunks on UTF-8 byte
- * boundaries without ever splitting a UTF-16 surrogate pair. If the final segment itself
- * begins with `.`, it is emitted as a continuation part followed by an empty terminator
- * frame so `joinSocketFrameParts` never mistakes it for another continuation part.
+ * boundaries without ever splitting a UTF-16 surrogate pair. If a non-JSON final segment
+ * itself begins with `\u001e`, it is emitted as a continuation part followed by an empty
+ * terminator frame so `joinSocketFrameParts` never mistakes it for another continuation part.
  */
 export function splitSocketFrame(frame: string, partBytes = SOCKET_FRAME_PART_BYTES): string[] {
   if (partBytes < 5 || frame.length * 3 <= partBytes) return [frame];
