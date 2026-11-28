@@ -26,6 +26,12 @@ hub:
   # Max parked (settled) VMs kept stopped in Boat (default 8; 0 = unlimited). Oldest parked VMs
   # retire to read-only (deleting their Boat snapshot) when exceeded so you stay under Boat's snapshot cap.
   maxParkedSandboxes: 8
+  # Automatically archive unpinned idle-sleeping chats after N hours asleep (default 0 = disabled).
+  # Pinned chats and running chats are never auto-archived.
+  # autoArchiveAfterHours: 24
+  # When true and launching a new chat hits hub.maxSandboxes, automatically archive the oldest
+  # unpinned sleeping chat instead of failing with "Hub sandbox limit reached" (default false).
+  # autoArchiveOnLimit: true
   # Fast Native Desktop Preview Gateway (60-120 FPS in T3 Desktop Electron <webview>, 0 disk on Sentinel)
   # preview:
   #   mode: desktop-proxy        # "desktop-proxy" (recommended for Desktop) or "server" (default JPEG stream)

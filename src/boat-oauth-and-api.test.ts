@@ -676,3 +676,129 @@ hub:
     expect(allowed.status).toBe(200);
   });
 });
+
+describe("Hub auto-archive for old sleeping chats", () => {
+  test("autoArchiveSleepingSandboxes archives stale unpinned sleeping VMs and skips pinned, fresh, parked, and running VMs", async () => {
+    const dir = tempDir("t3-auto-archive-");
+    const yamlPath = join(dir, "sentinel.yaml");
+    writeFileSync(
+      yamlPath,
+      `
+domain: example.com
+controlSecret: test-secret-123456
+stateDir: ${dir}
+listenPort: 0
+hub:
+  host: boat.example.com
+  label: Boat
+  maxSandboxes: 3
+  autoArchiveAfterHours: 24
+  autoArchiveOnLimit: true
+`,
+    );
+    const cfg = loadConfig(yamlPath);
+    expect(cfg.hub?.autoArchiveAfterHours).toBe(24);
+    expect(cfg.hub?.autoArchiveOnLimit).toBe(true);
+
+    const deleted: string[] = [];
+    const liveIds = new Map<string, "running" | "stopped">();
+    const fakeProvider = asSandboxProvider({
+      name: "boat-fake",
+      capabilities: new Set(["pause"] as const),
+      create: async () => "sb_new",
+      list: async () =>
+        Array.from(liveIds.entries()).map(([id, state]) => ({
+          id,
+          name: `t3s-hub-${id}`,
+          state,
+        })),
+      info: async (id) => ({ id, name: `t3s-hub-${id}`, state: liveIds.get(id) ?? "stopped" }),
+      exec: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      execOk: async () => "",
+      upload: async () => {},
+      download: async () => {},
+      exposePort: async () => ({ url: "https://example.invalid" }),
+      pause: async () => {},
+      resume: async () => "resumed",
+      delete: async (id) => {
+        deleted.push(id);
+        liveIds.delete(id);
+      },
+    });
+
+    const handle = createSentinelServer(cfg, fakeProvider, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const hub = handle.hub!;
+    const now = Date.parse("2026-11-28T20:00:00.000Z");
+
+    const addSb = (
+      id: string,
+      opts: { phase: "running" | "sleeping"; sleepingSince?: string; parkedAt?: string | null; threadId: string; pinned?: boolean },
+    ) => {
+      liveIds.set(id, opts.phase === "running" ? "running" : "stopped");
+      handle.state.setHubSandbox({
+        sandboxId: id,
+        project: "app",
+        hubProjectId: "proj-1",
+        vmProjectId: "vm-proj-1",
+        snapshot: "base-t3",
+        size: "large",
+        upstreamUrl: "https://example.invalid",
+        upstreamToken: "tok",
+        watchdogSecret: "wd",
+        llmToken: null,
+        klavAgentName: null,
+        phase: opts.phase,
+        threadIds: [opts.threadId],
+        worktreePaths: [],
+        createdAt: opts.sleepingSince ?? "2026-11-28T19:00:00.000Z",
+        lastActiveAt: opts.sleepingSince ?? "2026-11-28T19:00:00.000Z",
+        lastHeartbeatAt: null,
+        sleepingSince: opts.sleepingSince ?? null,
+        ...(opts.parkedAt !== undefined ? { parkedAt: opts.parkedAt } : {}),
+      });
+      // Register shell row (including pinnedAt if pinned) so isPinnedSandbox & openTopLevelThreads see it
+      const shells = (hub as unknown as { threadShells: Map<string, Record<string, unknown>> }).threadShells;
+      shells.set(opts.threadId, {
+        id: opts.threadId,
+        projectId: "proj-1",
+        archivedAt: null,
+        deletedAt: null,
+        pinnedAt: opts.pinned ? "2026-11-26T00:00:00.000Z" : null,
+      });
+    };
+
+    // 1. Old unpinned sleeping (30h ago) -> SHOULD archive
+    addSb("sb_old", { phase: "sleeping", sleepingSince: "2026-11-27T14:00:00.000Z", threadId: "t_old" });
+    // 2. Old PINNED sleeping (36h ago) -> MUST NOT archive
+    addSb("sb_pinned", { phase: "sleeping", sleepingSince: "2026-11-27T08:00:00.000Z", threadId: "t_pinned", pinned: true });
+    // 3. Recent sleeping (6h ago) -> MUST NOT archive by TTL
+    addSb("sb_recent", { phase: "sleeping", sleepingSince: "2026-11-28T14:00:00.000Z", threadId: "t_recent" });
+    // 4. Parked old (40h ago) -> handled by parked TTL, NOT idle auto-archive
+    addSb("sb_parked", { phase: "sleeping", sleepingSince: "2026-11-27T04:00:00.000Z", parkedAt: "2026-11-27T04:00:00.000Z", threadId: "t_parked" });
+    // 5. Running -> MUST NOT archive
+    addSb("sb_running", { phase: "running", threadId: "t_running" });
+
+    const count = await hub.autoArchiveSleepingSandboxes(now);
+    expect(count).toBe(1);
+    expect(deleted).toEqual(["sb_old"]);
+    expect(handle.state.getHubSandbox("sb_old")).toBeUndefined();
+    expect(handle.state.getHubSandbox("sb_pinned")).toBeDefined();
+    expect(handle.state.getHubSandbox("sb_recent")).toBeDefined();
+    expect(handle.state.getHubSandbox("sb_parked")).toBeDefined();
+    expect(handle.state.getHubSandbox("sb_running")).toBeDefined();
+
+    // Now we are at 3/3 active sandboxes (sb_pinned + sb_recent + sb_running; sb_parked doesn't count).
+    // With autoArchiveOnLimit=true, ensureHubCapacityForLaunch() should archive sb_recent (only unpinned sleeping) and return null!
+    const limitErr1 = await hub.ensureHubCapacityForLaunch();
+    expect(limitErr1).toBeNull();
+    expect(deleted).toEqual(["sb_old", "sb_recent"]);
+    expect(handle.state.getHubSandbox("sb_recent")).toBeUndefined();
+
+    // Add another running sandbox to fill back up to 3/3 with ONLY pinned + running sandboxes
+    addSb("sb_running2", { phase: "running", threadId: "t_running2" });
+    // Now 3/3 are sb_pinned (pinned), sb_running (running), sb_running2 (running): none may be evicted!
+    const limitErr2 = await hub.ensureHubCapacityForLaunch();
+    expect(limitErr2).toContain("Hub sandbox limit reached (3/3)");
+  });
+});

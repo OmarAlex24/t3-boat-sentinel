@@ -208,6 +208,16 @@ export interface HubConfig {
   maxSandboxes: number;
   /** Maximum parked (settled) VMs kept stopped in Boat (default 8; 0 disables the count cap). Oldest parked VMs retire to read-only when exceeded. */
   maxParkedSandboxes?: number;
+  /**
+   * Automatically archive (destroy Boat VM + remove from sidebar) unpinned Hub sandboxes that have
+   * been idle-sleeping for at least this many hours (`0` disables, default `0`).
+   */
+  autoArchiveAfterHours?: number;
+  /**
+   * When `true` and launching a new chat (or waking a parked chat) hits `hub.maxSandboxes`,
+   * automatically archive the oldest unpinned sleeping sandbox(es) to free a slot instead of failing.
+   */
+  autoArchiveOnLimit?: boolean;
   /** Optional preview routing and server-browser stream tuning. */
   preview?: HubPreviewConfig;
 }
@@ -571,6 +581,15 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
         ...(raw.projectAgentTabs !== undefined ? { projectAgentTabs: raw.projectAgentTabs } : {}),
       };
     }
+    const rawAutoArchiveHours: unknown = parsed.hub.autoArchiveAfterHours;
+    let autoArchiveAfterHours = 0;
+    if (rawAutoArchiveHours !== undefined && rawAutoArchiveHours !== null && rawAutoArchiveHours !== "") {
+      const n = Number(rawAutoArchiveHours);
+      if (!Number.isFinite(n) || n < 0) {
+        throw new Error(`Invalid hub.autoArchiveAfterHours: expected a non-negative number, got ${JSON.stringify(rawAutoArchiveHours)}`);
+      }
+      autoArchiveAfterHours = n;
+    }
     hub = {
       host: requireString(parsed.hub.host, "hub.host").replace(/^https?:\/\//, "").replace(/\/+$/, "").toLowerCase(),
       label: parsed.hub.label ? String(parsed.hub.label).trim() : "Boat",
@@ -580,6 +599,8 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
         "hub.maxParkedSandboxes",
         DEFAULT_MAX_PARKED_SANDBOXES,
       ),
+      ...(autoArchiveAfterHours > 0 ? { autoArchiveAfterHours } : {}),
+      ...(parsed.hub.autoArchiveOnLimit === true ? { autoArchiveOnLimit: true } : {}),
       ...(preview ? { preview } : {}),
     };
   }
