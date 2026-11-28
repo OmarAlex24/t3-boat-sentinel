@@ -70,7 +70,14 @@ hub:
 
 # Optional: Origin-side link security hardening (in addition to Cloudflare Zero Trust edge policies).
 # Verifies `Cf-Access-Jwt-Assertion` (RS256 JWKS) on `controlHost` (exempts `/internal/watchdog`, `/health`, and loopback CLI).
+# Built-in Better Auth + SQLite dashboard login (`<stateDir>/auth.sqlite`) is enabled by default with a
+# single-owner lock (first user to sign in / sign up becomes the sole owner unless `allowedEmails` is set).
 # security:
+#   dashboardAuth:
+#     enabled: true
+#     # allowedEmails:
+#     #   - you@example.com
+#     # allowSignUp: false
 #   cloudflareAccess:
 #     teamDomain: your-team.cloudflareaccess.com
 #     aud: ${CF_ACCESS_AUD}

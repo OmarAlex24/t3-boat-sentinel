@@ -477,3 +477,202 @@ hub:
     expect(loaded.mcpProxy?.servers.composio.headers?.["x-consumer-api-key"]).toBe("ck_test_123");
   });
 });
+
+describe("DashboardAuth (Better Auth + bun:sqlite)", () => {
+  function extractCookieHeader(res: Response): string {
+    const raw = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [];
+    const fallback = res.headers.get("set-cookie");
+    const list = raw.length > 0 ? raw : fallback ? [fallback] : [];
+    return list
+      .map((c) => c.split(";")[0]?.trim())
+      .filter(Boolean)
+      .join("; ");
+  }
+
+  test("email sign-up -> HttpOnly cookie unlocks /api/status -> single-owner lock -> Boat PKCE social URL -> sign-out", async () => {
+    const dir = tempDir("t3-better-auth-");
+    const yamlPath = join(dir, "sentinel.yaml");
+    writeFileSync(
+      yamlPath,
+      `
+domain: example.com
+controlHost: t3.example.com
+controlSecret: test-control-secret-1234567890
+listenHost: 127.0.0.1
+listenPort: 0
+stateDir: ${dir}
+provider:
+  type: boat-api
+  clientId: boatapp_dashboard_test
+  scopes:
+    - account.read
+    - sandbox.read
+security:
+  dashboardAuth:
+    enabled: true
+    baseUrl: http://127.0.0.1
+hub:
+  host: boat.example.com
+  label: Boat
+`,
+    );
+    const cfg = loadConfig(yamlPath);
+    const handle = createSentinelServer(cfg, undefined, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const hostHdr = { host: cfg.controlHost };
+
+    // 1. Public auth status shows Better Auth + Boat OAuth ready, no owner yet
+    const preStatus = (await (await fetch(`${base}/api/dashboard-auth`, { headers: hostHdr })).json()) as {
+      enabled: boolean;
+      boatOAuthEnabled: boolean;
+      hasOwner: boolean;
+      user: unknown;
+    };
+    expect(preStatus).toMatchObject({
+      enabled: true,
+      boatOAuthEnabled: true,
+      hasOwner: false,
+      user: null,
+    });
+
+    // 2. Unauthenticated /api/status -> 401
+    expect((await fetch(`${base}/api/status`, { headers: hostHdr })).status).toBe(401);
+
+    // 3. First user creates owner account -> gets t3_sentinel session cookie
+    const signUpRes = await fetch(`${base}/api/auth/sign-up/email`, {
+      method: "POST",
+      headers: { ...hostHdr, "content-type": "application/json", origin: base },
+      body: JSON.stringify({
+        name: "Owner",
+        email: "owner@example.com",
+        password: "super-secure-password-123",
+      }),
+    });
+    expect(signUpRes.status).toBe(200);
+    const cookie = extractCookieHeader(signUpRes);
+    expect(cookie).toContain("t3_sentinel");
+
+    // 4. Session cookie alone authorizes /api/status (no Bearer header needed)
+    const statusWithCookie = await fetch(`${base}/api/status`, {
+      headers: { ...hostHdr, cookie },
+    });
+    expect(statusWithCookie.status).toBe(200);
+
+    // 5. /api/dashboard-auth now reports signed-in owner
+    const postStatus = (await (await fetch(`${base}/api/dashboard-auth`, { headers: { ...hostHdr, cookie } })).json()) as {
+      hasOwner: boolean;
+      user: { email: string; name: string } | null;
+    };
+    expect(postStatus.hasOwner).toBe(true);
+    expect(postStatus.user?.email).toBe("owner@example.com");
+
+    // 6. Second user sign-up is blocked by the single-owner lock
+    const secondSignUp = await fetch(`${base}/api/auth/sign-up/email`, {
+      method: "POST",
+      headers: { ...hostHdr, "content-type": "application/json", origin: base },
+      body: JSON.stringify({
+        name: "Intruder",
+        email: "intruder@example.com",
+        password: "another-password-123",
+      }),
+    });
+    expect(secondSignUp.status).toBeGreaterThanOrEqual(400);
+
+    // 7. Sign in with Boat via Better Auth genericOAuth returns PKCE authorize URL
+    const boatSocialRes = await fetch(`${base}/api/auth/sign-in/social`, {
+      method: "POST",
+      headers: { ...hostHdr, "content-type": "application/json", origin: base },
+      body: JSON.stringify({ provider: "boat", callbackURL: "/" }),
+    });
+    expect(boatSocialRes.status).toBe(200);
+    const boatSocial = (await boatSocialRes.json()) as { url?: string; redirect?: boolean };
+    expect(boatSocial.url).toContain("https://boat.dev/api/boat/oauth2/authorize");
+    expect(boatSocial.url).toContain("client_id=boatapp_dashboard_test");
+    expect(boatSocial.url).toContain("code_challenge_method=S256");
+    expect(boatSocial.url).toContain(encodeURIComponent("/api/auth/callback/boat"));
+
+    // 8. Sign out invalidates the session cookie
+    const signOutRes = await fetch(`${base}/api/auth/sign-out`, {
+      method: "POST",
+      headers: { ...hostHdr, "content-type": "application/json", origin: base, cookie },
+      body: JSON.stringify({}),
+    });
+    expect(signOutRes.status).toBe(200);
+    const afterSignOut = await fetch(`${base}/api/status`, { headers: { ...hostHdr, cookie } });
+    expect(afterSignOut.status).toBe(401);
+
+    // 9. Owner can sign back in with email + password
+    const signInRes = await fetch(`${base}/api/auth/sign-in/email`, {
+      method: "POST",
+      headers: { ...hostHdr, "content-type": "application/json", origin: base },
+      body: JSON.stringify({
+        email: "owner@example.com",
+        password: "super-secure-password-123",
+      }),
+    });
+    expect(signInRes.status).toBe(200);
+    const freshCookie = extractCookieHeader(signInRes);
+    expect((await fetch(`${base}/api/status`, { headers: { ...hostHdr, cookie: freshCookie } })).status).toBe(200);
+  });
+
+  test("allowedEmails restricts registration and loadConfig parses security.dashboardAuth", async () => {
+    const dir = tempDir("t3-better-auth-allow-");
+    const yamlPath = join(dir, "sentinel.yaml");
+    writeFileSync(
+      yamlPath,
+      `
+domain: example.com
+controlSecret: test-secret-123456
+stateDir: ${dir}
+listenPort: 0
+security:
+  dashboardAuth:
+    enabled: true
+    allowedEmails:
+      - allowed@example.com
+    allowSignUp: false
+    baseUrl: http://127.0.0.1
+hub:
+  host: boat.example.com
+  label: Boat
+`,
+    );
+    const loaded = loadConfig(yamlPath);
+    expect(loaded.security?.dashboardAuth).toMatchObject({
+      enabled: true,
+      allowedEmails: ["allowed@example.com"],
+      allowSignUp: false,
+      baseUrl: "http://127.0.0.1",
+    });
+
+    const handle = createSentinelServer(loaded, undefined, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const hostHdr = { host: loaded.controlHost };
+
+    // Disallowed email is rejected even when no owner exists yet
+    const blocked = await fetch(`${base}/api/auth/sign-up/email`, {
+      method: "POST",
+      headers: { ...hostHdr, "content-type": "application/json", origin: base },
+      body: JSON.stringify({
+        name: "Wrong User",
+        email: "wrong@example.com",
+        password: "password-123456",
+      }),
+    });
+    expect(blocked.status).toBeGreaterThanOrEqual(400);
+
+    // Allowlisted email succeeds
+    const allowed = await fetch(`${base}/api/auth/sign-up/email`, {
+      method: "POST",
+      headers: { ...hostHdr, "content-type": "application/json", origin: base },
+      body: JSON.stringify({
+        name: "Allowed User",
+        email: "allowed@example.com",
+        password: "password-123456",
+      }),
+    });
+    expect(allowed.status).toBe(200);
+  });
+});

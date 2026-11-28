@@ -12,6 +12,7 @@ import {
 import { BoatOAuthManager } from "./boat-oauth.ts";
 import { loadConfig, type SentinelConfig } from "./config.ts";
 import { ControlPlane } from "./control.ts";
+import { DashboardAuth } from "./dashboard-auth.ts";
 import { HubServer, type HubMediaWsData, type HubSocketData, type HubTunnelWsData, type HubWsData } from "./hub.ts";
 import type { PortGatewayWsData } from "./hub-port-gateway.ts";
 import { JobManager } from "./jobs.ts";
@@ -35,13 +36,14 @@ export interface SentinelServerHandle {
   control: ControlPlane;
   jobs: JobManager;
   boatOAuth?: BoatOAuthManager;
+  dashboardAuth?: DashboardAuth;
   stop: () => void;
 }
 
 export function createSentinelServer(
   config: SentinelConfig,
   providerOrLegacy?: SandboxProvider | LegacyBoatClient,
-  opts: { startBackgroundLoops?: boolean; klav?: KlavClient; boatOAuth?: BoatOAuthManager } = {},
+  opts: { startBackgroundLoops?: boolean; klav?: KlavClient; boatOAuth?: BoatOAuthManager; dashboardAuth?: DashboardAuth } = {},
 ): SentinelServerHandle {
   const boatOAuth =
     opts.boatOAuth ??
@@ -55,6 +57,9 @@ export function createSentinelServer(
           oauthBaseUrl: config.provider.oauthBaseUrl,
         })
       : undefined);
+  const dashboardAuth =
+    opts.dashboardAuth ??
+    (config.security?.dashboardAuth?.enabled !== false ? new DashboardAuth(config, { boatOAuth }) : undefined);
   const provider = providerOrLegacy
     ? asSandboxProvider(providerOrLegacy)
     : createSandboxProvider(config, { boatOAuth });
@@ -65,7 +70,7 @@ export function createSentinelServer(
   const proxy = new SlotProxy(config, state, lifecycle, rateLimiter);
   const hub = config.hub ? new HubServer(config, state, provider, lifecycle, klav, rateLimiter) : undefined;
   const jobs = new JobManager();
-  const control = new ControlPlane(config, state, lifecycle, proxy, jobs, hub, rateLimiter, boatOAuth);
+  const control = new ControlPlane(config, state, lifecycle, proxy, jobs, hub, rateLimiter, boatOAuth, dashboardAuth);
   const llmProxy = config.llmProxy ? new LlmProxy(config.llmProxy, state, rateLimiter) : null;
   const mcpProxy = config.mcpProxy ? new UpstreamMcpProxy(config.mcpProxy, state, rateLimiter) : null;
 
@@ -156,9 +161,11 @@ export function createSentinelServer(
     control,
     jobs,
     boatOAuth,
+    dashboardAuth,
     stop: () => {
       hub?.stop();
       lifecycle.stopBackgroundLoops();
+      dashboardAuth?.close();
       server.stop(true);
     },
   };
@@ -357,9 +364,16 @@ async function main(): Promise<void> {
       break;
     }
 
+    case "boat-login": {
+      const res = await callControlApi(localBase, config.controlSecret, "/api/boat/oauth/start", {});
+      console.log(`\nOpen this URL in your browser to Sign in with Boat:\n`);
+      console.log(`  ${res.url}\n`);
+      break;
+    }
+
     default:
       console.error(
-        `Unknown command "${cmd}". Commands: init | serve | mcp | bake <target> | pair <slot> | token <hub> [label] | revoke <slot> [clientId] | forget-session <instanceId> | spawn <project> [slot] | wake <slot> | sleep <slot> | reset <slot> | status`,
+        `Unknown command "${cmd}". Commands: init | serve | mcp | bake <target> | pair <slot> | boat-login | token <hub> [label] | revoke <slot> [clientId] | forget-session <instanceId> | spawn <project> [slot] | wake <slot> | sleep <slot> | reset <slot> | status`,
       );
       process.exit(1);
   }

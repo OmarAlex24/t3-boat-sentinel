@@ -250,6 +250,39 @@ export class BoatOAuthManager {
     return this.getStatus();
   }
 
+  /**
+   * Imports Boat OAuth tokens obtained via Better Auth's "Sign in with Boat" flow so 1 click
+   * both authenticates the dashboard session and connects `BoatApiProvider`.
+   */
+  async importExternalTokens(input: {
+    accessToken: string;
+    refreshToken: string | null;
+    expiresAt: string;
+    scopes: string[];
+  }): Promise<BoatOAuthPublicStatus> {
+    const profile = await this.discoverProfile(input.accessToken, input.scopes);
+    const activeOrg =
+      this.tokens?.activeOrg && profile.orgs.some((o) => o.id === this.tokens?.activeOrg || o.name === this.tokens?.activeOrg)
+        ? this.tokens.activeOrg
+        : profile.orgs.length === 1
+          ? profile.orgs[0].id
+          : null;
+    this.saveToDisk({
+      accessToken: input.accessToken,
+      refreshToken: input.refreshToken,
+      expiresAt: input.expiresAt,
+      scopes: input.scopes,
+      account: profile.account,
+      orgs: profile.orgs,
+      activeOrg,
+      connectedAt: new Date(this.now()).toISOString(),
+    });
+    console.log(
+      `[boat-oauth] synced Boat OAuth tokens from dashboard sign-in (${profile.account?.email ?? profile.account?.name ?? "unknown"})`,
+    );
+    return this.getStatus();
+  }
+
   private async discoverProfile(
     accessToken: string,
     scopes: string[],

@@ -263,9 +263,24 @@ export interface CloudflareAccessConfig {
   allowedEmails?: string[];
 }
 
+export interface DashboardAuthConfig {
+  /** Enable built-in Better Auth + SQLite login for the Sentinel dashboard (default true). */
+  enabled?: boolean;
+  /** Optional explicit Better Auth signing secret (defaults to a key derived from `controlSecret`). */
+  secret?: string;
+  /** Optional email allow-list for dashboard accounts (otherwise first registered user becomes the sole owner). */
+  allowedEmails?: string[];
+  /** Allow multiple users to sign up on the dashboard (default false: single-owner lock). */
+  allowSignUp?: boolean;
+  /** Optional public base URL for Better Auth callbacks (default `https://<controlHost>`). */
+  baseUrl?: string;
+}
+
 export interface SecurityConfig {
   /** Optional cryptographic Cloudflare Access JWT verification on `controlHost` (except `/internal/watchdog` and `/health`). */
   cloudflareAccess?: CloudflareAccessConfig;
+  /** Built-in Better Auth + SQLite session auth for the Control Plane dashboard (Sign in with Boat + Email/Password). */
+  dashboardAuth?: DashboardAuthConfig;
   /** Disable built-in auth failure rate limiting (default false). */
   disableRateLimit?: boolean;
 }
@@ -627,6 +642,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
   let security: SecurityConfig | undefined;
   if (parsed.security) {
     const cfa = parsed.security.cloudflareAccess;
+    const da = parsed.security.dashboardAuth;
     security = {
       disableRateLimit: parsed.security.disableRateLimit === true,
       ...(cfa
@@ -637,6 +653,17 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
                 .replace(/\/+$/, ""),
               aud: requireString(cfa.aud, "security.cloudflareAccess.aud"),
               ...(Array.isArray(cfa.allowedEmails) ? { allowedEmails: cfa.allowedEmails.map(String) } : {}),
+            },
+          }
+        : {}),
+      ...(da
+        ? {
+            dashboardAuth: {
+              ...(typeof da.enabled === "boolean" ? { enabled: da.enabled } : {}),
+              ...(typeof da.secret === "string" && da.secret.trim() ? { secret: requireSecret(da.secret, "security.dashboardAuth.secret") } : {}),
+              ...(Array.isArray(da.allowedEmails) ? { allowedEmails: da.allowedEmails.map(String) } : {}),
+              ...(typeof da.allowSignUp === "boolean" ? { allowSignUp: da.allowSignUp } : {}),
+              ...(typeof da.baseUrl === "string" && da.baseUrl.trim() ? { baseUrl: da.baseUrl.trim().replace(/\/+$/, "") } : {}),
             },
           }
         : {}),
