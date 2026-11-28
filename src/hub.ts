@@ -5428,6 +5428,7 @@ export class HubServer {
     const sandboxName = `${this.config.boat.sandboxPrefix}hub-${shortThread}-${Date.now().toString(36)}`;
     const watchdogSecret = randomToken(32);
     const llmToken = this.config.llmProxy ? `t3llm_${randomToken(24)}` : null;
+    const mcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
 
     let sandboxId: string | null = null;
     let klavAgentName: string | null = null;
@@ -5584,6 +5585,7 @@ export class HubServer {
         project: effectiveProject,
         watchdogSecret,
         llmToken,
+        mcpToken,
         mintToken: true,
         injectProviderSessions: true,
         installProviderRuntimes: !supportsSnapshots,
@@ -5640,6 +5642,7 @@ export class HubServer {
         upstreamToken: provisioned.upstreamToken,
         watchdogSecret,
         llmToken,
+        mcpToken,
         klavAgentName,
         threadIds: [threadId],
         worktreePaths: [],
@@ -5888,10 +5891,11 @@ export class HubServer {
       }
 
       const llmToken = this.config.llmProxy ? `t3llm_${randomToken(24)}` : null;
+      const mcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
       const resolvedAutoUpsize = resolveAutoUpsizeConfig(this.config, project);
-      if (llmToken || resolvedAutoUpsize) {
+      if (llmToken || mcpToken || resolvedAutoUpsize) {
         step = "provision-vm";
-        // Re-inject fresh ephemeral llmToken and refresh watchdog.json (autoUpsize is omitted at target size)
+        // Re-inject fresh ephemeral tokens and refresh watchdog.json (autoUpsize is omitted at target size)
         await this.lifecycle.provisionStandaloneVm({
           sandboxId,
           watchdogSlotKey: `hub:${sandboxId}`,
@@ -5901,6 +5905,7 @@ export class HubServer {
           project,
           watchdogSecret: sb.watchdogSecret,
           llmToken,
+          mcpToken,
           mintToken: false,
           autoUpsize: !sb.upsizedAt && resolvedAutoUpsize && resolvedAutoUpsize.to !== sb.size ? resolvedAutoUpsize : null,
         });
@@ -5915,6 +5920,7 @@ export class HubServer {
         s.upstreamUrl = endpoint.url;
         s.upstreamHeaders = endpoint.headers ?? null;
         s.llmToken = llmToken;
+        s.mcpToken = mcpToken;
         s.klavAgentName = nextKlavAgent;
         s.phase = "running";
         s.lastActiveAt = now;
@@ -6005,6 +6011,7 @@ export class HubServer {
     const updated = this.state.updateHubSandbox(sandboxId, (s) => {
       s.phase = "sleeping";
       s.llmToken = null;
+      s.mcpToken = null;
       if (klavProxy || s.klavAgentName === ctx.newKlavSandbox) s.klavAgentName = null;
       s.sleepingSince = s.sleepingSince ?? failure.at;
       s.wakeFailure = failure;
@@ -6153,7 +6160,8 @@ export class HubServer {
     const now = new Date().toISOString();
     this.state.updateHubSandbox(sandboxId, (s) => {
       s.phase = "sleeping";
-      s.llmToken = null; // immediately revoke LLM token while sleeping
+      s.llmToken = null;
+      s.mcpToken = null; // immediately revoke LLM token while sleeping
       s.sleepingSince = now;
       s.sleepReason = resolvedReason;
       s.parkedAt = park ? now : null;

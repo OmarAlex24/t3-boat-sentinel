@@ -1,0 +1,479 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BoatOAuthManager } from "./boat-oauth.ts";
+import { loadConfig, type SentinelConfig } from "./config.ts";
+import { createSentinelServer } from "./index.ts";
+import { LifecycleManager, defaultPreviewAllowedHosts } from "./lifecycle.ts";
+import { UpstreamMcpProxy, buildVmMcpServersManifest } from "./mcp-proxy.ts";
+import { BoatApiProvider } from "./providers/boat-api.ts";
+import { asSandboxProvider } from "./providers/types.ts";
+import { StateStore } from "./state.ts";
+import { buildRemoveSyncedFilesScript, diffSyncDirs, scanSyncDirs } from "./sync-dirs.ts";
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+  while (cleanups.length) cleanups.pop()!();
+});
+
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+describe("Sign in with Boat (BoatOAuthManager) & BoatApiProvider", () => {
+  test("PKCE authorize -> callback -> rotating refresh -> org switch -> disconnect + dynamic capabilities", async () => {
+    const dir = tempDir("t3-boat-oauth-");
+    let nowMs = Date.parse("2026-11-28T12:00:00.000Z");
+    const calls: Array<{ url: string; method: string; body?: string; auth?: string; org?: string }> = [];
+
+    const mockFetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      const hdrs = new Headers(init?.headers);
+      calls.push({ url, method, body, auth: hdrs.get("authorization") ?? undefined, org: hdrs.get("x-boat-org") ?? undefined });
+
+      if (url.endsWith("/oauth2/token") && body?.includes("grant_type=authorization_code")) {
+        expect(body).toContain("code=auth-code-1");
+        expect(body).toContain("code_verifier=");
+        return Response.json({
+          access_token: "boat_access_1",
+          refresh_token: "boatrt_1",
+          expires_in: 3600,
+          // User unticked snapshot.write to test dynamic capability adaptation
+          scope: "account.read sandbox.read sandbox.create sandbox.stop sandbox.resume sandbox.delete-own exec file.read file.write host snapshot.read",
+        });
+      }
+      if (url.endsWith("/oauth2/token") && body?.includes("grant_type=refresh_token")) {
+        expect(body).toContain("refresh_token=boatrt_1");
+        return Response.json({
+          access_token: "boat_access_2",
+          refresh_token: "boatrt_2",
+          expires_in: 3600,
+          scope: "account.read sandbox.read sandbox.create sandbox.stop sandbox.resume sandbox.delete-own exec file.read file.write host snapshot.read snapshot.write",
+        });
+      }
+      if (url.endsWith("/oauth2/revoke")) {
+        return new Response("", { status: 200 });
+      }
+      if (url.endsWith("/api/v1/me")) {
+        return Response.json({ user: { id: "u_1", email: "omar@example.com", name: "Omar" } });
+      }
+      if (url.endsWith("/api/v1/orgs")) {
+        return Response.json({ orgs: [{ id: "team_1", name: "Decode" }, { id: "team_2", name: "Personal Lab" }] });
+      }
+      return Response.json({ error: "not_found" }, { status: 404 });
+    };
+
+    const oauth = new BoatOAuthManager(
+      dir,
+      {
+        clientId: "boatapp_test",
+        clientSecret: "sec_test",
+        redirectUri: "https://ctrl.boat.example.com/auth/boat/callback",
+      },
+      { fetch: mockFetch, now: () => nowMs },
+    );
+
+    const { url: authUrl, state } = oauth.createAuthorizeUrl();
+    expect(authUrl).toContain("https://boat.dev/api/boat/oauth2/authorize?");
+    expect(authUrl).toContain("code_challenge_method=S256");
+    expect(authUrl).toContain("sandbox.delete-own");
+
+    const status = await oauth.completeCallback({ code: "auth-code-1", state });
+    expect(status.connected).toBe(true);
+    expect(status.account?.email).toBe("omar@example.com");
+    expect(status.orgs).toHaveLength(2);
+    // Stored atomically with 0600 permissions
+    expect(statSync(oauth.filePath).mode & 0o777).toBe(0o600);
+
+    const provider = new BoatApiProvider({ oauth, fetch: mockFetch, pollIntervalMs: 1 });
+    // User unticked snapshot.write -> snapshots capability is dynamically off
+    expect(provider.capabilities.has("pause")).toBe(true);
+    expect(provider.capabilities.has("private-preview")).toBe(true);
+    expect(provider.capabilities.has("snapshots")).toBe(false);
+
+    // Advance time to trigger rotating refresh token
+    nowMs += 3550 * 1000;
+    const rotated = await oauth.getValidAccessToken();
+    expect(rotated).toBe("boat_access_2");
+    expect(provider.capabilities.has("snapshots")).toBe(true);
+
+    // Persisted rotated refresh token survives reload
+    const reloaded = new BoatOAuthManager(
+      dir,
+      { clientId: "boatapp_test", clientSecret: "sec_test", redirectUri: "https://ctrl.boat.example.com/auth/boat/callback" },
+      { fetch: mockFetch, now: () => nowMs },
+    );
+    expect(reloaded.isConnected()).toBe(true);
+    reloaded.setActiveOrg("team_1");
+    expect(reloaded.getActiveOrg()).toBe("team_1");
+
+    await reloaded.disconnect();
+    expect(reloaded.isConnected()).toBe(false);
+    expect(existsSync(reloaded.filePath)).toBe(false);
+    expect(calls.some((c) => c.url.endsWith("/oauth2/revoke") && c.body?.includes("token=boatrt_2"))).toBe(true);
+  });
+
+  test("BoatApiProvider executes full REST lifecycle (create, exec, signed upload/download, private host, snapshots, delete)", async () => {
+    const dir = tempDir("t3-boat-api-");
+    const uploadStore = new Map<string, Uint8Array>();
+    const seen: Array<{ method: string; url: string; headers: Headers; body?: string }> = [];
+
+    const mockFetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const headers = new Headers(init?.headers);
+      const bodyStr = typeof init?.body === "string" ? init.body : undefined;
+      seen.push({ method, url, headers, body: bodyStr });
+
+      if (url === "https://boat.dev/api/v1/sandboxes" && method === "POST") {
+        expect(headers.get("idempotency-key")).toBeTruthy();
+        expect(headers.get("x-boat-org")).toBe("team_abc");
+        const parsed = JSON.parse(bodyStr!) as { name: string; type: string; from?: string; ttlSeconds: null };
+        expect(parsed).toEqual({ name: "t3s-test", type: "large", ttlSeconds: null, from: "env-app" });
+        return Response.json({ ok: true, sandbox: { id: "bx_12345678", name: "t3s-test", state: "provisioning" } }, { status: 202 });
+      }
+      if (url === "https://boat.dev/api/v1/sandboxes/bx_12345678" && method === "GET") {
+        return Response.json({ ok: true, sandbox: { id: "bx_12345678", name: "t3s-test", state: "running" } });
+      }
+      if (url === "https://boat.dev/api/v1/sandboxes" && method === "GET") {
+        return Response.json({ ok: true, sandboxes: [{ id: "bx_12345678", name: "t3s-test", state: "archived", archivedAt: "2026-11-28T00:00:00Z" }] });
+      }
+      if (url === "https://boat.dev/api/v1/sandboxes/bx_12345678/commands" && method === "POST") {
+        return Response.json({ ok: true, success: true, exitCode: 0, stdout: "hello\n", stderr: "" });
+      }
+      if (url === "https://boat.dev/api/v1/sandboxes/bx_12345678/files/upload-url" && method === "POST") {
+        const { path } = JSON.parse(bodyStr!) as { path: string };
+        expect(path).toBe("/home/user/.t3-sentinel/test.txt");
+        return Response.json({ ok: true, url: "https://signed.boat.test/up/1", method: "PUT", path, expiresAt: "2026-11-28T13:00:00Z" });
+      }
+      if (url === "https://signed.boat.test/up/1" && method === "PUT") {
+        uploadStore.set("file1", new Uint8Array(init?.body as Uint8Array));
+        return new Response("", { status: 200 });
+      }
+      if (url === "https://boat.dev/api/v1/sandboxes/bx_12345678/files/download-url" && method === "POST") {
+        return Response.json({ ok: true, url: "https://signed.boat.test/down/1", method: "GET", path: "/home/user/.t3-sentinel/test.txt", expiresAt: "2026-11-28T13:00:00Z" });
+      }
+      if (url === "https://signed.boat.test/down/1" && method === "GET") {
+        return new Response(Buffer.from(uploadStore.get("file1") ?? new Uint8Array()), { status: 200 });
+      }
+      if (url === "https://boat.dev/api/v1/sandboxes/bx_12345678/host" && method === "POST") {
+        return Response.json({ ok: true, port: 3773, url: "https://bx12345678-3773.on.boat.dev?_token=tok_gate" });
+      }
+      if (url === "https://bx12345678-3773.on.boat.dev?_token=tok_gate" && method === "GET") {
+        return new Response("", { status: 302, headers: { "set-cookie": "_port_auth=gate123; Path=/; HttpOnly" } });
+      }
+      if (url === "https://boat.dev/api/v1/saved-snapshots" && method === "GET") {
+        return Response.json({ ok: true, snapshots: [{ name: "base-t3", status: "ready" }, { name: "env-app", status: "saving" }] });
+      }
+      if (url === "https://boat.dev/api/v1/saved-snapshots" && method === "POST") {
+        return Response.json({ ok: true, status: "saving", snapshot: { name: "env-app", status: "saving" } }, { status: 202 });
+      }
+      if (url === "https://boat.dev/api/v1/saved-snapshots/env-app" && method === "GET") {
+        return Response.json({ ok: true, snapshot: { name: "env-app", status: "ready" } });
+      }
+      if (url === "https://boat.dev/api/v1/sandboxes/bx_12345678/resume" && method === "POST") {
+        return Response.json({ ok: false, code: "snapshot_data_expired", message: "expired" }, { status: 409 });
+      }
+      if (url === "https://boat.dev/api/v1/sandboxes/bx_12345678" && method === "DELETE") {
+        expect(headers.get("x-ascii-confirm-delete")).toBe("bx_12345678");
+        return Response.json({ ok: true, operation: { status: "completed" } });
+      }
+      return Response.json({ error: "unexpected", url, method }, { status: 500 });
+    };
+
+    const provider = new BoatApiProvider({ apiKey: "boat_secret", org: "team_abc", fetch: mockFetch, pollIntervalMs: 1 });
+    const id = await provider.create({ name: "t3s-test", size: "large", fromSnapshot: "env-app" });
+    expect(id).toBe("bx_12345678");
+
+    // `archived` maps to Sentinel's `stopped`
+    const listed = await provider.list();
+    expect(listed[0].state).toBe("stopped");
+
+    expect((await provider.execOk(id, "echo hello")).trim()).toBe("hello");
+
+    const srcFile = join(dir, "in.txt");
+    const dstFile = join(dir, "out.txt");
+    writeFileSync(srcFile, "skill-payload-123");
+    await provider.upload(id, srcFile, "~/.t3-sentinel/test.txt");
+    await provider.download(id, "~/.t3-sentinel/test.txt", dstFile);
+    expect(readFileSync(dstFile, "utf8")).toBe("skill-payload-123");
+
+    const ep = await provider.exposePort(id, 3773, { visibility: "private" });
+    expect(ep).toEqual({ url: "https://bx12345678-3773.on.boat.dev", headers: { cookie: "_port_auth=gate123" } });
+
+    expect(await provider.listSnapshots()).toEqual(["base-t3"]);
+    await provider.saveSnapshot(id, "env-app");
+    expect(await provider.resume(id, "large")).toBe("data_expired");
+    await provider.delete(id);
+  });
+
+  test("ControlPlane exposes Sign in with Boat start, callback, status, org switch, and disconnect", async () => {
+    const dir = tempDir("t3-ctrl-oauth-");
+    const oauth = new BoatOAuthManager(
+      dir,
+      { clientId: "boatapp_demo", clientSecret: "sec_demo", redirectUri: "http://127.0.0.1/auth/boat/callback" },
+      {
+        fetch: async (input) => {
+          const url = String(input);
+          if (url.endsWith("/oauth2/token")) {
+            return Response.json({ access_token: "boat_tok", refresh_token: "boatrt_tok", expires_in: 3600, scope: "account.read sandbox.read" });
+          }
+          if (url.endsWith("/me")) return Response.json({ user: { email: "demo@boat.dev" } });
+          if (url.endsWith("/orgs")) return Response.json({ orgs: [{ id: "team_1", name: "Boat Demo" }] });
+          return new Response("", { status: 200 });
+        },
+      },
+    );
+    const cfg: SentinelConfig = {
+      domain: "boat.example.com",
+      controlHost: "ctrl.boat.example.com",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      stateDir: dir,
+      controlSecret: "ctrl-secret-123456",
+      t3: { version: "0.1.14", channel: "nightly", autoUpdateOnWake: false },
+      boat: {
+        defaultSize: "large",
+        baseSnapshot: "base-t3",
+        sleepAfterSecs: 600,
+        archiveGraceSecs: 20,
+        deleteWhen: "archived-or-settled",
+        archiveAction: "delete",
+        settleAction: "park",
+        reaperIntervalSecs: 300,
+        maxSleepingHours: 0,
+        sandboxPrefix: "t3s-",
+        injectFiles: [],
+      },
+      provider: { type: "boat-api", clientId: "boatapp_demo" },
+      hub: { host: "boat.boat.example.com", label: "Boat", maxSandboxes: 5, preview: { mode: "desktop-proxy" } },
+      wakePolicy: "manual",
+      slots: [],
+      projects: {},
+    };
+    expect(defaultPreviewAllowedHosts(cfg)).toBe(".on.boat.dev");
+
+    const handle = createSentinelServer(cfg, new BoatApiProvider({ oauth }), { startBackgroundLoops: false, boatOAuth: oauth });
+    cleanups.push(() => handle.stop());
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const authHeaders = { host: cfg.controlHost, authorization: `Bearer ${cfg.controlSecret}`, "content-type": "application/json" };
+
+    const startRes = await fetch(`${base}/api/boat/oauth/start`, { method: "POST", headers: authHeaders, body: "{}" });
+    const started = (await startRes.json()) as { ok: boolean; url: string; state: string };
+    expect(started.ok).toBe(true);
+    expect(started.url).toContain("client_id=boatapp_demo");
+
+    const cbRes = await fetch(`${base}/auth/boat/callback?code=c123&state=${encodeURIComponent(started.state)}`, {
+      headers: { host: cfg.controlHost },
+      redirect: "manual",
+    });
+    expect(cbRes.status).toBe(302);
+    expect(cbRes.headers.get("location")).toContain("boat_oauth=connected");
+
+    const statusRes = await fetch(`${base}/api/boat/oauth/status`, { headers: authHeaders });
+    const status = (await statusRes.json()) as { connected: boolean; account: { email: string }; activeOrg: string };
+    expect(status.connected).toBe(true);
+    expect(status.account.email).toBe("demo@boat.dev");
+    expect(status.activeOrg).toBe("team_1");
+
+    const discRes = await fetch(`${base}/api/boat/oauth/disconnect`, { method: "POST", headers: authHeaders, body: "{}" });
+    expect(((await discRes.json()) as { boatOAuth: { connected: boolean } }).boatOAuth.connected).toBe(false);
+  });
+});
+
+describe("Content-hashed skills sync (syncDirs)", () => {
+  test("uploads 0 bytes when unchanged against baked manifest, and only delta + deletes when skills change", () => {
+    const dir = tempDir("t3-skills-");
+    const skillsDir = join(dir, "skills");
+    mkdirSync(join(skillsDir, "deploy"), { recursive: true });
+    mkdirSync(join(skillsDir, "review"), { recursive: true });
+    writeFileSync(join(skillsDir, "deploy", "SKILL.md"), "# deploy v1");
+    writeFileSync(join(skillsDir, "review", "SKILL.md"), "# review v1");
+
+    const dirs = [{ from: skillsDir, to: "~/.claude/skills" }];
+    const baked = scanSyncDirs(dirs);
+    expect(baked.entries.size).toBe(2);
+    expect(baked.manifest.rootHash).toHaveLength(64);
+
+    // Identical content -> unchanged, 0 bytes to upload
+    const same = diffSyncDirs(scanSyncDirs(dirs), baked.manifest);
+    expect(same.unchanged).toBe(true);
+    expect(same.changed).toHaveLength(0);
+    expect(same.removed).toHaveLength(0);
+
+    // Modify one skill, delete another, add a new one -> only delta is returned
+    writeFileSync(join(skillsDir, "deploy", "SKILL.md"), "# deploy v2");
+    rmSync(join(skillsDir, "review", "SKILL.md"));
+    mkdirSync(join(skillsDir, "composio"), { recursive: true });
+    writeFileSync(join(skillsDir, "composio", "SKILL.md"), "# composio");
+
+    const delta = diffSyncDirs(scanSyncDirs(dirs), baked.manifest);
+    expect(delta.unchanged).toBe(false);
+    expect(delta.changed.map((f) => f.dest).sort()).toEqual([
+      "~/.claude/skills/composio/SKILL.md",
+      "~/.claude/skills/deploy/SKILL.md",
+    ]);
+    expect(delta.removed).toEqual(["~/.claude/skills/review/SKILL.md"]);
+    expect(buildRemoveSyncedFilesScript(delta.removed)).toBe(`rm -f "$HOME"/'` + `.claude/skills/review/SKILL.md'`);
+  });
+});
+
+describe("Zero-trust UpstreamMcpProxy (Composio / Klav / Streamable HTTP MCP)", () => {
+  test("forwards only for running sandboxes with valid ephemeral token, strips VM token, and injects real upstream headers", async () => {
+    const dir = tempDir("t3-mcp-proxy-");
+    const cfg: SentinelConfig = {
+      domain: "boat.example.com",
+      controlHost: "ctrl.boat.example.com",
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      stateDir: dir,
+      controlSecret: "ctrl-secret-123456",
+      t3: { version: "0.1.14", channel: "nightly", autoUpdateOnWake: false },
+      boat: {
+        defaultSize: "large",
+        baseSnapshot: "base-t3",
+        sleepAfterSecs: 600,
+        archiveGraceSecs: 20,
+        deleteWhen: "archived-or-settled",
+        archiveAction: "delete",
+        settleAction: "park",
+        reaperIntervalSecs: 300,
+        maxSleepingHours: 0,
+        sandboxPrefix: "t3s-",
+        injectFiles: [],
+      },
+      mcpProxy: {
+        host: "boat-mcp.boat.example.com",
+        servers: {
+          composio: {
+            url: "https://connect.composio.dev/mcp",
+            headers: { "x-consumer-api-key": "ck_real_secret_key" },
+          },
+        },
+      },
+      hub: { host: "boat.boat.example.com", label: "Boat", maxSandboxes: 5 },
+      wakePolicy: "manual",
+      slots: [],
+      projects: {},
+    };
+    const state = new StateStore(dir, cfg);
+    state.ensureHub("Boat", []);
+    state.setHubSandbox({
+      sandboxId: "bx_live1234",
+      project: "my-app",
+      hubProjectId: "p1",
+      vmProjectId: "vp1",
+      snapshot: "env-my-app",
+      size: "large",
+      upstreamUrl: "https://vm.test",
+      upstreamToken: "up",
+      watchdogSecret: "wd",
+      llmToken: null,
+      mcpToken: "t3mcp_ephemeral_token",
+      klavAgentName: null,
+      threadIds: ["t1"],
+      worktreePaths: [],
+      phase: "running",
+      createdAt: new Date().toISOString(),
+      lastActiveAt: new Date().toISOString(),
+      lastHeartbeatAt: null,
+      sleepingSince: null,
+    });
+
+    // Manifest handed to the VM holds ONLY the proxy URL + ephemeral token, never ck_real_secret_key
+    const manifest = buildVmMcpServersManifest(cfg.mcpProxy!, "t3mcp_ephemeral_token");
+    expect(manifest).toEqual([
+      {
+        name: "composio",
+        url: "https://boat-mcp.boat.example.com/composio",
+        headers: { Authorization: "Bearer t3mcp_ephemeral_token" },
+      },
+    ]);
+
+    let forwardedHeaders: Headers | null = null;
+    let forwardedUrl = "";
+    const proxy = new UpstreamMcpProxy(cfg.mcpProxy!, state, undefined, async (input, init) => {
+      forwardedUrl = String(input);
+      forwardedHeaders = new Headers(init?.headers);
+      return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: ["github_create_issue"] } });
+    });
+
+    // Missing or wrong token -> 401
+    const unauth = await proxy.handle(new Request("https://boat-mcp.boat.example.com/composio", { method: "POST" }));
+    expect(unauth.status).toBe(401);
+
+    // Valid active sandbox token -> forwards to Composio with real key injected & ephemeral token stripped
+    const ok = await proxy.handle(
+      new Request("https://boat-mcp.boat.example.com/composio", {
+        method: "POST",
+        headers: { authorization: "Bearer t3mcp_ephemeral_token", "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      }),
+    );
+    expect(ok.status).toBe(200);
+    expect(forwardedUrl).toBe("https://connect.composio.dev/mcp");
+    expect(forwardedHeaders!.get("x-consumer-api-key")).toBe("ck_real_secret_key");
+    expect(forwardedHeaders!.get("authorization")).toBeNull();
+
+    // Unknown server -> 404
+    const notFound = await proxy.handle(
+      new Request("https://boat-mcp.boat.example.com/unknown", {
+        method: "POST",
+        headers: { authorization: "Bearer t3mcp_ephemeral_token" },
+      }),
+    );
+    expect(notFound.status).toBe(404);
+
+    // Sleeping sandbox -> token immediately stops working (401)
+    state.updateHubSandbox("bx_live1234", (s) => {
+      s.phase = "sleeping";
+    });
+    const asleep = await proxy.handle(
+      new Request("https://boat-mcp.boat.example.com/composio", {
+        method: "POST",
+        headers: { authorization: "Bearer t3mcp_ephemeral_token" },
+      }),
+    );
+    expect(asleep.status).toBe(401);
+  });
+
+  test("loadConfig parses provider.type=boat-api, boat.syncDirs, and mcpProxy", () => {
+    const dir = tempDir("t3-cfg-new-");
+    const yamlPath = join(dir, "sentinel.yaml");
+    writeFileSync(
+      yamlPath,
+      `
+domain: example.com
+controlSecret: test-secret-123456
+provider:
+  type: boat-api
+  clientId: boatapp_123
+  org: team_abc
+boat:
+  syncDirs:
+    - from: ${dir}/skills
+      to: ~/.claude/skills
+mcpProxy:
+  host: boat-mcp.example.com
+  servers:
+    composio:
+      url: https://connect.composio.dev/mcp
+      headers:
+        x-consumer-api-key: ck_test_123
+hub:
+  host: boat.example.com
+  label: Boat
+`,
+    );
+    const loaded = loadConfig(yamlPath);
+    expect(loaded.provider).toMatchObject({ type: "boat-api", clientId: "boatapp_123", org: "team_abc" });
+    expect(loaded.boat.syncDirs).toEqual([{ from: join(dir, "skills"), to: "~/.claude/skills" }]);
+    expect(loaded.mcpProxy?.host).toBe("boat-mcp.example.com");
+    expect(loaded.mcpProxy?.servers.composio.headers?.["x-consumer-api-key"]).toBe("ck_test_123");
+  });
+});

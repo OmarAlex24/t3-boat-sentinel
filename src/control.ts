@@ -1,4 +1,5 @@
 import { extractBearer, safeEqual } from "./auth.ts";
+import type { BoatOAuthManager } from "./boat-oauth.ts";
 import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, type SentinelConfig } from "./config.ts";
 import type { HubServer } from "./hub.ts";
 import type { JobManager } from "./jobs.ts";
@@ -33,6 +34,7 @@ export class ControlPlane {
     private readonly jobs: JobManager,
     private readonly hub?: HubServer,
     private readonly rateLimiter?: AuthRateLimiter,
+    private readonly boatOAuth?: BoatOAuthManager,
   ) {
     if (config.security?.cloudflareAccess) {
       this.cfAccess = new CloudflareAccessVerifier(config.security.cloudflareAccess);
@@ -98,6 +100,26 @@ export class ControlPlane {
       if (!verified.ok) {
         return applySecurityHeaders(
           Response.json({ error: "cloudflare_access_required", detail: verified.reason }, { status: 403 }),
+        );
+      }
+    }
+
+    if (req.method === "GET" && path === "/auth/boat/callback") {
+      if (!this.boatOAuth) {
+        return applySecurityHeaders(new Response("Sign in with Boat is not configured on this Sentinel.", { status: 400 }));
+      }
+      try {
+        await this.boatOAuth.completeCallback({
+          code: url.searchParams.get("code"),
+          state: url.searchParams.get("state"),
+          error: url.searchParams.get("error"),
+          errorDescription: url.searchParams.get("error_description"),
+        });
+        return applySecurityHeaders(Response.redirect(`${url.origin}/?boat_oauth=connected`, 302));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return applySecurityHeaders(
+          Response.redirect(`${url.origin}/?boat_oauth_error=${encodeURIComponent(msg.slice(0, 200))}`, 302),
         );
       }
     }
@@ -201,7 +223,13 @@ export class ControlPlane {
             name: this.config.boat.baseSnapshot,
             lastBakeAt: baseBake?.bakedAt ?? null,
             t3Version: baseBake?.t3Version ?? null,
+            syncHash: baseBake?.syncManifest?.rootHash ? baseBake.syncManifest.rootHash.slice(0, 12) : null,
+            syncedFileCount: baseBake?.syncManifest ? Object.keys(baseBake.syncManifest.files).length : 0,
           },
+          boatOAuth: this.boatOAuth ? this.boatOAuth.getStatus() : { configured: false, connected: false },
+          mcpProxy: this.config.mcpProxy
+            ? { host: this.config.mcpProxy.host, servers: Object.keys(this.config.mcpProxy.servers).sort() }
+            : null,
           ...(hubInfo ? { hub: hubInfo } : {}),
           slots,
           projects,
@@ -416,6 +444,34 @@ export class ControlPlane {
         return Response.json({ ok: true, removed: projName });
       }
 
+      if (req.method === "GET" && path === "/api/boat/oauth/status") {
+        return Response.json(this.boatOAuth ? this.boatOAuth.getStatus() : { configured: false, connected: false });
+      }
+
+      if (req.method === "POST" && path === "/api/boat/oauth/start") {
+        if (!this.boatOAuth) {
+          return Response.json(
+            { ok: false, error: "Sign in with Boat is not configured (set provider.type: boat-api and clientId)" },
+            { status: 400 },
+          );
+        }
+        const { url: authorizeUrl, state } = this.boatOAuth.createAuthorizeUrl();
+        return Response.json({ ok: true, url: authorizeUrl, state });
+      }
+
+      if (req.method === "POST" && path === "/api/boat/oauth/org") {
+        if (!this.boatOAuth) return Response.json({ ok: false, error: "Sign in with Boat is not configured" }, { status: 400 });
+        const body = (await req.json()) as { org?: string | null };
+        const status = this.boatOAuth.setActiveOrg(typeof body.org === "string" ? body.org : null);
+        return Response.json({ ok: true, boatOAuth: status });
+      }
+
+      if (req.method === "POST" && path === "/api/boat/oauth/disconnect") {
+        if (!this.boatOAuth) return Response.json({ ok: false, error: "Sign in with Boat is not configured" }, { status: 400 });
+        await this.boatOAuth.disconnect();
+        return Response.json({ ok: true, boatOAuth: this.boatOAuth.getStatus() });
+      }
+
       if (req.method === "POST" && path === "/api/forget-session") {
         const body = (await req.json()) as { instanceId?: unknown };
         const instanceId = typeof body.instanceId === "string" ? body.instanceId.trim() : "";
@@ -501,6 +557,7 @@ function renderDashboardHtml(config: SentinelConfig): string {
   </div>
 
   <div id="toast" class="toast"></div>
+  <div id="boatOAuth"></div>
   <div id="hub"></div>
 
   <div class="card">
@@ -550,6 +607,38 @@ function renderDashboardHtml(config: SentinelConfig): string {
       if (!tokenEl.value.trim()) return;
       try {
         const data = await api('/api/status');
+        // 0. Sign in with Boat (OAuth 2 + PKCE) card
+        const oa = data.boatOAuth;
+        if (oa && oa.configured) {
+          const who = oa.account ? (oa.account.email || oa.account.name || oa.account.id || 'Connected') : 'Connected';
+          const orgOptions = (oa.orgs || []).map(o => \`<option value="\${esc(o.id)}" \${oa.activeOrg === o.id ? 'selected' : ''}>\${esc(o.name)}</option>\`).join('');
+          document.getElementById('boatOAuth').innerHTML = \`
+            <div class="card">
+              <div class="row">
+                <div class="row-left">
+                  <strong>Sign in with Boat</strong>
+                  <span class="badge \${oa.connected ? 'running' : 'empty'}">\${oa.connected ? 'connected · ' + esc(who) : 'not connected'}</span>
+                </div>
+                <div class="row-left">
+                  \${oa.connected
+                    ? \`<button class="sm" onclick="startBoatOAuth()">Reconnect</button><button class="danger sm" onclick="disconnectBoatOAuth()">Disconnect</button>\`
+                    : \`<button class="primary sm" onclick="startBoatOAuth()">Sign in with Boat</button>\`}
+                </div>
+              </div>
+              \${oa.connected && (oa.orgs || []).length > 0 ? \`
+                <div class="row" style="margin-top:8px">
+                  <span class="meta" style="margin:0">Active Boat org:</span>
+                  <select onchange="setBoatOrg(this.value)">
+                    <option value="">Personal / Default</option>
+                    \${orgOptions}
+                  </select>
+                </div>\` : ''}
+              \${oa.connected && (oa.scopes || []).length > 0 ? \`<div class="meta">Scopes: \${esc(oa.scopes.join(', '))}</div>\` : ''}
+            </div>
+          \`;
+        } else {
+          document.getElementById('boatOAuth').innerHTML = '';
+        }
         // 1. Hub card
         if (data.hub) {
           const h = data.hub;
@@ -697,6 +786,32 @@ function renderDashboardHtml(config: SentinelConfig): string {
         load();
       } catch (e) { toast('Error: ' + e.message); }
     }
+    async function startBoatOAuth() {
+      try {
+        const r = await api('/api/boat/oauth/start', {});
+        window.location.href = r.url;
+      } catch (e) { toast('Error: ' + e.message); }
+    }
+    async function setBoatOrg(org) {
+      try {
+        await api('/api/boat/oauth/org', { org: org || null });
+        toast('Updated active Boat organization.');
+        load();
+      } catch (e) { toast('Error: ' + e.message); }
+    }
+    async function disconnectBoatOAuth() {
+      if (!confirm('Disconnect Sign in with Boat and revoke tokens?')) return;
+      try {
+        await api('/api/boat/oauth/disconnect', {});
+        toast('Disconnected from Boat.');
+        load();
+      } catch (e) { toast('Error: ' + e.message); }
+    }
+    (function showOAuthNotice() {
+      const p = new URLSearchParams(window.location.search);
+      if (p.get('boat_oauth') === 'connected') toast('Connected to Boat via Sign in with Boat (OAuth 2 + PKCE).');
+      else if (p.get('boat_oauth_error')) toast('Boat OAuth error: ' + p.get('boat_oauth_error'));
+    })();
     load();
     setInterval(load, 8000);
   </script>

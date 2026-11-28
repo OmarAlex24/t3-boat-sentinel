@@ -41,7 +41,16 @@ hub:
   #   coalesceInput: true
 
 # Optional: Modular sandbox backend (defaults to native Boat CLI when omitted).
-# Swap to any `@opencoredev/sandbox-sdk` provider (daytona, e2b, docker, vercel, upstash,
+# Recommended for zero-CLI deploys & multi-user security: "Sign in with Boat" (OAuth 2 + PKCE)
+# against Boat's REST API (`https://boat.dev/api/v1`). Create an app with:
+#   boat app create "T3 Sentinel" --redirect-uri https://boat-ctrl.example.com/auth/boat/callback
+# provider:
+#   type: boat-api
+#   clientId: ${BOAT_OAUTH_CLIENT_ID}
+#   clientSecret: ${BOAT_OAUTH_CLIENT_SECRET}   # optional for PKCE-only apps
+#   # org: team_...                             # optional default org (or pick from the dashboard)
+#
+# Or swap to any `@opencoredev/sandbox-sdk` provider (daytona, e2b, docker, vercel, upstash,
 # railway, freestyle, boxd, superserve, sandboxer, tenki) after `bun add @opencoredev/sandbox-sdk`:
 # provider:
 #   type: sandbox-sdk
@@ -148,6 +157,23 @@ boat:
   #   - from: /opt/t3-boat-sentinel/extra-config.json
   #     to: ~/.config/my-tool/config.json
   #     mode: "600"
+  # Optional content-hashed directories synced into base-t3 (e.g. your local agent skills).
+  # If the SHA-256 hash matches the snapshot, new chat VMs upload 0 bytes; if a skill changed,
+  # only the modified/added/deleted delta is sent in the boot bundle without waiting for a rebake!
+  # syncDirs:
+  #   - from: ~/.claude/skills
+  #     to: ~/.claude/skills
+
+# Optional: Zero-trust per-sandbox upstream MCP proxy (Composio Connect / Klav / any Streamable HTTP MCP).
+# Every chat VM gets an ephemeral `t3mcp_...` token (revoked on sleep/destroy) and auto-registers these
+# servers in Claude Code, Codex, and OpenCode — real Composio / SaaS API keys never enter a Boat VM!
+# mcpProxy:
+#   host: boat-mcp.example.com
+#   servers:
+#     composio:
+#       url: https://connect.composio.dev/mcp
+#       headers:
+#         x-consumer-api-key: ${COMPOSIO_API_KEY}
 
 # Optional: Zero-trust per-sandbox LLM API proxy (e.g. forwarding to a private LAN/Tailscale CLIProxy).
 # Boat VMs NEVER join your LAN/Tailnet for LLM calls and NEVER see `upstreamApiKey` — each running VM
