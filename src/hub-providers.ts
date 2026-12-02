@@ -18,6 +18,7 @@ const FLOW_CONTINUATION_COMMANDS: ReadonlySet<string> = new Set([
   "provider.auth.complete",
   "provider.auth.cancel",
   "provider.install.cancel",
+  "server.acceptAcpRegistryUrlAuth",
 ]);
 
 interface ProviderEntry {
@@ -176,16 +177,35 @@ export class ProviderSetupRouter {
     running: string[],
     load: (sandboxId: string) => VmRunLoad,
     isStream: boolean,
+    healthy: (sandboxId: string) => boolean = () => true,
   ): ProviderSetupRoute {
     if (running.length === 0) return { kind: "none" };
     const current = this.stickyVm(clientId, instanceId);
     const stickyLive = current !== undefined && running.includes(current);
-    if (stickyLive && (isStream || FLOW_CONTINUATION_COMMANDS.has(tag) || !load(current).onInstance)) {
+    const anyHealthy = running.some((id) => healthy(id));
+    const anyHealthyIdle = running.some((id) => healthy(id) && !load(id).any);
+    if (stickyLive && FLOW_CONTINUATION_COMMANDS.has(tag)) {
+      return { kind: "vm", sandboxId: current };
+    }
+    if (stickyLive && isStream && (healthy(current) || !anyHealthy)) {
+      return { kind: "vm", sandboxId: current };
+    }
+    if (
+      stickyLive &&
+      !isStream &&
+      healthy(current) &&
+      !load(current).onInstance &&
+      (!load(current).any || !anyHealthyIdle)
+    ) {
       return { kind: "vm", sandboxId: current };
     }
     const safe = running.filter((id) => !load(id).onInstance);
-    const best = safe.find((id) => !load(id).any) ?? safe[0];
-    const chosen = best ?? (isStream ? running[0] : undefined);
+    const best =
+      safe.find((id) => healthy(id) && !load(id).any) ??
+      safe.find((id) => healthy(id)) ??
+      safe.find((id) => !load(id).any) ??
+      safe[0];
+    const chosen = best ?? (isStream ? (running.find((id) => healthy(id)) ?? running[0]) : undefined);
     if (!chosen) return { kind: "busy" };
     this.bind(clientId, instanceId, chosen);
     return { kind: "vm", sandboxId: chosen };

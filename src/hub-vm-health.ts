@@ -425,6 +425,11 @@ export class VmHealthMonitor {
     this.orphansSeen.delete(sandboxId);
   }
 
+  /** Current VM class without building the observational status payload. */
+  vmClass(sb: VmHealthSandbox, nowMs: number, busy: boolean): VmHealthClass {
+    return this.classify(sb, nowMs, !busy && this.pastGrace(nowMs)).vm.class;
+  }
+
   /** The `health` section `sentinel_status` shows for a running VM: redacted commands only. */
   status(sb: VmHealthSandbox, nowMs: number, busy: boolean, titleOf?: (threadId: string) => string | null): Record<string, unknown> {
     const entry = this.latest.get(sb.sandboxId);

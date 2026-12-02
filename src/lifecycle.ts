@@ -767,6 +767,8 @@ export class LifecycleManager {
        * redundant `t3 serve` boot and provider re-probe. Falls back to full verify if T3 differs.
        */
       fastProjectBake?: boolean;
+      /** Bake the snapshot without adopting its descriptor/authSession as the Hub-wide templates (self-update staging). */
+      preserveTemplates?: boolean;
       /** Called as each step starts; a throwing listener never fails the bake. */
       onProgress?: (step: BakeStep) => void;
       /**
@@ -1000,7 +1002,7 @@ export class LifecycleManager {
 
       // Only base bakes (or the very first bake before any template exists) refresh the global
       // descriptor/auth templates so a background project bake never clobbers base's serverVersion.
-      if ((isBase || !this.state.getTemplates().descriptor) && (parsed.descriptor || parsed.authSession)) {
+      if (!opts?.preserveTemplates && (isBase || !this.state.getTemplates().descriptor) && (parsed.descriptor || parsed.authSession)) {
         this.state.setTemplates(parsed.descriptor ?? null, parsed.authSession ?? null);
       }
       // The project as the bake VM's T3 reported it: the Hub's no-VM answers start from these
@@ -1466,8 +1468,11 @@ export class LifecycleManager {
       upstreamToken?: string;
     }>(out);
 
-    if (parsed.descriptor || parsed.authSession) {
-      this.state.setTemplates(parsed.descriptor ?? null, parsed.authSession ?? null);
+    const templates = this.state.getTemplates();
+    const descriptor = templates.descriptor ? null : (parsed.descriptor ?? null);
+    const authSession = templates.authSession ? null : (parsed.authSession ?? null);
+    if (descriptor || authSession) {
+      this.state.setTemplates(descriptor, authSession);
     }
     if (injected.size > 0) {
       console.log(`[sessions] copied stored ${[...injected].join(", ")} session(s) into ${sandboxId}`);
