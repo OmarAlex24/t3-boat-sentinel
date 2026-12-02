@@ -1466,8 +1466,12 @@ export class LifecycleManager {
       upstreamToken?: string;
     }>(out);
 
-    if (parsed.descriptor || parsed.authSession) {
-      this.state.setTemplates(parsed.descriptor ?? null, parsed.authSession ?? null);
+    const templates = this.state.getTemplates();
+    const refreshTemplates = this.config.t3.version === "latest" || parsed.descriptor?.serverVersion === this.config.t3.version;
+    const descriptor = !templates.descriptor || refreshTemplates ? (parsed.descriptor ?? null) : null;
+    const authSession = !templates.authSession || refreshTemplates ? (parsed.authSession ?? null) : null;
+    if (descriptor || authSession) {
+      this.state.setTemplates(descriptor, authSession);
     }
     if (injected.size > 0) {
       console.log(`[sessions] copied stored ${[...injected].join(", ")} session(s) into ${sandboxId}`);

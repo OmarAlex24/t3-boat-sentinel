@@ -344,7 +344,14 @@ export class ProviderSessionStore {
     const k = key(sandboxId, instanceId);
     this.suppressed.delete(k);
     this.lastStatus.set(k, "authenticated");
-    this.scheduleCapture(sandboxId, instanceId);
+    const pending = this.timers.get(k);
+    if (pending) {
+      clearTimeout(pending);
+      this.timers.delete(k);
+    }
+    // T3 reports `succeeded` only after writing the credentials; do not lose a short-lived
+    // sign-in VM (or an immediately following teardown) to the status-update debounce.
+    this.track(this.capture(sandboxId, instanceId));
   }
 
   private scheduleCapture(sandboxId: string, instanceId: string): void {

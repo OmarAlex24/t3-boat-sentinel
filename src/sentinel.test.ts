@@ -1470,7 +1470,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
             vcsStreams.delete(String((frame as { requestId?: unknown }).requestId));
             return;
           }
-          if (frame._tag !== "Request" || !frame.id || !frame.tag) return;
+          if (frame._tag !== "Request" || frame.id === undefined || !frame.tag) return;
           seenMethods.push({ tag: frame.tag, payload: frame.payload });
 
           if (frame.tag === "subscribeServerConfig" && opts.configSnapshot) {
@@ -1500,6 +1500,17 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
             for (const s of authStreams) {
               s.ws.sendText(JSON.stringify({ _tag: "Chunk", requestId: s.requestId, values: [state] }));
             }
+            return;
+          }
+          if (frame.tag === "provider.chatgpt.handoff.subscribe") {
+            // An action stream: one attempt chunk, then it stays open until the VM/socket goes away.
+            ws.sendText(
+              JSON.stringify({
+                _tag: "Chunk",
+                requestId: frame.id,
+                values: [{ instanceId: frame.payload?.instanceId, attemptId: "attempt-1", phase: "auth", fromVm: vmTag }],
+              }),
+            );
             return;
           }
           if (frame.tag === "provider.install.subscribe" || frame.tag === "provider.auth.subscribe") {
@@ -1984,6 +1995,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     opts.beforeStart?.(dir);
     const handle = createSentinelServer(cfg, boat, { startBackgroundLoops: false, ...(opts.klav ? { klav: opts.klav } : {}) });
     handle.lifecycle.providerSessions.debounceMs = 10;
+    handle.hub!.selfUpdateClientCycleDelayMs = 0;
     cleanups.push(() => handle.stop());
     return { cfg, handle, boat, dir };
   }
@@ -5444,6 +5456,17 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     expect(interrupted.exit).toEqual({ _tag: "Failure", cause: [{ _tag: "Interrupt", fiberId: null }] });
   });
 
+  test("numeric zero request ids forward VM stream chunks back to the client", async () => {
+    const vm = startFakeVmT3Server("vm-zero-req");
+    cleanups.push(() => vm.server.stop(true));
+    const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-zero-req-");
+    const client = await connectHubClient(handle, cfg);
+    await launchThreadOnHub(client, "thread-zero-req");
+    client.request(0, "provider.auth.subscribe", { instanceId: "antigravity" });
+    const chunk = await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === 0);
+    expect((chunk.values as Array<{ instanceId?: string }>)[0].instanceId).toBe("antigravity");
+  });
+
   test("provider setup streams with no VM: idle snapshot kept open, handed to a VM when one starts, idle again when it goes", async () => {
     const vm = startFakeVmT3Server("vm-setup");
     cleanups.push(() => vm.server.stop(true));
@@ -5513,6 +5536,11 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     ]);
 
     // The VM goes away: the streams fall back to the idle snapshot instead of a red error
+    const sandboxId = handle.state.listHubSandboxes()[0].sandboxId;
+    handle.state.updateHubSandbox(sandboxId, (s) => {
+      s.phase = "sleeping";
+      s.sleepingSince = new Date().toISOString();
+    });
     vm.server.stop(true);
     const backToIdle = await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "inst");
     expect((backToIdle.values as Array<Record<string, unknown>>)[0]).toMatchObject({ driver: "antigravity", phase: "idle" });
@@ -5729,9 +5757,8 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       await setRow(client, vmB, "thread-b", { status: "idle" });
 
       client.request("auth", "provider.auth.subscribe", { instanceId: "antigravity" });
-      await client.waitForFrame(
-        (f) => f._tag === "Chunk" && f.requestId === "auth" && (f.values as Array<{ fromVm?: string }>)[0]?.fromVm === "vm-b",
-      );
+      await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "auth");
+      expect(vmB.seenMethods.filter((m) => m.tag === "provider.auth.subscribe")).toHaveLength(1);
       client.request("start", "provider.auth.start", { instanceId: "antigravity" });
       const start = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "start");
       expect((start.exit as { value?: { vmTag?: string } }).value?.vmTag).toBe("vm-b");
@@ -5798,6 +5825,325 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       }
       const commands = [...vmA.seenMethods, ...vmB.seenMethods].filter((m) => m.tag === "provider.auth.start" || m.tag === "provider.install.start");
       expect(commands).toEqual([]);
+    });
+
+    test("server.acceptAcpRegistryUrlAuth reaches the VM that raised the elicitation, even when every VM is busy", async () => {
+      const providers = { providers: [{ instanceId: "acpRegistry_devin", driver: "devin", enabled: true, installed: true }] };
+      const { vmA, vmB, client, handle } = await twoChatVms(
+        "t3-sentinel-acp-route-",
+        { configSnapshot: providers },
+        { configSnapshot: providers },
+      );
+      const runningOnRegistry = {
+        status: "running",
+        providerInstanceId: "acpRegistry_devin",
+        modelSelection: { instanceId: "acpRegistry_devin", model: "devin" },
+      };
+      await setRow(client, vmA, "thread-a", runningOnRegistry);
+      await setRow(client, vmB, "thread-b", runningOnRegistry);
+
+      const registryProvider = {
+        instanceId: "acpRegistry_devin",
+        driver: "devin",
+        enabled: true,
+        installed: true,
+        auth: { status: "unauthenticated", action: { elicitationId: "el-1" } },
+      };
+      vmB.pushConfigItems([{ version: 1, type: "providerStatuses", payload: { providers: [registryProvider] } }]);
+      const book = (handle.hub as unknown as {
+        providerBook: { sandboxForElicitation(instanceId: string, elicitationId: string): string | undefined };
+      }).providerBook;
+      await until(() => book.sandboxForElicitation("acpRegistry_devin", "el-1") === "sb-2");
+
+      client.request("accept", "server.acceptAcpRegistryUrlAuth", { instanceId: "acpRegistry_devin", elicitationId: "el-1" });
+      const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "accept");
+      expect((exit.exit as { value?: { vmTag?: string } }).value?.vmTag).toBe("vm-b");
+      expect(vmB.seenMethods.filter((m) => m.tag === "server.acceptAcpRegistryUrlAuth")).toHaveLength(1);
+      expect(vmA.seenMethods.filter((m) => m.tag === "server.acceptAcpRegistryUrlAuth")).toEqual([]);
+    });
+
+    test("server.acceptAcpRegistryUrlAuth with no VM is a defect, not a ProviderSetupError outside its contract", async () => {
+      const vm = startFakeVmT3Server("vm-acp-none");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-acp-none-");
+      const client = await connectHubClient(handle, cfg);
+      client.request("accept", "server.acceptAcpRegistryUrlAuth", { instanceId: "acpRegistry_devin", elicitationId: "el-1" });
+      const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "accept");
+      const cause = (exit.exit as { cause?: Array<{ _tag: string; error?: unknown; defect?: unknown }> }).cause;
+      expect((exit.exit as { _tag: string })._tag).toBe("Failure");
+      expect(cause?.[0]?._tag).toBe("Die");
+      expect(JSON.stringify(cause)).not.toContain("ProviderSetupError");
+    });
+
+    test("chatgpt handoff is not provider state and is never replayed after its VM goes away", async () => {
+      const vm = startFakeVmT3Server("vm-chatgpt-none");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-chatgpt-none-");
+      const client = await connectHubClient(handle, cfg);
+      client.request("handoff-none", "provider.chatgpt.handoff.subscribe", { instanceId: "chatgpt" });
+      const noVm = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "handoff-none");
+      expect((noVm.exit as { _tag: string })._tag).toBe("Failure");
+      expect(JSON.stringify(noVm.exit)).not.toContain("ProviderInstallState");
+
+      const vmA = startFakeVmT3Server("vm-chatgpt-a");
+      const vmB = startFakeVmT3Server("vm-chatgpt-b");
+      cleanups.push(() => vmA.server.stop(true));
+      cleanups.push(() => vmB.server.stop(true));
+      const second = await startHubWithVm(vmA, "t3-sentinel-chatgpt-replay-");
+      second.boat.hostPublic = async (id: string) => (id === "sb-2" ? vmB.url : vmA.url);
+      const client2 = await connectHubClient(second.handle, second.cfg);
+      await launchThreadOnHub(client2, "thread-chatgpt");
+      client2.request("handoff", "provider.chatgpt.handoff.subscribe", { instanceId: "chatgpt" });
+      const chunk = await client2.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "handoff");
+      expect((chunk.values as Array<{ fromVm?: string; phase?: string }>)[0]).toMatchObject({ fromVm: "vm-chatgpt-a", phase: "auth" });
+      expect(vmB.seenMethods.filter((m) => m.tag === "provider.chatgpt.handoff.subscribe")).toEqual([]);
+
+      await second.handle.hub!.destroyHubSandbox("sb-1", "test");
+      const exit = await client2.waitForFrame((f) => f._tag === "Exit" && f.requestId === "handoff");
+      expect((exit.exit as { _tag: string })._tag).toBe("Failure");
+      expect(vmB.seenMethods.filter((m) => m.tag === "provider.chatgpt.handoff.subscribe")).toEqual([]);
+    });
+
+    test("a reconnecting sticky bridge still receives an auth flow continuation", async () => {
+      const { vmA, vmB, client, handle } = await twoChatVms("t3-sentinel-auth-reconnect-", { signIn: true }, { signIn: true });
+      await setRow(client, vmA, "thread-a", onAntigravity("running"));
+      await setRow(client, vmB, "thread-b", { status: "idle" });
+      handle.hub!.bridgeReconnectMs = 20;
+      client.request("start", "provider.auth.start", { instanceId: "antigravity" });
+      const start = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "start");
+      expect((start.exit as { _tag: string })._tag).toBe("Success");
+      const flowId = (start.exit as { value?: { flowId?: string } }).value?.flowId;
+      expect(flowId).toBe("flow-vm-b-1");
+      expect(vmB.seenMethods.filter((m) => m.tag === "provider.auth.start")).toHaveLength(1);
+      expect(vmA.seenMethods.filter((m) => m.tag === "provider.auth.start")).toEqual([]);
+
+      const bridge = (handle.hub as unknown as {
+        bridges: Map<string, { isOpen(): boolean; ws: WebSocket | null }>;
+      }).bridges.get("sb-2")!;
+      bridge.ws?.close();
+      await until(() => !bridge.isOpen());
+      client.request("complete", "provider.auth.complete", { instanceId: "antigravity", flowId });
+      const complete = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "complete", 5_000);
+      expect((complete.exit as { value?: { phase?: string } }).value).toMatchObject({ phase: "succeeded" });
+      expect(vmA.seenMethods.filter((m) => m.tag === "provider.auth.complete")).toEqual([]);
+      expect(vmB.seenMethods.filter((m) => m.tag === "provider.auth.complete")).toHaveLength(1);
+    });
+
+    test("a transient bridge drop keeps an open auth subscribe on its sticky VM", async () => {
+      const { vmA, vmB, client, handle } = await twoChatVms("t3-sentinel-auth-stream-reconnect-", { signIn: true }, { signIn: true });
+      await setRow(client, vmA, "thread-a", onAntigravity("running"));
+      await setRow(client, vmB, "thread-b", { status: "idle" });
+      handle.hub!.bridgeReconnectMs = 20;
+
+      client.request("auth", "provider.auth.subscribe", { instanceId: "antigravity" });
+      await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "auth");
+      client.request("start", "provider.auth.start", { instanceId: "antigravity" });
+      const start = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "start");
+      expect((start.exit as { _tag: string })._tag).toBe("Success");
+      const flowId = (start.exit as { value?: { flowId?: string } }).value?.flowId;
+      expect(flowId).toBe("flow-vm-b-1");
+      expect(vmB.seenMethods.filter((m) => m.tag === "provider.auth.subscribe")).toHaveLength(1);
+      expect(vmA.seenMethods.filter((m) => m.tag === "provider.auth.subscribe")).toEqual([]);
+
+      const bridge = (handle.hub as unknown as {
+        bridges: Map<string, { isOpen(): boolean; ws: WebSocket | null }>;
+      }).bridges.get("sb-2")!;
+      bridge.ws?.close();
+      await until(() => !bridge.isOpen());
+
+      // sb-2 is still running and its bridge comes back: the open stream is re-forwarded there,
+      // not rebound to the healthy open vm-a.
+      await until(() => vmB.seenMethods.filter((m) => m.tag === "provider.auth.subscribe").length === 2);
+      expect(vmA.seenMethods.filter((m) => m.tag === "provider.auth.subscribe")).toEqual([]);
+
+      client.request("complete", "provider.auth.complete", { instanceId: "antigravity", flowId });
+      const complete = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "complete");
+      expect((complete.exit as { value?: { phase?: string } }).value).toMatchObject({ phase: "succeeded" });
+      expect(vmA.seenMethods.filter((m) => m.tag === "provider.auth.complete")).toEqual([]);
+      expect(vmB.seenMethods.filter((m) => m.tag === "provider.auth.complete")).toHaveLength(1);
+    });
+
+    test("re-subscribing while the sticky bridge is temporarily closed waits for that VM", async () => {
+      const { vmA, vmB, client, handle } = await twoChatVms("t3-sentinel-auth-resub-reconnect-", { signIn: true }, { signIn: true });
+      await setRow(client, vmA, "thread-a", onAntigravity("running"));
+      await setRow(client, vmB, "thread-b", { status: "idle" });
+      handle.hub!.bridgeReconnectMs = 150;
+
+      client.request("auth", "provider.auth.subscribe", { instanceId: "antigravity" });
+      await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "auth");
+      client.request("start", "provider.auth.start", { instanceId: "antigravity" });
+      const start = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "start");
+      const flowId = (start.exit as { value?: { flowId?: string } }).value?.flowId;
+      expect(flowId).toBe("flow-vm-b-1");
+
+      const bridge = (handle.hub as unknown as {
+        bridges: Map<string, { isOpen(): boolean; ws: WebSocket | null }>;
+      }).bridges.get("sb-2")!;
+      bridge.ws?.close();
+      await until(() => !bridge.isOpen());
+
+      client.request("auth-2", "provider.auth.subscribe", { instanceId: "antigravity" });
+      await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "auth-2", 5_000);
+      expect(vmA.seenMethods.filter((m) => m.tag === "provider.auth.subscribe")).toEqual([]);
+      await until(() => vmB.seenMethods.filter((m) => m.tag === "provider.auth.subscribe").length === 3);
+
+      client.request("complete", "provider.auth.complete", { instanceId: "antigravity", flowId });
+      const complete = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "complete");
+      expect((complete.exit as { value?: { phase?: string } }).value).toMatchObject({ phase: "succeeded" });
+      expect(vmA.seenMethods.filter((m) => m.tag === "provider.auth.complete")).toEqual([]);
+      expect(vmB.seenMethods.filter((m) => m.tag === "provider.auth.complete")).toHaveLength(1);
+    });
+
+    test("re-subscribing while the sticky VM is unhealthy keeps the flow there; a fresh start moves away", async () => {
+      const { vmA, vmB, client, handle } = await twoChatVms("t3-sentinel-auth-sticky-health-", { signIn: true }, { signIn: true });
+      await setRow(client, vmA, "thread-a", onAntigravity("running"));
+      await setRow(client, vmB, "thread-b", { status: "idle" });
+      client.request("start", "provider.auth.start", { instanceId: "antigravity" });
+      const start = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "start");
+      const flowId = (start.exit as { value?: { flowId?: string } }).value?.flowId;
+      expect(flowId).toBeTruthy();
+
+      const sb = handle.state.getHubSandbox("sb-2")!;
+      const hubInternals = handle.hub as unknown as {
+        vmHealth: { ingest(sb: unknown, detail: unknown, nowMs: number): void };
+        providerSetupVmHealthy(sandboxId: string): boolean;
+      };
+      const shellDown = {
+        shellUnavailable: true,
+        health: { v: 1, windowSecs: 60, vm: { cpus: 1, load1PerCpu: 0, memAvailPct: 99, io: null }, chats: [] },
+      };
+      const ingestShellDown = (at: number) =>
+        hubInternals.vmHealth.ingest(
+          { sandboxId: sb.sandboxId, project: sb.project, phase: sb.phase, size: sb.size, canUpsize: false, lastHeartbeatAt: new Date().toISOString() },
+          shellDown,
+          at,
+        );
+      ingestShellDown(Date.now());
+      expect(hubInternals.providerSetupVmHealthy("sb-2")).toBe(true);
+      ingestShellDown(Date.now() + 1000);
+      expect(hubInternals.providerSetupVmHealthy("sb-2")).toBe(false);
+
+      client.request("auth", "provider.auth.subscribe", { instanceId: "antigravity" });
+      await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "auth");
+      expect(vmB.seenMethods.filter((m) => m.tag === "provider.auth.subscribe")).toHaveLength(1);
+      client.request("complete", "provider.auth.complete", { instanceId: "antigravity", flowId });
+      const complete = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "complete");
+      expect((complete.exit as { _tag: string })._tag).toBe("Success");
+      expect(vmA.seenMethods.filter((m) => m.tag === "provider.auth.complete" || m.tag === "provider.auth.subscribe")).toEqual([]);
+      expect(vmB.seenMethods.filter((m) => m.tag === "provider.auth.complete")).toHaveLength(1);
+
+      await setRow(client, vmA, "thread-a", { status: "idle" });
+      client.request("start-2", "provider.auth.start", { instanceId: "antigravity" });
+      const start2 = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "start-2");
+      expect((start2.exit as { _tag: string })._tag).toBe("Success");
+      expect(vmA.seenMethods.filter((m) => m.tag === "provider.auth.start")).toHaveLength(1);
+      expect(vmB.seenMethods.filter((m) => m.tag === "provider.auth.start")).toHaveLength(1);
+    });
+
+    test("provider.auth.start answers the typed no-VM error when the only running VM is sleeping", async () => {
+      const vm = startFakeVmT3Server("vm-sleep-setup", { signIn: true });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-auth-sleep-");
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-sleep-setup");
+      const sandboxId = handle.state.listHubSandboxes()[0].sandboxId;
+      (handle.hub as unknown as { inFlightSleeps: Map<string, Promise<void>> }).inFlightSleeps.set(sandboxId, Promise.resolve());
+
+      client.request("start", "provider.auth.start", { instanceId: "antigravity" });
+      const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "start");
+      const cause = (exit.exit as { cause?: Array<{ _tag: string; error?: Record<string, unknown> }> }).cause;
+      expect((exit.exit as { _tag: string })._tag).toBe("Failure");
+      expect(cause?.[0]?._tag).toBe("Fail");
+      expect(cause?.[0]?.error).toMatchObject({ _tag: "ProviderSetupError", instanceId: "antigravity" });
+      expect(vm.seenMethods.filter((m) => m.tag === "provider.auth.start")).toEqual([]);
+    });
+
+    test("server.refreshProviders prefers the sticky provider-setup VM", async () => {
+      const refreshed = [{ instanceId: "antigravity", driver: "antigravity", enabled: true, installed: true }];
+      const { vmA, vmB, client, handle } = await twoChatVms(
+        "t3-sentinel-refresh-sticky-",
+        { refreshProviders: refreshed },
+        { refreshProviders: refreshed },
+      );
+      await setRow(client, vmA, "thread-a", onAntigravity("running"));
+      await setRow(client, vmB, "thread-b", { status: "idle" });
+      client.request("start", "provider.auth.start", { instanceId: "antigravity" });
+      const start = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "start");
+      expect((start.exit as { _tag: string })._tag).toBe("Success");
+      expect(vmB.seenMethods.filter((m) => m.tag === "provider.auth.start")).toHaveLength(1);
+      expect(vmA.seenMethods.filter((m) => m.tag === "provider.auth.start")).toEqual([]);
+      await setRow(client, vmA, "thread-a", { status: "idle" });
+
+      client.request("refresh", "server.refreshProviders", { instanceId: "antigravity", refreshModels: true });
+      const refresh = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refresh");
+      expect((refresh.exit as { _tag: string })._tag).toBe("Success");
+      expect(vmA.seenMethods.filter((m) => m.tag === "server.refreshProviders")).toEqual([]);
+      expect(vmB.seenMethods.find((m) => m.tag === "server.refreshProviders")?.payload).toEqual({
+        instanceId: "antigravity",
+        refreshModels: true,
+      });
+
+      // A sticky VM busy on this provider is skipped while vm-a is healthy and idle.
+      await setRow(client, vmB, "thread-b", onAntigravity("running"));
+      client.request("refresh-busy", "server.refreshProviders", { instanceId: "antigravity", refreshModels: true });
+      const busy = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refresh-busy");
+      expect((busy.exit as { _tag: string })._tag).toBe("Success");
+      expect(vmA.seenMethods.filter((m) => m.tag === "server.refreshProviders")).toHaveLength(1);
+      expect(vmB.seenMethods.filter((m) => m.tag === "server.refreshProviders")).toHaveLength(1);
+
+      // So is an unhealthy sticky VM once the monitor has confirmed shell-unavailable.
+      await setRow(client, vmB, "thread-b", { status: "idle" });
+      const sb = handle.state.getHubSandbox("sb-2")!;
+      const health = (handle.hub as unknown as { vmHealth: { ingest(sb: unknown, detail: unknown, nowMs: number): void } }).vmHealth;
+      for (const at of [Date.now(), Date.now() + 1000]) {
+        health.ingest(
+          { sandboxId: sb.sandboxId, project: sb.project, phase: sb.phase, size: sb.size, canUpsize: false, lastHeartbeatAt: new Date().toISOString() },
+          { shellUnavailable: true, health: { v: 1, windowSecs: 60, vm: { cpus: 1, load1PerCpu: 0, memAvailPct: 99, io: null }, chats: [] } },
+          at,
+        );
+      }
+      client.request("refresh-unhealthy", "server.refreshProviders", { instanceId: "antigravity", refreshModels: true });
+      const unhealthy = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refresh-unhealthy");
+      expect((unhealthy.exit as { _tag: string })._tag).toBe("Success");
+      expect(vmA.seenMethods.filter((m) => m.tag === "server.refreshProviders")).toHaveLength(2);
+      expect(vmB.seenMethods.filter((m) => m.tag === "server.refreshProviders")).toHaveLength(1);
+    });
+
+    test("rehomeProviderStreams really adopts a locally served auth subscribe when sign-in starts", async () => {
+      const vm = startFakeVmT3Server("vm-rehome", { signIn: true });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-rehome-");
+      handle.state.updateHub((h) => {
+        h.serverConfig = {
+          providers: [{ instanceId: "antigravity", driver: "antigravity", enabled: true, installed: true }],
+          settings: {},
+        };
+      });
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-rehome");
+      const sandboxId = handle.state.listHubSandboxes()[0].sandboxId;
+
+      // The bridge is already open, so its boot-time adoption pass is over. While this VM is in a
+      // sleep transition the stream is served locally; taking the sleep transition away leaves that
+      // local stream behind until the sign-in command rehomes it.
+      const sleeps = (handle.hub as unknown as { inFlightSleeps: Map<string, Promise<void>> }).inFlightSleeps;
+      sleeps.set(sandboxId, Promise.resolve());
+      client.request("auth", "provider.auth.subscribe", { instanceId: "antigravity" });
+      const local = await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "auth");
+      expect((local.values as Array<{ fromVm?: unknown; phase?: string }>)[0].fromVm).toBeUndefined();
+      expect(vm.seenMethods.filter((m) => m.tag === "provider.auth.subscribe")).toEqual([]);
+
+      sleeps.delete(sandboxId);
+      client.request("start", "provider.auth.start", { instanceId: "antigravity" });
+      const start = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "start");
+      expect((start.exit as { _tag: string })._tag).toBe("Success");
+      const fromVm = await client.waitForFrame(
+        (f) => f._tag === "Chunk" && f.requestId === "auth" && (f.values as Array<{ fromVm?: string }>)[0]?.fromVm === "vm-rehome",
+      );
+      expect((fromVm.values as Array<{ instanceId?: string }>)[0].instanceId).toBe("antigravity");
+      expect(vm.seenMethods.filter((m) => m.tag === "provider.auth.subscribe").map((m) => m.payload)).toEqual([
+        { instanceId: "antigravity" },
+      ]);
     });
   });
 
@@ -6645,6 +6991,23 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
         expect(existsSync(storedDir(dir))).toBe(false);
         expect(warnings.some((w) => w.includes("is not supported"))).toBe(true);
       }
+    });
+
+    test("captureAfterSignIn captures immediately and cancels the status-update debounce", async () => {
+      const { dir, store } = storeWith({
+        settings: devinSettings({ agentId: "devin", distribution: "auto" }),
+        files: { [CREDS_VM]: devinCreds("cog_IMMEDIATE-SECRET"), [FLAG_VM]: devinFlag },
+      });
+      store.debounceMs = 60_000;
+      const authProvider = { instanceId: DEVIN_ID, driver: "devin", enabled: true, auth: { status: "authenticated" } };
+      store.observe("vm-1", [{ ...authProvider, auth: { status: "unauthenticated" } }]);
+      store.observe("vm-1", [authProvider]);
+      const timers = (store as unknown as { timers: Map<string, unknown> }).timers;
+      expect(timers.size).toBe(1);
+      store.captureAfterSignIn("vm-1", DEVIN_ID);
+      expect(timers.size).toBe(0);
+      await store.settle();
+      expect(readFileSync(join(storedDir(dir), "credentials.toml"), "utf8")).toBe(devinCreds("cog_IMMEDIATE-SECRET"));
     });
 
     test("Hub: captures on an authenticated report, stages into the next VM before provision-base, a sign-out deletes it", async () => {
@@ -8962,6 +9325,266 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     return ready?.payload.environment.serverVersion;
   }
 
+  async function advertisedServerVersion(cfg: SentinelConfig, base: string) {
+    const res = await fetch(`${base}/.well-known/t3/environment`, { headers: { host: cfg.hub!.host } });
+    return ((await res.json()) as { serverVersion: string }).serverVersion;
+  }
+
+  test("server update: stageOnly is a no-op; the real update reports progress, capabilities, config, and cycles clients", async () => {
+    const vm = startFakeVmT3Server("vm-upd-stage");
+    cleanups.push(() => vm.server.stop(true));
+    const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-hub-upd-stage-");
+    handle.hub!.selfUpdateClientCycleDelayMs = 20;
+    const bakes = gateBakes(handle);
+    const target = "0.1.13-nightly.20261126.5300";
+    const initialVersion = cfg.t3.version;
+
+    // A real bake reports the T3 it installed. The shared fixture is older, so patch only this test's
+    // bake output; production behavior (and therefore the staged fast path) depends on that version.
+    const originalExec = boat.exec.bind(boat);
+    boat.exec = async (id: string, script: string) => {
+      const result = await originalExec(id, script);
+      if (!script.includes("BAKE_CLEAN=1") || !script.includes(`T3_VERSION='${target}'`)) return result;
+      const out = JSON.parse(result.stdout) as {
+        t3Version: string;
+        descriptor: { serverVersion: string; orchestrationProtocolVersion: number; capabilities: Record<string, unknown> };
+      };
+      out.t3Version = `t3 v${target}`;
+      out.descriptor.serverVersion = target;
+      out.descriptor.orchestrationProtocolVersion = 5;
+      out.descriptor.capabilities = { ...out.descriptor.capabilities, serverUpdateStaging: true, sentinelTestNewCapability: true };
+      return { ...result, stdout: JSON.stringify(out) };
+    };
+
+    const client = await connectHubClient(handle, cfg);
+    client.request("cfg", "subscribeServerConfig", {});
+    await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "cfg");
+    client.request("life", "subscribeServerLifecycle", {});
+    const initialLife = await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "life");
+    expect(
+      (initialLife.values as Array<{ payload?: { environment?: { serverVersion?: string } } }>)[0].payload?.environment?.serverVersion,
+    ).toBe(initialVersion);
+
+    client.request("stage", "server.updateServer", { targetVersion: target, channel: "nightly", stageOnly: true });
+    const staged = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "stage", 15_000);
+    expect(staged.exit).toEqual({ _tag: "Success", value: { targetVersion: target, method: "boot-service" } });
+    expect(cfg.t3.version).toBe(initialVersion);
+    expect(await advertisedServerVersion(cfg, client.base)).toBe(initialVersion);
+    expect(handle.state.getTemplates().descriptor?.serverVersion ?? null).not.toBe(target);
+    expect(handle.state.getHub()?.selfUpdate ?? null).toBeNull();
+    expect(bakes.calls).toEqual([]);
+
+    const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+      client.ws.addEventListener("close", (ev) => resolve({ code: ev.code, reason: ev.reason }));
+    });
+    client.request("real", "server.updateServerWithProgress", { targetVersion: target, channel: "nightly" });
+    const realExit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "real", 15_000);
+    expect(realExit.exit).toEqual({ _tag: "Success", value: null });
+    const values = client.inbox
+      .filter((f) => f._tag === "Chunk" && f.requestId === "real")
+      .flatMap((f) => f.values as Array<Record<string, unknown>>);
+    expect(values.filter((v) => v.type === "progress").map((v) => v.stage)).toContain("installing");
+    expect(values.at(-1)).toEqual({ type: "complete", result: { targetVersion: target, method: "boot-service" } });
+    expect(bakes.calls.filter((c) => c.target === "base")).toHaveLength(1);
+    const descRes = await fetch(`${client.base}/.well-known/t3/environment`, { headers: { host: cfg.hub!.host } });
+    const desc = (await descRes.json()) as { orchestrationProtocolVersion?: number; capabilities?: Record<string, unknown> };
+    expect(desc.orchestrationProtocolVersion).toBe(5);
+    expect(desc.capabilities?.sentinelTestNewCapability).toBe(true);
+    expect(desc.capabilities && "serverUpdateStaging" in desc.capabilities).toBe(false);
+
+    await client.waitForFrame(
+      (f) =>
+        f._tag === "Chunk" &&
+        f.requestId === "cfg" &&
+        (f.values as Array<{ type?: string; config?: { environment?: { serverVersion?: string } } }>).some(
+          (v) => v.type === "snapshot" && v.config?.environment?.serverVersion === target,
+        ),
+    );
+    await client.waitForFrame(
+      (f) =>
+        f._tag === "Chunk" &&
+        f.requestId === "life" &&
+        (f.values as Array<{ type?: string; payload?: { environment?: { serverVersion?: string } } }>).some(
+          (v) => v.type === "ready" && v.payload?.environment?.serverVersion === target,
+        ),
+    );
+    const close = await closed;
+    expect(close).toEqual({ code: 1012, reason: "Server updated" });
+
+    const reconnected = await connectHubClient(handle, cfg);
+    expect(await lifecycleServerVersion(reconnected, "life-after")).toBe(target);
+    expect(await advertisedServerVersion(cfg, client.base)).toBe(target);
+    expect(handle.state.getHub()?.selfUpdate?.version).toBe(target);
+    await handle.hub!.waitForSelfUpdateProjectBakes();
+  });
+
+  test("server update: with every project on base-t3 and no project snapshots, an already-ready base still persists selfUpdate", async () => {
+    const vm = startFakeVmT3Server("vm-upd-base-only");
+    cleanups.push(() => vm.server.stop(true));
+    const dir = mkdtempSync(join(tmpdir(), "t3-sentinel-hub-upd-base-only-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const base = makeTestConfig(0);
+    const cfg: SentinelConfig = {
+      ...base,
+      stateDir: dir,
+      hub: { host: "boat.boat.example.com", label: "Boat", maxSandboxes: 2 },
+      projects: { "my-app": { snapshot: "base-t3", workdir: "/home/user/my-app" } },
+    };
+    const boat = new MockBoat();
+    boat.upstreamBaseUrl = `http://127.0.0.1:${vm.server.port}`;
+    const handle = createSentinelServer(cfg, boat, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const target = "0.1.13-nightly.20261126.5304";
+    const bakedAt = new Date().toISOString();
+    handle.state.setBake("base", { snapshot: "base-t3", t3Version: target, bakedAt });
+
+    const client = await connectHubClient(handle, cfg);
+    client.request("upd", "server.updateServer", { targetVersion: target });
+    const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "upd", 15_000);
+    expect((exit.exit as { _tag: string })._tag).toBe("Success");
+    expect(boat.execScripts.filter((script) => script.includes("BAKE_CLEAN=1"))).toEqual([]);
+    expect(handle.state.getHub()?.selfUpdate).toMatchObject({ version: target, bakes: { base: bakedAt } });
+
+    const reloaded = new StateStore(cfg.stateDir, cfg);
+    expect(reloaded.getHub()?.selfUpdate).toEqual(handle.state.getHub()?.selfUpdate);
+    handle.stop();
+    const restartedCfg: SentinelConfig = { ...cfg, stateDir: dir, t3: { ...cfg.t3, version: "0.1.0" } };
+    const restarted = createSentinelServer(restartedCfg, new MockBoat(), { startBackgroundLoops: false });
+    cleanups.push(() => restarted.stop());
+    expect(restartedCfg.t3.version).toBe(target);
+  });
+
+  test("server update: latest refreshes descriptor capabilities from a newer boot while pinned updates do not downgrade", async () => {
+    const vm = startFakeVmT3Server("vm-upd-latest-desc");
+    cleanups.push(() => vm.server.stop(true));
+    const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-hub-upd-latest-desc-");
+    boat.vmHome = fakeVmHome();
+    cfg.t3.version = "latest";
+    handle.lifecycle = new LifecycleManager(cfg, handle.state, boat);
+    const provision = async (sandboxId: string) =>
+      handle.lifecycle.provisionStandaloneVm({
+        sandboxId,
+        watchdogSlotKey: "slot",
+        environmentId: "env",
+        label: "Boat",
+        projectName: "my-app",
+        project: undefined,
+        watchdogSecret: "w",
+        llmToken: null,
+        mintToken: false,
+      });
+
+    handle.state.setTemplates(
+      {
+        environmentId: "newer-template",
+        label: "Boat",
+        platform: { os: "linux", arch: "x64" },
+        serverVersion: "0.2.0",
+        orchestrationProtocolVersion: 4,
+        capabilities: { repositoryIdentity: true, sentinelLatestCapability: false },
+      },
+      null,
+    );
+    boat.execHook = (_id, script) => {
+      if (!script.includes(RUN_PROVISION)) return undefined;
+      return Promise.resolve({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          environmentId: "written-slot-env",
+          descriptor: {
+            environmentId: "written-slot-env",
+            label: "Boat 1",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.2.1",
+            orchestrationProtocolVersion: 5,
+            capabilities: { repositoryIdentity: true, sentinelLatestCapability: true },
+          },
+          authSession: null,
+          upstreamToken: "upstream-secret-token",
+          t3Version: "t3 v0.2.1",
+        }),
+        stderr: "",
+      });
+    };
+    await provision("sb-latest");
+    expect(handle.state.getTemplates().descriptor).toMatchObject({
+      serverVersion: "0.2.1",
+      orchestrationProtocolVersion: 5,
+      capabilities: { sentinelLatestCapability: true },
+    });
+
+    // A pinned config only accepts a descriptor for that exact version: an older boot cannot downgrade it.
+    cfg.t3.version = "0.2.1";
+    boat.execHook = undefined;
+    await provision("sb-pinned");
+    expect(handle.state.getTemplates().descriptor?.serverVersion).toBe("0.2.1");
+    expect(handle.state.getTemplates().descriptor?.orchestrationProtocolVersion).toBe(5);
+  });
+
+  test("server update: provisioning an older VM does not clobber the updated descriptor template", async () => {
+    const vm = startFakeVmT3Server("vm-upd-old-boot");
+    cleanups.push(() => vm.server.stop(true));
+    const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-hub-upd-old-boot-");
+    boat.vmHome = fakeVmHome();
+    const client = await connectHubClient(handle, cfg);
+    const target = "0.1.13-nightly.20261126.5301";
+    client.request("upd", "server.updateServer", { targetVersion: target });
+    const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "upd", 15_000);
+    expect((exit.exit as { _tag: string })._tag).toBe("Success");
+    await handle.hub!.waitForSelfUpdateProjectBakes();
+    expect(handle.state.getTemplates().descriptor?.serverVersion).toBe(target);
+
+    // The fixture's provision output is T3 0.1.0, like a VM booted or woken from an older snapshot.
+    await handle.lifecycle.provisionStandaloneVm({
+      sandboxId: "sb-old",
+      watchdogSlotKey: "slot",
+      environmentId: "env",
+      label: "Boat",
+      projectName: "my-app",
+      project: undefined,
+      watchdogSecret: "w",
+      llmToken: null,
+      mintToken: false,
+    });
+    expect(handle.state.getTemplates().descriptor?.serverVersion).toBe(target);
+    expect(await advertisedServerVersion(cfg, client.base)).toBe(target);
+  });
+
+  test("server update: a restarted Hub reports the persisted update even over a stale descriptor template", async () => {
+    const vm = startFakeVmT3Server("vm-upd-restart");
+    cleanups.push(() => vm.server.stop(true));
+    const { cfg, handle, dir } = await startHubWithVm(vm, "t3-sentinel-hub-upd-restart-");
+    const initialVersion = cfg.t3.version;
+    const target = "0.1.13-nightly.20261126.5302";
+    handle.state.setTemplates(
+      {
+        environmentId: "stale",
+        label: "Boat",
+        platform: { os: "linux", arch: "x64" },
+        serverVersion: "0.1.0",
+        orchestrationProtocolVersion: 2,
+        capabilities: {},
+      },
+      null,
+    );
+    handle.state.updateHub((h) => {
+      h.selfUpdate = {
+        version: target,
+        channel: "nightly",
+        completedAt: new Date().toISOString(),
+        fromConfigVersion: initialVersion,
+        bakes: {},
+      };
+    });
+    handle.stop();
+
+    const restartedCfg: SentinelConfig = { ...cfg, stateDir: dir, t3: { ...cfg.t3, version: initialVersion } };
+    const restarted = createSentinelServer(restartedCfg, new MockBoat(), { startBackgroundLoops: false });
+    cleanups.push(() => restarted.stop());
+    expect(restartedCfg.t3.version).toBe(target);
+    expect(await advertisedServerVersion(restartedCfg, `http://127.0.0.1:${restarted.server.port}`)).toBe(target);
+  });
+
   test("server update: a duplicate request joins the round in flight and an already-baked version returns at once", async () => {
     const vm = startFakeVmT3Server("vm-upd");
     cleanups.push(() => vm.server.stop(true));
@@ -8975,6 +9598,10 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     client.request("unary", "server.updateServer", { targetVersion: target });
     client.request("stream", "server.updateServerWithProgress", { targetVersion: target, channel: "nightly" });
     await new Promise((r) => setTimeout(r, 150));
+    client.request("stage-while-real", "server.updateServer", { targetVersion: target, channel: "nightly", stageOnly: true });
+    const staged = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "stage-while-real", 1_000);
+    expect(staged.exit).toEqual({ _tag: "Success", value: { targetVersion: target, method: "boot-service" } });
+    expect(bakes.calls).toEqual([{ target: "base", version: target }]);
     bakes.release();
 
     const unary = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "unary", 15_000);
@@ -9040,21 +9667,63 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     cleanups.push(() => vm.server.stop(true));
     const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-upd-seq-");
     const bakes = gateBakes(handle);
-    const client = await connectHubClient(handle, cfg);
+    const clientA = await connectHubClient(handle, cfg);
+    const clientB = await connectHubClient(handle, cfg);
+    handle.hub!.selfUpdateClientCycleDelayMs = 20;
     const first = "0.1.12-nightly.20261125.5230";
     const second = "0.1.13-nightly.20261125.5245";
 
+    // Hold v2's base bake after v1 has completed for much longer than the client-cycle delay.
+    const gatedBake = handle.lifecycle.bake;
+    let secondBakeStarted = false;
+    let releaseSecondBake: () => void = () => {};
+    const secondBakeGate = new Promise<void>((r) => (releaseSecondBake = r));
+    handle.lifecycle.bake = async (target, opts) => {
+      if (target === "base" && opts?.t3Version === second) {
+        secondBakeStarted = true;
+        await secondBakeGate;
+      }
+      return gatedBake(target, opts);
+    };
+
+    const order: string[] = [];
+    clientB.ws.addEventListener("message", (ev) => {
+      const frame = JSON.parse(String(ev.data)) as { _tag?: string; requestId?: unknown; values?: Array<{ type?: string }> };
+      if (frame._tag === "Chunk" && frame.requestId === "second" && frame.values?.some((v) => v.type === "complete")) order.push("second-complete");
+      if (frame._tag === "Exit" && (frame.requestId === "second" || frame.requestId === "second-dup")) order.push(String(frame.requestId));
+    });
+    const closed = new Promise<void>((resolve) =>
+      clientB.ws.addEventListener("close", (ev) => {
+        order.push(`close:${ev.code}`);
+        resolve();
+      }),
+    );
+
     bakes.hold();
-    client.request("first", "server.updateServer", { targetVersion: first });
-    client.request("second", "server.updateServer", { targetVersion: second });
-    client.request("second-dup", "server.updateServer", { targetVersion: second });
+    clientA.request("first", "server.updateServer", { targetVersion: first });
+    clientB.request("second", "server.updateServerWithProgress", { targetVersion: second });
+    clientB.request("second-dup", "server.updateServer", { targetVersion: second });
     await new Promise((r) => setTimeout(r, 150));
     // Only the first round's base bake has started
     expect(bakes.calls).toEqual([{ target: "base", version: first }]);
     bakes.release();
 
-    for (const id of ["first", "second", "second-dup"]) {
-      const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === id, 15_000);
+    const firstExit = await clientA.waitForFrame((f) => f._tag === "Exit" && f.requestId === "first", 15_000);
+    expect((firstExit.exit as { _tag: string })._tag).toBe("Success");
+    for (let i = 0; !secondBakeStarted && i < 100; i++) await new Promise((r) => setTimeout(r, 10));
+    expect(secondBakeStarted).toBe(true);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(clientB.ws.readyState).toBe(WebSocket.OPEN);
+    expect(order).toEqual([]);
+    releaseSecondBake();
+
+    const complete = await clientB.waitForFrame(
+      (f) => f._tag === "Chunk" && f.requestId === "second" && (f.values as Array<{ type?: string }>).some((v) => v.type === "complete"),
+      15_000,
+    );
+    expect((complete.values as Array<{ result?: { targetVersion?: string } }>)[0].result?.targetVersion).toBe(second);
+    for (const id of ["second", "second-dup"]) {
+      const exit = await clientB.waitForFrame((f) => f._tag === "Exit" && f.requestId === id, 15_000);
       expect((exit.exit as { _tag: string })._tag).toBe("Success");
     }
     await handle.hub!.waitForSelfUpdateProjectBakes();
@@ -9062,7 +9731,21 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     expect(bakes.calls.some((c) => c.target === "my-app" && c.version === second)).toBe(true);
     expect(handle.state.getHub()?.selfUpdate?.version).toBe(second);
     expect(handle.state.getHub()?.selfUpdate?.bakes["my-app"]).toBeDefined();
-    expect(await lifecycleServerVersion(client, "life")).toBe(second);
+    await closed;
+    expect(order.indexOf("second-complete")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("second")).toBeGreaterThan(order.indexOf("second-complete"));
+    expect(order.indexOf("close:1012")).toBeGreaterThan(order.indexOf("second"));
+    expect(order.indexOf("close:1012")).toBeGreaterThan(order.indexOf("second-dup"));
+
+    const readyEvents = (handle.state.getHub()?.lifecycleEvents ?? []).filter(
+      (ev) => ev && typeof ev === "object" && (ev as { type?: unknown }).type === "ready",
+    );
+    expect(readyEvents).toHaveLength(1);
+    const reconnected = await connectHubClient(handle, cfg);
+    reconnected.request("life-replay", "subscribeServerLifecycle", {});
+    const replay = await reconnected.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "life-replay");
+    expect((replay.values as Array<{ type?: unknown }>).filter((v) => v.type === "ready")).toHaveLength(1);
+    expect((replay.values as Array<{ type?: string; payload?: { environment?: { serverVersion?: string } } }>)[0].payload?.environment?.serverVersion).toBe(second);
   });
 
   test("server update: a base failure sends a typed error; a background project failure only retries that project", async () => {
@@ -10440,6 +11123,44 @@ describe("provider status merge and setup routing (hub-providers)", () => {
     expect(router.route("c2", "antigravity", "provider.auth.start", ["a", "b", "c"], load, false)).toEqual({ kind: "busy" });
     expect(router.route("c2", "antigravity", "provider.auth.subscribe", ["a", "b", "c"], load, true)).toEqual({ kind: "vm", sandboxId: "a" });
     expect(router.route("c2", "antigravity", "provider.auth.start", [], load, false)).toEqual({ kind: "none" });
+  });
+
+  test("setup routing: health affects sticky streams and fresh picks, but never flow continuations", () => {
+    const router = new ProviderSetupRouter();
+    const loads: Record<string, { onInstance: boolean; any: boolean }> = {
+      a: { onInstance: false, any: false },
+      b: { onInstance: false, any: true },
+      c: { onInstance: false, any: false },
+    };
+    const load = (id: string) => loads[id];
+    const healthy = (id: string) => id !== "a";
+
+    // Fresh picks prefer healthy+idle, then healthy, then idle, regardless of insertion order.
+    expect(router.route("fresh", "antigravity", "provider.auth.start", ["a", "b", "c"], load, false, healthy)).toEqual({ kind: "vm", sandboxId: "c" });
+    loads.c = { onInstance: false, any: true };
+    expect(router.route("fresh-2", "antigravity", "provider.auth.start", ["a", "b", "c"], load, false, healthy)).toEqual({ kind: "vm", sandboxId: "b" });
+
+    // A stream stays on its live sticky VM even when unhealthy: moving it would detach the flow.
+    router.bind("stream", "antigravity", "a");
+    expect(router.route("stream", "antigravity", "provider.auth.subscribe", ["a", "b"], load, true, healthy)).toEqual({ kind: "vm", sandboxId: "a" });
+    router.bind("stream-none", "antigravity", "a");
+    expect(router.route("stream-none", "antigravity", "provider.auth.subscribe", ["a"], load, true, healthy)).toEqual({ kind: "vm", sandboxId: "a" });
+
+    // Continuations always continue on the sticky VM, even when it is unhealthy or busy.
+    router.bind("cont", "antigravity", "a");
+    expect(router.route("cont", "antigravity", "provider.auth.complete", ["a", "b"], load, false, healthy)).toEqual({
+      kind: "vm",
+      sandboxId: "a",
+    });
+
+    // A healthy but busy sticky VM yields a new start to a healthy idle VM; without one it may continue.
+    loads.a = { onInstance: false, any: true };
+    loads.b = { onInstance: false, any: false };
+    router.bind("start", "antigravity", "a");
+    expect(router.route("start", "antigravity", "provider.auth.start", ["a", "b"], load, false, () => true)).toEqual({ kind: "vm", sandboxId: "b" });
+    loads.b = { onInstance: false, any: true };
+    router.bind("start-busy", "antigravity", "a");
+    expect(router.route("start-busy", "antigravity", "provider.auth.start", ["a", "b"], load, false, () => true)).toEqual({ kind: "vm", sandboxId: "a" });
   });
 });
 
