@@ -348,6 +348,28 @@ describe("VmHealthMonitor", () => {
     expect(m.confirmedVmClass(sb(), NOW + 180_000, false)).toBe("ok");
   });
 
+  test("confirmedVmClass requires consecutive bad heartbeats and honors confirmHeartbeats", () => {
+    const down = { ...heartbeat([chat("ok")]), shellUnavailable: true };
+    const up = heartbeat([chat("ok")]);
+
+    const { m } = monitor();
+    m.ingest(sb(), down, NOW);
+    expect(m.confirmedVmClass(sb(), NOW, false)).toBe("unknown");
+    m.ingest(sb(), up, NOW + 60_000);
+    expect(m.confirmedVmClass(sb(), NOW + 60_000, false)).toBe("unknown");
+    m.ingest(sb(), down, NOW + 120_000);
+    expect(m.confirmedVmClass(sb(), NOW + 120_000, false)).toBe("unknown");
+    m.ingest(sb(), down, NOW + 180_000);
+    expect(m.confirmedVmClass(sb(), NOW + 180_000, false)).toBe("shell-unavailable");
+
+    const three = new VmHealthMonitor({ thresholds: { ...T, confirmHeartbeats: 3 }, log: () => {}, startedAtMs: NOW - 3600_000 });
+    three.ingest(sb(), down, NOW);
+    three.ingest(sb(), down, NOW + 60_000);
+    expect(three.confirmedVmClass(sb(), NOW + 60_000, false)).toBe("unknown");
+    three.ingest(sb(), down, NOW + 120_000);
+    expect(three.confirmedVmClass(sb(), NOW + 120_000, false)).toBe("shell-unavailable");
+  });
+
   test("forgets a VM that left running or woke; old watchdogs stay unknown", () => {
     const { m, lines } = monitor();
     m.ingest(sb(), heartbeat([chat("g", { updatedAgeSecs: 200 * MIN })]), NOW);

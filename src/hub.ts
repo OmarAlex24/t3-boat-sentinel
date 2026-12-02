@@ -1661,7 +1661,8 @@ export class HubServer {
             }
           }
         : undefined;
-    bridge.forwardToClient(
+    let upReqId = "";
+    upReqId = bridge.forwardToClient(
       ws,
       reqId,
       tag,
@@ -1670,30 +1671,69 @@ export class HubServer {
       undefined,
       () => {
         if (!this.clients.has(ws)) return;
-        // A stopping bridge still reports open while it fails its calls, so skip it by id
-        const open = (id: string) => id !== lostSandboxId && this.bridges.get(id)?.isOpen() === true;
-        const route = instanceId
-          ? this.providerSetupRouter.route(
-              ws.data.clientId,
-              instanceId,
-              tag,
-              this.providerSetupSandboxIds().filter(open),
-              (id) => this.vmRunLoad(id, instanceId),
-              true,
-              (id) => this.providerSetupVmHealthy(id),
-            )
-          : null;
-        const nextId =
-          route?.kind === "vm"
-            ? route.sandboxId
-            : Array.from(this.bridges.values()).find((b) => b.sandbox.phase === "running" && open(b.sandbox.sandboxId))
-                ?.sandbox.sandboxId;
-        const next = nextId ? this.bridges.get(nextId) : undefined;
-        if (next) {
-          this.forwardProviderStream(next, ws, reqId, tag, payload, headers);
-        } else {
-          this.serveProviderStreamLocally(ws, reqId, tag, payload);
+        const reqKey = String(reqId);
+        const reroute = () => {
+          if (!this.clients.has(ws)) return;
+          if (instanceId && !this.providerStreams.get(ws)?.has(reqKey)) return;
+          // A stopping bridge still reports open while it fails its calls, so skip it by id
+          const open = (id: string) => id !== lostSandboxId && this.bridges.get(id)?.isOpen() === true;
+          const route = instanceId
+            ? this.providerSetupRouter.route(
+                ws.data.clientId,
+                instanceId,
+                tag,
+                this.providerSetupSandboxIds().filter(open),
+                (id) => this.vmRunLoad(id, instanceId),
+                true,
+                (id) => this.providerSetupVmHealthy(id),
+              )
+            : null;
+          const nextId =
+            route?.kind === "vm"
+              ? route.sandboxId
+              : Array.from(this.bridges.values()).find((b) => b.sandbox.phase === "running" && open(b.sandbox.sandboxId))
+                  ?.sandbox.sandboxId;
+          const next = nextId ? this.bridges.get(nextId) : undefined;
+          if (next) {
+            this.forwardProviderStream(next, ws, reqId, tag, payload, headers);
+          } else {
+            this.serveProviderStreamLocally(ws, reqId, tag, payload);
+          }
+        };
+
+        const waitingOnLiveVm =
+          this.isLiveSandbox(lostSandboxId) && !this.inFlightSleeps.has(lostSandboxId) && !this.upsizeProgress.has(lostSandboxId);
+        const sb = waitingOnLiveVm ? this.state.getHubSandbox(lostSandboxId) : undefined;
+        if (!sb) {
+          reroute();
+          return;
         }
+
+        void (async () => {
+          let reopened: HubVmBridge | null = null;
+          try {
+            reopened = await this.ensureBridgeOpen(sb, 10_000);
+          } catch {
+            reopened = null;
+          }
+          if (!this.clients.has(ws)) return;
+          if (instanceId && !this.providerStreams.get(ws)?.has(reqKey)) return;
+          const ref = ws.data.upstreamRequests.get(reqKey);
+          if (ref && (ref.sandboxId !== lostSandboxId || ref.upReqId !== upReqId)) return;
+          if (
+            reopened?.isOpen() &&
+            this.isLiveSandbox(lostSandboxId) &&
+            !this.inFlightSleeps.has(lostSandboxId) &&
+            !this.upsizeProgress.has(lostSandboxId)
+          ) {
+            this.forwardProviderStream(reopened, ws, reqId, tag, payload, headers);
+            return;
+          }
+          reroute();
+        })().catch((err) => {
+          console.warn("[hub] provider setup stream reconnect failed:", err instanceof Error ? err.message : err);
+          reroute();
+        });
       },
       onValues,
     );
@@ -1786,7 +1826,7 @@ export class HubServer {
     const instanceId = providerInstanceIdOf(payload);
     if (!instanceId) return false;
     const isStream = PROVIDER_SETUP_STREAMS.has(tag);
-    const sticky = FLOW_CONTINUATION_COMMANDS.has(tag) ? this.providerSetupRouter.stickyVm(ws.data.clientId, instanceId) : undefined;
+    const sticky = isStream || FLOW_CONTINUATION_COMMANDS.has(tag) ? this.providerSetupRouter.stickyVm(ws.data.clientId, instanceId) : undefined;
     // Decided synchronously: frames are handled concurrently, and `subscribe` + `start` must agree
     const route = this.providerSetupRouter.route(
       ws.data.clientId,
@@ -2751,6 +2791,7 @@ export class HubServer {
       const rawReqId = frame.requestId ?? "";
       const reqKey = String(rawReqId);
       ws.data.localStreams.delete(reqKey);
+      this.providerStreams.get(ws)?.delete(reqKey);
       this.removeWorktreeSetupSub(ws, reqKey);
       this.closeFanoutStream(ws, reqKey);
       this.closeDiscoveredServersStream(ws, reqKey);
@@ -7836,12 +7877,27 @@ export class HubServer {
       }
     };
 
-    // Staging and the real update are separate rounds: a real update that arrives while staging
-    // queues behind its base bake and then still applies the version itself.
-    const runKey = `${stageOnly ? "stage" : "update"}\0${targetVersion}`;
+    // Sentinel Hub has no offline staging slot: answer the legacy two-phase staging request at once
+    // without touching the live snapshot, project rebakes, advertised version, client sockets, or the
+    // queue a real update is using.
+    if (stageOnly) {
+      const result = { targetVersion, method: "boot-service" as const };
+      console.log(`[hub] T3 UI staged server update -> ${targetVersion}; ignored (staging is unsupported on Sentinel Hub)`);
+      if (isStream) {
+        sendRpcFrame(ws, { _tag: "Chunk", requestId: reqId, values: [{ type: "complete", result }] });
+        sendRpcExitSuccess(ws, reqId, undefined);
+      } else {
+        sendRpcExitSuccess(ws, reqId, result);
+      }
+      return;
+    }
+
+    // Real update rounds serialize: one that arrives while another runs queues behind it and then
+    // still applies its own version.
+    const runKey = `update\0${targetVersion}`;
     const joined = this.selfUpdateRuns.get(runKey);
     if (joined) console.log(`[hub] T3 UI requested server update -> ${targetVersion}; joining the round in progress`);
-    const run = joined ?? this.startSelfUpdateRun(runKey, targetVersion, channel, stageOnly);
+    const run = joined ?? this.startSelfUpdateRun(runKey, targetVersion, channel);
     if (run.stage) sendProgress(run.stage);
     run.listeners.add(sendProgress);
     const outcome = await run.done;
@@ -7862,14 +7918,14 @@ export class HubServer {
   }
 
   /** Queues a self-update round behind any other version's round; registered before the first await so duplicates join it. */
-  private startSelfUpdateRun(runKey: string, targetVersion: string, channel: "stable" | "nightly", stageOnly: boolean): SelfUpdateRun {
+  private startSelfUpdateRun(runKey: string, targetVersion: string, channel: "stable" | "nightly"): SelfUpdateRun {
     const run: SelfUpdateRun = { stage: null, listeners: new Set(), done: Promise.resolve({ ok: false, reason: "not started" }) };
     const setStage = (stage: SelfUpdateStage) => {
       run.stage = stage;
       for (const listener of run.listeners) listener(stage);
     };
     run.done = this.selfUpdateQueue
-      .then(() => this.runSelfUpdate(targetVersion, channel, stageOnly, setStage))
+      .then(() => this.runSelfUpdate(targetVersion, channel, setStage))
       .then(
         (update): SelfUpdateOutcome => ({ ok: true, ...update }),
         (err): SelfUpdateOutcome => {
@@ -7896,7 +7952,6 @@ export class HubServer {
   private async runSelfUpdate(
     targetVersion: string,
     channel: "stable" | "nightly",
-    stageOnly: boolean,
     setStage: (stage: SelfUpdateStage) => void,
   ): Promise<SelfUpdateRunResult> {
     const result = { targetVersion, method: "boot-service" as const };
@@ -7904,16 +7959,8 @@ export class HubServer {
     const projectTargets = this.selfUpdateProjectTargets();
     const baseReady = this.isTargetBakedForSelfUpdate("base", targetVersion);
 
-    // Sentinel Hub has no offline staging slot: base-t3 is the live snapshot. If an older client
-    // still sends the two-phase staging request, answer it without touching the live snapshot,
-    // project rebakes, advertised version, or client sockets.
-    if (stageOnly) {
-      console.log(`[hub] T3 UI staged server update -> ${targetVersion}; ignored (staging is unsupported on Sentinel Hub)`);
-      return finish();
-    }
-
     if (baseReady) {
-      // Even when staging already baked base, T3 Desktop requires a real progress event before complete.
+      // Even when base already carries the target, T3 Desktop requires a real progress event before complete.
       setStage("installing");
       const versionChanged = this.applyServerVersion(targetVersion, channel);
       const staleProjects = projectTargets.filter((name) => !this.isTargetBakedForSelfUpdate(name, targetVersion));

@@ -306,8 +306,10 @@ interface Tracked {
   detail: string;
   /** A different class seen on the latest heartbeats, not yet held for `confirmHeartbeats`. */
   pending: { cls: string; count: number } | null;
-  /** False only for a first saturated/shell-unavailable heartbeat not yet seen a second time. */
+  /** False while a first saturated/shell-unavailable class still lacks `confirmHeartbeats` consecutive sightings. */
   confirmed?: boolean;
+  /** Consecutive sightings of an unconfirmed first saturated/shell-unavailable class; any other class resets it. */
+  unconfirmedCount?: number;
 }
 
 const fmtNum = (v: number | null, suffix = "") => (v === null ? "-" : `${v}${suffix}`);
@@ -514,16 +516,26 @@ export class VmHealthMonitor {
   ): void {
     const prev = map.get(key);
     if (prev && prev.cls === cls) {
-      if (confirm && prev.confirmed === false) prev.confirmed = true;
+      if (confirm && prev.confirmed === false) {
+        const count = (prev.unconfirmedCount ?? 1) + 1;
+        if (count >= this.thresholds.confirmHeartbeats) {
+          prev.confirmed = true;
+          prev.unconfirmedCount = undefined;
+        } else {
+          prev.unconfirmedCount = count;
+        }
+      }
       prev.reason = reason;
       prev.detail = detail;
       prev.pending = null;
       return;
     }
     if (prev && confirm && prev.cls !== "silent") {
+      if (prev.confirmed === false) prev.unconfirmedCount = 0;
       prev.pending = prev.pending?.cls === cls ? { cls, count: prev.pending.count + 1 } : { cls, count: 1 };
       if (prev.pending.count < this.thresholds.confirmHeartbeats) return;
     }
+    const firstBad = !prev && confirm && (cls === "saturated" || cls === "shell-unavailable") && this.thresholds.confirmHeartbeats > 1;
     map.set(key, {
       cls,
       sinceMs: nowMs,
@@ -531,7 +543,8 @@ export class VmHealthMonitor {
       reason,
       detail,
       pending: null,
-      confirmed: !prev && confirm && (cls === "saturated" || cls === "shell-unavailable") ? false : true,
+      confirmed: firstBad ? false : true,
+      unconfirmedCount: firstBad ? 1 : undefined,
     });
     this.log(`[vm-health] ${label} ${prev?.cls ?? "new"} -> ${cls}${reason ? `: ${reason}` : ""} | ${detail}`);
   }
