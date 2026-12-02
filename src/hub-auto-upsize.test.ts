@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BoatExecResult, BoatSandbox, ResumeResult } from "./boat.ts";
-import { loadConfig, resolveAutoUpsizeConfig, type SentinelConfig } from "./config.ts";
+import { loadConfig, resolveAutoUpsizeConfig, type ResolvedAutoKillRunawayConfig, type SentinelConfig } from "./config.ts";
 import { createSentinelServer, type SentinelServerHandle } from "./index.ts";
 import { StateStore, type HubSandboxRecord } from "./state.ts";
 import { evaluateWatchdogOverload } from "./watchdog-overload.ts";
@@ -852,6 +852,17 @@ describe("watchdog autoUpsize propagation", () => {
       onOomKill: true,
       autoContinue: true,
     });
+    // The runaway safety net is default-enabled and is injected whenever a wake re-provisions boot secrets.
+    expect(bootSecrets().at(-1)?.autoKillRunaway).toEqual({
+      saturatedIoSomeAvg300: 80,
+      saturatedMemAvailPct: 10,
+      saturatedLoadPerCpu: 3,
+      confirmScans: 3,
+      noProgressSecs: 900,
+      termGraceMs: 5000,
+      cooldownSecs: 300,
+    });
+    expect(handle.state.getHubSandbox("sb-1")?.autoKillRunaway).toEqual(bootSecrets().at(-1)?.autoKillRunaway as ResolvedAutoKillRunawayConfig | false | undefined);
 
     handle.state.updateHubSandbox("sb-1", (s) => {
       s.size = "xlarge";
@@ -859,6 +870,31 @@ describe("watchdog autoUpsize propagation", () => {
     });
     await handle.hub!.wakeHubSandbox("sb-1");
     expect(bootSecrets().at(-1)).not.toHaveProperty("autoUpsize");
+  });
+
+  test("wake injects explicit autoKillRunaway false and a later project override", async () => {
+    const { handle, boat, cfg } = await setupHub((c) => {
+      delete c.boat.autoUpsize;
+      c.boat.autoKillRunaway = false;
+    });
+    const bootSecrets = () =>
+      boat.uploads
+        .filter((u) => u.remotePath === "~/.t3-sentinel/boot-secrets.json" && u.content)
+        .map((u) => JSON.parse(u.content!) as Record<string, unknown>);
+    handle.state.updateHubSandbox("sb-1", (s) => {
+      s.phase = "sleeping";
+    });
+    await handle.hub!.wakeHubSandbox("sb-1");
+    expect(bootSecrets().at(-1)?.autoKillRunaway).toBe(false);
+    expect(handle.state.getHubSandbox("sb-1")?.autoKillRunaway).toBe(false);
+
+    cfg.boat.autoKillRunaway = { noProgressSecs: 600, confirmScans: 4 };
+    handle.state.updateHubSandbox("sb-1", (s) => {
+      s.phase = "sleeping";
+    });
+    await handle.hub!.wakeHubSandbox("sb-1");
+    expect(bootSecrets().at(-1)?.autoKillRunaway).toMatchObject({ noProgressSecs: 600, confirmScans: 4, termGraceMs: 5000 });
+    expect(handle.state.getHubSandbox("sb-1")?.autoKillRunaway).toEqual(bootSecrets().at(-1)?.autoKillRunaway as ResolvedAutoKillRunawayConfig | false | undefined);
   });
 });
 

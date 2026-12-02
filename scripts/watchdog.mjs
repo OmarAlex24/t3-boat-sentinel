@@ -50,6 +50,12 @@ const HEALTH_TIMEOUT_MS = 20_000;
 // An older sample (a sleep gap, or heartbeats that did not go out) gives no CPU window
 const CPU_WINDOW_MAX_MS = 5 * 60_000;
 const LIVE_STATUSES = new Set(["queued", "preparing", "starting", "running", "waiting"]);
+const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted"]);
+const ORPHAN_CHILD_GRACE_SECS = 120;
+const ORPHAN_COMMAND_GRACE_SECS = 300;
+const ORPHAN_COMMAND_CONFIRM_SCANS = 2;
+const DEFAULT_AUTO_KILL_RUNAWAY = { saturatedIoSomeAvg300: 80, saturatedMemAvailPct: 10, saturatedLoadPerCpu: 3.0, confirmScans: 3, noProgressSecs: 900, termGraceMs: 5000, cooldownSecs: 300 };
+const PROTECTED_RUNAWAY_COMMS = new Set(["t3", "klav-forward", "Xorg", "tailscaled", "systemd", "sshd", "dbus-daemon"]);
 const SELF_SETTLED = new Set(["auth_refresh", "dynamic_tool_call"]);
 const PERSON_EVENTS = [
   "thread.created",
@@ -67,6 +73,11 @@ const PERSON_EVENTS = [
 ];
 
 const config = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
+// Enabled with defaults even when an older boot payload omitted it; only explicit false disables it.
+const autoKillRunawayConfig =
+  config.autoKillRunaway === false
+    ? null
+    : { ...DEFAULT_AUTO_KILL_RUNAWAY, ...(config.autoKillRunaway && typeof config.autoKillRunaway === "object" ? config.autoKillRunaway : {}) };
 const log = (...args) => console.log(new Date().toISOString(), "[watchdog]", ...args);
 // Lines that would otherwise repeat every tick while sentinel or T3 is down: at most one per key per window
 const THROTTLE_MS = 5 * 60_000;
@@ -103,6 +114,9 @@ let wasAgentWorking = false;
 let procSample = null;
 let healthCollection = null;
 let eventCursor = null;
+let orphanCommandScanState = null;
+let runawayKillState = null;
+let runawayKillInFlight = false;
 
 const CPU_COUNT = availableParallelism();
 let cpuPrev = readCpu();
@@ -342,12 +356,374 @@ function isThreadSettled(t) {
   return t.settledAt != null;
 }
 
+function isLiveThreadRow(t) {
+  return t.activeRunId != null || t.activityRunStatus != null || LIVE_STATUSES.has(String(t.status));
+}
+
 // The thread's background tasks that are work, as `pendingBackgroundTasks` in src/hub-park-guard.ts
-// (the Hub's park guard; keep both in step). Tasks left on a cancelled chat with no live run are
-// orphans T3 kept on the row with no process behind them: they never keep this VM up.
-function pendingBackgroundWork(t) {
+// (the Hub's park guard; keep both in step). Tasks left on a cancelled chat with no live run, leaked
+// command tasks on a failed/interrupted chat with no live run, and terminal local child-thread tasks
+// past their grace are orphans T3 kept on the row: they never keep this VM up.
+function pendingBackgroundWork(t, ctx) {
+  if (!Array.isArray(t.pendingBackgroundTasks)) return [];
   if (t.status === "cancelled" && t.activeRunId == null && t.activityRunStatus == null) return [];
-  return t.pendingBackgroundTasks ?? [];
+  const failedWithoutRun = (t.status === "failed" || t.status === "interrupted") && t.activeRunId == null && t.activityRunStatus == null;
+  return t.pendingBackgroundTasks.filter((task) => {
+    if (failedWithoutRun && task.kind === "command") return false;
+    return !isOrphanChildThreadTask(t, task, ctx);
+  });
+}
+
+function isOrphanChildThreadTask(row, task, ctx) {
+  if (typeof task.childThreadId !== "string") return false;
+  const threadById = ctx?.threadById;
+  const nowMs = ctx?.nowMs;
+  if (!threadById || typeof nowMs !== "number" || !Number.isFinite(nowMs)) return false;
+  const child = threadById.get(task.childThreadId);
+  if (!child) return false;
+  if (!TERMINAL_STATUSES.has(String(child.status)) || isLiveThreadRow(child)) return false;
+  const updatedAt = typeof child.updatedAt === "string" ? Date.parse(child.updatedAt) : NaN;
+  if (!Number.isFinite(updatedAt) || (nowMs - updatedAt) / 1000 < ORPHAN_CHILD_GRACE_SECS) return false;
+
+  const visited = new Set(ctx?.visited ?? []);
+  visited.add(String(row.id ?? ""));
+  // A cycle is not proof of orphanhood: keep the task rather than dropping live mutual work forever.
+  if (visited.has(task.childThreadId)) return false;
+  visited.add(task.childThreadId);
+  return !hasPendingBackgroundWork(child, { ...ctx, threadById, nowMs, visited });
+}
+
+function hasPendingBackgroundWork(t, ctx) {
+  return pendingBackgroundWork(t, ctx).some((task) => !(String(task.taskId ?? "").startsWith("pull-request-watch:") && task.awaited !== true));
+}
+
+// ---- Pure orphan/runaway evaluators mirrored from src/watchdog-runaway.ts ----
+
+function createOrphanCommandScanState() {
+  return { scans: new Map(), verified: new Set() };
+}
+
+function isWorkBackgroundTask(task) {
+  return !(String(task.taskId ?? "").startsWith("pull-request-watch:") && task.awaited !== true);
+}
+
+// One health scan of `/proc`-verified orphan command rows. Verification needs the same fact on two
+// consecutive scans because a command can legitimately exit moments before T3 removes its task.
+function updateOrphanCommandScan(state, input) {
+  if (input.sleepGap) return createOrphanCommandScanState();
+  const graceSecs = input.graceSecs ?? ORPHAN_COMMAND_GRACE_SECS;
+  const confirmScans = input.confirmScans ?? ORPHAN_COMMAND_CONFIRM_SCANS;
+  const rows = input.threads ?? input.liveRows;
+  const threadById = new Map(rows.map((row) => [String(row.id ?? ""), row]));
+  const chatById = new Map(input.chats.map((chat) => [chat.threadId, chat]));
+  const scans = new Map();
+  const verified = new Set();
+
+  for (const row of input.liveRows) {
+    const threadId = String(row.id ?? "");
+    const chat = chatById.get(threadId);
+    if (!chat) continue;
+    if (isLiveThreadRow(row) || !TERMINAL_STATUSES.has(String(row.status))) continue;
+    const tasks = pendingBackgroundWork(row, { threadById, nowMs: input.nowMs, visited: new Set([threadId]) }).filter(isWorkBackgroundTask);
+    if (tasks.length === 0) continue;
+    if (!tasks.every((task) => task.kind === "command" && typeof task.childThreadId !== "string")) continue;
+    if (chat.updatedAgeSecs === null || chat.updatedAgeSecs < graceSecs) continue;
+    if ("unknown" in chat.commands || chat.commands.count !== 0) continue;
+
+    const updatedAt = typeof row.updatedAt === "string" ? row.updatedAt : null;
+    const prior = state.scans.get(threadId);
+    const count = prior && prior.updatedAt === updatedAt ? prior.count + 1 : 1;
+    scans.set(threadId, { count, updatedAt });
+    // Verification survives only while the exact same row keeps matching: a continuation, row update
+    // or new process fact must earn its confirmation scans again rather than being hidden from idle detection.
+    if ((state.verified.has(threadId) && prior?.updatedAt === updatedAt) || count >= confirmScans) verified.add(threadId);
+  }
+  return { scans, verified };
+}
+
+function createRunawayKillState() {
+  return { saturatedScans: 0, chatProgress: new Map(), lastKilledByThread: new Map() };
+}
+
+function copyRunawayKillState(state) {
+  return {
+    saturatedScans: state.saturatedScans,
+    chatProgress: new Map([...state.chatProgress].map(([id, progress]) => [id, { ...progress }])),
+    lastKilledByThread: new Map(state.lastKilledByThread),
+  };
+}
+
+function waitingOnThreadOrWatch(chat) {
+  if (chat.blockedOnThreadWait) return true;
+  for (const task of chat.tasks) {
+    if (task.childThreadId) {
+      // Not in this VM's shell: it may run in another environment
+      if (!task.child) return true;
+      const child = task.child;
+      if (child.activeRun || child.activityRunStatus !== null || LIVE_STATUSES.has(child.status ?? "")) return true;
+    }
+    if (task.id.startsWith("pull-request-watch:") && task.awaited) return true;
+  }
+  return false;
+}
+
+function deepestFirst(processes) {
+  const byPid = new Map(processes.map((p) => [p.pid, p]));
+  const depth = (start) => {
+    let depth = 0;
+    let current = start;
+    const seen = new Set([start.pid]);
+    for (;;) {
+      const parent = byPid.get(current.ppid);
+      if (!parent || seen.has(parent.pid)) return depth;
+      seen.add(parent.pid);
+      depth++;
+      current = parent;
+    }
+  };
+  return [...processes].sort((a, b) => depth(b) - depth(a) || b.rssKb - a.rssKb || (b.cpuTicks ?? 0) - (a.cpuTicks ?? 0) || b.pid - a.pid);
+}
+
+// Select at most one runaway agent command tree to kill. Every guard fails safe: a VM that can still
+// upsize, missing shell/chat facts, an advancing chat, a legitimate wait, an ambiguous process mapping,
+// or only protected/system PIDs all mean no action.
+function evaluateRunawayKill(cfg, state, input) {
+  const nextState = copyRunawayKillState(state);
+  if (!cfg || input.canUpsize) {
+    nextState.saturatedScans = 0;
+    return { nextState, action: null };
+  }
+  if (!input.chats) return { nextState, action: null };
+
+  const liveIds = new Set(input.chats.map((chat) => chat.threadId));
+  for (const threadId of nextState.chatProgress.keys()) {
+    if (!liveIds.has(threadId)) nextState.chatProgress.delete(threadId);
+  }
+  const priorProgress = new Map(nextState.chatProgress);
+  for (const chat of input.chats) {
+    nextState.chatProgress.set(chat.threadId, {
+      lastItemCount: chat.itemCount,
+      lastUpdatedAt: typeof chat.row.updatedAt === "string" ? chat.row.updatedAt : null,
+    });
+  }
+
+  const saturation = [];
+  if (cfg.saturatedIoSomeAvg300 > 0 && input.vm.ioSomeAvg300 !== null && input.vm.ioSomeAvg300 >= cfg.saturatedIoSomeAvg300) {
+    saturation.push(`io some avg300 ${input.vm.ioSomeAvg300} >= ${cfg.saturatedIoSomeAvg300}`);
+  }
+  if (cfg.saturatedMemAvailPct > 0 && input.vm.memAvailPct !== null && input.vm.memAvailPct <= cfg.saturatedMemAvailPct) {
+    saturation.push(`memory available ${input.vm.memAvailPct}% <= ${cfg.saturatedMemAvailPct}%`);
+  }
+  if (cfg.saturatedLoadPerCpu > 0 && input.vm.load1PerCpu !== null && input.vm.load1PerCpu >= cfg.saturatedLoadPerCpu) {
+    saturation.push(`load ${input.vm.load1PerCpu}/cpu >= ${cfg.saturatedLoadPerCpu}`);
+  }
+  if (saturation.length === 0) {
+    nextState.saturatedScans = 0;
+    return { nextState, action: null };
+  }
+  nextState.saturatedScans += 1;
+  if (nextState.saturatedScans < cfg.confirmScans) return { nextState, action: null };
+
+  const protectedPids = new Set(input.protectedPids);
+  const eligible = [];
+  for (const chat of input.chats) {
+    const row = chat.row;
+    if (!isLiveThreadRow(row) || waitsOnPerson(row)) continue;
+    if (waitingOnThreadOrWatch(chat)) continue;
+    if (chat.updatedAgeSecs === null || chat.updatedAgeSecs < cfg.noProgressSecs) continue;
+
+    const prior = priorProgress.get(chat.threadId);
+    if (prior && prior.lastItemCount !== null && chat.itemCount !== null && chat.itemCount > prior.lastItemCount) continue;
+    const lastKilledAt = nextState.lastKilledByThread.get(chat.threadId);
+    if (lastKilledAt !== undefined && input.nowMs - lastKilledAt < cfg.cooldownSecs * 1000) continue;
+    if ("unknown" in chat.commands || chat.commands.agentPid === null) continue;
+    const agentPid = chat.commands.agentPid;
+
+    const targets = chat.processes.filter(
+      (p) => p.pid > 1 && p.pid !== input.selfPid && p.pid !== agentPid && !protectedPids.has(p.pid) && !PROTECTED_RUNAWAY_COMMS.has(p.comm),
+    );
+    if (targets.length === 0) continue;
+    eligible.push({ chat, targets, rssKb: targets.reduce((sum, p) => sum + p.rssKb, 0) });
+  }
+  if (eligible.length === 0) return { nextState, action: null };
+
+  eligible.sort((a, b) => {
+    const ac = a.chat.commands;
+    const bc = b.chat.commands;
+    return bc.dCount - ac.dCount || b.rssKb - a.rssKb || (bc.cpuSecs ?? 0) - (ac.cpuSecs ?? 0) || (b.chat.updatedAgeSecs ?? 0) - (a.chat.updatedAgeSecs ?? 0);
+  });
+  const selected = eligible[0];
+  const commands = selected.chat.commands;
+  const ageMins = Math.floor((selected.chat.updatedAgeSecs ?? 0) / 60);
+  nextState.saturatedScans = 0;
+  nextState.lastKilledByThread.set(selected.chat.threadId, input.nowMs);
+  return {
+    nextState,
+    action: {
+      threadId: selected.chat.threadId,
+      agentPid: commands.agentPid,
+      agentComm: commands.agentComm,
+      reason: `VM saturated (${saturation.join("; ")}); chat made no progress for ${ageMins}m`,
+      pids: deepestFirst(selected.targets).map((p) => ({
+        pid: p.pid,
+        startTicks: p.startTicks,
+        comm: p.comm,
+        rssMb: Math.round(p.rssKb / 1024),
+        state: p.state,
+      })),
+      vm: { ...input.vm },
+    },
+  };
+}
+
+function ancestorsOf(pid, byPid) {
+  const out = new Set();
+  const seen = new Set([pid]);
+  let current = byPid.get(pid);
+  while (current) {
+    const parent = byPid.get(current.ppid);
+    if (!parent || seen.has(parent.pid)) break;
+    seen.add(parent.pid);
+    out.add(parent.pid);
+    current = parent;
+  }
+  return out;
+}
+
+// SIGTERM deepest-first (after re-reading startTicks as a PID-reuse guard), grace, then SIGKILL what
+// is still the exact same process. Injectable stat/kill/sleep/notify hooks keep this testable.
+async function executeRunawayKill(action, cfg, deps) {
+  deps = deps ?? {};
+  const readStat =
+    deps.readStat ??
+    (async (pid) => {
+      try {
+        return parseProcStat(await readFile(`/proc/${pid}/stat`, "utf8"));
+      } catch {
+        return null;
+      }
+    });
+  const kill = deps.kill ?? ((pid, signal) => process.kill(pid, signal));
+  const sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const notify = deps.notify ?? notifySentinel;
+
+  const topCommands = [];
+  for (const target of action.pids.slice(0, 3)) {
+    topCommands.push(target.cmd ?? (await readCommandLine(target.pid, target.comm)));
+  }
+
+  const sameProcess = async (target) => {
+    const stat = await readStat(target.pid);
+    return stat !== null && stat.pid === target.pid && stat.startTicks === target.startTicks;
+  };
+  const signaled = new Set();
+  for (const target of action.pids) {
+    if (!(await sameProcess(target))) continue;
+    try {
+      kill(target.pid, "SIGTERM");
+      signaled.add(target.pid);
+    } catch (err) {
+      if (err?.code !== "ESRCH" && err?.code !== "EPERM") throw err;
+    }
+  }
+
+  await sleep(cfg.termGraceMs);
+
+  let sigkillCount = 0;
+  for (const target of action.pids) {
+    if (!(await sameProcess(target))) continue;
+    try {
+      kill(target.pid, "SIGKILL");
+      sigkillCount++;
+    } catch (err) {
+      if (err?.code !== "ESRCH" && err?.code !== "EPERM") throw err;
+    }
+  }
+
+  const killedCount = signaled.size;
+  log(
+    `killed ${killedCount} runaway process(es) (sigkill=${sigkillCount}) for chat ${action.threadId} ` +
+      `agent=${action.agentComm ?? "-"} reason=${action.reason} top=${JSON.stringify(topCommands)}`,
+  );
+  await notify("runaway-killed", {
+    threadId: action.threadId,
+    agentComm: action.agentComm,
+    reason: action.reason,
+    killedCount,
+    sigkillCount,
+    topCommands,
+    vm: action.vm,
+  });
+}
+
+function maybeKillRunaway(shell, chats, commandProcesses, vm, procs, nowMs) {
+  if (runawayKillInFlight) return;
+  try {
+    const byPid = new Map(procs.map((p) => [p.pid, p]));
+    const protectedPids = ancestorsOf(process.pid, byPid);
+    const rowsById = new Map(shell.liveRows.map((row) => [String(row.id ?? ""), row]));
+    const threadById = new Map(shell.threads.map((row) => [String(row.id ?? ""), row]));
+    const chatInputs = chats
+      .map((chat) => {
+        const row = rowsById.get(String(chat.threadId));
+        if (!row) return null;
+        // Safety decisions need every remaining task, not the heartbeat payload's first HEALTH_MAX_TASKS.
+        const tasks = pendingBackgroundWork(row, { threadById, nowMs, visited: new Set([String(row.id ?? "")]) }).map((task) => {
+          const childThreadId = typeof task.childThreadId === "string" ? task.childThreadId : null;
+          const child = childThreadId ? threadById.get(childThreadId) : undefined;
+          return {
+            id: String(task.taskId ?? ""),
+            awaited: task.awaited === true,
+            childThreadId,
+            child: child
+              ? {
+                  status: child.status ?? null,
+                  activeRun: child.activeRunId != null,
+                  activityRunStatus: child.activityRunStatus ?? null,
+                }
+              : null,
+          };
+        });
+        return {
+          threadId: String(chat.threadId),
+          row,
+          updatedAgeSecs: chat.updatedAgeSecs,
+          itemCount: chat.itemCount,
+          blockedOnThreadWait: chat.blockedOnThreadWait,
+          tasks,
+          commands: chat.commands,
+          processes: commandProcesses.get(String(chat.threadId)) ?? [],
+        };
+      })
+      .filter((chat) => chat !== null);
+    for (const chat of chatInputs) {
+      if (!("unknown" in chat.commands) && chat.commands.agentPid !== null) {
+        for (const ancestor of ancestorsOf(chat.commands.agentPid, byPid)) protectedPids.add(ancestor);
+      }
+    }
+    const evaluation = evaluateRunawayKill(autoKillRunawayConfig, runawayKillState ?? createRunawayKillState(), {
+      nowMs,
+      canUpsize: Boolean(config.autoUpsize) && !upsizeNotified,
+      selfPid: process.pid,
+      protectedPids,
+      vm: {
+        ioSomeAvg300: vm.io?.someAvg300 ?? null,
+        memAvailPct: vm.memAvailPct ?? null,
+        load1PerCpu: vm.load1PerCpu ?? null,
+      },
+      chats: chatInputs,
+    });
+    runawayKillState = evaluation.nextState;
+    if (!evaluation.action) return;
+    runawayKillInFlight = true;
+    void executeRunawayKill(evaluation.action, autoKillRunawayConfig)
+      .catch((err) => logThrottled("runaway-kill", "runaway kill failed:", err?.message ?? String(err)))
+      .finally(() => {
+        runawayKillInFlight = false;
+      });
+  } catch (err) {
+    logThrottled("runaway-evaluate", "runaway evaluation failed:", err?.message ?? String(err));
+  }
 }
 
 // ---- Health facts for the heartbeat ----
@@ -436,12 +812,16 @@ function isoAgeSecs(value, nowMs) {
 
 /**
  * Per live chat: its row's facts, its background tasks and the commands its agent runs. The agent is
- * the topmost process whose cwd is the row's `worktreePath` (rows sharing a path, or several such
- * processes, leave it unknown). Processes that are ancestors of another live path's processes (the
+ * the topmost process whose cwd is the row's `worktreePath` (or the configured project workdir when
+ * the row carries none; rows sharing a path, or several such processes, leave it unknown). Processes that are ancestors of another live path's processes (the
  * T3 server running in the project root, say) are never an agent. The agent's descendants that
  * started COMMAND_AFTER_SECS or more after it are commands; earlier ones are its helpers.
  */
-function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs) {
+function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, fallbackWorkdir = null) {
+  const worktreePathOf = (row) => {
+    if (typeof row.worktreePath === "string" && row.worktreePath) return row.worktreePath;
+    return typeof fallbackWorkdir === "string" && fallbackWorkdir ? fallbackWorkdir : "";
+  };
   const byPid = new Map(procs.map((p) => [p.pid, p]));
   const children = new Map();
   for (const p of procs) {
@@ -452,7 +832,8 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs) {
   }
   const rowsByPath = new Map();
   for (const r of liveRows) {
-    if (typeof r.worktreePath === "string" && r.worktreePath) rowsByPath.set(r.worktreePath, (rowsByPath.get(r.worktreePath) ?? 0) + 1);
+    const path = worktreePathOf(r);
+    if (path) rowsByPath.set(path, (rowsByPath.get(path) ?? 0) + 1);
   }
   const notAgent = new Set();
   const atPath = new Map();
@@ -481,30 +862,35 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs) {
     return out;
   };
   const commandsOf = (row) => {
-    const path = typeof row.worktreePath === "string" ? row.worktreePath : "";
-    if (!path) return { unknown: "no-worktree" };
-    if ((rowsByPath.get(path) ?? 0) > 1) return { unknown: "shared-worktree" };
+    const path = worktreePathOf(row);
+    if (!path) return { health: { unknown: "no-worktree" }, processes: [] };
+    if ((rowsByPath.get(path) ?? 0) > 1) return { health: { unknown: "shared-worktree" }, processes: [] };
     const here = atPath.get(path) ?? [];
-    if (here.length === 0) return { agentPid: null, agentComm: null, count: 0, dCount: 0, cpuSecs: prev ? 0 : null, top: [] };
+    if (here.length === 0) {
+      return { health: { agentPid: null, agentComm: null, count: 0, dCount: 0, cpuSecs: prev ? 0 : null, top: [] }, processes: [] };
+    }
     const candidates = here.filter((p) => {
       if (notAgent.has(p.pid)) return false;
       const parent = byPid.get(p.ppid);
       return !(parent && parent.cwd === path && !notAgent.has(parent.pid));
     });
-    if (candidates.length !== 1) return { unknown: candidates.length === 0 ? "ambiguous-agent" : "several-agents" };
+    if (candidates.length !== 1) return { health: { unknown: candidates.length === 0 ? "ambiguous-agent" : "several-agents" }, processes: [] };
     const agent = candidates[0];
     const commands = descendants(agent).filter((p) => p.startTicks - agent.startTicks >= COMMAND_AFTER_SECS * CLK_TCK);
     const cpu = prev ? commands.reduce((sum, p) => sum + (procCpuSecs(p, prev) ?? 0), 0) : null;
     return {
-      agentPid: agent.pid,
-      agentComm: agent.comm,
-      count: commands.length,
-      dCount: commands.filter((p) => p.state === "D").length,
-      cpuSecs: cpu === null ? null : Math.round(cpu * 10) / 10,
-      top: rankByCpu(commands, prev, uptimeSecs, HEALTH_TOP),
+      health: {
+        agentPid: agent.pid,
+        agentComm: agent.comm,
+        count: commands.length,
+        dCount: commands.filter((p) => p.state === "D").length,
+        cpuSecs: cpu === null ? null : Math.round(cpu * 10) / 10,
+        top: rankByCpu(commands, prev, uptimeSecs, HEALTH_TOP),
+      },
+      processes: commands,
     };
   };
-  const threadById = new Map(threads.map((t) => [t.id, t]));
+  const threadById = new Map(threads.map((t) => [String(t.id ?? ""), t]));
   const taskOf = (task) => {
     const childThreadId = typeof task.childThreadId === "string" ? task.childThreadId : null;
     const child = childThreadId ? threadById.get(childThreadId) : undefined;
@@ -523,18 +909,23 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs) {
         : null,
     };
   };
-  const chats = liveRows.slice(0, HEALTH_MAX_CHATS).map((r) => ({
-    threadId: r.id,
-    subagent: r.lineage?.relationshipToParent === "subagent",
-    status: r.status ?? null,
-    activityRunStatus: r.activityRunStatus ?? null,
-    updatedAgeSecs: isoAgeSecs(r.updatedAt, nowMs),
-    itemCount: typeof r.itemCount === "number" ? r.itemCount : null,
-    blockedOnThreadWait: r.blockedOnThreadWait === true,
-    tasks: pendingBackgroundWork(r).slice(0, HEALTH_MAX_TASKS).map(taskOf),
-    commands: commandsOf(r),
-  }));
-  return { chats, chatsOmitted: Math.max(0, liveRows.length - chats.length) };
+  const commandProcesses = new Map();
+  const chats = liveRows.slice(0, HEALTH_MAX_CHATS).map((r) => {
+    const commandInfo = commandsOf(r);
+    if (commandInfo.processes.length > 0) commandProcesses.set(String(r.id ?? ""), commandInfo.processes);
+    return {
+      threadId: r.id,
+      subagent: r.lineage?.relationshipToParent === "subagent",
+      status: r.status ?? null,
+      activityRunStatus: r.activityRunStatus ?? null,
+      updatedAgeSecs: isoAgeSecs(r.updatedAt, nowMs),
+      itemCount: typeof r.itemCount === "number" ? r.itemCount : null,
+      blockedOnThreadWait: r.blockedOnThreadWait === true,
+      tasks: pendingBackgroundWork(r, { threadById, nowMs, visited: new Set([String(r.id ?? "")]) }).slice(0, HEALTH_MAX_TASKS).map(taskOf),
+      commands: commandInfo.health,
+    };
+  });
+  return { chats, chatsOmitted: Math.max(0, liveRows.length - chats.length), commandProcesses };
 }
 
 function topProcesses(procs, prev, uptimeSecs, n) {
@@ -607,10 +998,17 @@ async function collectHealth(shell, nowMs) {
     for (const t of top) t.cmd = await readCommandLine(t.pid, t.comm);
     return { v: 1, windowSecs, vm, top };
   }
-  const { chats, chatsOmitted } = buildChatsHealth(shell.liveRows, shell.threads, procs, prev, uptimeSecs, nowMs);
+  const { chats, chatsOmitted, commandProcesses } = buildChatsHealth(shell.liveRows, shell.threads, procs, prev, uptimeSecs, nowMs, config.projectWorkdir || null);
   for (const chat of chats) {
     for (const t of chat.commands.top ?? []) t.cmd = await readCommandLine(t.pid, t.comm);
   }
+  orphanCommandScanState = updateOrphanCommandScan(orphanCommandScanState ?? createOrphanCommandScanState(), {
+    liveRows: shell.liveRows,
+    threads: shell.threads,
+    chats,
+    nowMs,
+  });
+  maybeKillRunaway(shell, chats, commandProcesses, vm, procs, nowMs);
   return { v: 1, windowSecs, vm, chats, ...(chatsOmitted > 0 ? { chatsOmitted } : {}) };
 }
 
@@ -654,7 +1052,7 @@ function maybeSendHeartbeat(now, shell) {
   })().catch(() => {});
 }
 
-async function inspectShell() {
+async function inspectShell(nowMs = Date.now()) {
   const res = await fetch(`${T3_ORIGIN}/api/orchestration/shell`, {
     headers: {
       authorization: `Bearer ${config.t3Token}`,
@@ -674,12 +1072,11 @@ async function inspectShell() {
     return true;
   });
 
-  const running = (t) => t.activeRunId != null || t.activityRunStatus != null || LIVE_STATUSES.has(t.status);
+  const threadById = new Map(threads.map((t) => [String(t.id ?? ""), t]));
+  const running = isLiveThreadRow;
   const liveAgents = threads.filter((t) => {
-    const hasBg = pendingBackgroundWork(t).some(
-      (task) => !(task.taskId?.startsWith("pull-request-watch:") && task.awaited !== true),
-    );
-    return hasBg || (running(t) && !waitsOnPerson(t));
+    const ctx = { threadById, nowMs, visited: new Set([String(t.id ?? "")]) };
+    return hasPendingBackgroundWork(t, ctx) || (running(t) && !waitsOnPerson(t));
   });
 
   const waitingOnPerson = threads.filter((t) => running(t) && waitsOnPerson(t));
@@ -756,6 +1153,8 @@ async function tick() {
     lastUsedAt = now;
     overloadedSince = null;
     procSample = null;
+    orphanCommandScanState = createOrphanCommandScanState();
+    runawayKillState = createRunawayKillState();
   }
   lastTickAt = now;
 
@@ -772,7 +1171,7 @@ async function tick() {
 
   let shell;
   try {
-    shell = await inspectShell();
+    shell = await inspectShell(now);
     shellFailingSince = null;
   } catch (err) {
     logThrottled("shell-unavailable", "t3 shell unavailable:", err.message);
@@ -799,7 +1198,9 @@ async function tick() {
   // Periodic heartbeat so sentinel knows VM is healthy and alive
   maybeSendHeartbeat(now, shell);
 
-  const workingNow = shell.liveAgentCount > 0;
+  const ignoredOrphanThreads = shell.liveRows.filter((r) => orphanCommandScanState?.verified.has(String(r.id ?? ""))).map((r) => String(r.id ?? ""));
+  const effectiveLiveRows = shell.liveRows.filter((r) => !orphanCommandScanState?.verified.has(String(r.id ?? "")));
+  const workingNow = effectiveLiveRows.length > 0;
   if (wasAgentWorking && !workingNow) {
     const kind = shell.waitingOnPersonCount > 0 ? "needs-input" : "agent-done";
     void notifySentinel(kind, { waitingOnPerson: shell.waitingOnPersonCount });
@@ -833,7 +1234,7 @@ async function tick() {
   const idleSecs = (now - lastActivityAt) / 1000;
   if (idleSecs >= config.sleepAfterSecs) {
     logThrottled("idle", `idle for ${Math.round(idleSecs)}s -> requesting sentinel to stop VM`);
-    const ok = await notifySentinel("idle", { idleSecs: Math.round(idleSecs) });
+    const ok = await notifySentinel("idle", { idleSecs: Math.round(idleSecs), ...(ignoredOrphanThreads.length > 0 ? { ignoredOrphanThreads } : {}) });
     // If sentinel doesn't stop us within 60s (e.g. sentinel offline), stop self as safety net
     if (!ok || idleSecs >= config.sleepAfterSecs + 60) {
       await stopSelfBackstop("idle-backstop");

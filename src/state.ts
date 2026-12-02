@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AuthMcpClientAccess, ClientCredentialRecord } from "./auth.ts";
-import { parseGitIdentityConfig, validateKlavProfileName, type ProjectConfig, type SentinelConfig } from "./config.ts";
+import { parseGitIdentityConfig, validateKlavProfileName, type ProjectConfig, type ResolvedAutoKillRunawayConfig, type SentinelConfig } from "./config.ts";
 import type { HubQueuedCommand } from "./hub-asleep-commands.ts";
 import { normalizeSettingsOverlay, type HubSettingsOverlay } from "./hub-settings.ts";
 import type { SyncedFilesManifest } from "./sync-dirs.ts";
@@ -98,6 +98,8 @@ export interface HubSandboxRecord {
   upsizedFrom?: string | null;
   /** When this sandbox was upsized; also the guard allowing at most one automatic upsize. */
   upsizedAt?: string | null;
+  /** Runaway auto-kill config last injected into this VM (`false` when explicitly disabled). */
+  autoKillRunaway?: ResolvedAutoKillRunawayConfig | false;
   /**
    * Archive and settle commands the Hub recorded for this VM's chats while it slept, without waking
    * it (see `hub-asleep-commands.ts`); delivered to it in order on its next wake. Dropped with the VM.

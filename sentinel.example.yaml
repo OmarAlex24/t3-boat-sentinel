@@ -194,6 +194,18 @@ boat:
   #   sustainSecs: 180        # sustained pressure required before triggering (default 180, minimum 5)
   #   onOomKill: true         # trigger immediately when /proc/vmstat oom_kill increases (default true)
   #   autoContinue: true      # message interrupted running top-level chats after resume (default true)
+  # Runaway command auto-kill on a saturated VM that cannot upsize. Enabled with these defaults
+  # when omitted; set false globally or per project to disable. The watchdog only acts after
+  # confirmScans saturated heartbeats, no chat progress for noProgressSecs, no legitimate wait,
+  # and a unique /proc process-tree mapping; it SIGTERMs deepest-first, then SIGKILLs survivors.
+  # autoKillRunaway:
+  #   saturatedIoSomeAvg300: 80  # /proc/pressure/io some avg300 at/above = saturated (0 disables)
+  #   saturatedMemAvailPct: 10   # MemAvailable percent at/below = saturated (0 disables)
+  #   saturatedLoadPerCpu: 3.0   # load1 per CPU at/above = saturated (0 disables)
+  #   confirmScans: 3            # consecutive saturated 60s health scans required
+  #   noProgressSecs: 900        # minimum seconds without chat progress
+  #   termGraceMs: 5000          # SIGTERM to SIGKILL grace (500-60000)
+  #   cooldownSecs: 300          # per-chat cooldown after a kill
   # How often sentinel reconciles `boat list --all` to kill orphan sandboxes
   reaperIntervalSecs: 300
   # Optional safety cap in hours for sleeping sandboxes (0 = disabled)
@@ -291,6 +303,10 @@ projects:
     # autoUpsize:
     #   to: xlarge
     #   sustainSecs: 120
+    # Optional per-repo runaway auto-kill override. An object replaces boat.autoKillRunaway for this repo;
+    # use `autoKillRunaway: false` to disable the default-enabled safety net for this repo.
+    # autoKillRunaway:
+    #   noProgressSecs: 600
     repo: https://github.com/your-org/my-app.git
     workdir: /home/user/my-app
     bakeCmd: |

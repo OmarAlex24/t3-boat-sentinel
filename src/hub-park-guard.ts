@@ -7,8 +7,17 @@
  */
 
 const LIVE_STATUSES = new Set(["queued", "preparing", "starting", "running", "waiting"]);
+const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted"]);
+/** A just-finished child may still be about to wake its parent; after this grace its task is an orphan. */
+export const ORPHAN_CHILD_GRACE_SECS = 120;
 /** Runtime requests T3 answers itself: they never wait on the person. */
 const SELF_SETTLED = new Set(["auth_refresh", "dynamic_tool_call"]);
+
+export interface PendingBackgroundContext {
+  threadById?: Map<string, Record<string, unknown>>;
+  nowMs?: number;
+  visited?: Set<string>;
+}
 
 export type ParkBlocker = { threadId: string; reason: "running" | "not settled" | "open" };
 
@@ -45,17 +54,44 @@ export function waitsOnPerson(row: Record<string, unknown>): boolean {
  * The background tasks T3 lists on the chat that are work. Tasks left on a chat the person cancelled
  * (`status: "cancelled"`) with no live run (no `activeRunId`, no `activityRunStatus`) are orphans: T3
  * kept them on the row, but no process is behind them (seen 2026-11-30: two VMs kept up for days by
- * such rows). Neither "settled" (a settle may come mid-run) nor "failed" (a failed parent may still
- * wait on running subagents) is enough. Mirrored by `pendingBackgroundWork` in `scripts/watchdog.mjs`.
+ * such rows). On a failed/interrupted chat with no live run, leaked `kind: "command"` tasks are orphans
+ * too; subagent, child-thread, awaited watch and untyped tasks still count. A `childThreadId` task whose
+ * local child is terminal, has no remaining work of its own and finished past the grace is also an orphan.
+ * Neither "settled" alone nor a missing child row (possibly another environment) is enough. Mirrored by
+ * `pendingBackgroundWork` in `scripts/watchdog.mjs`.
  */
-export function pendingBackgroundTasks(row: Record<string, unknown>): Array<Record<string, unknown>> {
+export function pendingBackgroundTasks(row: Record<string, unknown>, ctx?: PendingBackgroundContext): Array<Record<string, unknown>> {
   if (!Array.isArray(row.pendingBackgroundTasks)) return [];
   if (row.status === "cancelled" && row.activeRunId == null && row.activityRunStatus == null) return [];
-  return row.pendingBackgroundTasks as Array<Record<string, unknown>>;
+  const failedWithoutRun = (row.status === "failed" || row.status === "interrupted") && row.activeRunId == null && row.activityRunStatus == null;
+  return (row.pendingBackgroundTasks as Array<Record<string, unknown>>).filter((task) => {
+    if (failedWithoutRun && task.kind === "command") return false;
+    return !isOrphanChildThreadTask(row, task, ctx);
+  });
 }
 
-function hasPendingBackgroundWork(row: Record<string, unknown>): boolean {
-  return pendingBackgroundTasks(row).some((task) => !(String(task.taskId ?? "").startsWith("pull-request-watch:") && task.awaited !== true));
+function isOrphanChildThreadTask(row: Record<string, unknown>, task: Record<string, unknown>, ctx?: PendingBackgroundContext): boolean {
+  if (typeof task.childThreadId !== "string") return false;
+  const threadById = ctx?.threadById;
+  const nowMs = ctx?.nowMs;
+  if (!threadById || typeof nowMs !== "number" || !Number.isFinite(nowMs)) return false;
+  const child = threadById.get(task.childThreadId);
+  if (!child) return false;
+  if (!TERMINAL_STATUSES.has(String(child.status)) || isLiveThreadRow(child)) return false;
+  const updatedAt = typeof child.updatedAt === "string" ? Date.parse(child.updatedAt) : NaN;
+  if (!Number.isFinite(updatedAt) || (nowMs - updatedAt) / 1000 < ORPHAN_CHILD_GRACE_SECS) return false;
+
+  const visited = new Set(ctx?.visited ?? []);
+  const rowId = String(row.id ?? "");
+  visited.add(rowId);
+  // A cycle is not proof of orphanhood: keep the task rather than dropping live mutual work forever.
+  if (visited.has(task.childThreadId)) return false;
+  visited.add(task.childThreadId);
+  return !hasPendingBackgroundWork(child, { ...ctx, threadById, nowMs, visited });
+}
+
+export function hasPendingBackgroundWork(row: Record<string, unknown>, ctx?: PendingBackgroundContext): boolean {
+  return pendingBackgroundTasks(row, ctx).some((task) => !(String(task.taskId ?? "").startsWith("pull-request-watch:") && task.awaited !== true));
 }
 
 /**
@@ -65,9 +101,11 @@ function hasPendingBackgroundWork(row: Record<string, unknown>): boolean {
  * deleted) remains. With `settledIsClosed`, a settled chat counts as done (`deleteWhen:
  * archived-or-settled`, and every park), as the watchdog counts it.
  */
-export function vmCloseBlocker(rows: Array<Record<string, unknown>>, opts: { settledIsClosed: boolean }): ParkBlocker | null {
+export function vmCloseBlocker(rows: Array<Record<string, unknown>>, opts: { settledIsClosed: boolean }, nowMs = Date.now()): ParkBlocker | null {
+  const threadById = new Map(rows.map((row) => [String(row.id ?? ""), row]));
   for (const row of rows) {
-    if (hasPendingBackgroundWork(row) || (isLiveThreadRow(row) && !waitsOnPerson(row))) {
+    const ctx = { threadById, nowMs, visited: new Set([String(row.id ?? "")]) };
+    if (hasPendingBackgroundWork(row, ctx) || (isLiveThreadRow(row) && !waitsOnPerson(row))) {
       return { threadId: String(row.id ?? ""), reason: "running" };
     }
   }
@@ -81,6 +119,6 @@ export function vmCloseBlocker(rows: Array<Record<string, unknown>>, opts: { set
 }
 
 /** Why the VM holding these rows must not be parked (see `vmCloseBlocker`), or null when it may. */
-export function parkBlocker(rows: Array<Record<string, unknown>>): ParkBlocker | null {
-  return vmCloseBlocker(rows, { settledIsClosed: true });
+export function parkBlocker(rows: Array<Record<string, unknown>>, nowMs = Date.now()): ParkBlocker | null {
+  return vmCloseBlocker(rows, { settledIsClosed: true }, nowMs);
 }
