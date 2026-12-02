@@ -332,6 +332,22 @@ describe("VmHealthMonitor", () => {
     expect(m.status(late, NOW, false)).toMatchObject({ class: "silent", heartbeatAgeSecs: 360 });
   });
 
+  test("confirmedVmClass does not treat one saturated heartbeat as confirmed", () => {
+    const { m } = monitor();
+    const saturated = heartbeat([chat("ok")], { vm: vm({ io: { someAvg60: 99, someAvg300: 98, fullAvg60: 90, fullAvg300: 91 } }) });
+    m.ingest(sb(), saturated, NOW);
+    expect(m.vmClass(sb(), NOW, false)).toBe("saturated");
+    expect(m.confirmedVmClass(sb(), NOW, false)).toBe("unknown");
+    m.ingest(sb(), saturated, NOW + 60_000);
+    expect(m.confirmedVmClass(sb(), NOW + 60_000, false)).toBe("saturated");
+
+    const healthy = heartbeat([chat("ok")]);
+    m.ingest(sb(), healthy, NOW + 120_000);
+    expect(m.confirmedVmClass(sb(), NOW + 120_000, false)).toBe("saturated");
+    m.ingest(sb(), healthy, NOW + 180_000);
+    expect(m.confirmedVmClass(sb(), NOW + 180_000, false)).toBe("ok");
+  });
+
   test("forgets a VM that left running or woke; old watchdogs stay unknown", () => {
     const { m, lines } = monitor();
     m.ingest(sb(), heartbeat([chat("g", { updatedAgeSecs: 200 * MIN })]), NOW);

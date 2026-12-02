@@ -3,6 +3,8 @@
  * VM facts in its heartbeat; this module classifies them and logs `[vm-health]` lines, and
  * `sentinel_status` shows the result. Nothing here parks, sleeps, stops or notifies: phase 2
  * (warnings) and phase 3 (parking ghosts) wait until these logs have been reviewed for false positives.
+ * The hysteresis-confirmed VM class also informs provider-setup routing, so one heartbeat at a
+ * threshold cannot flap a sign-in flow onto another VM.
  *
  * Facts live in memory only (they hold command lines): never in `state.json`. Missing facts (an old
  * watchdog, a Hub restart, a worktree shared by several chats) are `unknown`, never stuck.
@@ -304,6 +306,8 @@ interface Tracked {
   detail: string;
   /** A different class seen on the latest heartbeats, not yet held for `confirmHeartbeats`. */
   pending: { cls: string; count: number } | null;
+  /** False only for a first saturated/shell-unavailable heartbeat not yet seen a second time. */
+  confirmed?: boolean;
 }
 
 const fmtNum = (v: number | null, suffix = "") => (v === null ? "-" : `${v}${suffix}`);
@@ -430,6 +434,17 @@ export class VmHealthMonitor {
     return this.classify(sb, nowMs, !busy && this.pastGrace(nowMs)).vm.class;
   }
 
+  /**
+   * The VM class after the monitor's `confirmHeartbeats` hysteresis (the class its transitions
+   * confirmed), for routing decisions that must not flap on one threshold-crossing heartbeat.
+   */
+  confirmedVmClass(sb: VmHealthSandbox, nowMs: number, busy: boolean): VmHealthClass {
+    const tracked = this.vmState.get(sb.sandboxId);
+    if (tracked) return tracked.confirmed === false ? "unknown" : (tracked.cls as VmHealthClass);
+    const current = this.vmClass(sb, nowMs, busy);
+    return current === "saturated" || current === "shell-unavailable" ? "unknown" : current;
+  }
+
   /** The `health` section `sentinel_status` shows for a running VM: redacted commands only. */
   status(sb: VmHealthSandbox, nowMs: number, busy: boolean, titleOf?: (threadId: string) => string | null): Record<string, unknown> {
     const entry = this.latest.get(sb.sandboxId);
@@ -499,6 +514,7 @@ export class VmHealthMonitor {
   ): void {
     const prev = map.get(key);
     if (prev && prev.cls === cls) {
+      if (confirm && prev.confirmed === false) prev.confirmed = true;
       prev.reason = reason;
       prev.detail = detail;
       prev.pending = null;
@@ -508,7 +524,15 @@ export class VmHealthMonitor {
       prev.pending = prev.pending?.cls === cls ? { cls, count: prev.pending.count + 1 } : { cls, count: 1 };
       if (prev.pending.count < this.thresholds.confirmHeartbeats) return;
     }
-    map.set(key, { cls, sinceMs: nowMs, loggedAtMs: nowMs, reason, detail, pending: null });
+    map.set(key, {
+      cls,
+      sinceMs: nowMs,
+      loggedAtMs: nowMs,
+      reason,
+      detail,
+      pending: null,
+      confirmed: !prev && confirm && (cls === "saturated" || cls === "shell-unavailable") ? false : true,
+    });
     this.log(`[vm-health] ${label} ${prev?.cls ?? "new"} -> ${cls}${reason ? `: ${reason}` : ""} | ${detail}`);
   }
 

@@ -13,12 +13,11 @@ export const ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set(["preparing", "q
  * Setup RPCs that continue a flow already started on one VM (`flowId` / `operationId` live there).
  * They follow the client's sticky VM even when a chat on it is now running.
  */
-const FLOW_CONTINUATION_COMMANDS: ReadonlySet<string> = new Set([
+export const FLOW_CONTINUATION_COMMANDS: ReadonlySet<string> = new Set([
   "provider.auth.respond",
   "provider.auth.complete",
   "provider.auth.cancel",
   "provider.install.cancel",
-  "server.acceptAcpRegistryUrlAuth",
 ]);
 
 interface ProviderEntry {
@@ -26,7 +25,7 @@ interface ProviderEntry {
   enabled?: unknown;
   installed?: unknown;
   status?: unknown;
-  auth?: { status?: unknown } | null;
+  auth?: { status?: unknown; action?: unknown } | null;
   models?: unknown;
 }
 
@@ -71,6 +70,12 @@ export function isLessInformedProvider(p: ProviderEntry): boolean {
  */
 export class ProviderStatusBook {
   private readonly byVm = new Map<string, Map<string, Record<string, unknown>>>();
+  /** `(instanceId, elicitationId) -> the VM whose provider status raised that elicitation. */
+  private readonly elicitations = new Map<string, string>();
+
+  private elicitationKey(instanceId: string, elicitationId: string): string {
+    return `${instanceId}\0${elicitationId}`;
+  }
 
   /** Stores a VM's report. A partial list (one instance refreshed) updates only those instances. */
   record(sandboxId: string, providers: unknown[]): void {
@@ -81,8 +86,19 @@ export class ProviderStatusBook {
     }
     for (const raw of providers) {
       const p = entryOf(raw);
-      if (p) entries.set(p.instanceId, raw as Record<string, unknown>);
+      if (!p) continue;
+      entries.set(p.instanceId, raw as Record<string, unknown>);
+      const action = p.auth?.action;
+      const elicitationId = action && typeof action === "object" ? (action as { elicitationId?: unknown }).elicitationId : undefined;
+      if (typeof elicitationId === "string" && elicitationId) {
+        this.elicitations.set(this.elicitationKey(p.instanceId, elicitationId), sandboxId);
+      }
     }
+  }
+
+  /** The VM that reported this registry-auth elicitation, if any. */
+  sandboxForElicitation(instanceId: string, elicitationId: string): string | undefined {
+    return this.elicitations.get(this.elicitationKey(instanceId, elicitationId));
   }
 
   /**
@@ -119,10 +135,16 @@ export class ProviderStatusBook {
   /** A sign-out: no VM vouches for the instance until it reports it again. */
   forgetInstance(instanceId: string): void {
     for (const entries of this.byVm.values()) entries.delete(instanceId);
+    for (const key of this.elicitations.keys()) {
+      if (key.startsWith(`${instanceId}\0`)) this.elicitations.delete(key);
+    }
   }
 
   forgetSandbox(sandboxId: string): void {
     this.byVm.delete(sandboxId);
+    for (const [key, owner] of this.elicitations) {
+      if (owner === sandboxId) this.elicitations.delete(key);
+    }
   }
 }
 
@@ -146,9 +168,12 @@ export type ProviderSetupRoute =
  *
  * - A command that can restart the provider (`start`, `logout`, `install.*`...) never goes to a VM
  *   with a chat running a turn on that instance; it moves to another VM, or gets `busy`.
- * - A flow continuation (`respond`, `complete`, `cancel`) follows the sticky VM.
- * - A setup stream (`*.subscribe`) only reads state: it follows the sticky VM, else the best VM,
- *   else any running VM, and never gets `busy`.
+ * - A flow continuation (`respond`, `complete`, `cancel`) follows the sticky VM even when that VM is
+ *   unhealthy or busy: its `flowId` / `operationId` exists only there.
+ * - A setup stream (`*.subscribe`) only reads state. While its sticky VM is live it stays there too
+ *   (re-subscribing must never detach an active flow); otherwise it picks the best VM, then any
+ *   running VM, and never gets `busy`.
+ * - Health only chooses a VM with no live sticky binding, or a new non-continuation command.
  * - Among safe VMs, one with no running turn at all wins, then the oldest.
  */
 export class ProviderSetupRouter {
@@ -182,12 +207,11 @@ export class ProviderSetupRouter {
     if (running.length === 0) return { kind: "none" };
     const current = this.stickyVm(clientId, instanceId);
     const stickyLive = current !== undefined && running.includes(current);
-    const anyHealthy = running.some((id) => healthy(id));
     const anyHealthyIdle = running.some((id) => healthy(id) && !load(id).any);
     if (stickyLive && FLOW_CONTINUATION_COMMANDS.has(tag)) {
       return { kind: "vm", sandboxId: current };
     }
-    if (stickyLive && isStream && (healthy(current) || !anyHealthy)) {
+    if (stickyLive && isStream) {
       return { kind: "vm", sandboxId: current };
     }
     if (

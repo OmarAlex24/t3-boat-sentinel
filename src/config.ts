@@ -344,8 +344,6 @@ export interface HubConfig {
   preview?: HubPreviewConfig;
   /** Thresholds of the VM health log (observational only); each one falls back to its default. */
   vmHealth?: Partial<VmHealthThresholds>;
-  /** Delay before client WebSockets are cycled after a real T3 server self-update (default 200ms; 0 disables). */
-  selfUpdateClientCycleDelayMs?: number;
 }
 
 export type SandboxProviderConfig =
@@ -761,10 +759,6 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       }
       autoArchiveAfterHours = n;
     }
-    const selfUpdateClientCycleDelayMs =
-      parsed.hub.selfUpdateClientCycleDelayMs === undefined
-        ? undefined
-        : parseNonNegativeInteger(parsed.hub.selfUpdateClientCycleDelayMs, "hub.selfUpdateClientCycleDelayMs", 200);
     hub = {
       host: requireString(parsed.hub.host, "hub.host").replace(/^https?:\/\//, "").replace(/\/+$/, "").toLowerCase(),
       label: parsed.hub.label ? String(parsed.hub.label).trim() : "Boat",
@@ -778,7 +772,6 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       ...(parsed.hub.autoArchiveOnLimit === true ? { autoArchiveOnLimit: true } : {}),
       ...(preview ? { preview } : {}),
       ...(parsed.hub.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(parsed.hub.vmHealth) } : {}),
-      ...(selfUpdateClientCycleDelayMs !== undefined ? { selfUpdateClientCycleDelayMs } : {}),
     };
   }
 

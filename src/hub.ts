@@ -70,6 +70,7 @@ import {
 } from "./hub-read-cache.ts";
 import { HubShellStore } from "./hub-shell-store.ts";
 import {
+  FLOW_CONTINUATION_COMMANDS,
   ProviderSetupRouter,
   ProviderStatusBook,
   providerSetupBusyDetail,
@@ -367,7 +368,7 @@ const PROVIDER_LOGOUT_METHODS = new Set(["provider.auth.logout", "server.logoutA
  * Provider setup streams the Settings → Providers panel opens on every visit. With no VM running
  * the Hub answers them with an idle snapshot; a VM bridge that opens later takes them over.
  */
-const PROVIDER_SETUP_STREAMS = new Set(["provider.install.subscribe", "provider.auth.subscribe", "provider.chatgpt.handoff.subscribe"]);
+const PROVIDER_SETUP_STREAMS = new Set(["provider.install.subscribe", "provider.auth.subscribe"]);
 /** Provider setup commands routed onto a VM chosen for that provider flow. */
 const PROVIDER_SETUP_COMMANDS = new Set([
   "provider.auth.start",
@@ -379,9 +380,6 @@ const PROVIDER_SETUP_COMMANDS = new Set([
   "provider.install.start",
   "provider.install.cancel",
   "provider.install.remove",
-  "provider.chatgpt.reconnect-profile",
-  "provider.chatgpt.import-profile",
-  "server.acceptAcpRegistryUrlAuth",
 ]);
 const NO_VM_PROVIDER_SETUP_DETAIL =
   "Provider setup runs inside a Boat chat VM, and none is running. Start a thread on Boat, then try again.";
@@ -535,7 +533,7 @@ class HubVmBridge {
       } else if (call.onLost && call.clientWs && call.clientReqId !== undefined) {
         call.clientWs.data.upstreamRequests.delete(String(call.clientReqId));
         call.onLost();
-      } else if (call.clientWs && call.clientReqId) {
+      } else if (call.clientWs && call.clientReqId !== undefined) {
         sendRpcExitFailure(call.clientWs, call.clientReqId, "Sandbox stopped");
       }
     }
@@ -650,7 +648,7 @@ class HubVmBridge {
         } else if (call.onLost && call.clientWs && call.clientReqId !== undefined) {
           call.clientWs.data.upstreamRequests.delete(String(call.clientReqId));
           call.onLost();
-        } else if (call.clientWs && call.clientReqId) {
+        } else if (call.clientWs && call.clientReqId !== undefined) {
           sendRpcExitFailure(call.clientWs, call.clientReqId, "Upstream VM disconnected");
         }
       }
@@ -1257,6 +1255,8 @@ export class HubServer {
   /** Delay before client sockets reconnect after a real server update (0 disables; tests override it). */
   selfUpdateClientCycleDelayMs = 200;
   private selfUpdateClientCycleTimer: ReturnType<typeof setTimeout> | null = null;
+  /** A real update changed the advertised version; clients cycle once the last queued update finishes. */
+  private pendingSelfUpdateClientCycle = false;
   /** Active background project rebake wave for the latest self-update (aborted by a newer version or stop). */
   private selfUpdateBg: {
     version: string;
@@ -1289,7 +1289,6 @@ export class HubServer {
     this.boat = asSandboxProvider(provider);
     this.vmHealth = new VmHealthMonitor({ thresholds: resolveVmHealthThresholds(config) });
     this.initialConfigT3Version = config.t3.version;
-    this.selfUpdateClientCycleDelayMs = config.hub?.selfUpdateClientCycleDelayMs ?? 200;
     const persistedUpdate = this.state.getHub()?.selfUpdate;
     if (
       persistedUpdate &&
@@ -1740,17 +1739,23 @@ export class HubServer {
   }
 
   /** Running VMs eligible for provider setup: not sleeping or resizing, with open bridges preferred. */
-  private providerSetupSandboxIds(): string[] {
+  private providerSetupSandboxIds(extraEligible: Array<string | undefined> = []): string[] {
     const running = this.liveSandboxIds().filter((id) => !this.inFlightSleeps.has(id) && !this.upsizeProgress.has(id));
     const open = running.filter((id) => this.bridges.get(id)?.isOpen() === true);
-    return open.length > 0 ? open : running;
+    const preferred = open.length > 0 ? [...open] : [...running];
+    // A continuation's flowId exists only on its sticky VM: keep that VM eligible even while its
+    // bridge is reconnecting, so `ensureBridgeOpen` gets the chance to wait for it.
+    for (const id of extraEligible) {
+      if (id && running.includes(id) && !preferred.includes(id)) preferred.push(id);
+    }
+    return preferred;
   }
 
   /** VM health classes that should not receive a provider sign-in flow when a healthier VM exists. */
   private providerSetupVmHealthy(sandboxId: string): boolean {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb || sb.phase !== "running") return false;
-    const cls = this.vmHealth.vmClass(this.vmHealthSandbox(sb), Date.now(), this.vmHealthBusy(sandboxId));
+    const cls = this.vmHealth.confirmedVmClass(this.vmHealthSandbox(sb), Date.now(), this.vmHealthBusy(sandboxId));
     return cls === "ok" || cls === "unknown";
   }
 
@@ -1781,12 +1786,13 @@ export class HubServer {
     const instanceId = providerInstanceIdOf(payload);
     if (!instanceId) return false;
     const isStream = PROVIDER_SETUP_STREAMS.has(tag);
+    const sticky = FLOW_CONTINUATION_COMMANDS.has(tag) ? this.providerSetupRouter.stickyVm(ws.data.clientId, instanceId) : undefined;
     // Decided synchronously: frames are handled concurrently, and `subscribe` + `start` must agree
     const route = this.providerSetupRouter.route(
       ws.data.clientId,
       instanceId,
       tag,
-      this.providerSetupSandboxIds(),
+      this.providerSetupSandboxIds([sticky]),
       (id) => this.vmRunLoad(id, instanceId),
       isStream,
       (id) => this.providerSetupVmHealthy(id),
@@ -1795,8 +1801,7 @@ export class HubServer {
     const operation = tag.replace(/^provider\./, "");
     if (route.kind === "busy") {
       console.log(`[hub] ${tag} for ${instanceId} refused: every running VM has a chat running a turn on it`);
-      if (tag === "server.acceptAcpRegistryUrlAuth") sendRpcExitFailure(ws, reqId, providerSetupBusyDetail(tag));
-      else sendRpcExitFail(ws, reqId, { _tag: "ProviderSetupError", instanceId, operation, detail: providerSetupBusyDetail(tag) });
+      sendRpcExitFail(ws, reqId, { _tag: "ProviderSetupError", instanceId, operation, detail: providerSetupBusyDetail(tag) });
       return true;
     }
     const sb = this.state.getHubSandbox(route.sandboxId);
@@ -1809,8 +1814,6 @@ export class HubServer {
     if (!bridge) {
       if (isStream) {
         this.serveProviderStreamLocally(ws, reqId, tag, payload);
-      } else if (tag === "server.acceptAcpRegistryUrlAuth") {
-        sendRpcExitFailure(ws, reqId, "The Boat VM for provider setup did not answer. Try again.");
       } else {
         sendRpcExitFail(ws, reqId, {
           _tag: "ProviderSetupError",
@@ -1833,6 +1836,50 @@ export class HubServer {
       if (exit._tag === "Success") this.noteSignIns(sandboxId, [exit.value]);
     });
     return true;
+  }
+
+  /**
+   * `server.acceptAcpRegistryUrlAuth` answers the elicitation on the VM that raised it. That VM may
+   * be running a turn on the provider: accepting the registry URL auth is part of that flow, never
+   * a provider restart, so the normal provider-setup busy rule does not apply.
+   */
+  private async routeAcpRegistryUrlAuth(
+    ws: ServerWebSocket<HubWsData>,
+    reqId: string | number,
+    payload: unknown,
+    headers: unknown,
+  ): Promise<void> {
+    const instanceId = providerInstanceIdOf(payload);
+    const elicitationId = (payload as { elicitationId?: unknown } | null)?.elicitationId;
+    if (!instanceId || typeof elicitationId !== "string" || !elicitationId) {
+      sendRpcExitFailure(ws, reqId, "Invalid server.acceptAcpRegistryUrlAuth payload");
+      return;
+    }
+    const eligible = this.liveSandboxIds().filter((id) => !this.inFlightSleeps.has(id) && !this.upsizeProgress.has(id));
+    const live = (id: string | undefined) => id !== undefined && eligible.includes(id);
+
+    let sandboxId = this.providerBook.sandboxForElicitation(instanceId, elicitationId);
+    if (!live(sandboxId)) sandboxId = undefined;
+    if (!sandboxId) {
+      const sticky = this.providerSetupRouter.stickyVm(ws.data.clientId, instanceId);
+      if (live(sticky)) sandboxId = sticky;
+    }
+    if (!sandboxId) {
+      const open = eligible.filter((id) => this.bridges.get(id)?.isOpen() === true);
+      sandboxId = (open.length > 0 ? open : eligible)[0];
+    }
+
+    const sb = sandboxId ? this.state.getHubSandbox(sandboxId) : undefined;
+    if (!sb) {
+      sendRpcExitFailure(ws, reqId, "No live Boat VM is available to authorize this registry sign-in. Start a thread on Boat, then try again.");
+      return;
+    }
+    try {
+      const bridge = await this.ensureBridgeOpen(sb);
+      bridge.forwardToClient(ws, reqId, "server.acceptAcpRegistryUrlAuth", payload, headers);
+    } catch {
+      sendRpcExitFailure(ws, reqId, "The Boat VM that raised this registry sign-in did not answer. Try again.");
+    }
   }
 
   /**
@@ -1975,6 +2022,9 @@ export class HubServer {
     delete caps.linkPairingForLink;
     delete caps.mcpHostedApproval;
     delete caps.mcpApprovalCodes;
+    // Sentinel Hub has no offline staging slot: base-t3 is the live snapshot. Never invite the
+    // desktop's two-phase staging flow, which would overwrite it and hide the real update progress.
+    delete caps.serverUpdateStaging;
     if (this.config.hub?.preview?.mode === "desktop-proxy") delete caps.serverBrowser;
     return {
       ...base,
@@ -3046,24 +3096,25 @@ export class HubServer {
       return;
     }
 
-    // 9. Provider setup names no chat: the client's VM for that instance, never one running a turn on it
-    if (
-      (PROVIDER_SETUP_STREAMS.has(tag) || PROVIDER_SETUP_COMMANDS.has(tag)) &&
-      (await this.routeProviderSetup(ws, reqId, tag, payload, headers))
-    ) {
+    // Registry URL auth belongs to the VM that raised its elicitation, even if that VM is busy.
+    if (tag === "server.acceptAcpRegistryUrlAuth") {
+      await this.routeAcpRegistryUrlAuth(ws, reqId, payload, headers);
       return;
     }
 
-    // 10. Generic fallback -> forward to any running VM if available, else return clean empty/error
-    const live = this.anyRunningSandbox();
+    // 9. Provider setup names no chat: the client's VM for that instance, never one running a turn on it
+    const providerSetupRpc = PROVIDER_SETUP_STREAMS.has(tag) || PROVIDER_SETUP_COMMANDS.has(tag);
+    if (providerSetupRpc && (await this.routeProviderSetup(ws, reqId, tag, payload, headers))) {
+      return;
+    }
+
+    // 10. Generic fallback -> forward to any running VM if available, else return clean empty/error.
+    // Provider setup never uses this fallback: its no-VM answer must not bypass sleep/resize filtering.
+    const live = providerSetupRpc ? undefined : this.anyRunningSandbox();
     if (live) {
       try {
         const bridge = await this.ensureBridgeOpen(live);
-        if (PROVIDER_SETUP_STREAMS.has(tag)) {
-          this.forwardProviderStream(bridge, ws, reqId, tag, payload, headers);
-        } else {
-          bridge.forwardToClient(ws, reqId, tag, payload, headers, this.signOutHook(tag, payload));
-        }
+        bridge.forwardToClient(ws, reqId, tag, payload, headers, this.signOutHook(tag, payload));
         return;
       } catch {
         // fall through
@@ -3073,7 +3124,7 @@ export class HubServer {
       this.serveProviderStreamLocally(ws, reqId, tag, payload);
       return;
     }
-    if (PROVIDER_SETUP_COMMANDS.has(tag) && tag !== "server.acceptAcpRegistryUrlAuth") {
+    if (PROVIDER_SETUP_COMMANDS.has(tag)) {
       const instanceId = providerInstanceIdOf(payload);
       if (instanceId) {
         // Typed, so the panel shows this text instead of a generic "Provider setup failed."
@@ -7368,14 +7419,18 @@ export class HubServer {
       .filter((b): b is HubVmBridge => b?.isOpen() === true);
     if (candidates.length === 0) return null;
 
+    const healthy = (b: HubVmBridge) => this.providerSetupVmHealthy(b.sandbox.sandboxId);
+    const load = (b: HubVmBridge) => this.vmRunLoad(b.sandbox.sandboxId, instanceId ?? "");
     let bridge: HubVmBridge | undefined;
     if (instanceId) {
       const stickyId = this.providerSetupRouter.stickyVm(clientId, instanceId);
-      bridge = candidates.find((b) => b.sandbox.sandboxId === stickyId);
+      const sticky = candidates.find((b) => b.sandbox.sandboxId === stickyId);
+      if (sticky) {
+        const otherHealthy = candidates.some((b) => b !== sticky && healthy(b) && !load(b).onInstance);
+        if ((healthy(sticky) && !load(sticky).onInstance) || !otherHealthy) bridge = sticky;
+      }
     }
     if (!bridge) {
-      const healthy = (b: HubVmBridge) => this.providerSetupVmHealthy(b.sandbox.sandboxId);
-      const load = (b: HubVmBridge) => this.vmRunLoad(b.sandbox.sandboxId, instanceId ?? "");
       bridge = instanceId
         ? (candidates.find((b) => healthy(b) && !load(b).any) ??
           candidates.find((b) => healthy(b) && !load(b).onInstance) ??
@@ -7800,7 +7855,10 @@ export class HubServer {
     } else {
       sendRpcExitSuccess(ws, reqId, outcome.result);
     }
-    if (!stageOnly && outcome.ok && outcome.versionChanged) this.scheduleSelfUpdateClientCycle();
+    if (!stageOnly && outcome.ok && outcome.versionChanged) {
+      this.pendingSelfUpdateClientCycle = true;
+      this.scheduleSelfUpdateClientCycle();
+    }
   }
 
   /** Queues a self-update round behind any other version's round; registered before the first await so duplicates join it. */
@@ -7821,7 +7879,10 @@ export class HubServer {
           return { ok: false, reason };
         },
       )
-      .finally(() => this.selfUpdateRuns.delete(runKey));
+      .finally(() => {
+        this.selfUpdateRuns.delete(runKey);
+        if (this.selfUpdateRuns.size === 0 && this.pendingSelfUpdateClientCycle) this.scheduleSelfUpdateClientCycle();
+      });
     this.selfUpdateRuns.set(runKey, run);
     this.selfUpdateQueue = run.done;
     return run;
@@ -7843,17 +7904,11 @@ export class HubServer {
     const projectTargets = this.selfUpdateProjectTargets();
     const baseReady = this.isTargetBakedForSelfUpdate("base", targetVersion);
 
-    // "Update N machines?" first stages the update on every machine. Staging only prepares the
-    // golden snapshot: it must not flip the advertised server version or start the real rollout.
+    // Sentinel Hub has no offline staging slot: base-t3 is the live snapshot. If an older client
+    // still sends the two-phase staging request, answer it without touching the live snapshot,
+    // project rebakes, advertised version, or client sockets.
     if (stageOnly) {
-      if (baseReady) {
-        console.log(`[hub] T3 UI staged server update -> ${targetVersion}; base snapshot already has it`);
-        return finish();
-      }
-      this.cancelSelfUpdateProjectBakes();
-      console.log(`[hub] T3 UI staged server update -> ${targetVersion} (${channel}); baking base snapshot`);
-      setStage("downloading");
-      await this.lifecycle.bake("base", { t3Version: targetVersion, t3Channel: channel, preserveTemplates: true });
+      console.log(`[hub] T3 UI staged server update -> ${targetVersion}; ignored (staging is unsupported on Sentinel Hub)`);
       return finish();
     }
 
@@ -7862,10 +7917,6 @@ export class HubServer {
       setStage("installing");
       const versionChanged = this.applyServerVersion(targetVersion, channel);
       const staleProjects = projectTargets.filter((name) => !this.isTargetBakedForSelfUpdate(name, targetVersion));
-      if (staleProjects.length === 0) {
-        console.log(`[hub] T3 UI requested server update -> ${targetVersion}; every golden snapshot already has it`);
-        return finish(versionChanged);
-      }
       const prevMarker = this.state.getHub()?.selfUpdate;
       const bakes: Record<string, string> = prevMarker?.version === targetVersion ? { ...prevMarker.bakes } : {};
       const baseBakedAt = this.state.getBake("base")?.bakedAt;
@@ -7876,15 +7927,27 @@ export class HubServer {
           if (bakedAt) bakes[name] = bakedAt;
         }
       }
-      this.state.updateHub((h) => {
-        h.selfUpdate = {
-          version: targetVersion,
-          channel,
-          completedAt: prevMarker?.version === targetVersion ? prevMarker.completedAt : new Date().toISOString(),
-          fromConfigVersion: this.initialConfigT3Version,
-          bakes,
-        };
-      });
+      const prevBakes = prevMarker?.version === targetVersion ? prevMarker.bakes : undefined;
+      const bakeKeys = Object.keys(bakes);
+      const bakesDiffer =
+        !prevBakes ||
+        bakeKeys.length !== Object.keys(prevBakes).length ||
+        bakeKeys.some((name) => prevBakes[name] !== bakes[name]);
+      if (prevMarker?.version !== targetVersion || bakesDiffer) {
+        this.state.updateHub((h) => {
+          h.selfUpdate = {
+            version: targetVersion,
+            channel,
+            completedAt: prevMarker?.version === targetVersion ? prevMarker.completedAt : new Date().toISOString(),
+            fromConfigVersion: this.initialConfigT3Version,
+            bakes,
+          };
+        });
+      }
+      if (staleProjects.length === 0) {
+        console.log(`[hub] T3 UI requested server update -> ${targetVersion}; every golden snapshot already has it`);
+        return finish(versionChanged);
+      }
       const toSchedule =
         this.selfUpdateBg?.version === targetVersion
           ? staleProjects.filter((name) => !this.selfUpdateBg!.inFlight.has(name))
@@ -8074,7 +8137,7 @@ export class HubServer {
     }
     const ready = { version: 1, sequence, type: "ready", payload: { at: new Date().toISOString(), environment: desc } };
     this.state.updateHub((h) => {
-      h.lifecycleEvents = [...(h.lifecycleEvents ?? []), ready];
+      h.lifecycleEvents = [...(h.lifecycleEvents ?? []).filter((ev) => !(ev && typeof ev === "object" && (ev as { type?: unknown }).type === "ready")), ready];
     });
     for (const client of this.clients) {
       for (const [, sub] of client.data.localStreams) {
@@ -8090,9 +8153,12 @@ export class HubServer {
   /** Reconnects T3 Desktop clients (never their VMs) so their next transport fetches the updated initial config. */
   private scheduleSelfUpdateClientCycle(): void {
     const delay = this.selfUpdateClientCycleDelayMs;
-    if (delay <= 0 || this.selfUpdateClientCycleTimer) return;
+    if (delay <= 0 || this.selfUpdateClientCycleTimer || this.selfUpdateRuns.size > 0) return;
     this.selfUpdateClientCycleTimer = setTimeout(() => {
       this.selfUpdateClientCycleTimer = null;
+      // A newer update may have queued while the timer waited: its complete/Exit goes first.
+      if (this.selfUpdateRuns.size > 0) return;
+      this.pendingSelfUpdateClientCycle = false;
       for (const client of this.clients) {
         try {
           client.close(1012, "Server updated");
@@ -8319,7 +8385,15 @@ export class HubServer {
   }
 
   private anyRunningSandbox(): HubSandboxRecord | undefined {
-    return this.state.listHubSandboxes().find((s) => s.phase === "running");
+    return this.state
+      .listHubSandboxes()
+      .find(
+        (s) =>
+          s.phase === "running" &&
+          !this.destroyingSandboxes.has(s.sandboxId) &&
+          !this.inFlightSleeps.has(s.sandboxId) &&
+          !this.upsizeProgress.has(s.sandboxId),
+      );
   }
 
   /**
