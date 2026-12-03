@@ -9,7 +9,17 @@ import {
   type LegacyBoatClient,
   type SandboxProvider,
 } from "./providers/types.ts";
-import { resolveGitIdentity, resolveKlavLlmRouting, type GitIdentityConfig, type ProjectConfig, type ResolvedAutoUpsizeConfig, type SentinelConfig } from "./config.ts";
+import {
+  resolveAutoKillRunawayConfig,
+  resolveGitIdentity,
+  resolveKlavLlmRouting,
+  type GitIdentityConfig,
+  type ProjectConfig,
+  type ResolvedAutoKillRunawayConfig,
+  type ResolvedAutoUpsizeConfig,
+  type SentinelConfig,
+} from "./config.ts";
+import { parseRunawayKilledDetail } from "./hub-vm-health.ts";
 import { KLAV_FORWARD_PORT, type KlavClient } from "./klav.ts";
 import { ProviderSessionStore, STAGED_SESSIONS_DIR, type StagedCredential } from "./provider-sessions.ts";
 import {
@@ -52,7 +62,7 @@ const SESSIONS_GROUP = "provider-sessions";
 export interface WatchdogEventPayload {
   slot: string;
   sandboxId: string;
-  event: "all-archived" | "idle" | "heartbeat" | "agent-done" | "needs-input" | "overloaded";
+  event: "all-archived" | "idle" | "heartbeat" | "agent-done" | "needs-input" | "overloaded" | "runaway-killed";
   detail?: Record<string, unknown>;
 }
 
@@ -747,6 +757,15 @@ export class LifecycleManager {
       case "needs-input":
         await this.sendNotify(`T3 Boat: ${slot.label}`, `Agent is waiting for approval or input.`);
         break;
+
+      case "runaway-killed": {
+        const detail = parseRunawayKilledDetail(payload.detail);
+        console.log(
+          `[lifecycle] sandbox ${payload.sandboxId} (${slot.project ?? slot.name}) killed ${detail.killedCount} runaway process(es) ` +
+            `(sigkill=${detail.sigkillCount}) for chat ${detail.threadId} (${detail.reason}) top=${JSON.stringify(detail.topCommands)}`,
+        );
+        break;
+      }
     }
   }
 
@@ -1234,6 +1253,8 @@ export class LifecycleManager {
     mintToken: boolean;
     /** Resolved overload thresholds for the in-VM watchdog; omitted when disabled or already at target size. */
     autoUpsize?: ResolvedAutoUpsizeConfig | null;
+    /** Resolved runaway auto-kill thresholds for the in-VM watchdog, or false when explicitly disabled. */
+    autoKillRunaway?: ResolvedAutoKillRunawayConfig | false | null;
     /**
      * Fresh VMs only: stage stored provider sign-ins (`t3.persistProviderSessions`) so T3 starts
      * signed in. Never set on wake, where the VM's own copy may be newer.
@@ -1298,6 +1319,7 @@ export class LifecycleManager {
         deleteWhen: this.config.boat.deleteWhen,
         projectWorkdir: project?.workdir ?? null,
         ...(opts.autoUpsize ? { autoUpsize: opts.autoUpsize } : {}),
+        ...(opts.autoKillRunaway !== undefined && opts.autoKillRunaway !== null ? { autoKillRunaway: opts.autoKillRunaway } : {}),
       },
       null,
       2,
@@ -1814,6 +1836,7 @@ export class LifecycleManager {
       injectProviderSessions,
       installProviderRuntimes,
       ...(beforeBoot ? { beforeBoot } : {}),
+      autoKillRunaway: resolveAutoKillRunawayConfig(this.config, project) ?? false,
       ...(skipSyncDirs ? { skipSyncDirs } : {}),
     });
 

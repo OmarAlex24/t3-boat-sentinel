@@ -33,6 +33,7 @@ import {
 import {
   DEFAULT_MAX_PARKED_SANDBOXES,
   DEFAULT_PARKED_TTL_HOURS,
+  resolveAutoKillRunawayConfig,
   resolveAutoUpsizeConfig,
   resolveVmHealthThresholds,
   type ProjectConfig,
@@ -42,7 +43,8 @@ import {
 import { DEFAULT_DISPATCH_TIMEOUT_MS, HubMcpHandler, formatRpcFailure, type HubParkRequest, type HubSandboxPhase } from "./hub-mcp.ts";
 import { HubMcpOAuthHandler } from "./hub-mcp-oauth.ts";
 import { isChildThreadRow, isLiveThreadRow, parkBlocker, vmCloseBlocker } from "./hub-park-guard.ts";
-import { VmHealthMonitor, type VmHealthSandbox } from "./hub-vm-health.ts";
+import { VmHealthMonitor, parseRunawayKilledDetail, type VmHealthSandbox } from "./hub-vm-health.ts";
+import { DEFAULT_AUTO_KILL_RUNAWAY } from "./watchdog-runaway.ts";
 import {
   ASLEEP_RECORDED_COMMANDS,
   applyThreadCommandToRow,
@@ -115,6 +117,8 @@ import {
   placeholderInputFrom,
   projectionFromShell,
   restoredShellRow,
+  stripStoppedVmTasksFromProjection,
+  stripStoppedVmTasksFromShell,
   wasStoppedMidRun,
   withHeldTurns,
   withStatusNotice,
@@ -4319,6 +4323,7 @@ export class HubServer {
     const shell = this.threadShells.get(threadId);
     let base = cached ?? (shell ? projectionFromShell(shell) : null);
     if (base && wasStoppedMidRun(shell)) base = withStoppedRunProjection(base);
+    else if (base) base = stripStoppedVmTasksFromProjection(base);
     return base ? withStatusNotice(base, threadId, { outcome: "updated", summary: expiredNoticeFor(expired, this.parkedTtlMs) }) : null;
   }
 
@@ -4999,7 +5004,12 @@ export class HubServer {
    * its own (not a sub-thread of another chat on the same VM).
    */
   private servedShellRow(threadId: string, row: Record<string, unknown>): Record<string, unknown> {
-    let base = this.vmIsStopped(threadId) && wasStoppedMidRun(row) ? withStoppedRunShell(row) : row;
+    let base = row;
+    if (this.vmIsStopped(threadId)) {
+      // Dead VM process tasks are never served while the VM is down. Only a genuinely mid-run row
+      // also has its status rewritten to interrupted; a failed/not-mid-run row keeps its own status.
+      base = wasStoppedMidRun(row) ? withStoppedRunShell(row) : stripStoppedVmTasksFromShell(row);
+    }
     // A turn starts as soon as the VM is up (also in the window after it is, before the VM takes it):
     // shown preparing, so T3 keeps the chat in Working instead of moving it to the top as an ended run
     if (!isLiveThreadRow(base)) {
@@ -5060,9 +5070,13 @@ export class HubServer {
     if (!base) return null;
     // Beneath the held messages: their queued runs are the Hub's own. A run an upsize continues shows
     // preparing, as its sidebar row (`servedShellRow`)
-    if (this.vmIsStopped(threadId) && wasStoppedMidRun(shell)) {
-      const continues = this.upsizeProgress.get(sandboxId)?.continueThreadIds.has(threadId);
-      base = continues ? withPreparingRunProjection(base) : withStoppedRunProjection(base);
+    if (this.vmIsStopped(threadId)) {
+      if (wasStoppedMidRun(shell)) {
+        const continues = this.upsizeProgress.get(sandboxId)?.continueThreadIds.has(threadId);
+        base = continues ? withPreparingRunProjection(base) : withStoppedRunProjection(base);
+      } else {
+        base = stripStoppedVmTasksFromProjection(base);
+      }
     }
     const held = this.heldTurns.get(threadId);
     if (held) base = withHeldTurns(base, threadId, held.turns);
@@ -6148,6 +6162,7 @@ export class HubServer {
           ? `Cloning ${projectKey} & starting T3 Code inside ${sandboxId}...`
           : `Starting T3 Code server & watchdog inside ${sandboxId}...`,
       );
+      const autoKillRunaway = resolveAutoKillRunawayConfig(this.config, effectiveProject) ?? false;
       const provisioned = await this.lifecycle.provisionStandaloneVm({
         sandboxId,
         watchdogSlotKey: `hub:${sandboxId}`,
@@ -6164,6 +6179,7 @@ export class HubServer {
         // A fallback clone is already fresh; a project snapshot is as old as its bake
         syncRepoToRemote: !fallbackCloning && project.syncToRemoteOnStart !== false,
         autoUpsize: this.autoUpsizeConfigForSize(projectKey, size),
+        autoKillRunaway,
         ...(klavTask ? { beforeBoot: klavTask } : {}),
       });
 
@@ -6216,6 +6232,7 @@ export class HubServer {
         llmToken,
         mcpToken,
         klavAgentName,
+        autoKillRunaway,
         ...(provisioned.syncManifest ? { syncManifest: provisioned.syncManifest } : {}),
         threadIds: [threadId],
         worktreePaths: [],
@@ -6479,7 +6496,10 @@ export class HubServer {
       const llmToken = this.config.llmProxy ? `t3llm_${randomToken(24)}` : null;
       const mcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
       const resolvedAutoUpsize = resolveAutoUpsizeConfig(this.config, project);
-      const needsVmProvision = !!(llmToken || mcpToken || resolvedAutoUpsize);
+      const resolvedAutoKillRunaway = resolveAutoKillRunawayConfig(this.config, project) ?? false;
+      const previousAutoKillRunaway = sb.autoKillRunaway ?? DEFAULT_AUTO_KILL_RUNAWAY;
+      const autoKillRunawayChanged = JSON.stringify(previousAutoKillRunaway) !== JSON.stringify(resolvedAutoKillRunaway);
+      const needsVmProvision = !!(llmToken || mcpToken || resolvedAutoUpsize || autoKillRunawayChanged);
       if (needsVmProvision) {
         step = "provision-vm";
         // syncDirs were refreshed before Klav/runtime settings; this pass only re-injects ephemeral boot state.
@@ -6495,6 +6515,7 @@ export class HubServer {
           mcpToken,
           mintToken: false,
           autoUpsize: !sb.upsizedAt && resolvedAutoUpsize && resolvedAutoUpsize.to !== sb.size ? resolvedAutoUpsize : null,
+          autoKillRunaway: resolvedAutoKillRunaway,
           skipSyncDirs: true,
         });
       }
@@ -6510,6 +6531,7 @@ export class HubServer {
         s.llmToken = llmToken;
         s.mcpToken = mcpToken;
         s.klavAgentName = nextKlavAgent;
+        s.autoKillRunaway = resolvedAutoKillRunaway;
         if (nextSyncManifest) s.syncManifest = nextSyncManifest;
         s.phase = "running";
         s.lastActiveAt = now;
@@ -7133,6 +7155,17 @@ export class HubServer {
           payload.detail ?? {},
         );
         await this.upsizeHubSandbox(sb.sandboxId, upsize.to, { trigger, autoContinue: upsize.autoContinue });
+        break;
+      }
+
+      case "runaway-killed": {
+        const parsed = parseRunawayKilledDetail(payload.detail);
+        const kill = { at: new Date().toISOString(), ...parsed };
+        this.vmHealth.recordRunawayKill(sb.sandboxId, kill);
+        console.log(
+          `[hub] sandbox ${sb.sandboxId} (${sb.project}) killed ${kill.killedCount} runaway process(es) ` +
+            `(sigkill=${kill.sigkillCount}) for chat ${kill.threadId} (${kill.reason}) top=${JSON.stringify(kill.topCommands)}`,
+        );
         break;
       }
     }

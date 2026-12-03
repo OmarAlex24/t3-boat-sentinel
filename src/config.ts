@@ -4,6 +4,9 @@ import { resolve } from "node:path";
 import YAML from "yaml";
 import { PROVIDER_INSTANCE_ID_RE } from "./provider-sessions.ts";
 import type { SyncDirConfig } from "./sync-dirs.ts";
+import { normalizeAutoKillRunawayConfig, type AutoKillRunawayConfig, type ResolvedAutoKillRunawayConfig } from "./watchdog-runaway.ts";
+
+export type { AutoKillRunawayConfig, ResolvedAutoKillRunawayConfig } from "./watchdog-runaway.ts";
 
 /** Default hours to keep a parked (settled) VM stopped in Boat before retiring it to read-only (2 days). */
 export const DEFAULT_PARKED_TTL_HOURS = 48;
@@ -65,6 +68,21 @@ export function resolveAutoUpsizeConfig(config: SentinelConfig, project?: Projec
     onOomKill: raw.onOomKill ?? true,
     autoContinue: raw.autoContinue ?? true,
   };
+}
+
+/**
+ * The effective runaway-command auto-kill config of one project. Unlike auto-upsize this safety net is
+ * enabled with defaults when omitted; `false` disables it globally or for the project, and a project
+ * object replaces the global object (mirroring `resolveAutoUpsizeConfig`). Returns null when disabled.
+ */
+export function resolveAutoKillRunawayConfig(config: SentinelConfig, project?: ProjectConfig): ResolvedAutoKillRunawayConfig | null {
+  const global = config.boat.autoKillRunaway;
+  const local = project?.autoKillRunaway;
+  if (local === false) return null;
+  if (typeof local === "object" && local !== null) return normalizeAutoKillRunawayConfig(local);
+  if (global === false) return null;
+  const globalObject = typeof global === "object" && global !== null ? global : undefined;
+  return normalizeAutoKillRunawayConfig(globalObject);
 }
 
 /**
@@ -256,6 +274,8 @@ export interface ProjectConfig {
   klav?: ProjectKlavConfig;
   /** Per-repo automatic VM upsizing override; `false` disables it even when `boat.autoUpsize` is set. */
   autoUpsize?: AutoUpsizeConfig | false;
+  /** Per-repo runaway-command auto-kill override; `false` disables the default-enabled safety net. */
+  autoKillRunaway?: AutoKillRunawayConfig | false;
   bakeHourUtc?: number;
   /**
    * Hub chats (default true): a new chat VM moves `workdir` to the remote's default branch before
@@ -521,6 +541,8 @@ export interface SentinelConfig {
     syncDirs?: SyncDirConfig[];
     /** Global default automatic VM upsizing; undefined/false disables it unless a project overrides it. */
     autoUpsize?: AutoUpsizeConfig | false;
+    /** Global runaway-command auto-kill settings; enabled with defaults when omitted, false disables it unless a project overrides it. */
+    autoKillRunaway?: AutoKillRunawayConfig | false;
   };
   klav?: KlavGlobalConfig;
   llmProxy?: LlmProxyConfig;
@@ -593,6 +615,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
   };
 
   validateAutoUpsizeConfig(parsed.boat?.autoUpsize, "boat.autoUpsize");
+  validateAutoKillRunawayConfig(parsed.boat?.autoKillRunaway, "boat.autoKillRunaway");
   const boat = {
     bin: parsed.boat?.bin,
     hostVisibility: (parsed.boat?.hostVisibility === "public" ? "public" : "private") as "public" | "private",
@@ -626,6 +649,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
         }))
       : [],
     ...(parsed.boat?.autoUpsize !== undefined ? { autoUpsize: parsed.boat.autoUpsize } : {}),
+    ...(parsed.boat?.autoKillRunaway !== undefined ? { autoKillRunaway: parsed.boat.autoKillRunaway } : {}),
   };
 
   let klav: KlavGlobalConfig | undefined;
@@ -936,6 +960,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       throw new Error(`Project "${key}": \`syncToRemoteOnStart\` must be true or false`);
     }
     validateAutoUpsizeConfig(proj.autoUpsize, `projects.${key}.autoUpsize`);
+    validateAutoKillRunawayConfig(proj.autoKillRunaway, `projects.${key}.autoKillRunaway`);
     const projectGit = parseGitIdentityConfig(proj.git, `projects.${key}.git`);
     if (projectGit) proj.git = projectGit;
     else delete proj.git;
@@ -1007,6 +1032,64 @@ function parseForwarderDownload(urlRaw: unknown, shaRaw: unknown): { forwarderUr
     throw new Error(`Config "klav.forwarderSha256" must be a 64-character hexadecimal SHA-256 digest`);
   }
   return { forwarderUrl, forwarderSha256 };
+}
+
+export function validateAutoKillRunawayConfig(raw: unknown, name: string): void {
+  if (raw === undefined || raw === false) return;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Config "${name}" must be an object or false`);
+  }
+  const cfg = raw as Record<string, unknown>;
+  const allowed = new Set<keyof AutoKillRunawayConfig>([
+    "saturatedIoSomeAvg300",
+    "saturatedMemAvailPct",
+    "saturatedLoadPerCpu",
+    "confirmScans",
+    "noProgressSecs",
+    "termGraceMs",
+    "cooldownSecs",
+  ]);
+  for (const key of Object.keys(cfg)) {
+    if (!allowed.has(key as keyof AutoKillRunawayConfig)) throw new Error(`Config "${name}.${key}" is not a known autoKillRunaway setting`);
+  }
+  const numberField = (key: keyof AutoKillRunawayConfig): number | undefined => {
+    const val = cfg[key];
+    if (val === undefined) return undefined;
+    if (val === null) throw new Error(`Config "${name}.${key}" must be a finite number, not null`);
+    if (typeof val !== "number" || !Number.isFinite(val)) {
+      throw new Error(`Config "${name}.${key}" must be a finite number`);
+    }
+    return val;
+  };
+
+  const saturatedIoSomeAvg300 = numberField("saturatedIoSomeAvg300");
+  if (saturatedIoSomeAvg300 !== undefined && (saturatedIoSomeAvg300 < 0 || saturatedIoSomeAvg300 > 100)) {
+    throw new Error(`Config "${name}.saturatedIoSomeAvg300" must be from 0 to 100 (0 disables)`);
+  }
+  const saturatedMemAvailPct = numberField("saturatedMemAvailPct");
+  if (saturatedMemAvailPct !== undefined && (saturatedMemAvailPct < 0 || saturatedMemAvailPct > 95)) {
+    throw new Error(`Config "${name}.saturatedMemAvailPct" must be from 0 to 95 (0 disables)`);
+  }
+  const saturatedLoadPerCpu = numberField("saturatedLoadPerCpu");
+  if (saturatedLoadPerCpu !== undefined && saturatedLoadPerCpu < 0) {
+    throw new Error(`Config "${name}.saturatedLoadPerCpu" must be 0 or greater`);
+  }
+  const confirmScans = numberField("confirmScans");
+  if (confirmScans !== undefined && (!Number.isInteger(confirmScans) || confirmScans < 1)) {
+    throw new Error(`Config "${name}.confirmScans" must be an integer of at least 1`);
+  }
+  const noProgressSecs = numberField("noProgressSecs");
+  if (noProgressSecs !== undefined && noProgressSecs < 60) {
+    throw new Error(`Config "${name}.noProgressSecs" must be at least 60`);
+  }
+  const termGraceMs = numberField("termGraceMs");
+  if (termGraceMs !== undefined && (termGraceMs < 500 || termGraceMs > 60_000)) {
+    throw new Error(`Config "${name}.termGraceMs" must be from 500 to 60000`);
+  }
+  const cooldownSecs = numberField("cooldownSecs");
+  if (cooldownSecs !== undefined && cooldownSecs < 30) {
+    throw new Error(`Config "${name}.cooldownSecs" must be at least 30`);
+  }
 }
 
 function validateAutoUpsizeConfig(raw: unknown, name: string): void {

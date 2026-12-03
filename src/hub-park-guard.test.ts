@@ -63,6 +63,58 @@ describe("parkBlocker (when a VM may be parked)", () => {
     expect(parkBlocker([row("p", { status: "cancelled", activeRunId: "run-3", ...tasks })])?.reason).toBe("running");
   });
 
+  test("failed/interrupted chats with no live run drop only leaked command tasks", () => {
+    for (const status of ["failed", "interrupted"]) {
+      expect(parkBlocker([row("p", { status, pendingBackgroundTasks: [{ taskId: "exec:0#1", kind: "command" }] })])).toBeNull();
+      // A live run means the command may still be real, even on a failed-looking row
+      expect(parkBlocker([row("p", { status, activeRunId: "run-1", pendingBackgroundTasks: [{ taskId: "exec:0#1", kind: "command" }] })])?.reason).toBe("running");
+    }
+    const kept = [
+      { taskId: "sub:1", kind: "subagent" },
+      { taskId: "turn:1", childThreadId: "elsewhere" },
+      { taskId: "pull-request-watch:o/r#1", kind: "watch", awaited: true },
+      { taskId: "bash:untyped" },
+    ];
+    for (const task of kept) {
+      expect(parkBlocker([row("p", { status: "failed", pendingBackgroundTasks: [task] })])?.reason).toBe("running");
+      expect(parkBlocker([row("p", { status: "interrupted", pendingBackgroundTasks: [task] })])?.reason).toBe("running");
+    }
+  });
+
+  test("terminal local childThreadId tasks are orphans only after grace and with no child work", () => {
+    const now = Date.parse("2026-12-01T12:00:00Z");
+    const ago = (secs: number) => new Date(now - secs * 1000).toISOString();
+    const parentWith = (task: Record<string, unknown>) => row("p", { status: "completed", pendingBackgroundTasks: [task] });
+    const terminalChild = (extra: Record<string, unknown> = {}) =>
+      child("c", { status: "completed", activeRunId: null, activityRunStatus: null, updatedAt: ago(121), ...extra });
+    const task = { taskId: "turn:1", kind: "subagent", childThreadId: "c" };
+
+    expect(parkBlocker([parentWith(task), terminalChild()], now)).toBeNull();
+    expect(vmCloseBlocker([row("p", { archivedAt: at, pendingBackgroundTasks: [task] }), terminalChild()], { settledIsClosed: false }, now)).toBeNull();
+    // Inside the grace, a live child, and a child with remaining work all fail safe and keep the task
+    expect(parkBlocker([parentWith(task), terminalChild({ updatedAt: ago(119) })], now)?.reason).toBe("running");
+    expect(parkBlocker([parentWith(task), terminalChild({ status: "running" })], now)?.reason).toBe("running");
+    expect(parkBlocker([parentWith(task), terminalChild({ pendingBackgroundTasks: [{ taskId: "bash:1", kind: "command" }] })], now)?.reason).toBe("running");
+    expect(parkBlocker([parentWith(task), terminalChild({ updatedAt: "not-a-date" })], now)?.reason).toBe("running");
+    // A child not present in this VM's shell may be cross-environment
+    expect(parkBlocker([parentWith({ ...task, childThreadId: "elsewhere" })], now)?.reason).toBe("running");
+  });
+
+  test("orphan child recursion collapses terminal chains but never cycles", () => {
+    const now = Date.parse("2026-12-01T12:00:00Z");
+    const ago = (secs: number) => new Date(now - secs * 1000).toISOString();
+    const pTask = { taskId: "turn:p", childThreadId: "c" };
+    const cTask = { taskId: "turn:c", childThreadId: "d" };
+    const p = row("p", { status: "completed", updatedAt: ago(300), pendingBackgroundTasks: [pTask] });
+    const c = child("c", { status: "completed", updatedAt: ago(240), pendingBackgroundTasks: [cTask] });
+    const d = child("d", { status: "failed", updatedAt: ago(180) });
+    expect(parkBlocker([p, c, d], now)).toBeNull();
+
+    // p <-> c is a cycle: the child still lists work, so neither task is recursively discarded
+    const cyclicC = child("c", { status: "completed", updatedAt: ago(240), pendingBackgroundTasks: [{ taskId: "turn:back", childThreadId: "p" }] });
+    expect(parkBlocker([p, cyclicC], now)?.reason).toBe("running");
+  });
+
   test("a chat waiting on the person does not count as running (as the watchdog)", () => {
     const waiting = row("p", { status: "waiting", activeRunId: "run-1", pendingRuntimeRequest: { kind: "user_input", blocking: true } });
     expect(parkBlocker([waiting])).toBeNull();
@@ -122,15 +174,15 @@ describe("watchdog inspectShell mirrors vmCloseBlocker", () => {
     if (!line) throw new Error(`watchdog.mjs declares no ${name}`);
     return line[0];
   };
-  const inspect = async (threads: Array<Record<string, unknown>>, deleteWhen = "archived-or-settled") => {
-    const names = ["LIVE_STATUSES", "SELF_SETTLED", "waitsOnPerson", "isThreadSettled", "pendingBackgroundWork", "inspectShell"];
+  const inspect = async (threads: Array<Record<string, unknown>>, deleteWhen = "archived-or-settled", nowMs = Date.now()) => {
+    const names = ["LIVE_STATUSES", "TERMINAL_STATUSES", "ORPHAN_CHILD_GRACE_SECS", "SELF_SETTLED", "waitsOnPerson", "isThreadSettled", "isLiveThreadRow", "pendingBackgroundWork", "isOrphanChildThreadTask", "hasPendingBackgroundWork", "inspectShell"];
     const source = `${names.map(declaration).join("\n")}\nreturn inspectShell;`;
     const fetch = async () => Response.json({ threads });
-    const inspectShell = new Function("fetch", "config", "T3_ORIGIN", source)(fetch, { deleteWhen, t3Token: "t" }, "http://t3") as () => Promise<{
+    const inspectShell = new Function("fetch", "config", "T3_ORIGIN", source)(fetch, { deleteWhen, t3Token: "t" }, "http://t3") as (nowMs?: number) => Promise<{
       liveAgentCount: number;
       activeTopLevelCount: number;
     }>;
-    return inspectShell();
+    return inspectShell(nowMs);
   };
 
   test("orphaned tasks on cancelled chats are not live agents; the VM reports all-archived", async () => {
@@ -153,5 +205,27 @@ describe("watchdog inspectShell mirrors vmCloseBlocker", () => {
       expect(parkBlocker([c])?.reason).toBe("running");
     }
     expect((await inspect([row("p", { pendingBackgroundTasks: [{ taskId: "pull-request-watch:42" }] })])).liveAgentCount).toBe(0);
+  });
+
+  test("failed/interrupted command orphans and terminal child tasks mirror the Hub guard", async () => {
+    const now = Date.parse("2026-12-01T12:00:00Z");
+    const ago = (secs: number) => new Date(now - secs * 1000).toISOString();
+    for (const status of ["failed", "interrupted"]) {
+      const commandOnly = row("p", { status, pendingBackgroundTasks: [{ taskId: "exec:0#1", kind: "command" }] });
+      expect((await inspect([commandOnly], "archived-or-settled", now)).liveAgentCount).toBe(0);
+      expect(parkBlocker([commandOnly], now)).toBeNull();
+      const subagent = row("p", { status, pendingBackgroundTasks: [{ taskId: "sub:1", kind: "subagent" }] });
+      expect((await inspect([subagent], "archived-or-settled", now)).liveAgentCount).toBe(1);
+      expect(parkBlocker([subagent], now)?.reason).toBe("running");
+    }
+
+    const task = { taskId: "turn:1", kind: "subagent", childThreadId: "c" };
+    const parent = row("p", { status: "completed", pendingBackgroundTasks: [task] });
+    const terminal = child("c", { status: "completed", activeRunId: null, activityRunStatus: null, updatedAt: ago(121) });
+    expect((await inspect([parent, terminal], "archived-or-settled", now)).liveAgentCount).toBe(0);
+    expect(parkBlocker([parent, terminal], now)).toBeNull();
+    const recent = child("c", { status: "completed", activeRunId: null, activityRunStatus: null, updatedAt: ago(119) });
+    expect((await inspect([parent, recent], "archived-or-settled", now)).liveAgentCount).toBe(1);
+    expect(parkBlocker([parent, recent], now)?.reason).toBe("running");
   });
 });

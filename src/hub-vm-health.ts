@@ -287,6 +287,62 @@ export function classifyVmHealth(input: ClassifyInput): VmHealthClassification {
   };
 }
 
+export interface RunawayKillVm {
+  ioSomeAvg300: number | null;
+  memAvailPct: number | null;
+  load1PerCpu: number | null;
+}
+
+/** The latest automatic runaway-process kill reported by a VM watchdog. */
+export interface RunawayKillRecord {
+  at: string;
+  threadId: string;
+  agentComm: string | null;
+  reason: string;
+  killedCount: number;
+  sigkillCount: number;
+  topCommands: string[];
+  vm?: RunawayKillVm;
+}
+
+const boundedSingleLine = (value: unknown, max: number): string =>
+  String(value)
+    .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
+    .trim()
+    .slice(0, max);
+const clampedKillCount = (value: unknown): number =>
+  typeof value === "number" && Number.isFinite(value) ? Math.min(10_000, Math.max(0, Math.floor(value))) : 0;
+
+/**
+ * A `runaway-killed` callback detail safe to store in memory and log: single-line bounded strings,
+ * redacted/bounded commands, clamped counts, and only the three numeric VM fields the watchdog defines.
+ */
+export function parseRunawayKilledDetail(detail: unknown): Omit<RunawayKillRecord, "at"> {
+  const raw = isObj(detail) ? detail : {};
+  const threadId = boundedSingleLine(raw.threadId ?? "?", 128) || "?";
+  const agentCommRaw = typeof raw.agentComm === "string" ? boundedSingleLine(raw.agentComm, 32) : "";
+  const reason = boundedSingleLine(raw.reason ?? "unknown", 256) || "unknown";
+  const topCommands = Array.isArray(raw.topCommands)
+    ? raw.topCommands.slice(0, 3).map((cmd) => boundedSingleLine(redactCommand(String(cmd)), 128))
+    : [];
+  const out: Omit<RunawayKillRecord, "at"> = {
+    threadId,
+    agentComm: agentCommRaw || null,
+    reason,
+    killedCount: clampedKillCount(raw.killedCount),
+    sigkillCount: clampedKillCount(raw.sigkillCount),
+    topCommands,
+  };
+  if (isObj(raw.vm)) {
+    out.vm = {
+      ioSomeAvg300: num(raw.vm.ioSomeAvg300),
+      memAvailPct: num(raw.vm.memAvailPct),
+      load1PerCpu: num(raw.vm.load1PerCpu),
+    };
+  }
+  return out;
+}
+
 /** What the monitor needs to know about a Hub sandbox. */
 export interface VmHealthSandbox {
   sandboxId: string;
@@ -351,6 +407,7 @@ export class VmHealthMonitor {
   private readonly vmState = new Map<string, Tracked>();
   private readonly chatState = new Map<string, Map<string, Tracked>>();
   private readonly orphansSeen = new Map<string, Set<string>>();
+  private readonly runawayKills = new Map<string, RunawayKillRecord>();
 
   constructor(opts: { thresholds: VmHealthThresholds; log?: (line: string) => void; startedAtMs?: number }) {
     this.thresholds = opts.thresholds;
@@ -423,12 +480,18 @@ export class VmHealthMonitor {
     }
   }
 
+  /** The latest automatic runaway-process kill on this VM (memory only; never state.json). */
+  recordRunawayKill(sandboxId: string, kill: RunawayKillRecord): void {
+    this.runawayKills.set(sandboxId, kill);
+  }
+
   /** Drops what is kept for a VM (it stopped, was destroyed, or woke with fresh processes). */
   forget(sandboxId: string): void {
     this.latest.delete(sandboxId);
     this.vmState.delete(sandboxId);
     this.chatState.delete(sandboxId);
     this.orphansSeen.delete(sandboxId);
+    this.runawayKills.delete(sandboxId);
   }
 
   /** Current VM class without building the observational status payload. */
@@ -472,6 +535,7 @@ export class VmHealthMonitor {
         topCommand: "unknown" in c.facts.commands ? null : (c.facts.commands.top[0]?.cmd ?? null),
       })),
       orphanChildTasks: out.orphanChildTasks,
+      ...(this.runawayKills.has(sb.sandboxId) ? { lastRunawayKill: this.runawayKills.get(sb.sandboxId) } : {}),
     };
   }
 

@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BoatExecResult, BoatSandbox, ResumeResult } from "./boat.ts";
-import { loadConfig, resolveAutoUpsizeConfig, type SentinelConfig } from "./config.ts";
+import { loadConfig, resolveAutoUpsizeConfig, type ResolvedAutoKillRunawayConfig, type SentinelConfig } from "./config.ts";
 import { createSentinelServer, type SentinelServerHandle } from "./index.ts";
 import { StateStore, type HubSandboxRecord } from "./state.ts";
 import { evaluateWatchdogOverload } from "./watchdog-overload.ts";
@@ -831,6 +831,43 @@ test("Stop while that chat's continue is being sent goes to the VM (the continue
   expect(boat.resumed).toHaveLength(1);
 });
 
+test("a sleeping VM strips dead VM process tasks even when the chat was not stopped mid-run", async () => {
+  const { handle } = await setupHub();
+  const projectId = handle.state.getHub()!.projectIds["my-app"];
+  for (const status of ["interrupted", "failed"]) {
+    const threadId = `thread-${status}`;
+    seedThread(handle, "sb-1", threadRow(threadId, projectId, false, {
+      status,
+      pendingBackgroundTasks: [
+        { taskId: "bash:1", kind: "command" },
+        { taskId: "pull-request-watch:7", kind: "watch" },
+      ],
+    }));
+    internals(handle).storeProjectionCache(threadId, {
+      thread: { id: threadId },
+      runs: [],
+      turnItems: [],
+      visibleTurnItems: [],
+      providerThreads: [{
+        id: `pt-${status}`,
+        pendingBackgroundTasks: [{ taskId: "bash:1", kind: "command" }],
+      }],
+    });
+  }
+  handle.state.updateHubSandbox("sb-1", (s) => {
+    s.phase = "sleeping";
+  });
+
+  for (const status of ["interrupted", "failed"]) {
+    const threadId = `thread-${status}`;
+    const row = served(handle, threadId);
+    expect(row.status).toBe(status);
+    expect((row.pendingBackgroundTasks as Array<{ taskId: string }>).map((t) => t.taskId)).toEqual(["pull-request-watch:7"]);
+    const view = internals(handle).sleepingThreadView(threadId, "sb-1")!;
+    expect((view.providerThreads as Array<Record<string, unknown>>)[0]!.pendingBackgroundTasks).toEqual([]);
+  }
+});
+
 describe("watchdog autoUpsize propagation", () => {
   test("wake writes resolved thresholds to watchdog boot secrets and omits them at target size", async () => {
     const { handle, boat } = await setupHub();
@@ -852,6 +889,17 @@ describe("watchdog autoUpsize propagation", () => {
       onOomKill: true,
       autoContinue: true,
     });
+    // The runaway safety net is default-enabled and is injected whenever a wake re-provisions boot secrets.
+    expect(bootSecrets().at(-1)?.autoKillRunaway).toEqual({
+      saturatedIoSomeAvg300: 80,
+      saturatedMemAvailPct: 10,
+      saturatedLoadPerCpu: 3,
+      confirmScans: 3,
+      noProgressSecs: 900,
+      termGraceMs: 5000,
+      cooldownSecs: 300,
+    });
+    expect(handle.state.getHubSandbox("sb-1")?.autoKillRunaway).toEqual(bootSecrets().at(-1)?.autoKillRunaway as ResolvedAutoKillRunawayConfig | false | undefined);
 
     handle.state.updateHubSandbox("sb-1", (s) => {
       s.size = "xlarge";
@@ -859,6 +907,63 @@ describe("watchdog autoUpsize propagation", () => {
     });
     await handle.hub!.wakeHubSandbox("sb-1");
     expect(bootSecrets().at(-1)).not.toHaveProperty("autoUpsize");
+  });
+
+  test("wake injects explicit autoKillRunaway false and a later project override", async () => {
+    const { handle, boat, cfg } = await setupHub((c) => {
+      delete c.boat.autoUpsize;
+      c.boat.autoKillRunaway = false;
+    });
+    const bootSecrets = () =>
+      boat.uploads
+        .filter((u) => u.remotePath === "~/.t3-sentinel/boot-secrets.json" && u.content)
+        .map((u) => JSON.parse(u.content!) as Record<string, unknown>);
+    handle.state.updateHubSandbox("sb-1", (s) => {
+      s.phase = "sleeping";
+    });
+    await handle.hub!.wakeHubSandbox("sb-1");
+    expect(bootSecrets().at(-1)?.autoKillRunaway).toBe(false);
+    expect(handle.state.getHubSandbox("sb-1")?.autoKillRunaway).toBe(false);
+
+    cfg.boat.autoKillRunaway = { noProgressSecs: 600, confirmScans: 4 };
+    handle.state.updateHubSandbox("sb-1", (s) => {
+      s.phase = "sleeping";
+    });
+    await handle.hub!.wakeHubSandbox("sb-1");
+    expect(bootSecrets().at(-1)?.autoKillRunaway).toMatchObject({ noProgressSecs: 600, confirmScans: 4, termGraceMs: 5000 });
+    expect(handle.state.getHubSandbox("sb-1")?.autoKillRunaway).toEqual(bootSecrets().at(-1)?.autoKillRunaway as ResolvedAutoKillRunawayConfig | false | undefined);
+  });
+
+  test("autoKillRunaway alone re-provisions only when the resolved value changes", async () => {
+    const provisionCounts = async (setValue: false | { confirmScans: number } | undefined) => {
+      const { handle } = await setupHub((c) => {
+        delete c.boat.autoUpsize;
+        if (setValue !== undefined) c.boat.autoKillRunaway = setValue;
+      });
+      const lifecycle = handle.lifecycle as unknown as {
+        provisionStandaloneVm: (opts: Record<string, unknown>) => Promise<unknown>;
+      };
+      const original = lifecycle.provisionStandaloneVm.bind(lifecycle);
+      let provisions = 0;
+      lifecycle.provisionStandaloneVm = async (opts) => {
+        provisions++;
+        return original(opts);
+      };
+      const counts: number[] = [];
+      for (let i = 0; i < 3; i++) {
+        handle.state.updateHubSandbox("sb-1", (s) => {
+          s.phase = "sleeping";
+        });
+        const before = provisions;
+        await handle.hub!.wakeHubSandbox("sb-1");
+        counts.push(provisions - before);
+      }
+      return counts;
+    };
+
+    expect(await provisionCounts(undefined)).toEqual([0, 0, 0]);
+    expect(await provisionCounts(false)).toEqual([1, 0, 0]);
+    expect(await provisionCounts({ confirmScans: 4 })).toEqual([1, 0, 0]);
   });
 });
 
