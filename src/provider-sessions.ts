@@ -208,20 +208,32 @@ export class ProviderSessionStore {
     return [...this.enabled];
   }
 
-  /** `DRIVER_CREDENTIALS` key for an instance: its driver, or `acpRegistry:<agentId>`. */
-  private specKey(instanceId: string): string {
+  /** Driver and ACP Registry agent id as settings describe them, with T3's default-id fallback. */
+  private driverAndAgentId(instanceId: string): { driver: string; agentId: string | null } {
     // Unknown driver: T3 names registry agents `acpRegistry_<agentId>` by default, other built-ins by driver
     const driver =
       this.settingsDrivers.get(instanceId) ??
       this.observedDrivers.get(instanceId) ??
       (instanceId.startsWith("acpRegistry_") ? "acpRegistry" : instanceId);
-    if (driver !== "acpRegistry") return driver;
     // Without a settings entry, fall back to T3's default instance ID for registry agents
     const agentId = this.settingsAgentIds.has(instanceId)
       ? this.settingsAgentIds.get(instanceId)
       : instanceId.startsWith("acpRegistry_")
         ? instanceId.slice("acpRegistry_".length)
         : null;
+    return { driver, agentId: agentId ?? null };
+  }
+
+  /** True only for the ACP Registry instance whose settings select agent `devin`. */
+  isDevinAcpInstance(instanceId: string): boolean {
+    const { driver, agentId } = this.driverAndAgentId(instanceId);
+    return driver === "acpRegistry" && agentId === "devin";
+  }
+
+  /** `DRIVER_CREDENTIALS` key for an instance: its driver, or `acpRegistry:<agentId>`. */
+  private specKey(instanceId: string): string {
+    const { driver, agentId } = this.driverAndAgentId(instanceId);
+    if (driver !== "acpRegistry") return driver;
     return `acpRegistry:${agentId ?? "?"}`;
   }
 

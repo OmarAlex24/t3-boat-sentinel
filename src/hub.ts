@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import type { ServerWebSocket } from "bun";
 import {
   CLIENT_TOKEN_TTL_SECS,
@@ -161,6 +162,13 @@ import {
   type HubWakeListener,
 } from "./hub-wake.ts";
 import { BakeCancelledError, type LifecycleManager, type WatchdogEventPayload } from "./lifecycle.ts";
+import {
+  DevinAuthCallbackBook,
+  devinCallbackDeliveryNodeScript,
+  parseDevinAuthorizationUrl,
+  validateDevinCallbackUrl,
+  type PendingDevinAuth,
+} from "./hub-devin-auth.ts";
 import { PROJECT_CLONE_DETAIL_MAX, bakeProgress, type BakeStep } from "./bake-progress.ts";
 import {
   buildAutoProjectConfig,
@@ -1083,6 +1091,7 @@ export class HubServer {
   private readonly providerBook = new ProviderStatusBook();
   /** The VM each client's provider setup flow runs on, per instance. */
   private readonly providerSetupRouter = new ProviderSetupRouter();
+  private readonly devinAuthCallbacks: DevinAuthCallbackBook;
   /** Provider setup streams forwarded per client socket, so a flow that moves VM takes them along. */
   private readonly providerStreams = new WeakMap<
     ServerWebSocket<HubWsData>,
@@ -1298,6 +1307,7 @@ export class HubServer {
     private readonly rateLimiter?: AuthRateLimiter,
   ) {
     this.boat = asSandboxProvider(provider);
+    this.devinAuthCallbacks = new DevinAuthCallbackBook((instanceId) => this.lifecycle.providerSessions.isDevinAcpInstance(instanceId));
     this.vmHealth = new VmHealthMonitor({ thresholds: resolveVmHealthThresholds(config) });
     this.initialConfigT3Version = config.t3.version;
     const persistedUpdate = this.state.getHub()?.selfUpdate;
@@ -1666,7 +1676,9 @@ export class HubServer {
     const onValues =
       tag === "provider.auth.subscribe"
         ? (values: unknown[]) => {
-            for (const value of values) {
+            for (let i = 0; i < values.length; i++) {
+              const value = this.devinAuthCallbacks.rewriteAuthState(lostSandboxId, values[i], Date.now());
+              values[i] = value;
               if (!succeededSignIn(value)) sawUnfinished = true;
               else if (sawUnfinished) this.noteSignIns(lostSandboxId, [value]);
             }
@@ -1777,6 +1789,20 @@ export class HubServer {
     }
   }
 
+  /** Pushes a captured Devin link into panels whose auth stream is already open on the reporting VM. */
+  private pushDevinAuthReport(sandboxId: string, pending: PendingDevinAuth): void {
+    const state = this.devinAuthCallbacks.rewrittenBoundState(pending, Date.now());
+    if (!state) return;
+    for (const client of this.clients) {
+      const streams = this.providerStreams.get(client);
+      for (const [key, stream] of streams ?? []) {
+        if (stream.tag !== "provider.auth.subscribe" || stream.instanceId !== pending.instanceId) continue;
+        if (client.data.upstreamRequests.get(key)?.sandboxId !== sandboxId) continue;
+        sendRpcFrame(client, { _tag: "Chunk", requestId: stream.rawId, values: [state] });
+      }
+    }
+  }
+
   /** Running VMs that are not being destroyed, oldest first. */
   private liveSandboxIds(): string[] {
     return this.state
@@ -1822,6 +1848,81 @@ export class HubServer {
     return load;
   }
 
+  private sendDevinCompleteError(ws: ServerWebSocket<HubWsData>, reqId: string | number, instanceId: string, detail: string): void {
+    sendRpcExitFail(ws, reqId, { _tag: "ProviderSetupError", instanceId, operation: "complete", detail });
+  }
+
+  /**
+   * Devin's ACP `authenticate` owns no T3 browser interaction, so the VM cannot accept
+   * `provider.auth.complete`. For a Hub-captured Devin flow the Hub validates the paste strictly and
+   * loops the callback back inside the same VM instead.
+   */
+  private async handleDevinAuthComplete(
+    ws: ServerWebSocket<HubWsData>,
+    reqId: string | number,
+    payload: unknown,
+  ): Promise<boolean> {
+    const instanceId = providerInstanceIdOf(payload);
+    const flowId = (payload as { flowId?: unknown } | null)?.flowId;
+    if (!instanceId || typeof flowId !== "string" || !flowId) return false;
+    const pending = this.devinAuthCallbacks.pendingFor(instanceId, flowId, Date.now());
+    if (!pending) return false;
+
+    if (!this.devinAuthCallbacks.beginCallbackDelivery(pending)) {
+      this.sendDevinCompleteError(ws, reqId, instanceId, "The sign-in response was already sent. Wait for Devin to finish.");
+      return true;
+    }
+    const callback = validateDevinCallbackUrl(pending, (payload as { callbackUrl?: unknown } | null)?.callbackUrl);
+    if (!callback.ok) {
+      this.devinAuthCallbacks.finishCallbackDelivery(pending, false);
+      this.sendDevinCompleteError(ws, reqId, instanceId, callback.detail);
+      return true;
+    }
+    const sb = this.state.getHubSandbox(pending.sandboxId);
+    if (!sb || sb.phase !== "running") {
+      this.devinAuthCallbacks.finishCallbackDelivery(pending, false);
+      this.sendDevinCompleteError(ws, reqId, instanceId, "This sign-in is no longer active because its Boat VM is not running.");
+      return true;
+    }
+
+    const remoteFile = `~/.t3-sentinel/devin-auth-callback-${randomUUID()}`;
+    const localDir = mkdtempSync(join(tmpdir(), "t3-devin-callback-"));
+    const localFile = join(localDir, "callback-url");
+    try {
+      writeFileSync(localFile, callback.url.toString(), { mode: 0o600 });
+      await this.boat.execOk(pending.sandboxId, "mkdir -p ~/.t3-sentinel && chmod 700 ~/.t3-sentinel", 15);
+      await this.boat.upload(pending.sandboxId, localFile, remoteFile);
+      const nodeScript = devinCallbackDeliveryNodeScript();
+      const script = [
+        "set -eu",
+        `f="$HOME/${remoteFile.slice(2)}"`,
+        'trap \'rm -f "$f"\' EXIT',
+        'test -f "$f"',
+        `CALLBACK_FILE="$f" node -e '${nodeScript}'`,
+      ].join("\n");
+      await this.boat.execOk(pending.sandboxId, script, 15);
+    } catch {
+      this.devinAuthCallbacks.finishCallbackDelivery(pending, false);
+      await this.boat.exec(pending.sandboxId, `rm -f "$HOME/${remoteFile.slice(2)}"`, 10).catch(() => {});
+      this.sendDevinCompleteError(ws, reqId, instanceId, "Could not deliver the sign-in response. Start sign-in again.");
+      return true;
+    } finally {
+      rmSync(localDir, { recursive: true, force: true });
+    }
+
+    this.devinAuthCallbacks.finishCallbackDelivery(pending, true);
+    sendRpcExitSuccess(ws, reqId, {
+      instanceId,
+      phase: "verifying",
+      flowId,
+      authorizationUrl: null,
+      expiresAt: null,
+      message: "Waiting for Devin to finish sign-in.",
+      interaction: null,
+    });
+    return true;
+  }
+
   /**
    * Provider setup for one instance: the client's VM for that instance, never a VM where a chat
    * runs a turn on it (T3 restarts the provider on sign-in, which interrupts that turn). See
@@ -1836,6 +1937,7 @@ export class HubServer {
   ): Promise<boolean> {
     const instanceId = providerInstanceIdOf(payload);
     if (!instanceId) return false;
+    if (tag === "provider.auth.complete" && (await this.handleDevinAuthComplete(ws, reqId, payload))) return true;
     const isStream = PROVIDER_SETUP_STREAMS.has(tag);
     const sticky = isStream || FLOW_CONTINUATION_COMMANDS.has(tag) ? this.providerSetupRouter.stickyVm(ws.data.clientId, instanceId) : undefined;
     // Decided synchronously: frames are handled concurrently, and `subscribe` + `start` must agree
@@ -1884,7 +1986,13 @@ export class HubServer {
     const sandboxId = bridge.sandbox.sandboxId;
     bridge.forwardToClient(ws, reqId, tag, payload, headers, (exit) => {
       signOut?.(exit);
-      if (exit._tag === "Success") this.noteSignIns(sandboxId, [exit.value]);
+      if (exit._tag === "Success") {
+        if (tag === "provider.auth.cancel") {
+          const flowId = (payload as { flowId?: unknown } | null)?.flowId;
+          if (typeof flowId === "string" && flowId) this.devinAuthCallbacks.clearFlow(instanceId, flowId);
+        }
+        this.noteSignIns(sandboxId, [exit.value]);
+      }
     });
     return true;
   }
@@ -6229,6 +6337,7 @@ export class HubServer {
         syncRepoToRemote: !fallbackCloning && project.syncToRemoteOnStart !== false,
         autoUpsize: this.autoUpsizeConfigForSize(projectKey, size),
         autoKillRunaway,
+        installDevinAuthOpener: true,
         ...(klavTask ? { beforeBoot: klavTask } : {}),
       });
 
@@ -6565,6 +6674,7 @@ export class HubServer {
           mintToken: false,
           autoUpsize: !sb.upsizedAt && resolvedAutoUpsize && resolvedAutoUpsize.to !== sb.size ? resolvedAutoUpsize : null,
           autoKillRunaway: resolvedAutoKillRunaway,
+          installDevinAuthOpener: true,
           skipSyncDirs: true,
         });
       }
@@ -6826,6 +6936,7 @@ export class HubServer {
     }
 
     await this.boat.pause(sandboxId);
+    this.devinAuthCallbacks.clearSandbox(sandboxId);
     const now = new Date().toISOString();
     this.state.updateHubSandbox(sandboxId, (s) => {
       s.phase = "sleeping";
@@ -6883,6 +6994,7 @@ export class HubServer {
     this.lifecycle.providerSessions.forgetSandbox(sandboxId);
     this.providerBook.forgetSandbox(sandboxId);
     this.providerSetupRouter.forgetSandbox(sandboxId);
+    this.devinAuthCallbacks.clearSandbox(sandboxId);
 
     this.bridges.get(sandboxId)?.stop();
     this.bridges.delete(sandboxId);
@@ -7151,11 +7263,35 @@ export class HubServer {
     }
   }
 
+  /** Synchronous answer metadata for `/internal/watchdog`; the event itself is then handled async. */
+  watchdogEventAck(payload: WatchdogEventPayload): { hold?: boolean; holdUntilMs?: number } {
+    if (payload.event !== "idle") return {};
+    const holdUntilMs = this.devinAuthCallbacks.holdUntilMs(payload.sandboxId, Date.now());
+    return holdUntilMs === undefined ? {} : { hold: true, holdUntilMs };
+  }
+
   async handleWatchdogEvent(payload: WatchdogEventPayload): Promise<void> {
     const sb = this.state.getHubSandbox(payload.sandboxId);
     if (!sb) return;
 
     switch (payload.event) {
+      case "provider-auth-url": {
+        if (payload.detail?.kind !== "devin-cli-auth") break;
+        const parsed = parseDevinAuthorizationUrl(payload.detail.url);
+        if (!parsed) {
+          console.warn(`[hub] sandbox ${sb.sandboxId} reported an invalid Devin sign-in link; ignoring it`);
+          break;
+        }
+        const pending = this.devinAuthCallbacks.report(sb.sandboxId, parsed, Date.now());
+        if (!pending) {
+          console.warn(`[hub] sandbox ${sb.sandboxId} reported a Devin sign-in link with no active Devin flow; ignoring it`);
+          break;
+        }
+        this.pushDevinAuthReport(sb.sandboxId, pending);
+        console.log(`[hub] sandbox ${sb.sandboxId} reported a Devin sign-in link`);
+        break;
+      }
+
       case "heartbeat": {
         const updated = this.state.updateHubSandbox(sb.sandboxId, (s) => {
           s.lastHeartbeatAt = new Date().toISOString();
@@ -7184,6 +7320,10 @@ export class HubServer {
         break;
 
       case "idle":
+        if (this.devinAuthCallbacks.holdsSandbox(sb.sandboxId, Date.now())) {
+          console.log(`[hub] not pausing idle sandbox ${sb.sandboxId}: a Devin sign-in is still pending`);
+          break;
+        }
         await this.sleepHubSandbox(sb.sandboxId, {
           reason:
             payload.detail?.reason === "t3-unreachable"

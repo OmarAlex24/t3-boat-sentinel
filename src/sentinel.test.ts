@@ -830,6 +830,7 @@ describe("LifecycleManager hardening", () => {
     const settingsUploads = () => uploads.filter((u) => u.remote === "~/.t3-sentinel/t3-settings.json");
 
     await lifecycle.bake("base");
+    expect(uploads.some((u) => u.remote === "~/.t3-sentinel/devin-auth-xdg-open.mjs")).toBe(false);
     expect(bakeScript()).toContain("T3_PREPARE_ACP_AGENTS='devin'");
     expect(bakeScript()).toContain("T3_INSTALL_PROVIDERS='antigravity'");
     expect(bakeScript()).toContain("T3_PREINSTALL_BROWSER=1");
@@ -1938,6 +1939,13 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       if (!configStream) throw new Error("no open subscribeServerConfig stream on fake VM");
       configStream.ws.sendText(JSON.stringify({ _tag: "Chunk", requestId: configStream.requestId, values }));
     };
+    /** Publishes a provider auth state on this VM's open auth streams, like T3's auth-flow store. */
+    const pushAuthState = (state: Record<string, unknown>) => {
+      authState = state;
+      for (const stream of authStreams) {
+        stream.ws.sendText(JSON.stringify({ _tag: "Chunk", requestId: stream.requestId, values: [state] }));
+      }
+    };
     /** Publishes a thread row change on the Hub's shell stream, like T3 when a turn starts or ends. */
     const pushThreadRow = (threadId: string, patch: Record<string, unknown>) => {
       if (!shellStream) throw new Error("no open orchestration.subscribeShell stream on fake VM");
@@ -1976,6 +1984,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       acks,
       vmProjectId,
       pushConfigItems,
+      pushAuthState,
       pushThreadRow,
       /** Sets the sign-in state a new `provider.auth.subscribe` gets first (with `signIn`). */
       setAuthState: (state: Record<string, unknown>) => {
@@ -7263,6 +7272,126 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     });
   });
 
+  describe("Devin browser sign-in interception", () => {
+    const DEVIN_ID = "acpRegistry_devin";
+    const AUTH_URL =
+      "https://app.devin.ai/auth/cli/continue?redirect_uri=" +
+      encodeURIComponent("http://127.0.0.1:43210/callback") +
+      "&state=state-1&code_challenge=challenge-1&code_challenge_method=S256&cli_pkce_marker=marker-1";
+    const CALLBACK_URL = "http://127.0.0.1:43210/callback?state=state-1&code=code-1";
+    const starting = (flowId: string, instanceId = DEVIN_ID) => ({
+      instanceId,
+      phase: "starting",
+      flowId,
+      authorizationUrl: null,
+      interaction: null,
+    });
+
+    async function startDevinHub(prefix: string) {
+      const vm = startFakeVmT3Server(prefix);
+      cleanups.push(() => vm.server.stop(true));
+      const settingsDir = mkdtempSync(join(tmpdir(), "t3-sentinel-devin-settings-"));
+      tempDirs.push(settingsDir);
+      const settingsFile = join(settingsDir, "t3-settings.json");
+      writeFileSync(settingsFile, JSON.stringify({
+        providerInstances: { [DEVIN_ID]: { driver: "acpRegistry", enabled: true, config: { agentId: "devin" } } },
+      }));
+      const started = await startHubWithVm(vm, prefix, {
+        patchConfig: (cfg) => ({ ...cfg, t3: { ...cfg.t3, settingsFile } }),
+      });
+      const client = await connectHubClient(started.handle, started.cfg);
+      await launchThreadOnHub(client, `${prefix}-thread`);
+      return { ...started, vm, client };
+    }
+
+    async function reportUrl(handle: SentinelServerHandle, url = AUTH_URL) {
+      await handle.hub!.handleWatchdogEvent({
+        slot: "hub:sb-1",
+        sandboxId: "sb-1",
+        event: "provider-auth-url",
+        detail: { kind: "devin-cli-auth", url },
+      });
+    }
+
+    test("a reported link is pushed into an already-open panel after the bare starting state", async () => {
+      const { handle, vm, client } = await startDevinHub("hub-devin-open-panel");
+      client.request("auth-sub", "provider.auth.subscribe", { instanceId: DEVIN_ID });
+      await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "auth-sub");
+      client.request("auth-start", "provider.auth.start", { instanceId: DEVIN_ID });
+      await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "auth-start");
+
+      vm.pushAuthState(starting("flow-devin-1"));
+      const bare = await client.waitForFrame(
+        (f) => f._tag === "Chunk" && f.requestId === "auth-sub" && (f.values as Array<{ flowId?: string }>)[0]?.flowId === "flow-devin-1",
+      );
+      expect((bare.values as Array<Record<string, unknown>>)[0].authorizationUrl).toBeNull();
+
+      await reportUrl(handle);
+      const pushed = await client.waitForFrame(
+        (f) => f._tag === "Chunk" && f.requestId === "auth-sub" && typeof (f.values as Array<Record<string, unknown>>)[0]?.authorizationUrl === "string",
+      );
+      expect((pushed.values as Array<Record<string, unknown>>)[0]).toMatchObject({ flowId: "flow-devin-1", authorizationUrl: AUTH_URL });
+      expect(handle.hub!.watchdogEventAck({ slot: "hub:sb-1", sandboxId: "sb-1", event: "idle" })).toMatchObject({ hold: true });
+
+      vm.pushAuthState({ ...starting("flow-devin-1"), phase: "failed" });
+      await Bun.sleep(20);
+      expect(handle.hub!.watchdogEventAck({ slot: "hub:sb-1", sandboxId: "sb-1", event: "idle" })).toEqual({});
+    });
+
+    test("a pending Devin report never hijacks an Antigravity flow, and a retry never shows the old link", async () => {
+      const { handle, vm, client } = await startDevinHub("hub-devin-binding");
+      client.request("devin-sub", "provider.auth.subscribe", { instanceId: DEVIN_ID });
+      await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "devin-sub");
+      vm.pushAuthState(starting("flow-devin-1"));
+      await client.waitForFrame(
+        (f) => f._tag === "Chunk" && f.requestId === "devin-sub" && (f.values as Array<{ flowId?: string }>)[0]?.flowId === "flow-devin-1",
+      );
+      await reportUrl(handle);
+
+      client.request("anti-sub", "provider.auth.subscribe", { instanceId: "antigravity" });
+      await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "anti-sub");
+      vm.pushAuthState(starting("flow-anti-1", "antigravity"));
+      const anti = await client.waitForFrame(
+        (f) => f._tag === "Chunk" && f.requestId === "anti-sub" && (f.values as Array<{ flowId?: string }>)[0]?.flowId === "flow-anti-1",
+      );
+      expect((anti.values as Array<Record<string, unknown>>)[0].authorizationUrl).toBeNull();
+
+      client.request("anti-complete", "provider.auth.complete", { instanceId: "antigravity", flowId: "flow-anti-1", callbackUrl: "http://example.test/cb" });
+      const antiExit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "anti-complete");
+      expect((antiExit.exit as { _tag: string })._tag).toBe("Success");
+      expect(vm.seenMethods.some((m) => m.tag === "provider.auth.complete" && (m.payload as { flowId?: string }).flowId === "flow-anti-1")).toBe(true);
+
+      vm.pushAuthState({ ...starting("flow-devin-1"), phase: "failed" });
+      vm.pushAuthState(starting("flow-devin-2"));
+      const retry = await client.waitForFrame(
+        (f) => f._tag === "Chunk" && f.requestId === "devin-sub" && (f.values as Array<{ flowId?: string }>)[0]?.flowId === "flow-devin-2",
+      );
+      expect((retry.values as Array<Record<string, unknown>>)[0].authorizationUrl).toBeNull();
+    });
+
+    test("two concurrent pastes produce one delivery and one already-sent answer", async () => {
+      const { handle, vm, client, boat } = await startDevinHub("hub-devin-concurrent");
+      client.request("auth-sub", "provider.auth.subscribe", { instanceId: DEVIN_ID });
+      await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "auth-sub");
+      vm.pushAuthState(starting("flow-devin-1"));
+      await client.waitForFrame(
+        (f) => f._tag === "Chunk" && f.requestId === "auth-sub" && (f.values as Array<{ flowId?: string }>)[0]?.flowId === "flow-devin-1",
+      );
+      await reportUrl(handle);
+
+      const payload = { instanceId: DEVIN_ID, flowId: "flow-devin-1", callbackUrl: CALLBACK_URL };
+      client.request("paste-1", "provider.auth.complete", payload);
+      client.request("paste-2", "provider.auth.complete", payload);
+      const exits = await Promise.all([
+        client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "paste-1"),
+        client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "paste-2"),
+      ]);
+      expect(exits.filter((f) => (f.exit as { _tag: string })._tag === "Success")).toHaveLength(1);
+      expect(exits.filter((f) => (f.exit as { _tag: string })._tag === "Failure")).toHaveLength(1);
+      expect(boat.uploads.filter((u) => u.remote.startsWith("~/.t3-sentinel/devin-auth-callback-"))).toHaveLength(1);
+    });
+  });
+
   describe("a new chat VM gets its files in one upload while Klav sets up in parallel", () => {
     const CANARY = {
       signIn: "ya29.CANARY-SIGNIN-7f3a",
@@ -7378,6 +7507,10 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       );
       expect(mode(at(".t3-sentinel/provision-base.sh"))).toBe(scriptMode("provision-base.sh"));
       expect(mode(at(".t3-sentinel/watchdog.mjs"))).toBe(scriptMode("watchdog.mjs"));
+      expect(readFileSync(at(".t3-sentinel/devin-auth-xdg-open.mjs"), "utf8")).toBe(
+        readFileSync(join(import.meta.dir, "..", "scripts", "devin-auth-xdg-open.mjs"), "utf8"),
+      );
+      expect(mode(at(".t3-sentinel/devin-auth-xdg-open.mjs"))).toBe(0o700);
       expect(mode(at(".t3-sentinel"))).toBe(0o700);
 
       const bootSecrets = JSON.parse(readFileSync(at(".t3-sentinel/boot-secrets.json"), "utf8"));
@@ -7412,7 +7545,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
 
       // Only what provision-base.sh expects stays in the staging dir: no archive, extraction dir or deferred copy
       expect(readdirSync(at(".t3-sentinel")).sort()).toEqual(
-        ["boot-secrets.json", "provider-sessions", "provision-base.sh", "t3-settings.json", "watchdog.mjs"].sort(),
+        ["boot-secrets.json", "devin-auth-xdg-open.mjs", "provider-sessions", "provision-base.sh", "t3-settings.json", "watchdog.mjs"].sort(),
       );
     });
 

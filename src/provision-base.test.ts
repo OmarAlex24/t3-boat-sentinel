@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -186,6 +186,32 @@ describe("provision-base.sh BAKE_FAST=1", () => {
     expect(readFileSync(join(cachesDir, "antigravity.json"), "utf8")).toContain('"installed":true');
     expect(readFileSync(join(syncCacheDir, "root-hash"), "utf8")).toBe("sync-cache-hash\n");
     expect(existsSync(join(syncCacheDir, "materialize.sh"))).toBe(true);
+  });
+});
+
+describe("provision-base.sh Devin browser opener", () => {
+  const openerStep = SCRIPT.slice(SCRIPT.indexOf("# Devin's ACP sign-in opens its browser URL"), SCRIPT.indexOf("\nt3_service_reload", SCRIPT.indexOf("# Devin's ACP sign-in opens its browser URL")));
+
+  test("installs xdg-open in ~/.local/bin and creates no PATH env file or drop-in", () => {
+    const home = fakeHome();
+    const sentinel = join(home, ".t3-sentinel");
+    mkdirSync(sentinel, { recursive: true });
+    writeFileSync(join(sentinel, "devin-auth-xdg-open.mjs"), "#!/usr/bin/env node\n// opener\n");
+    // ~/.local/bin already holds other tools (t3, uv): its mode must not change
+    mkdirSync(join(home, ".local", "bin"), { recursive: true, mode: 0o755 });
+    chmodSync(join(home, ".local", "bin"), 0o755);
+    const r = run(
+      home,
+      `units="$HOME/.config/systemd/user"\nmkdir -p "$units"\nrestart_t3=0\n${openerStep}\necho "restart=$restart_t3"`,
+    );
+    expect(r.exitCode).toBe(0);
+    // xdg-open is looked up when Devin runs it, so installing it needs no T3 restart
+    expect(r.stdout.trim()).toBe("restart=0");
+    expect(readFileSync(join(home, ".local", "bin", "xdg-open"), "utf8")).toContain("// opener");
+    expect(statSync(join(home, ".local", "bin")).mode & 0o777).toBe(0o755);
+    expect(existsSync(join(sentinel, "browser-opener.env"))).toBe(false);
+    expect(existsSync(join(sentinel, "browser-opener.env.systemd"))).toBe(false);
+    expect(existsSync(join(home, ".config", "systemd", "user", "t3code.service.d", "browser-opener-env.conf"))).toBe(false);
   });
 });
 
