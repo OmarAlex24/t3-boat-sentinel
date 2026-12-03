@@ -8,6 +8,7 @@ import {
   type AuthRateLimiter,
 } from "./security.ts";
 import type { StateStore } from "./state.ts";
+import { redactForLog } from "./hub-wake.ts";
 
 const STRIP_REQ_HEADERS = new Set([
   "host",
@@ -26,6 +27,11 @@ const STRIP_RES_HEADERS = new Set([
   "content-encoding",
   "content-length",
 ]);
+
+function singleLineError(err: unknown): string {
+  const redacted = redactForLog(err, 180);
+  return err instanceof Error ? `${err.name}: ${redacted}` : redacted;
+}
 
 /**
  * Zero-trust per-sandbox LLM API proxy (runs on sentinel host).
@@ -98,13 +104,69 @@ export class LlmProxy {
     headers.set("authorization", `Bearer ${this.cfg.upstreamApiKey}`);
     headers.set("x-api-key", this.cfg.upstreamApiKey);
 
+    const transferStartedAt = performance.now();
+    const elapsedMs = () => Math.max(0, Math.round(performance.now() - transferStartedAt));
+    const declaredContentLength = req.headers.get("content-length");
+    let clientBodyBytes = 0;
+    let upstreamBodyBytes = 0;
+    let clientAbortMs: number | null = null;
+    let upstreamAbortMs: number | null = null;
+    let firstAbort: "client" | "upstream" | null = null;
+    const markClientAbort = () => {
+      clientAbortMs ??= elapsedMs();
+      firstAbort ??= "client";
+    };
+    if (req.signal.aborted) markClientAbort();
+    else req.signal.addEventListener("abort", markClientAbort, { once: true });
+
+    let upstreamBody: ReadableStream<Uint8Array> | undefined;
+    if (req.method !== "GET" && req.method !== "HEAD" && req.body) {
+      const reader = req.body.getReader();
+      upstreamBody = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              controller.close();
+              return;
+            }
+            if (value) {
+              clientBodyBytes += value.byteLength;
+              controller.enqueue(value);
+              upstreamBodyBytes += value.byteLength;
+            }
+          } catch (err) {
+            controller.error(err);
+          }
+        },
+        cancel(reason) {
+          upstreamAbortMs ??= elapsedMs();
+          firstAbort ??= "upstream";
+          return reader.cancel(reason);
+        },
+      });
+    }
+
+    let transferLogged = false;
+    const logTransferFailure = (err: unknown) => {
+      if (transferLogged) return;
+      transferLogged = true;
+      console.error(
+        `[llm-proxy] body-transfer failure owner=${JSON.stringify(ownerLabel)} content-length=${declaredContentLength ?? "none"} client-bytes=${clientBodyBytes} upstream-bytes=${upstreamBodyBytes} elapsed-ms=${elapsedMs()} first-abort=${firstAbort ?? "none"} client-abort-ms=${clientAbortMs ?? "null"} upstream-abort-ms=${upstreamAbortMs ?? "null"} error=${JSON.stringify(singleLineError(err))}`,
+      );
+    };
+
     try {
       const upstream = await fetch(target, {
         method: req.method,
         headers,
-        body: req.method === "GET" || req.method === "HEAD" ? undefined : req.body,
+        body: upstreamBody,
         redirect: "manual",
       });
+
+      if (clientAbortMs !== null || upstreamAbortMs !== null) {
+        logTransferFailure("request body transfer aborted");
+      }
 
       const outHeaders = new Headers();
       for (const [k, v] of upstream.headers) {
@@ -118,7 +180,9 @@ export class LlmProxy {
         headers: outHeaders,
       });
     } catch (err) {
-      console.error(`[llm-proxy] upstream error for ${ownerLabel}:`, err);
+      upstreamAbortMs ??= elapsedMs();
+      firstAbort ??= "upstream";
+      logTransferFailure(err);
       return Response.json(
         { error: { type: "api_error", message: "Upstream LLM proxy unreachable" } },
         { status: 502 },
