@@ -183,6 +183,22 @@ Follow the agent-ready blueprint in [**`docs/AGENT-DEPLOY.md`**](docs/AGENT-DEPL
 
 ---
 
+## Per-project Boat environments
+
+By default every new chat VM starts in Boat's `base` environment. Set `boatEnvironment` on a project to start only that project's brand-new chat VMs in a named Boat environment instead:
+
+```yaml
+projects:
+  my-app:
+    boatEnvironment: my-app
+```
+
+A named Boat environment carries repos, variables, and secret files. It is used only when a new chat VM is created: bakes never use it (so environment secrets are not frozen into snapshots), and resumed or woken VMs never re-read it. The environment must already exist in Boat (`boat env list`). If Boat rejects the name, the spawn fails with the project and environment names; Sentinel does not fall back to `base` silently. Remove the line to return new chats to the default behavior.
+
+> Want a shared build cache between your chat VMs and CI? [OmarAlex24/ci-cache](https://github.com/OmarAlex24/ci-cache) (Apache-2.0) is a Cloudflare Worker on R2 that serves a Turbo remote cache and an sccache backend per branch. Put its sandbox key and client in a named Boat environment (its `skill/ci-cache/scripts/connect-sandbox.sh` does it) and set `boatEnvironment` on the project.
+
+---
+
 ## Secrets modes: standalone vs Klav
 
 `secretsMode` is optional and defaults to `"standalone"`, so existing `sentinel.yaml` files keep working unchanged. Standalone mode keeps sentinel's built-in secret paths: `llmProxy`, `mcpProxy`, and per-project `envFile` may all be configured as before.

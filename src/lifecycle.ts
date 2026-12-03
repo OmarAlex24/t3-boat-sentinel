@@ -6,6 +6,7 @@ import { randomToken } from "./auth.ts";
 import {
   asSandboxProvider,
   hasCapability,
+  type CreateSandboxOptions,
   type LegacyBoatClient,
   type SandboxProvider,
 } from "./providers/types.ts";
@@ -84,6 +85,40 @@ export interface SpawnResult {
   projectId: string | null;
   threadId: string | null;
   launchError: string | null;
+}
+
+/** Create options for a project's brand-new chat VM; absent `boatEnvironment`, exactly the historic shape. */
+export function createSandboxOptionsForProject(
+  name: string,
+  size: string,
+  fromSnapshot: string | undefined,
+  project: Pick<ProjectConfig, "boatEnvironment">,
+): CreateSandboxOptions {
+  return {
+    name,
+    size,
+    fromSnapshot,
+    ...(project.boatEnvironment ? { environment: project.boatEnvironment } : {}),
+  };
+}
+
+/** Creates a project chat VM, surfacing Boat's unknown-environment rejection with its project and environment names. */
+export async function createProjectSandbox(
+  boat: SandboxProvider,
+  projectKey: string,
+  opts: CreateSandboxOptions,
+): Promise<string> {
+  try {
+    return await boat.create(opts);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    if (opts.environment && detail.includes("unknown_environment")) {
+      throw new Error(
+        `Boat rejected environment "${opts.environment}" configured for project "${projectKey}". Create it in Boat or remove boatEnvironment from the project. Original error: ${detail}`,
+      );
+    }
+    throw err;
+  }
 }
 
 export interface AgentFilesSyncResult {
@@ -371,7 +406,11 @@ export class LifecycleManager {
           console.log(
             `[lifecycle] spawning ${slotName} via ${this.boat.name} (snapshot=${snapshotToUse ?? "base-image"}, size=${size})`,
           );
-          sandboxId = await this.boat.create({ name: sandboxName, size, fromSnapshot: snapshotToUse });
+          sandboxId = await createProjectSandbox(
+            this.boat,
+            projectName,
+            createSandboxOptionsForProject(sandboxName, size, snapshotToUse, effectiveProject),
+          );
           await this.materializeSyncCacheInSandbox(sandboxId);
 
           if (effectiveProject.klav && this.klav) {

@@ -307,6 +307,10 @@ projects:
   my-app:
     snapshot: env-my-app
     # size: large   # optional per-project override (defaults to boat.defaultSize)
+    # Optional named Boat environment (repos, variables, and secret files) that brand-new chat VMs
+    # for this project start from. Bakes and resumed VMs never use it.
+    # The environment must already exist in Boat (`boat env list`).
+    # boatEnvironment: my-app
     # Optional per-repo auto-upsize override. An object replaces boat.autoUpsize for this repo;
     # use `autoUpsize: false` to keep this repo on its original size even when the global default is set.
     # autoUpsize:

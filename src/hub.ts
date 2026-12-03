@@ -162,7 +162,13 @@ import {
   type HubWakeEvent,
   type HubWakeListener,
 } from "./hub-wake.ts";
-import { BakeCancelledError, type LifecycleManager, type WatchdogEventPayload } from "./lifecycle.ts";
+import {
+  BakeCancelledError,
+  createProjectSandbox,
+  createSandboxOptionsForProject,
+  type LifecycleManager,
+  type WatchdogEventPayload,
+} from "./lifecycle.ts";
 import {
   DevinAuthCallbackBook,
   devinCallbackDeliveryNodeScript,
@@ -6283,7 +6289,11 @@ export class HubServer {
       const pendingCreate = `pending-create:${sandboxName}`;
       this.lifecycle.trackInFlightSandbox(pendingCreate);
       try {
-        sandboxId = await this.boat.create({ name: sandboxName, size, fromSnapshot: snapshotToUse });
+        sandboxId = await createProjectSandbox(
+          this.boat,
+          projectKey,
+          createSandboxOptionsForProject(sandboxName, size, snapshotToUse, effectiveProject),
+        );
       } finally {
         this.lifecycle.untrackInFlightSandbox(pendingCreate);
       }

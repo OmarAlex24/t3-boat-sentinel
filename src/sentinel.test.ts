@@ -35,7 +35,7 @@ import {
 } from "./hub-settings.ts";
 import { handleMcpRequest } from "./mcp.ts";
 import { CelestoProvider, SandboxSdkProvider, createSandboxProvider, type ExternalSdkProviderLike } from "./providers/index.ts";
-import { asSandboxProvider, type ProviderCapability, type SandboxProvider } from "./providers/types.ts";
+import { asSandboxProvider, type CreateSandboxOptions, type ProviderCapability, type SandboxProvider } from "./providers/types.ts";
 import { ProviderSessionStore } from "./provider-sessions.ts";
 import { ProviderSetupRouter, ProviderStatusBook } from "./hub-providers.ts";
 import { StateStore, buildAutoProjectConfig, normalizeProjectWorkdir } from "./state.ts";
@@ -278,6 +278,22 @@ function fakeVmHome(): string {
 function extractThreadIdForTest(payload: unknown): string | undefined {
   const p = (payload ?? {}) as { threadId?: string; resource?: { threadId?: string } };
   return p.threadId ?? p.resource?.threadId;
+}
+
+/** Wraps the legacy mock as a modern provider while recording the exact create options Sentinel sends. */
+function capturingCreateProvider(boat: MockBoat): { provider: SandboxProvider; creates: CreateSandboxOptions[] } {
+  const legacy = asSandboxProvider(boat);
+  const creates: CreateSandboxOptions[] = [];
+  return {
+    creates,
+    provider: {
+      ...legacy,
+      create: async (opts) => {
+        creates.push({ ...opts });
+        return legacy.create(opts);
+      },
+    },
+  };
 }
 
 function makeTestConfig(port = 0): SentinelConfig {
@@ -9266,6 +9282,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     expect(provider.capabilities.has("pause")).toBe(false);
 
     const cfg: SentinelConfig = { ...makeTestConfig(0), stateDir: dir };
+    cfg.projects["my-app"]!.boatEnvironment = "team-env";
     const handle = createSentinelServer(cfg, provider, { startBackgroundLoops: false });
     cleanups.push(() => handle.stop());
 
@@ -9277,6 +9294,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     expect(res.slot.phase).toBe("running");
     expect(res.slot.upstreamHeaders).toEqual({ cookie: "boat_gate=secret123" });
     expect(createdInputs[0].snapshot).toBeUndefined();
+    expect(createdInputs[0]).not.toHaveProperty("environment");
     expect(execCommands.some((c) => c.includes("pnpm install"))).toBe(true);
     expect(uploadedPaths.some((p) => p.includes("boot-secrets.json"))).toBe(true);
     expect(seenCookies).toContain("boat_gate=secret123");
@@ -9431,6 +9449,68 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     const ep = await bp.exposePort("bx_test", 3773);
     expect(ep.url).toBe(`http://127.0.0.1:${gateServer.port}`);
     expect(ep.headers).toEqual({ cookie: "_port_auth=signed-cookie-val" });
+  });
+
+  test("boatEnvironment reaches new slot and Hub VM creates only, never bake creates", async () => {
+    const run = async (environment?: string) => {
+      const vm = startFakeVmT3Server(`vm-boat-env-${environment ? "set" : "plain"}`);
+      cleanups.push(() => vm.server.stop(true));
+
+      const boat = new MockBoat();
+      boat.snapshots.add("env-my-app");
+      boat.upstreamBaseUrl = vm.url;
+      const { provider, creates } = capturingCreateProvider(boat);
+      const cfg: SentinelConfig = {
+        ...makeTestConfig(0),
+        hub: { host: "boat.boat.example.com", label: "Boat", maxSandboxes: 5 },
+      };
+      if (environment) cfg.projects["my-app"]!.boatEnvironment = environment;
+      const handle = createSentinelServer(cfg, provider, { startBackgroundLoops: false });
+      cleanups.push(() => handle.stop());
+
+      await handle.lifecycle.spawn("my-app", { slot: "boat-1" });
+      await handle.hub!.spawnSandboxForThread("my-app", `thread-boat-env-${environment ? "set" : "plain"}`);
+      await handle.lifecycle.bake("my-app");
+      return creates;
+    };
+    const byPrefix = (creates: CreateSandboxOptions[], marker: string) => creates.find((c) => c.name.includes(marker))!;
+
+    const plain = await run();
+    const plainSlot = byPrefix(plain, "boat-1");
+    const plainHub = byPrefix(plain, "hub-");
+    const plainBake = byPrefix(plain, "bake-");
+    for (const created of [plainSlot, plainHub, plainBake]) {
+      expect(created).not.toHaveProperty("environment");
+    }
+    expect(Object.keys(plainSlot).sort()).toEqual(["fromSnapshot", "name", "size"]);
+    expect(Object.keys(plainHub).sort()).toEqual(["fromSnapshot", "name", "size"]);
+
+    const configured = await run("team-env");
+    expect(byPrefix(configured, "boat-1").environment).toBe("team-env");
+    expect(byPrefix(configured, "hub-").environment).toBe("team-env");
+    expect(byPrefix(configured, "bake-")).not.toHaveProperty("environment");
+  });
+
+  test("an unknown Boat environment fails a Hub spawn with project and environment names", async () => {
+    const boat = new MockBoat();
+    boat.snapshots.add("env-my-app");
+    boat.createError = new Error("boat new failed: unknown_environment");
+    const { provider } = capturingCreateProvider(boat);
+    const cfg: SentinelConfig = {
+      ...makeTestConfig(0),
+      hub: { host: "boat.boat.example.com", label: "Boat", maxSandboxes: 5 },
+    };
+    cfg.projects["my-app"]!.boatEnvironment = "missing-env";
+    const handle = createSentinelServer(cfg, provider, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+
+    const err = await handle.hub!.spawnSandboxForThread("my-app", "thread-missing-env").then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain('Boat rejected environment "missing-env" configured for project "my-app"');
+    expect((err as Error).message).toContain("unknown_environment");
   });
 
   test("reaperTick never kills an in-flight Hub VM while it is still provisioning", async () => {
