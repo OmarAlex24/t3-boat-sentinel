@@ -993,6 +993,8 @@ export class LifecycleManager {
         `BAKE_CLEAN=1`,
       ];
       if (useFastProjectBake) bakeEnv.push(`BAKE_FAST=1`);
+      // base-t3 carries the Bun that project bakes and chats run `bun install --frozen-lockfile` with
+      if (isBase) bakeEnv.push(`BAKE_PIN_BUN=1`);
       if (isBase && this.config.t3.preinstallBrowser === true) bakeEnv.push(`T3_PREINSTALL_BROWSER=1`);
       if (isBase && this.config.klav?.mode === "proxy") {
         bakeEnv.push(`KLAV_PROXY_MODE=1`);

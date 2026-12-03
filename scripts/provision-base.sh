@@ -48,6 +48,42 @@ units="$HOME/.config/systemd/user"
 mkdir -p "$sentinel_dir" "$units" "$userdata_dir/logs"
 chmod 700 "$sentinel_dir"
 
+# --- Pinned Bun in golden-base bakes (BAKE_PIN_BUN=1) ---
+# Boat's image ships Bun 1.3.x, which cannot read a bun.lock written by Bun 1.4+ ("lockfileVersion": 2):
+# `bun install --frozen-lockfile` fails, and the fallback install resolves other versions and rewrites bun.lock.
+bun_version="1.4.5"
+bun_zip_sha256="dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463" # bun-linux-x64-baseline.zip
+install_bun_for_bake() {
+  [ "$BAKE_CLEAN" = "1" ] && [ "${BAKE_PIN_BUN:-0}" = "1" ] || return 0
+  local found
+  found="$(bun --version 2>/dev/null || echo none)"
+  [ "$found" != "$bun_version" ] || return 0
+  if [ "$(uname -m)" != "x86_64" ]; then
+    echo "[provision] warning: no pinned Bun build for $(uname -m); keeping Bun $found" >&2
+    return 0
+  fi
+  local tmp="$sentinel_dir/bun-download"
+  rm -rf "$tmp" && mkdir -p "$tmp"
+  echo "[provision] replacing Bun $found with Bun $bun_version" >&2
+  curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 -o "$tmp/bun.zip" \
+    "https://github.com/oven-sh/bun/releases/download/bun-v$bun_version/bun-linux-x64-baseline.zip"
+  if [ "$(sha256sum "$tmp/bun.zip" | awk '{print $1}')" != "$bun_zip_sha256" ]; then
+    rm -rf "$tmp"
+    echo "[provision] Bun $bun_version SHA-256 mismatch; refusing to install" >&2
+    exit 1
+  fi
+  unzip -q -o "$tmp/bun.zip" -d "$tmp"
+  sudo -n install -m 0755 -o root -g root "$tmp/bun-linux-x64-baseline/bun" /usr/local/bin/bun
+  rm -rf "$tmp"
+  found="$(bun --version 2>/dev/null || echo none)"
+  if [ "$found" != "$bun_version" ]; then
+    echo "[provision] installed Bun $bun_version to /usr/local/bin/bun, but bun on PATH ($(command -v bun || echo missing)) is $found; refusing to snapshot" >&2
+    exit 1
+  fi
+  echo "[provision] Bun $bun_version SHA-256 verified and installed to /usr/local/bin/bun" >&2
+}
+install_bun_for_bake
+
 # --- klav-forward install/verify during golden-base bakes (never Tailscale-dependent) ---
 install_klav_forward_for_bake() {
   [ "$BAKE_CLEAN" = "1" ] || return 0
