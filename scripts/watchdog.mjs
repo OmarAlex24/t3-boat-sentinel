@@ -61,7 +61,7 @@ const DEFAULT_RETIRED_HOME_PREFIX = "/var/lib/ascii-lazy/retired/home";
 const AUTO_KILL_RUNAWAY_KEYS = ["saturatedIoSomeAvg300", "saturatedMemAvailPct", "saturatedLoadPerCpu", "confirmScans", "noProgressSecs", "termGraceMs", "cooldownSecs"];
 const NON_PROVIDER_AGENT_COMMS = new Set(["t3", "t3-server", "t3-code", "bash", "zsh", "sh", "systemd", "sshd", "dbus-daemon", "klav-forward", "supervisord"]);
 const AGENT_RUNTIME_TOKENS = new Set(["node", "node-mainthread", "mainthread", "bun", "bun-mainthread", "deno", "python", "python3"]);
-const RUNTIME_FLAGS_WITH_VALUE = new Set(["--require", "-r", "--import", "--loader", "--experimental-loader", "--inspect", "--inspect-brk", "--inspect-port", "--cpu-prof-name", "--diagnostic-dir"]);
+const RUNTIME_FLAGS_WITH_VALUE = new Set(["--require", "-r", "--import", "--loader", "--experimental-loader", "--inspect-port", "--cpu-prof-name", "--diagnostic-dir"]);
 
 function validAutoKillRunawayValue(key, value) {
   switch (key) {
@@ -123,8 +123,10 @@ function isProviderAgentToken(token) {
   const clean = token.trim().replace(/^["']+|["']+$/g, "").toLowerCase();
   const base = commandTokenBasename(token);
   if (PROVIDER_AGENT_CLIS.has(base)) return true;
-  if (base !== "cli.js" && base !== "cli.mjs") return false;
-  return clean.split("/").some((part) => PROVIDER_AGENT_CLIS.has(part));
+  if (!["cli.js", "cli.mjs", "index.js", "index.mjs"].includes(base)) return false;
+  const parts = clean.split("/");
+  const nodeModulesIndex = parts.lastIndexOf("node_modules");
+  return nodeModulesIndex >= 0 && parts.slice(nodeModulesIndex + 1).some((part) => PROVIDER_AGENT_CLIS.has(part));
 }
 
 // Mirror of isT3ServerCommandLine in src/watchdog-runaway.ts (keep both in step).
@@ -228,7 +230,7 @@ let shellFailingSince = null;
 let overloadedSince = null;
 let upsizeNotified = false;
 let lastUpsizeNotifyAttemptAt = 0;
-let wasAgentWorking = false;
+let prevEffectiveLiveIds = new Set();
 let procSample = null;
 let healthCollection = null;
 let eventCursor = null;
@@ -1506,10 +1508,14 @@ function checkGitDirty() {
   });
 }
 
-function agentWorkTransition(wasAgentWorking, workingNow, liveAgentCount) {
+function agentWorkTransition(prevEffectiveLiveIds, liveRowIds, effectiveLiveIds, waitingOnPersonCount) {
+  const finished =
+    prevEffectiveLiveIds.size > 0 &&
+    effectiveLiveIds.size === 0 &&
+    [...prevEffectiveLiveIds].some((id) => !liveRowIds.has(id));
   return {
-    notifyFinished: wasAgentWorking && !workingNow && liveAgentCount === 0,
-    nextWasAgentWorking: workingNow,
+    notification: finished ? (waitingOnPersonCount > 0 ? "needs-input" : "agent-done") : null,
+    nextEffectiveLiveIds: effectiveLiveIds,
   };
 }
 
@@ -1616,12 +1622,13 @@ async function tick() {
   const ignoredOrphanThreads = orphanFilter.ignoredThreadIds;
   const effectiveLiveRows = orphanFilter.effectiveLiveRows;
   const workingNow = effectiveLiveRows.length > 0;
-  const agentWork = agentWorkTransition(wasAgentWorking, workingNow, shell.liveAgentCount);
-  if (agentWork.notifyFinished) {
-    const kind = shell.waitingOnPersonCount > 0 ? "needs-input" : "agent-done";
-    void notifySentinel(kind, { waitingOnPerson: shell.waitingOnPersonCount });
+  const liveRowIds = new Set(shell.liveRows.map((row) => String(row.id ?? "")));
+  const effectiveLiveIds = new Set(effectiveLiveRows.map((row) => String(row.id ?? "")));
+  const agentWork = agentWorkTransition(prevEffectiveLiveIds, liveRowIds, effectiveLiveIds, shell.waitingOnPersonCount);
+  if (agentWork.notification) {
+    void notifySentinel(agentWork.notification, { waitingOnPerson: shell.waitingOnPersonCount });
   }
-  wasAgentWorking = agentWork.nextWasAgentWorking;
+  prevEffectiveLiveIds = agentWork.nextEffectiveLiveIds;
 
   // 1. All chats archived/deleted -> keep notifying sentinel every tick until VM is deleted/stopped
   if (everHadTopLevelThread && shell.activeTopLevelCount === 0 && shell.liveAgentCount === 0) {

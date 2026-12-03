@@ -14,6 +14,7 @@ import { loadWatchdogDeclarations } from "./testing/watchdog-script.ts";
 import { VmHealthMonitor } from "./hub-vm-health.ts";
 import {
   DEFAULT_AUTO_KILL_RUNAWAY,
+  agentWorkTransition,
   createOrphanCommandScanState,
   createRunawayKillState,
   evaluateRunawayKill,
@@ -329,7 +330,16 @@ describe("runaway kill evaluator", () => {
     expect(isProviderAgentCli("node-MainThread", "node /opt/providers/bin/claude --verbose")).toBe(true);
     expect(isProviderAgentCli("node-MainThread", "node --require x codex")).toBe(true);
     expect(isProviderAgentCli("node-MainThread", "node --max-old-space-size=4096 /usr/local/bin/claude")).toBe(true);
-    expect(isProviderAgentCli("node-MainThread", "node /opt/providers/claude-code/cli.js")).toBe(true);
+    expect(isProviderAgentCli("node-MainThread", "node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js")).toBe(true);
+    expect(isProviderAgentCli("node-MainThread", "node /opt/app/node_modules/opencode/dist/cli.js")).toBe(true);
+    expect(isProviderAgentCli("node-MainThread", "node /opt/app/node_modules/opencode/dist/index.mjs")).toBe(true);
+    expect(isProviderAgentCli("node-MainThread", "node /opt/providers/claude-code/cli.js")).toBe(false);
+    expect(isProviderAgentCli("node-MainThread", "node /fx/opencode/t3-fix/dist/cli.js serve")).toBe(false);
+    expect(isProviderAgentCli("node-MainThread", "node packages/claude/cli.js watch")).toBe(false);
+    for (const flag of ["--inspect", "--inspect-brk"]) {
+      expect(isProviderAgentCli("node-MainThread", `node ${flag} app.js claude`)).toBe(false);
+      expect(isProviderAgentCli("node-MainThread", `node ${flag} /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js`)).toBe(true);
+    }
     expect(isProviderAgentCli("node-MainThread", "node --require x /bin/bash")).toBe(false);
     expect(isProviderAgentCli("node-MainThread", "node /opt/t3/bin/t3 serve")).toBe(false);
     expect(isProviderAgentCli("node-MainThread", "node /opt/t3/bin/t3-code")).toBe(false);
@@ -504,7 +514,12 @@ describe("runaway kill evaluator", () => {
       ["node-MainThread", "node /opt/providers/bin/claude"],
       ["node-MainThread", "node --require x codex"],
       ["node-MainThread", "node --max-old-space-size=4096 /usr/local/bin/claude"],
-      ["node-MainThread", "node /opt/providers/claude-code/cli.js"],
+      ["node-MainThread", "node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js"],
+      ["node-MainThread", "node /opt/app/node_modules/opencode/dist/cli.js"],
+      ["node-MainThread", "node /fx/opencode/t3-fix/dist/cli.js serve"],
+      ["node-MainThread", "node packages/claude/cli.js watch"],
+      ["node-MainThread", "node --inspect app.js claude"],
+      ["node-MainThread", "node --inspect /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js"],
       ["node-MainThread", "node /opt/t3/bin/t3 serve"],
       ["node-MainThread", "node /opt/t3/bin/t3 __process-launcher"],
       ["zsh", "/bin/zsh"],
@@ -747,6 +762,65 @@ describe("verified orphan command scan", () => {
 
     const changed = { ...terminal, updatedAt: new Date(NOW).toISOString() };
     expect(filterVerifiedOrphans([changed], verified).revokedThreadIds).toEqual(["done"]);
+  });
+});
+
+describe("agent work completion transition", () => {
+  const stepFor = (
+    previous: Iterable<string>,
+    liveRows: Iterable<string>,
+    effective: Iterable<string>,
+    waitingOnPersonCount = 0,
+  ) => agentWorkTransition(new Set(previous), new Set(liveRows), new Set(effective), waitingOnPersonCount);
+
+  test("S1a/S1b: legitimate pending background work prevents an early agent-done until it genuinely finishes", () => {
+    let step = stepFor([], [], []);
+    expect(step.notification).toBeNull();
+
+    step = stepFor(step.nextEffectiveLiveIds, ["chat-y"], ["chat-y"]);
+    expect(step.notification).toBeNull();
+    step = stepFor(step.nextEffectiveLiveIds, ["chat-y"], ["chat-y"]);
+    expect(step.notification).toBeNull();
+
+    step = stepFor(step.nextEffectiveLiveIds, [], []);
+    expect(step.notification).toBe("agent-done");
+  });
+
+  test("S2/S3: a verified orphan does not notify while another chat runs, but does when that chat finishes", () => {
+    let step = stepFor(["chat-x", "chat-y"], ["chat-x", "chat-y"], ["chat-y"]);
+    expect(step.notification).toBeNull();
+    expect([...step.nextEffectiveLiveIds]).toEqual(["chat-y"]);
+
+    step = stepFor(step.nextEffectiveLiveIds, ["chat-x"], []);
+    expect(step.notification).toBe("agent-done");
+  });
+
+  test("S4: a real chat blocked on a person emits needs-input while a verified orphan remains in liveRows", () => {
+    expect(stepFor(["chat-y"], ["chat-x"], [], 1).notification).toBe("needs-input");
+  });
+
+  test("S5: a verified orphan moving only into ignoredThreadIds emits no late agent-done", () => {
+    expect(stepFor(["chat-x"], ["chat-x"], []).notification).toBeNull();
+  });
+
+  test("scripts/watchdog.mjs transition agrees with the TypeScript mirror", () => {
+    const fns = loadWatchdogDeclarations<{
+      agentWorkTransition: typeof agentWorkTransition;
+    }>(["agentWorkTransition"]);
+    for (const [previous, liveRows, effective, waiting] of [
+      [[], [], [], 0],
+      [["chat-y"], ["chat-y"], ["chat-y"], 0],
+      [["chat-y"], [], [], 0],
+      [["chat-x", "chat-y"], ["chat-x", "chat-y"], ["chat-y"], 0],
+      [["chat-y"], ["chat-x"], [], 0],
+      [["chat-y"], ["chat-x"], [], 1],
+      [["chat-x"], ["chat-x"], [], 0],
+    ] as Array<[string[], string[], string[], number]>) {
+      const ts = stepFor(previous, liveRows, effective, waiting);
+      const js = fns.agentWorkTransition(new Set(previous), new Set(liveRows), new Set(effective), waiting);
+      expect(js.notification).toBe(ts.notification);
+      expect([...js.nextEffectiveLiveIds]).toEqual([...ts.nextEffectiveLiveIds]);
+    }
   });
 });
 

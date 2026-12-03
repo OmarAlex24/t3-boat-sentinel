@@ -139,8 +139,6 @@ const RUNTIME_FLAGS_WITH_VALUE = new Set([
   "--import",
   "--loader",
   "--experimental-loader",
-  "--inspect",
-  "--inspect-brk",
   "--inspect-port",
   "--cpu-prof-name",
   "--diagnostic-dir",
@@ -159,8 +157,10 @@ function isProviderAgentToken(token: string): boolean {
   const clean = token.trim().replace(/^["']+|["']+$/g, "").toLowerCase();
   const base = commandTokenBasename(token);
   if (PROVIDER_AGENT_CLIS.has(base)) return true;
-  if (base !== "cli.js" && base !== "cli.mjs") return false;
-  return clean.split("/").some((part) => PROVIDER_AGENT_CLIS.has(part));
+  if (!["cli.js", "cli.mjs", "index.js", "index.mjs"].includes(base)) return false;
+  const parts = clean.split("/");
+  const nodeModulesIndex = parts.lastIndexOf("node_modules");
+  return nodeModulesIndex >= 0 && parts.slice(nodeModulesIndex + 1).some((part) => PROVIDER_AGENT_CLIS.has(part));
 }
 
 /** True when a command line is the T3 server, whatever runtime name the kernel comm carries. */
@@ -348,6 +348,29 @@ export function filterVerifiedOrphans(liveRows: Row[], verifiedMap: Map<string, 
     }
   }
   return { effectiveLiveRows, ignoredThreadIds, revokedThreadIds };
+}
+
+export type AgentWorkNotification = "agent-done" | "needs-input";
+
+/**
+ * Decide whether the effective live set just emptied because a chat genuinely left `shell.liveRows`.
+ * A verified orphan can remain in `shell.liveRows` forever; moving into `ignoredThreadIds` alone is
+ * not completion, but another real chat disappearing from the shell is.
+ */
+export function agentWorkTransition(
+  prevEffectiveLiveIds: ReadonlySet<string>,
+  liveRowIds: ReadonlySet<string>,
+  effectiveLiveIds: ReadonlySet<string>,
+  waitingOnPersonCount: number,
+): { notification: AgentWorkNotification | null; nextEffectiveLiveIds: ReadonlySet<string> } {
+  const finished =
+    prevEffectiveLiveIds.size > 0 &&
+    effectiveLiveIds.size === 0 &&
+    [...prevEffectiveLiveIds].some((id) => !liveRowIds.has(id));
+  return {
+    notification: finished ? (waitingOnPersonCount > 0 ? "needs-input" : "agent-done") : null,
+    nextEffectiveLiveIds: effectiveLiveIds,
+  };
 }
 
 export interface RunawayProcess {

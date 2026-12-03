@@ -804,27 +804,57 @@ describe("project workdir fallback and /proc-verified orphan commands", () => {
     expect(WATCHDOG_SCRIPT).toContain("const orphanFilter = filterVerifiedOrphans(shell.liveRows, orphanCommandScanState?.verified ?? new Map());");
     expect(WATCHDOG_SCRIPT).toContain("orphanCommandScanState?.scans.delete(threadId);");
     expect(WATCHDOG_SCRIPT).toContain("const workingNow = effectiveLiveRows.length > 0;");
-    expect(WATCHDOG_SCRIPT).toContain("const agentWork = agentWorkTransition(wasAgentWorking, workingNow, shell.liveAgentCount);");
+    expect(WATCHDOG_SCRIPT).toContain("let prevEffectiveLiveIds = new Set();");
+    expect(WATCHDOG_SCRIPT).toContain("const liveRowIds = new Set(shell.liveRows.map((row) => String(row.id ?? \"\")));");
+    expect(WATCHDOG_SCRIPT).toContain("const effectiveLiveIds = new Set(effectiveLiveRows.map((row) => String(row.id ?? \"\")));");
+    expect(WATCHDOG_SCRIPT).toContain("const agentWork = agentWorkTransition(prevEffectiveLiveIds, liveRowIds, effectiveLiveIds, shell.waitingOnPersonCount);");
+    expect(WATCHDOG_SCRIPT).toContain("prevEffectiveLiveIds = agentWork.nextEffectiveLiveIds;");
     expect(WATCHDOG_SCRIPT).toContain("ignoredOrphanThreads");
     expect(WATCHDOG_SCRIPT.indexOf("updateOrphanCommandScan(orphanCommandScanState")).toBeGreaterThan(-1);
     expect(WATCHDOG_SCRIPT.indexOf("orphanCommandScanState = createOrphanCommandScanState();")).toBeGreaterThan(-1);
   });
 
-  test("agent-done waits for pending background work and is not fired by orphan verification while live agents remain", () => {
-    const { agentWorkTransition } = loadWatchdogDeclarations<{
-      agentWorkTransition: (wasAgentWorking: boolean, workingNow: boolean, liveAgentCount: number) => { notifyFinished: boolean; nextWasAgentWorking: boolean };
-    }>(["agentWorkTransition"]);
+  type AgentWorkTransition = (
+    prevEffectiveLiveIds: ReadonlySet<string>,
+    liveRowIds: ReadonlySet<string>,
+    effectiveLiveIds: ReadonlySet<string>,
+    waitingOnPersonCount: number,
+  ) => { notification: "agent-done" | "needs-input" | null; nextEffectiveLiveIds: ReadonlySet<string> };
+  const loadTransition = () => loadWatchdogDeclarations<{ agentWorkTransition: AgentWorkTransition }>(["agentWorkTransition"]).agentWorkTransition;
 
-    let transition = agentWorkTransition(false, true, 1);
-    expect(transition.notifyFinished).toBe(false);
-    transition = agentWorkTransition(transition.nextWasAgentWorking, true, 1);
-    expect(transition.notifyFinished).toBe(false);
-    transition = agentWorkTransition(transition.nextWasAgentWorking, false, 0);
-    expect(transition.notifyFinished).toBe(true);
+  test("S1a/S1b: legitimate pending background work prevents an early agent-done until it genuinely finishes", () => {
+    const transition = loadTransition();
+    let step = transition(new Set(), new Set(), new Set(), 0);
+    expect(step.notification).toBeNull();
 
-    let orphanTransition = agentWorkTransition(true, true, 1);
-    expect(orphanTransition.notifyFinished).toBe(false);
-    orphanTransition = agentWorkTransition(orphanTransition.nextWasAgentWorking, false, 1);
-    expect(orphanTransition.notifyFinished).toBe(false);
+    step = transition(step.nextEffectiveLiveIds, new Set(["chat-y"]), new Set(["chat-y"]), 0);
+    expect(step.notification).toBeNull();
+    step = transition(step.nextEffectiveLiveIds, new Set(["chat-y"]), new Set(["chat-y"]), 0);
+    expect(step.notification).toBeNull();
+
+    step = transition(step.nextEffectiveLiveIds, new Set(), new Set(), 0);
+    expect(step.notification).toBe("agent-done");
+  });
+
+  test("S2/S3: a verified orphan does not notify while another chat runs, but does when that chat finishes", () => {
+    const transition = loadTransition();
+    let step = transition(new Set(["chat-x", "chat-y"]), new Set(["chat-x", "chat-y"]), new Set(["chat-y"]), 0);
+    expect(step.notification).toBeNull();
+    expect([...step.nextEffectiveLiveIds]).toEqual(["chat-y"]);
+
+    step = transition(step.nextEffectiveLiveIds, new Set(["chat-x"]), new Set(), 0);
+    expect(step.notification).toBe("agent-done");
+  });
+
+  test("S4: a real chat blocked on a person emits needs-input while a verified orphan remains in liveRows", () => {
+    const transition = loadTransition();
+    const step = transition(new Set(["chat-y"]), new Set(["chat-x"]), new Set(), 1);
+    expect(step.notification).toBe("needs-input");
+  });
+
+  test("S5: a verified orphan moving only into ignoredThreadIds emits no late agent-done", () => {
+    const transition = loadTransition();
+    const step = transition(new Set(["chat-x"]), new Set(["chat-x"]), new Set(), 0);
+    expect(step.notification).toBeNull();
   });
 });
