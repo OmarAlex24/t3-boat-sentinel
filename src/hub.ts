@@ -34,6 +34,7 @@ import {
 import {
   DEFAULT_MAX_PARKED_SANDBOXES,
   DEFAULT_PARKED_TTL_HOURS,
+  effectiveSecretsMode,
   resolveAutoKillRunawayConfig,
   resolveAutoUpsizeConfig,
   resolveVmHealthThresholds,
@@ -2454,6 +2455,7 @@ export class HubServer {
       return withCors(
         Response.json({
           ok: true,
+          secretsMode: effectiveSecretsMode(this.config),
           provider: this.boat.name,
           activeSandboxes,
           maxSandboxes: this.config.hub?.maxSandboxes ?? 10,

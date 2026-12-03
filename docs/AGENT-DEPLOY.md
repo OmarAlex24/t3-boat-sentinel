@@ -34,7 +34,7 @@ Ask the user for:
 2. Domain managed in Cloudflare (e.g. `example.com` → `boat.example.com`, `boat-ctrl.example.com`, optional `boat-llm.example.com`).
 3. Sandbox provider: **Boat** (default) or an `@opencoredev/sandbox-sdk` adapter (`daytona`, `e2b`, `docker`, `freestyle`, `boxd`, `upstash`, `railway`).
 4. First GitHub repo(s) to pre-bake (e.g. `owner/repo`) and desired default VM size (`default`, `medium`, `large`).
-5. Optional: LLM gateway URL/key (`llmProxy`), Cloudflare API token (to automate Tunnel + Access), and email for Cloudflare Access.
+5. Optional: secrets mode — standalone LLM gateway URL/key (`llmProxy`) or Klav issuer/profile details (`secretsMode: klav` + `klav.mode: proxy`) — plus Cloudflare API token (to automate Tunnel + Access), and email for Cloudflare Access.
 6. Git identity for commits made inside chat VMs: name and email (`git.userName`, `git.userEmail`). Suggest their GitHub noreply address (`<id>+<login>@users.noreply.github.com`, listed at github.com/settings/emails) so their real email stays private. Without it, agents in every chat ask the user who they are or cannot commit.
 
 ### 2. Install & configure Sentinel on the host
@@ -59,6 +59,7 @@ bun run sentinel init         # creates sentinel.yaml (0600) with random control
   - `boat.deleteWhen: archived-or-settled`, `boat.archiveAction: delete`
   - `boat.syncDirs`: optional `[{ from: "~/.claude/skills", to: "~/.claude/skills" }]` for SHA-256 delta-only skills sync (0 bytes uploaded at boot when unchanged).
   - `mcpProxy`: optional zero-trust Streamable HTTP MCP proxy (e.g. `host: boat-mcp.<domain>`, `servers.composio: { url: "https://connect.composio.dev/mcp", headers: { "x-consumer-api-key": "${COMPOSIO_API_KEY}" } }`) — auto-registers in Claude Code, Codex, and OpenCode with per-VM ephemeral tokens.
+  - `secretsMode`: omit it (or use `standalone`) for existing `llmProxy` / `mcpProxy` / project `envFile` setups. Use `secretsMode: klav` only with `klav.mode: proxy`; then do **not** configure `llmProxy`, `mcpProxy`, or project `envFile` — LLM profiles, remote MCP servers, API keys, database URLs, and `.env` values belong in Klav (`klav.toml`, environments, or sandbox profiles). `t3.persistProviderSessions` is still allowed because Antigravity/Devin OAuth session files are local CLI state.
   - `t3.version`: pin to match the user's T3 Desktop/Mobile version; `t3.channel`: `stable` or `nightly`.
   - Optional: `t3.prepareAcpAgents: [devin]`, `t3.installProviders: [antigravity]`.
   - Optional: `t3.persistProviderSessions: [antigravity]` keeps the user's Antigravity sign-in across chat VMs (stored 0600 under `<stateDir>/credentials/`, never in snapshots; `sentinel forget-session antigravity` removes it).

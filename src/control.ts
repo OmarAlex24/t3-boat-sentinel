@@ -1,7 +1,7 @@
 import type { AgentConfigSync } from "./agent-config-sync.ts";
 import { extractBearer, safeEqual } from "./auth.ts";
 import type { BoatOAuthManager } from "./boat-oauth.ts";
-import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, type SentinelConfig } from "./config.ts";
+import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, effectiveSecretsMode, secretsModeStatus, type SentinelConfig } from "./config.ts";
 import type { DashboardAuth } from "./dashboard-auth.ts";
 import type { HubServer } from "./hub.ts";
 import type { JobManager } from "./jobs.ts";
@@ -57,7 +57,7 @@ export class ControlPlane {
     }
 
     if (req.method === "GET" && path === "/health") {
-      return applySecurityHeaders(Response.json({ ok: true }));
+      return applySecurityHeaders(Response.json({ ok: true, secretsMode: effectiveSecretsMode(this.config) }));
     }
 
     // Per-sandbox watchdog callback (validates against THAT slot or hub sandbox's unique secret!)
@@ -239,7 +239,10 @@ export class ControlPlane {
               }
             : null;
         const provider = this.lifecycle.getProvider();
+        const secretsMode = effectiveSecretsMode(this.config);
         return Response.json({
+          secretsMode,
+          secrets: secretsModeStatus(this.config),
           provider: {
             name: provider.name,
             capabilities: Array.from(provider.capabilities),

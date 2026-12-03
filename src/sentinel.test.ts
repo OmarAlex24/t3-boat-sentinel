@@ -9323,7 +9323,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
 
     // /health returns minimal { ok: true } without exposing slot count
     const health = await fetch(`${base}/health`, { headers: { host: cfg.controlHost } });
-    expect(await health.json()).toEqual({ ok: true });
+    expect(await health.json()).toEqual({ ok: true, secretsMode: "standalone" });
 
     // 3. Brute-forcing /oauth/token locks out IP with 429 after 5 bad guesses
     for (let i = 0; i < 5; i++) {
@@ -10372,7 +10372,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     // 1. GET /health on Hub works without auth
     const healthRes = await fetch(`${base}/health`, { headers: { host: "boat.boat.example.com" } });
     expect(healthRes.status).toBe(200);
-    expect(await healthRes.json()).toEqual({ ok: true, provider: "boat-legacy", activeSandboxes: 0, maxSandboxes: 2 });
+    expect(await healthRes.json()).toEqual({ ok: true, secretsMode: "standalone", provider: "boat-legacy", activeSandboxes: 0, maxSandboxes: 2 });
 
     // 2. Unauthenticated POST /mcp -> 401
     const unauth = await fetch(`${base}/mcp`, {

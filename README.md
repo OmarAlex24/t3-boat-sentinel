@@ -183,6 +183,22 @@ Follow the agent-ready blueprint in [**`docs/AGENT-DEPLOY.md`**](docs/AGENT-DEPL
 
 ---
 
+## Secrets modes: standalone vs Klav
+
+`secretsMode` is optional and defaults to `"standalone"`, so existing `sentinel.yaml` files keep working unchanged. Standalone mode keeps sentinel's built-in secret paths: `llmProxy`, `mcpProxy`, and per-project `envFile` may all be configured as before.
+
+Set `secretsMode: klav` when Klav owns application secrets. This mode requires `klav.mode: proxy` (Klav Cloud or self-hosted `klav-proxy`; never the legacy master-password-in-YAML agent mode) and fails config loading if `llmProxy`, `mcpProxy`, or any project `envFile` is also present, preventing two competing credential proxies or plaintext `.env` files in Klav-managed VMs.
+
+| Stays on the sentinel host in both modes | Moves to Klav in `secretsMode: klav` |
+|---|---|
+| Sentinel infrastructure credentials: Boat/Celesto API or OAuth credentials, `controlSecret`, dashboard auth secret, and `edgeWorkerSecret` | LLM credentials and routing (`klav.anthropicProfile` / `klav.openaiProfile` or per-project overrides) |
+| Optional local CLI OAuth session files from `t3.persistProviderSessions` (Antigravity/Devin need these inside each VM) | Remote MCP server credentials, configured in Klav and merged into T3 through Klav's MCP gateway |
+| Non-secret runtime config and snapshots | Project API keys, database URLs, and other `.env` values (`klav.toml`, Klav environments, or sandbox profiles) |
+
+Legacy `klav.mode: agent` still loads in standalone mode for backwards compatibility, but startup logs a deprecation warning because it stores the Klav master password in `sentinel.yaml`. Migrate to `klav.mode: proxy` plus `secretsMode: klav`.
+
+---
+
 ## Klav Cloud hosted proxy
 
 Klav can issue each chat VM a short-lived sandbox package whose outbound API calls go through the hosted proxy at `proxy.klav.dev` (ADR 0051). This is the simplest zero-trust setup: **no Tailscale, no `llmProxy`, and no real Anthropic/OpenAI/API key ever enters a Boat VM**. The VM sees only local `127.0.0.1:8790` URLs and the placeholder token `klav-placeholder`; `klav-forward` authenticates the sandbox to Klav Cloud.
@@ -190,6 +206,8 @@ Klav can issue each chat VM a short-lived sandbox package whose outbound API cal
 Copy-ready shape after replacing the issuer and artifact coordinates (Boat OAuth + persistent provider sign-ins + Claude/Codex through a `cliproxy` or provider profile):
 
 ```yaml
+secretsMode: klav
+
 provider:
   type: boat-api
   clientId: ${BOAT_OAUTH_CLIENT_ID}
@@ -227,7 +245,7 @@ Operational notes:
 
 - `klav.anthropicProfile` writes `~/.claude/settings.json` with `ANTHROPIC_BASE_URL=http://127.0.0.1:8790/<profile>` and `ANTHROPIC_AUTH_TOKEN=klav-placeholder`. `klav.openaiProfile` appends `OPENAI_BASE_URL` and `OPENAI_API_KEY=klav-placeholder` to `~/.klav-forward/env.sh` and `env.systemd`.
 - Effective LLM profile names are automatically included in the `--profile` list of `klav sandbox start`; they do not also need to be listed in `profiles`. Names must use Klav's safe alphabet: lowercase letters, digits and hyphens.
-- **Precedence:** when sentinel's legacy `llmProxy` is configured and active, it wins for Anthropic routing. Sentinel logs one warning if `klav.anthropicProfile` is also set; remove `llmProxy` for the Klav Cloud setup above. `mcpProxy` and `t3.persistProviderSessions` are independent and unchanged.
+- **Boundary:** `secretsMode: klav` rejects `llmProxy`, `mcpProxy`, and project `envFile` at config load. In standalone mode the legacy precedence is unchanged: an active `llmProxy` still wins for Anthropic routing and sentinel logs one warning if `klav.anthropicProfile` is also set. `t3.persistProviderSessions` remains allowed in both modes because those CLI OAuth session files are local runtime state, not application secrets.
 - During `bake base`, `klav.forwarderUrl` + `klav.forwarderSha256` download `klav-forward`, verify it with `sha256sum`, and install it as `/usr/local/bin/klav-forward` mode `0755`. Both fields must be set together. `klav.forwardBinaryPath` remains supported for a locally built binary. With `klav.mode: proxy`, the bake fails clearly if no `klav-forward` is available.
 - `klav.proxyPort` is now optional. Keep it for a self-hosted `klav-proxy serve` when you need a non-default port; omit it for Klav Cloud so the `klav` CLI follows the issuer grant's hosted route. Self-hosted Tailscale settings (`tailscaleOauthFile`, `tailnetUpScriptPath`) remain backwards compatible but are unnecessary for Klav Cloud.
 - `klav sandbox start/stop --json` errors are surfaced with their structured `error`, `message` and `next` fields. Sandbox package material (`ksb1_...`) is redacted before errors are logged or stored. A hosted-proxy reset generally means re-linking/re-approving the issuer and re-baking `base-t3` with a current `klav-forward`.

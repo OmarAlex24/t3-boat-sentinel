@@ -8,6 +8,8 @@ import { normalizeAutoKillRunawayConfig, type AutoKillRunawayConfig, type Resolv
 
 export type { AutoKillRunawayConfig, ResolvedAutoKillRunawayConfig } from "./watchdog-runaway.ts";
 
+export type SecretsMode = "standalone" | "klav";
+
 /** Default hours to keep a parked (settled) VM stopped in Boat before retiring it to read-only (2 days). */
 export const DEFAULT_PARKED_TTL_HOURS = 48;
 /** Default cap on parked (settled) VMs kept stopped in Boat (0 disables the cap). */
@@ -475,6 +477,12 @@ export interface SentinelConfig {
   listenPort: number;
   stateDir: string;
   controlSecret: string;
+  /**
+   * Secret ownership mode. Omitted means "standalone" for backwards compatibility: sentinel's own
+   * llmProxy/mcpProxy/project envFile mechanisms remain available. "klav" delegates LLM, MCP and
+   * project environment secrets to Klav and rejects those competing standalone mechanisms.
+   */
+  secretsMode?: SecretsMode;
   notifyUrl?: string;
   t3: {
     /** Exact T3 semver to pin (recommended, e.g. "0.0.48") or "latest". */
@@ -580,6 +588,79 @@ export function expandEnvPlaceholders(raw: string, env: Record<string, string | 
   });
 }
 
+export function effectiveSecretsMode(config: Pick<SentinelConfig, "secretsMode">): SecretsMode {
+  return config.secretsMode ?? "standalone";
+}
+
+/** Public, non-secret summary of where secrets are delegated and which CLI sessions stay local. */
+export function secretsModeStatus(config: Pick<SentinelConfig, "secretsMode" | "t3">): {
+  mode: SecretsMode;
+  localCliSessionPersistence: {
+    active: boolean;
+    providerInstances: string[];
+  };
+} {
+  const providerInstances = [...(config.t3.persistProviderSessions ?? [])];
+  return {
+    mode: effectiveSecretsMode(config),
+    localCliSessionPersistence: {
+      active: providerInstances.length > 0,
+      providerInstances,
+    },
+  };
+}
+
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function validateKlavSecretsModeBoundaries(parsed: Record<string, unknown>, secretsMode: SecretsMode): void {
+  if (secretsMode !== "klav") return;
+
+  const rawKlav = parsed.klav;
+  if (!rawKlav || typeof rawKlav !== "object" || Array.isArray(rawKlav)) {
+    throw new Error(
+      'Config secretsMode: "klav" requires top-level klav with mode: "proxy". Klav mode uses klav-proxy / Klav Sentinel, so no Klav master password is stored on sentinel; configure klav.mode: "proxy" or use secretsMode: "standalone".',
+    );
+  }
+  const klav = rawKlav as Record<string, unknown>;
+  if (klav.mode !== "proxy") {
+    const got = typeof klav.mode === "string" ? ` (got "${klav.mode}")` : "";
+    const agentDetail =
+      klav.mode === "agent"
+        ? ' klav.mode: "agent" stores the Klav master password in sentinel.yaml; migrate to klav-proxy / Klav Sentinel instead.'
+        : "";
+    throw new Error(
+      `Config secretsMode: "klav" requires klav.mode: "proxy"${got}. Klav mode uses klav-proxy / Klav Sentinel, so no Klav master password is stored on sentinel.${agentDetail} Configure klav.mode: "proxy" or use secretsMode: "standalone".`,
+    );
+  }
+  if (hasOwn(klav, "masterPassword")) {
+    throw new Error(
+      'Config conflict: secretsMode: "klav" does not allow klav.masterPassword. Remove it from sentinel.yaml; klav-proxy / Klav Sentinel owns the master secret and sentinel only needs an approved issuer agent.',
+    );
+  }
+  if (hasOwn(parsed, "llmProxy")) {
+    throw new Error(
+      'Config conflict: secretsMode: "klav" cannot be combined with llmProxy. Remove llmProxy and configure klav.anthropicProfile / klav.openaiProfile (or projects.<name>.klav.anthropicProfile/openaiProfile) instead.',
+    );
+  }
+  if (hasOwn(parsed, "mcpProxy")) {
+    throw new Error(
+      'Config conflict: secretsMode: "klav" cannot be combined with mcpProxy. Remove mcpProxy and configure remote MCP servers in Klav; sentinel already merges Klav\'s MCP gateway into T3 inside each VM.',
+    );
+  }
+
+  const projects = parsed.projects;
+  if (!projects || typeof projects !== "object" || Array.isArray(projects)) return;
+  for (const [name, rawProject] of Object.entries(projects as Record<string, unknown>)) {
+    if (rawProject && typeof rawProject === "object" && !Array.isArray(rawProject) && hasOwn(rawProject, "envFile")) {
+      throw new Error(
+        `Config conflict: secretsMode: "klav" cannot be combined with projects.${name}.envFile. Remove envFile and manage project environment variables in Klav (klav.toml, environments, or sandbox profiles) instead of plaintext .env files.`,
+      );
+    }
+  }
+}
+
 export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentinel.yaml"): SentinelConfig {
   const abs = resolve(configPath);
   const raw = expandEnvPlaceholders(readFileSync(abs, "utf8"));
@@ -587,6 +668,13 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
   if (!parsed || typeof parsed !== "object") {
     throw new Error(`Invalid YAML config at ${abs}`);
   }
+
+  const rawSecretsMode: unknown = (parsed as Record<string, unknown>).secretsMode;
+  if (rawSecretsMode !== undefined && rawSecretsMode !== "standalone" && rawSecretsMode !== "klav") {
+    throw new Error(`Invalid secretsMode ${JSON.stringify(rawSecretsMode)}: expected "standalone" or "klav"`);
+  }
+  const secretsMode = (rawSecretsMode ?? "standalone") as SecretsMode;
+  validateKlavSecretsModeBoundaries(parsed as Record<string, unknown>, secretsMode);
 
   const domain = requireString(parsed.domain, "domain").replace(/^https?:\/\//, "").replace(/\/+$/, "");
   const controlHost = (parsed.controlHost ?? `ctrl.${domain}`).replace(/^https?:\/\//, "").replace(/\/+$/, "");
@@ -988,6 +1076,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     listenPort,
     stateDir,
     controlSecret,
+    secretsMode,
     notifyUrl: parsed.notifyUrl,
     t3,
     boat,

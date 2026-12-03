@@ -11,7 +11,7 @@ import {
   type SandboxProvider,
 } from "./providers/index.ts";
 import { createBoatOAuthManagerFromConfig, type BoatOAuthManager } from "./boat-oauth.ts";
-import { loadConfig, type SentinelConfig } from "./config.ts";
+import { effectiveSecretsMode, loadConfig, type SentinelConfig } from "./config.ts";
 import { ControlPlane } from "./control.ts";
 import { DashboardAuth } from "./dashboard-auth.ts";
 import { HubServer, type HubMediaWsData, type HubSocketData, type HubTunnelWsData, type HubWsData } from "./hub.ts";
@@ -50,6 +50,22 @@ export function hubT3VersionWarning(config: SentinelConfig): string | null {
     "[sentinel] warning: t3.version is \"latest\". Pin an exact T3 version in sentinel.yaml " +
     "matching your Desktop/Mobile clients; \"latest\" can change under existing Hub chats and makes bakes harder to reproduce."
   );
+}
+
+export function klavAgentModeDeprecationWarning(config: SentinelConfig): string | null {
+  if (config.klav?.mode !== "agent") return null;
+  return (
+    '[klav] warning: klav.mode "agent" is deprecated because it stores the Klav master password in sentinel.yaml. ' +
+    'Migrate to klav.mode "proxy" with secretsMode "klav" so klav-proxy / Klav Sentinel owns secrets without a master password on sentinel.'
+  );
+}
+
+export function secretsModeStartupLog(config: SentinelConfig): string {
+  const mode = effectiveSecretsMode(config);
+  const detail = mode === "klav" ? "LLM/MCP/project env secrets delegated to Klav" : "standalone secret ownership";
+  const sessions = config.t3.persistProviderSessions ?? [];
+  const sessionNote = sessions.length > 0 ? `; local CLI session persistence active for ${sessions.join(", ")}` : "";
+  return `[sentinel] secrets mode: ${mode} (${detail}${sessionNote})`;
 }
 
 export function createSentinelServer(
@@ -298,8 +314,11 @@ async function main(): Promise<void> {
       }
       const versionWarning = hubT3VersionWarning(config);
       if (versionWarning) console.warn(versionWarning);
+      const klavDeprecationWarning = klavAgentModeDeprecationWarning(config);
+      if (klavDeprecationWarning) console.warn(klavDeprecationWarning);
       const handle = createSentinelServer(config);
       console.log(`[sentinel] listening on http://${handle.server.hostname}:${handle.server.port}`);
+      console.log(secretsModeStartupLog(config));
       console.log(`[sentinel] control panel: https://${config.controlHost}`);
       if (config.hub) {
         console.log(`[sentinel] hub (1-env multiplexer): https://${config.hub.host} (max ${config.hub.maxSandboxes} sandboxes)`);
