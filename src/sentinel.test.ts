@@ -834,6 +834,7 @@ describe("LifecycleManager hardening", () => {
     expect(bakeScript()).toContain("T3_PREPARE_ACP_AGENTS='devin'");
     expect(bakeScript()).toContain("T3_INSTALL_PROVIDERS='antigravity'");
     expect(bakeScript()).toContain("T3_PREINSTALL_BROWSER=1");
+    expect(bakeScript()).toContain("BAKE_PIN_BUN=1");
     expect(bakeScript()).not.toContain("T3_VERIFY_");
     expect(settingsUploads().map((u) => u.local)).toEqual([settingsFile]);
 
@@ -841,6 +842,7 @@ describe("LifecycleManager hardening", () => {
     expect(bakeScript()).toContain("T3_VERIFY_ACP_AGENTS='devin'");
     expect(bakeScript()).toContain("T3_VERIFY_PROVIDERS='antigravity'");
     expect(bakeScript()).not.toContain("T3_PREINSTALL_BROWSER=1");
+    expect(bakeScript()).not.toContain("BAKE_PIN_BUN=1");
     expect(bakeScript()).not.toContain("T3_PREPARE_ACP_AGENTS");
     expect(bakeScript()).not.toContain("T3_INSTALL_PROVIDERS");
     expect(bakeScript()).not.toContain("BAKE_FAST=1");
@@ -856,6 +858,136 @@ describe("LifecycleManager hardening", () => {
     });
     await lifecycle.bake("my-app", { t3Version: "0.1.14", fastProjectBake: true });
     expect(bakeScript()).toContain("BAKE_FAST=1");
+  });
+
+  test("a bake from a snapshot waits for Boat to finish restoring the VM's home before writing to it, and syncs before the stop", async () => {
+    const config = makeTestConfig();
+    const state = new StateStore(config.stateDir, config);
+    const boat = new MockBoat();
+    const lifecycle = new LifecycleManager(config, state, boat);
+    let execsAtStop = -1;
+    const stop = boat.stop.bind(boat);
+    boat.stop = async (id: string) => {
+      execsAtStop = boat.execScripts.length;
+      return stop(id);
+    };
+    const isHydrationWait = (s: string) => s.includes("/var/lib/ascii-lazy");
+
+    // A fresh Ubuntu VM has nothing to restore
+    await lifecycle.bake("base");
+    expect(boat.created[0].from).toBeUndefined();
+    expect(boat.execScripts.some(isHydrationWait)).toBe(false);
+    expect(boat.execScripts[execsAtStop - 1]).toBe("sync");
+
+    // From base-t3: the wait comes before anything the bake writes (uploads, bakeCmd)
+    boat.execScripts = [];
+    await lifecycle.bake("my-app");
+    expect(boat.created[1].from).toBe("base-t3");
+    expect(boat.execScripts.findIndex(isHydrationWait)).toBe(0);
+    expect(boat.execScripts.indexOf("git pull && pnpm install")).toBeGreaterThan(0);
+    expect(boat.execScripts[execsAtStop - 1]).toBe("sync");
+  });
+
+  test("the restore wait reads Boat's ascii-lazyfs markers: none means no wait, otherwise hydration-done and the home off FUSE, bounded", async () => {
+    const config = makeTestConfig();
+    // The VM's marker dir, mount table and home, faked locally; the wait script itself runs for real
+    const lazy = join(config.stateDir, "ascii-lazy");
+    const mounts = join(config.stateDir, "mounts");
+    const home = join(config.stateDir, "home");
+    mkdirSync(home);
+    const state = new StateStore(config.stateDir, config);
+    const boat = new MockBoat();
+    boat.snapshots.add("base-t3");
+    let waits = 0;
+    let firstWriteAt = 0;
+    boat.execHook = (_id, script) => {
+      if (!script.includes("/var/lib/ascii-lazy")) {
+        if (!firstWriteAt) firstWriteAt = Date.now();
+        return undefined;
+      }
+      waits += 1;
+      const proc = Bun.spawn(["bash", "-c", script.replaceAll("/var/lib/ascii-lazy", lazy).replaceAll("/proc/mounts", mounts)], {
+        env: { ...process.env, HOME: home },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      return Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]).then(([exitCode, stdout, stderr]) => ({
+        exitCode,
+        stdout,
+        stderr,
+      }));
+    };
+    const lifecycle = new LifecycleManager(config, state, boat);
+    const logs: string[] = [];
+    const origLog = console.log;
+    const origWarn = console.warn;
+    console.log = (...args: unknown[]) => void logs.push(args.map(String).join(" "));
+    console.warn = (...args: unknown[]) => void logs.push(args.map(String).join(" "));
+    cleanups.push(() => {
+      console.log = origLog;
+      console.warn = origWarn;
+    });
+    const homeOnFuse = `ascii-lazyfs ${home} fuse rw,nosuid,nodev,relatime,user_id=0,group_id=0 0 0\n/dev/vda1 / ext4 rw 0 0\n`;
+    // After the retire, an open SQLite file can stay on the old mount: only the home itself counts
+    const homeRetired = `/dev/vda1 / ext4 rw 0 0\nascii-lazyfs ${home}/.t3/userdata/statev2.sqlite fuse rw 0 0\n`;
+
+    // No marker dir (another provider, another Boat version): the bake goes on at once
+    let started = Date.now();
+    firstWriteAt = 0;
+    await lifecycle.bake("my-app");
+    expect(waits).toBe(1);
+    expect(firstWriteAt - started).toBeLessThan(900);
+
+    // Still hydrating: hydration-done alone is not enough, the home must also leave FUSE
+    mkdirSync(lazy);
+    writeFileSync(mounts, homeOnFuse);
+    setTimeout(() => writeFileSync(join(lazy, "hydration-done"), ""), 400);
+    setTimeout(() => writeFileSync(mounts, homeRetired), 1_600);
+    started = Date.now();
+    firstWriteAt = 0;
+    await lifecycle.bake("my-app");
+    expect(firstWriteAt - started).toBeGreaterThanOrEqual(1_600);
+    expect(logs.some((l) => l.includes("[bake] my-app: Boat finished restoring the home of sb-2"))).toBe(true);
+
+    // Never finishes: the wait gives up with a clear warning and the bake goes on
+    rmSync(join(lazy, "hydration-done"));
+    writeFileSync(mounts, homeOnFuse);
+    lifecycle.snapshotRestoreWaitSecs = 1;
+    await lifecycle.bake("my-app");
+    expect(logs.some((l) => l.includes("[bake] my-app: Boat is still restoring the home of sb-3 after 1s"))).toBe(true);
+    expect(boat.savedSnapshots.map((s) => s.name)).toEqual(["env-my-app", "env-my-app", "env-my-app"]);
+  }, 20_000);
+
+  test("a project bake with a repo refuses to save a workdir that is not a git repository", async () => {
+    const config = makeTestConfig();
+    // What env-t3-boat-sentinel held on 2026-12-03: the bake's last writes, no checkout
+    const workdir = join(config.stateDir, "vm-workdir");
+    mkdirSync(join(workdir, "node_modules", "yaml"), { recursive: true });
+    writeFileSync(join(workdir, "bun.lock"), "{}\n");
+    const state = new StateStore(config.stateDir, config);
+    const boat = new MockBoat();
+    // The workdir check runs for real, against the local folder
+    boat.execHook = (_id, script) => {
+      if (!script.includes("refusing to save broken snapshot")) return undefined;
+      const proc = Bun.spawnSync(["bash", "-c", script]);
+      return Promise.resolve({ exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() });
+    };
+    const lifecycle = new LifecycleManager(config, state, boat);
+
+    // Without a repo, a plain folder is a valid workdir, as before
+    config.projects["my-app"] = { ...config.projects["my-app"]!, workdir };
+    await lifecycle.bake("my-app");
+    expect(boat.savedSnapshots.map((s) => s.name)).toEqual(["env-my-app"]);
+
+    config.projects["my-app"] = { ...config.projects["my-app"]!, repo: "https://github.com/acme/my-app.git" };
+    await expect(lifecycle.bake("my-app")).rejects.toThrow(`project workdir ${workdir} is not a git repository after bakeCmd`);
+    expect(boat.savedSnapshots).toHaveLength(1);
+    expect(boat.deleted).toContain("sb-2");
+
+    const init = Bun.spawnSync(["git", "init", "-q", workdir]);
+    expect(init.exitCode).toBe(0);
+    await lifecycle.bake("my-app");
+    expect(boat.savedSnapshots).toHaveLength(2);
   });
 
   test("project bakes record the project as the bake VM's T3 reports it: shell row, refs and default branch", async () => {
@@ -7562,6 +7694,30 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     expect(clone.boat.execScripts.some((s) => s.includes(REPO_SYNC_MARKER))).toBe(false);
   });
 
+  test("a fresh chat VM whose snapshot kept the workdir but lost its .git re-clones the project's repo before bootCmd and T3", async () => {
+    const vm = startFakeVmT3Server("vm-reclone");
+    cleanups.push(() => vm.server.stop(true));
+    const repo = "https://github.com/acme/my-app.git";
+    const isClone = (s: string) => s.includes("git clone") && s.includes(`'${repo}'`);
+    // The default mock VM answers the sync with `not-a-repository`: a workdir with no .git
+    const { handle, boat } = await startHubWithVm(vm, "t3-sentinel-hub-reclone-", {
+      patchConfig: (c) => ({ ...c, projects: { "my-app": { ...c.projects["my-app"]!, repo } } }),
+    });
+    await handle.hub!.spawnSandboxForThread("my-app", "thread-reclone");
+    const syncAt = boat.execScripts.findIndex((s) => s.includes(REPO_SYNC_MARKER));
+    const cloneAt = boat.execScripts.findIndex(isClone);
+    expect(syncAt).toBeGreaterThanOrEqual(0);
+    expect(cloneAt).toBeGreaterThan(syncAt);
+    expect(boat.execScripts[cloneAt]).toContain("'/home/user/my-app'");
+    expect(cloneAt).toBeLessThan(boat.execScripts.indexOf("git fetch origin")); // the project's bootCmd
+    expect(cloneAt).toBeLessThan(boat.execScripts.findIndex((s) => s.includes(RUN_PROVISION)));
+
+    // Without a repo there is nothing to clone: the workdir is left as it is
+    const noRepo = await startHubWithVm(vm, "t3-sentinel-hub-reclone-norepo-");
+    await noRepo.handle.hub!.spawnSandboxForThread("my-app", "thread-norepo");
+    expect(noRepo.boat.execScripts.some((s) => s.includes("git clone"))).toBe(false);
+  });
+
   test("chat-scoped RPCs with no explicit route reach only their chat's VM; a gone VM gets a typed error, never another VM", async () => {
     const vm1 = startFakeVmT3Server("vm1");
     const vm2 = startFakeVmT3Server("vm2", { attachments: ["att-on-vm2"] });
@@ -11427,6 +11583,52 @@ describe("repo sync to remote (fresh chat VMs)", () => {
     // Nothing was touched
     expect(git(work, "rev-parse", "HEAD")).toBe(before);
     expect(existsSync(join(work, "stray.log"))).toBe(true);
+  });
+
+  test("a fresh VM whose snapshot lost the checkout ends with a clean clone of the repo and no truncated Bun cache", async () => {
+    const { root, origin } = setupRepos();
+    const originHead = git(origin, "rev-parse", "main");
+    // What env-t3-boat-sentinel held on 2026-12-03: a lockfile and half the deps, no .git
+    const workdir = join(root, "vm", "my-app");
+    mkdirSync(join(workdir, "node_modules", "typescript", "bin"), { recursive: true });
+    writeFileSync(join(workdir, "bun.lock"), "lock-rewritten-by-install\n");
+    const vmHome = join(root, "vm-home");
+    const bunCache = join(vmHome, ".bun", "install", "cache", "typescript@5.9.3@@@1", "bin");
+    mkdirSync(bunCache, { recursive: true });
+
+    const config = makeTestConfig();
+    const state = new StateStore(config.stateDir, config);
+    const boat = new MockBoat();
+    // The sync and the repair run for real, against the local checkout; everything else is mocked
+    boat.execHook = (_id, script) => {
+      if (!script.includes(workdir) || script.includes(RUN_PROVISION)) return undefined;
+      const r = Bun.spawnSync(["bash", "-c", script], { env: { ...gitEnv, HOME: vmHome } });
+      return Promise.resolve({ exitCode: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() });
+    };
+    const lifecycle = new LifecycleManager(config, state, boat);
+    const res = await lifecycle.provisionStandaloneVm({
+      sandboxId: "sb-broken",
+      watchdogSlotKey: "hub:sb-broken",
+      environmentId: "env",
+      label: "Boat",
+      projectName: "my-app",
+      project: { snapshot: "env-my-app", repo: origin, workdir },
+      watchdogSecret: "w",
+      llmToken: null,
+      mintToken: false,
+      syncRepoToRemote: true,
+    });
+
+    expect(res.repoSync).toEqual({ status: "skipped", reason: "not-a-repository" });
+    expect(git(workdir, "rev-parse", "--show-toplevel")).toBe(workdir);
+    expect(git(workdir, "rev-parse", "HEAD")).toBe(originHead);
+    expect(git(workdir, "remote", "get-url", "origin")).toBe(origin);
+    expect(git(workdir, "status", "--porcelain")).toBe("");
+    expect(readFileSync(join(workdir, "bun.lock"), "utf8")).toBe("lock-v1\n");
+    expect(existsSync(join(workdir, "node_modules"))).toBe(false);
+    expect(existsSync(join(vmHome, ".bun", "install", "cache"))).toBe(false);
+    // A later sync sees a healthy checkout
+    expect(runSync(workdir).result).toMatchObject({ status: "synced", to: originHead, branch: "main" });
   });
 
   test("unexpected output is a failure, never a throw", () => {

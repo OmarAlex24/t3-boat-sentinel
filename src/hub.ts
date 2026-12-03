@@ -41,7 +41,14 @@ import {
   type ProjectKlavConfig,
   type SentinelConfig,
 } from "./config.ts";
-import { DEFAULT_DISPATCH_TIMEOUT_MS, HubMcpHandler, formatRpcFailure, type HubParkRequest, type HubSandboxPhase } from "./hub-mcp.ts";
+import {
+  DEFAULT_DISPATCH_TIMEOUT_MS,
+  HubMcpHandler,
+  formatRpcFailure,
+  type HubDelegatedFrom,
+  type HubParkRequest,
+  type HubSandboxPhase,
+} from "./hub-mcp.ts";
 import { HubMcpOAuthHandler } from "./hub-mcp-oauth.ts";
 import { isChildThreadRow, isLiveThreadRow, parkBlocker, vmCloseBlocker } from "./hub-park-guard.ts";
 import { VmHealthMonitor, parseRunawayKilledDetail, type VmHealthSandbox } from "./hub-vm-health.ts";
@@ -262,11 +269,11 @@ interface PendingUpstreamCall {
   vmProjectId?: string;
   hubProjectId?: string;
   tag?: string;
-  /** Called with the upstream Exit before it is relayed to the client. */
+  /** Called with the upstream Exit before it is relayed to the client; it may replace a Success `value`. */
   onExit?: (exit: { _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }) => void;
   /** Called instead of failing the client's request when the VM connection is lost before the call ends. */
   onLost?: () => void;
-  /** Sees each chunk's values before they are relayed to the client. */
+  /** Sees each chunk's values before they are relayed to the client; it may replace entries of `values`. */
   onValues?: (values: unknown[]) => void;
 }
 
@@ -3223,7 +3230,9 @@ export class HubServer {
         const sb = await this.resolveSandboxForThread(tid);
         const bridge = await this.ensureBridgeOpen(sb);
         // The Hub's placeholder snapshot is sequence 0: a VM must answer such a client with a full snapshot
-        bridge.forwardToClient(ws, reqId, tag, tag === "orchestration.subscribeThread" ? withoutZeroCursor(payload) : payload, headers);
+        const forwarded = tag === "orchestration.subscribeThread" ? withoutZeroCursor(payload) : payload;
+        const { onExit, onValues } = this.delegatedFromHooks(tag, tid);
+        bridge.forwardToClient(ws, reqId, tag, forwarded, headers, onExit, undefined, onValues);
       } catch (err) {
         this.sendTypedFailure(ws, reqId, tag, payload, err instanceof Error ? err.message : String(err));
       }
@@ -3813,14 +3822,15 @@ export class HubServer {
     reqId: string | number,
     tag: string,
     payload: unknown,
-    projection: Record<string, unknown> | null,
+    hubProjection: Record<string, unknown> | null,
   ): void {
+    const tid = extractThreadId(payload)!;
+    const projection = this.servedProjection(tid, hubProjection);
     if (tag === "orchestration.getThreadProjection") {
       if (projection) sendRpcExitSuccess(ws, reqId, projection);
       else this.sendTypedFailure(ws, reqId, tag, payload, "This chat's VM is asleep and the Hub has no copy of it yet.");
       return;
     }
-    const tid = extractThreadId(payload)!;
     ws.data.localStreams.set(String(reqId), { rawId: reqId, tag, payload });
     const subs = this.localThreadSubs.get(tid) ?? [];
     subs.push({ ws, reqId, payload, headers: [], servedSnapshot: projection !== null });
@@ -3848,7 +3858,8 @@ export class HubServer {
    * that kept the client's own copy (got only `synchronized`) is left alone, so a projection without
    * history never replaces it.
    */
-  private pushLocalThreadSnapshot(threadId: string, projection: Record<string, unknown>, onlyServed = false): void {
+  private pushLocalThreadSnapshot(threadId: string, hubProjection: Record<string, unknown>, onlyServed = false): void {
+    const projection = this.servedProjection(threadId, hubProjection);
     for (const sub of this.liveLocalThreadSubs(threadId)) {
       if (onlyServed && !sub.servedSnapshot) continue;
       sub.servedSnapshot = true;
@@ -3866,6 +3877,7 @@ export class HubServer {
     this.localThreadSubs.delete(threadId);
     if (subs.length === 0) return;
     const bridge = this.bridges.get(sb.sandboxId);
+    const { onValues } = this.delegatedFromHooks("orchestration.subscribeThread", threadId);
     for (const sub of subs) {
       sub.ws.data.localStreams.delete(String(sub.reqId));
       if (!bridge?.isOpen()) {
@@ -3877,8 +3889,46 @@ export class HubServer {
         const { afterSequence: _hubCopyCursor, ...rest } = (sub.payload ?? {}) as Record<string, unknown>;
         payload = rest;
       }
-      bridge.forwardToClient(sub.ws, sub.reqId, "orchestration.subscribeThread", payload, sub.headers);
+      bridge.forwardToClient(sub.ws, sub.reqId, "orchestration.subscribeThread", payload, sub.headers, undefined, undefined, onValues);
     }
+  }
+
+  /** The remote parent a chat launched over a peer link named (`delegatedFrom`), if any. */
+  private delegatedFromOf(threadId: string): HubDelegatedFrom | undefined {
+    return this.state.getHub()?.threadLinkOrigins?.[threadId]?.delegatedFrom;
+  }
+
+  /** A Hub-built thread projection as served: a chat delegated over a peer link names its parent, as from its VM. */
+  private servedProjection(threadId: string, projection: Record<string, unknown> | null): Record<string, unknown> | null {
+    const delegatedFrom = projection ? this.delegatedFromOf(threadId) : undefined;
+    return delegatedFrom ? projectionWithDelegatedFrom(projection, delegatedFrom) : projection;
+  }
+
+  /**
+   * Hooks for a chat's thread stream or projection read answered by its VM: a chat delegated over a peer
+   * link gets its `delegatedFrom` on the thread record the app opens (its lineage, timeline line and
+   * breadcrumb read it there, not from the sidebar row). None for any other chat or RPC, so their
+   * frames pass through untouched.
+   */
+  private delegatedFromHooks(
+    tag: string,
+    threadId: string,
+  ): { onExit?: PendingUpstreamCall["onExit"]; onValues?: PendingUpstreamCall["onValues"] } {
+    if (tag !== "orchestration.subscribeThread" && tag !== "orchestration.getThreadProjection") return {};
+    const delegatedFrom = this.delegatedFromOf(threadId);
+    if (!delegatedFrom) return {};
+    if (tag === "orchestration.getThreadProjection") {
+      return {
+        onExit: (exit) => {
+          if (exit._tag === "Success") exit.value = projectionWithDelegatedFrom(exit.value, delegatedFrom);
+        },
+      };
+    }
+    return {
+      onValues: (values) => {
+        for (let i = 0; i < values.length; i++) values[i] = threadStreamItemWithDelegatedFrom(values[i], threadId, delegatedFrom);
+      },
+    };
   }
 
   /** True when the thread's VM is running (commands for it go straight through). */
@@ -5124,9 +5174,8 @@ export class HubServer {
       const resumes = this.resumesOnWake(threadId);
       if (resumes) base = withPreparingShell(base, resumes.runId);
     }
-    if (base.delegatedFrom !== undefined) return base;
-    const delegatedFrom = this.state.getHub()?.threadLinkOrigins?.[threadId]?.delegatedFrom;
-    return delegatedFrom ? { ...base, delegatedFrom } : base;
+    const delegatedFrom = this.delegatedFromOf(threadId);
+    return delegatedFrom ? threadWithDelegatedFrom(base, delegatedFrom) : base;
   }
 
   /**
@@ -9277,6 +9326,38 @@ function withoutZeroCursor(payload: unknown): unknown {
   if (!payload || typeof payload !== "object") return payload;
   const { afterSequence, ...rest } = payload as Record<string, unknown>;
   return afterSequence === 0 ? rest : payload;
+}
+
+/**
+ * A chat's thread record (sidebar row, projection thread or thread event payload) naming the remote
+ * parent its peer link gave. T3 takes `delegatedFrom` only from link-stamped work, so a VM never has it
+ * for a chat the Hub launched there; a parent the VM names itself is kept.
+ */
+function threadWithDelegatedFrom<T>(thread: T, delegatedFrom: HubDelegatedFrom): T {
+  if (!thread || typeof thread !== "object" || (thread as { delegatedFrom?: unknown }).delegatedFrom !== undefined) return thread;
+  return { ...thread, delegatedFrom };
+}
+
+/** A thread projection with `delegatedFrom` on its thread record (`threadWithDelegatedFrom`). */
+function projectionWithDelegatedFrom<T>(projection: T, delegatedFrom: HubDelegatedFrom): T {
+  const thread = (projection as { thread?: unknown } | null)?.thread;
+  const served = threadWithDelegatedFrom(thread, delegatedFrom);
+  return served === thread ? projection : { ...projection, thread: served };
+}
+
+/**
+ * A `subscribeThread` item with `delegatedFrom` on the chat's thread record: in its snapshot, and in
+ * each `thread.*` event that carries the record (the app replaces its copy with the event's).
+ */
+function threadStreamItemWithDelegatedFrom(item: unknown, threadId: string, delegatedFrom: HubDelegatedFrom): unknown {
+  const it = item as { kind?: unknown; projection?: unknown; event?: { type?: unknown; payload?: { id?: unknown } } } | null;
+  if (it?.kind === "snapshot") {
+    const projection = projectionWithDelegatedFrom(it.projection, delegatedFrom);
+    return projection === it.projection ? item : { ...it, projection };
+  }
+  const event = it?.kind === "event" ? it.event : undefined;
+  if (typeof event?.type !== "string" || !event.type.startsWith("thread.") || event.payload?.id !== threadId) return item;
+  return { ...it, event: { ...event, payload: threadWithDelegatedFrom(event.payload, delegatedFrom) } };
 }
 
 export function rewriteProjectIds(val: unknown, fromId: string, toId: string): unknown {
