@@ -64,6 +64,24 @@ export function klavT3McpServersFromSetup(setupLines: readonly string[]): Record
   return servers;
 }
 
+/**
+ * Writes `klav-forward env` output as t3code.service's `EnvironmentFile=`. systemd expands nothing, so its
+ * `PATH=<shims>:"$PATH"` line left T3 with that literal PATH: no `tar` or `sh`, so provider updates failed and
+ * Antigravity's shell tool found no `bash`. `$PATH` becomes the user manager's PATH (what the unit has without this file), else this
+ * shell's. The supervisor loop in provision-base.sh sources the same file with bash and gets the same value.
+ */
+export function buildKlavSystemdEnvCommand(envShPath: string, envSystemdPath: string): string {
+  const awkScript = [
+    'BEGIN { base = ENVIRON["KLAV_BASE_PATH"] }',
+    '/^PATH=/ { out = ""; s = $0; while (match(s, /["]?[$][{]?PATH[}]?["]?/)) { out = out substr(s, 1, RSTART - 1) base; s = substr(s, RSTART + RLENGTH) } $0 = out s }',
+    "{ print }",
+  ].join(" ");
+  return [
+    `klav_base_path="$(systemctl --user show-environment 2>/dev/null | sed -n 's/^PATH=//p' || true)"`,
+    `sed -E "s/^export //; s/'//g" ${envShPath} | KLAV_BASE_PATH="\${klav_base_path:-$PATH}" awk ${shellQuote(awkScript)} > ${envSystemdPath}`,
+  ].join("\n");
+}
+
 export function buildKlavT3McpMergeCommand(input: {
   settingsPath: string;
   statePath: string;
@@ -482,7 +500,7 @@ export class KlavCliProvider implements KlavClient {
               ]
             : []),
           `chmod 600 ${remoteHome}/.klav-forward/env.sh`,
-          `sed -E "s/^export //; s/'//g" ${remoteHome}/.klav-forward/env.sh > ${remoteHome}/.klav-forward/env.systemd`,
+          buildKlavSystemdEnvCommand(`${remoteHome}/.klav-forward/env.sh`, `${remoteHome}/.klav-forward/env.systemd`),
           `chmod 600 ${remoteHome}/.klav-forward/env.systemd`,
           `grep -q 'klav-forward/env.sh' ${remoteHome}/.bashrc 2>/dev/null || echo '[ -f "$HOME/.klav-forward/env.sh" ] && source "$HOME/.klav-forward/env.sh"' >> ${remoteHome}/.bashrc`,
         ].join("\n"),
