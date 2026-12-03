@@ -130,6 +130,8 @@ export class LifecycleManager {
   private warnedKlavAnthropicPrecedence = false;
   /** How long a fresh chat VM may spend moving its checkout to the remote before booting anyway. */
   repoSyncTimeoutMs = 40_000;
+  /** How long a bake waits for Boat to finish restoring a temp VM made from a snapshot before going on anyway. */
+  snapshotRestoreWaitSecs = 300;
   private bakeTimer: ReturnType<typeof setInterval> | null = null;
   /** Tracks scheduled daily bake attempts by target -> YYYY-MM-DD so a failing bake doesn't retry every 15 min. */
   private scheduledBakeAttempted = new Map<string, string>();
@@ -867,6 +869,18 @@ export class LifecycleManager {
       abortable(this.boat.upload(tempId, localPath, remotePath, { signal }), signal);
 
     try {
+      // A VM made from a snapshot reports running while Boat still restores its home over FUSE: what the bake
+      // writes there before Boat retires that mount can be missing from the snapshot. Wait first (bounded).
+      if (fromSnapshot) {
+        const waitSecs = this.snapshotRestoreWaitSecs;
+        const [outcome, secs] = (await execOk(snapshotRestoreWaitScript(waitSecs), waitSecs + 30)).trim().split(" ");
+        if (outcome === "restored") console.log(`[bake] ${target}: Boat finished restoring the home of ${tempId} (waited ${secs}s)`);
+        else if (outcome === "timeout") {
+          console.warn(
+            `[bake] ${target}: Boat is still restoring the home of ${tempId} after ${waitSecs}s (no /var/lib/ascii-lazy/hydration-done, or /home/user still on FUSE); baking anyway, the snapshot may miss what is written now`,
+          );
+        }
+      }
       throwIfBakeCancelled(signal);
       beginStep("upload");
       const hasForwardBin = isBase && Boolean(this.config.klav?.forwardBinaryPath && existsSync(this.config.klav.forwardBinaryPath));
@@ -954,8 +968,11 @@ export class LifecycleManager {
         await execOk(project.bakeCmd, 900);
       }
       if (project?.workdir) {
+        // With a repo, a folder is not enough: chats boot from this checkout (and skip it silently without .git)
         await execOk(
-          `test -d ${shellQuote(project.workdir)} || { echo "[bake] project workdir ${project.workdir} is missing after bakeCmd; refusing to save broken snapshot" >&2; exit 1; }`,
+          project.repo
+            ? `git -C ${shellQuote(project.workdir)} rev-parse --git-dir >/dev/null 2>&1 || { echo "[bake] project workdir ${project.workdir} is not a git repository after bakeCmd; refusing to save broken snapshot" >&2; exit 1; }`
+            : `test -d ${shellQuote(project.workdir)} || { echo "[bake] project workdir ${project.workdir} is missing after bakeCmd; refusing to save broken snapshot" >&2; exit 1; }`,
           15,
         );
       }
@@ -1034,6 +1051,8 @@ export class LifecycleManager {
         });
       }
 
+      // Flush every write of the bake to the VM's disk before it stops and the snapshot is taken
+      await execOk("sync", 120);
       if (hasCapability(this.boat, "pause") && this.boat.pause) {
         beginStep("stop");
         await abortable(this.boat.pause(tempId), signal);
@@ -1420,13 +1439,17 @@ export class LifecycleManager {
     const repoSync = runsRepoSync ? await this.syncRepoToRemote(sandboxId, projectName, project!) : undefined;
     const repoSyncMs = Date.now() - repoSyncStartedAt;
 
-    // Self-heal if a project snapshot somehow missed `project.workdir` (prevents T3 project.create HTTP 500)
-    if (repoSync?.status === "skipped" && repoSync.reason === "no-workdir" && project) {
+    // Self-heal if a project snapshot somehow missed `project.workdir` (prevents T3 project.create HTTP 500), or
+    // kept the folder without its `.git` (a snapshot that lost the bake's early writes, its Bun cache truncated too)
+    const lostCheckout = repoSync?.status === "skipped" && repoSync.reason === "not-a-repository" && !!project?.repo;
+    if (repoSync?.status === "skipped" && (repoSync.reason === "no-workdir" || lostCheckout) && project) {
       if (project.repo) {
-        console.warn(`[sync] ${projectName} on ${sandboxId}: ${project.workdir} missing in snapshot; cloning ${project.repo} as fallback`);
+        console.warn(
+          `[sync] ${projectName} on ${sandboxId}: ${project.workdir} ${lostCheckout ? "is not a git repository" : "missing"} in snapshot; cloning ${project.repo} as fallback`,
+        );
         await this.boat.execOk(
           sandboxId,
-          `mkdir -p "$(dirname ${shellQuote(project.workdir)})" && git clone ${shellQuote(project.repo)} ${shellQuote(project.workdir)}`,
+          `rm -rf ${shellQuote(project.workdir)} ~/.bun/install/cache && mkdir -p "$(dirname ${shellQuote(project.workdir)})" && git clone ${shellQuote(project.repo)} ${shellQuote(project.workdir)}`,
           180,
         );
       } else {
@@ -1957,6 +1980,25 @@ export function gitIdentityScript(identity: GitIdentityConfig | null): string | 
 export function isRedundantAutoGitFetchBootCmd(bootCmd: string, workdir: string): boolean {
   const qDir = shellQuote(workdir);
   return bootCmd.trim() === `if [ -d ${qDir}/.git ]; then cd ${qDir} && git fetch origin --prune || true; fi`;
+}
+
+/**
+ * Waits until Boat's `ascii-lazyfs` has restored the VM's home: `/var/lib/ascii-lazy/hydration-done` exists
+ * and `$HOME` itself is no longer a FUSE mount (an open SQLite file may stay on the old mount below it).
+ * Without the marker dir (another provider or Boat version) it returns at once. Prints one line:
+ * `no-markers`, `restored <secs>` or `timeout <secs>`; always exits 0.
+ */
+function snapshotRestoreWaitScript(timeoutSecs: number): string {
+  return `d=/var/lib/ascii-lazy
+[ -d "$d" ] || { echo no-markers; exit 0; }
+SECONDS=0
+while [ "$SECONDS" -lt ${Math.max(1, Math.floor(timeoutSecs))} ]; do
+  if [ -e "$d/hydration-done" ] && ! awk -v h="$HOME" '$2 == h && $3 ~ /^fuse/ { f = 1 } END { exit !f }' /proc/mounts; then
+    echo "restored $SECONDS"; exit 0
+  fi
+  sleep 1
+done
+echo "timeout $SECONDS"`;
 }
 
 function lastJsonLine<T>(stdout: string): T {
