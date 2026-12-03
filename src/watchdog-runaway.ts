@@ -43,7 +43,23 @@ export const DEFAULT_AUTO_KILL_RUNAWAY: ResolvedAutoKillRunawayConfig = {
 };
 
 export const PROTECTED_RUNAWAY_COMMS = new Set(["t3", "klav-forward", "Xorg", "tailscaled", "systemd", "sshd", "dbus-daemon"]);
-export const PROVIDER_AGENT_CLIS = new Set(["claude", "devin", "codex", "cursor", "opencode", "antigravity", "gemini", "kiro", "pi", "fx", "muse"]);
+export const PROVIDER_AGENT_CLIS = new Set([
+  "claude",
+  "claude-code",
+  "devin",
+  "codex",
+  "cursor",
+  "cursor-agent",
+  "grok",
+  "opencode",
+  "antigravity",
+  "gemini",
+  "kiro",
+  "pi",
+  "fx",
+  "muse",
+]);
+export const DEFAULT_RETIRED_HOME_PREFIX = "/var/lib/ascii-lazy/retired/home";
 
 const AUTO_KILL_RUNAWAY_KEYS = [
   "saturatedIoSomeAvg300",
@@ -55,16 +71,52 @@ const AUTO_KILL_RUNAWAY_KEYS = [
   "cooldownSecs",
 ] as const;
 
-/** Numeric auto-kill settings with defaults; non-finite, null and unknown input never disables a safeguard. */
+function validAutoKillRunawayValue(key: keyof ResolvedAutoKillRunawayConfig, value: number): boolean {
+  switch (key) {
+    case "saturatedIoSomeAvg300":
+      return value >= 0 && value <= 100;
+    case "saturatedMemAvailPct":
+      return value >= 0 && value <= 95;
+    case "saturatedLoadPerCpu":
+      return value >= 0;
+    case "confirmScans":
+      return Number.isInteger(value) && value >= 1;
+    case "noProgressSecs":
+      return value >= 60;
+    case "termGraceMs":
+      return value >= 500 && value <= 60_000;
+    case "cooldownSecs":
+      return value >= 30;
+  }
+}
+
+/** Numeric auto-kill settings with defaults; non-finite, null, out-of-range and unknown input never disables a safeguard. */
 export function normalizeAutoKillRunawayConfig(raw: unknown): ResolvedAutoKillRunawayConfig {
   const out: ResolvedAutoKillRunawayConfig = { ...DEFAULT_AUTO_KILL_RUNAWAY };
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
   const record = raw as Record<string, unknown>;
   for (const key of AUTO_KILL_RUNAWAY_KEYS) {
     const value = record[key];
-    if (typeof value === "number" && Number.isFinite(value)) out[key] = value;
+    if (typeof value === "number" && Number.isFinite(value) && validAutoKillRunawayValue(key, value)) out[key] = value;
   }
   return out;
+}
+
+/** Map a cwd on a retired lazy-home mount back onto the live home tree. */
+export function normalizeRetiredHomePath(path: string, homeDir: string, extraRetiredPrefixes: Iterable<string> = []): string {
+  const home = homeDir.replace(/\/+$/, "") || "/";
+  const prefixes = [...new Set([DEFAULT_RETIRED_HOME_PREFIX, ...extraRetiredPrefixes])]
+    .filter((prefix) => typeof prefix === "string" && prefix.startsWith("/"))
+    .map((prefix) => prefix.replace(/\/+$/, "") || "/")
+    .sort((a, b) => b.length - a.length);
+  for (const prefix of prefixes) {
+    if (path === prefix) return home;
+    if (path.startsWith(`${prefix}/`)) {
+      const suffix = path.slice(prefix.length);
+      return home === "/" ? suffix : `${home}${suffix}`;
+    }
+  }
+  return path;
 }
 
 const NON_PROVIDER_AGENT_COMMS = new Set([
@@ -81,6 +133,18 @@ const NON_PROVIDER_AGENT_COMMS = new Set([
   "supervisord",
 ]);
 const AGENT_RUNTIME_TOKENS = new Set(["node", "node-mainthread", "mainthread", "bun", "bun-mainthread", "deno", "python", "python3"]);
+const RUNTIME_FLAGS_WITH_VALUE = new Set([
+  "--require",
+  "-r",
+  "--import",
+  "--loader",
+  "--experimental-loader",
+  "--inspect",
+  "--inspect-brk",
+  "--inspect-port",
+  "--cpu-prof-name",
+  "--diagnostic-dir",
+]);
 
 function commandTokenBasename(token: string): string {
   const clean = token.trim().replace(/^["']+|["']+$/g, "");
@@ -91,6 +155,14 @@ function commandLineTokens(cmdline: string): string[] {
   return cmdline.replaceAll("\0", " ").split(/\s+/).filter((token) => token.length > 0);
 }
 
+function isProviderAgentToken(token: string): boolean {
+  const clean = token.trim().replace(/^["']+|["']+$/g, "").toLowerCase();
+  const base = commandTokenBasename(token);
+  if (PROVIDER_AGENT_CLIS.has(base)) return true;
+  if (base !== "cli.js" && base !== "cli.mjs") return false;
+  return clean.split("/").some((part) => PROVIDER_AGENT_CLIS.has(part));
+}
+
 /** True when a command line is the T3 server, whatever runtime name the kernel comm carries. */
 export function isT3ServerCommandLine(cmdline: string | null | undefined): boolean {
   if (!cmdline) return false;
@@ -98,7 +170,15 @@ export function isT3ServerCommandLine(cmdline: string | null | undefined): boole
   for (let i = 0; i < tokens.length; i++) {
     const base = commandTokenBasename(tokens[i]!);
     if (base === "t3-server" || base === "t3-code") return true;
-    if (base === "t3" && tokens.slice(i + 1).some((token) => commandTokenBasename(token) === "serve")) return true;
+    if (
+      base === "t3" &&
+      tokens.slice(i + 1).some((token) => {
+        const subcommand = commandTokenBasename(token);
+        return subcommand === "serve" || subcommand === "__process-launcher";
+      })
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -117,11 +197,21 @@ export function isProviderAgentCli(comm: string | null | undefined, cmdline?: st
   const tokens = commandLineTokens(cmdline);
   if (tokens.length === 0) return false;
   const first = commandTokenBasename(tokens[0]!);
-  if (PROVIDER_AGENT_CLIS.has(first)) return true;
+  if (isProviderAgentToken(tokens[0]!)) return true;
   if (!AGENT_RUNTIME_TOKENS.has(normalizedComm) && !AGENT_RUNTIME_TOKENS.has(first)) return false;
+  let skipFlagValue = false;
   for (let i = 1; i < tokens.length; i++) {
-    if (tokens[i]!.startsWith("-")) continue;
-    return PROVIDER_AGENT_CLIS.has(commandTokenBasename(tokens[i]!));
+    const token = tokens[i]!;
+    if (skipFlagValue) {
+      skipFlagValue = false;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      const flag = token.split("=", 1)[0]!.toLowerCase();
+      if (RUNTIME_FLAGS_WITH_VALUE.has(flag) && !token.includes("=")) skipFlagValue = true;
+      continue;
+    }
+    return isProviderAgentToken(token);
   }
   return false;
 }
@@ -137,11 +227,17 @@ type Row = Record<string, unknown>;
 export interface OrphanCommandChatFact {
   threadId: string;
   updatedAgeSecs: number | null;
-  commands: { unknown: string } | { count: number; agentPid: number | null };
+  commands: { unknown: string } | { count: number; agentPid: number | null; agentComm?: string | null };
+  /** Raw cmdline of the mapped agent, used only to recognize runtime-hosted provider CLIs (never logged). */
+  agentCmdline?: string | null;
   /** Every descendant of the mapped agent, with no helper/age filter; null when no agent is mapped. */
   totalDescendants: number | null;
   /** Any non-system process whose cwd is the chat path or below it (raw or canonicalized). */
   anyProcUnderPath: boolean;
+  /** Any non-system process at or below the chat path other than the mapped agent and its ancestors. */
+  otherProcUnderPath: boolean;
+  /** A non-system process still sits on a retired home mount this scan could not map back. */
+  hasUnmappedRetiredMountProc: boolean;
 }
 
 export interface OrphanCommandScanState {
@@ -197,8 +293,10 @@ export function updateOrphanCommandScan(
     // helper-age descendants, while verification must see zero descendants at all. With no agent,
     // any non-system process at or below the chat path (raw or canonical) is enough to reject it.
     if (chat.commands.agentPid !== null) {
+      if (!isProviderAgentCli(chat.commands.agentComm, chat.agentCmdline ?? null)) continue;
       if (chat.totalDescendants !== 0) continue;
-    } else if (chat.anyProcUnderPath !== false) {
+      if (chat.otherProcUnderPath !== false) continue;
+    } else if (chat.anyProcUnderPath !== false || chat.hasUnmappedRetiredMountProc) {
       continue;
     }
 
@@ -283,6 +381,8 @@ export interface RunawayChatInput {
   commands: RunawayCommands;
   /** Raw cmdline of the mapped agent, used only to recognize runtime-hosted provider CLIs (never logged). */
   agentCmdline?: string | null;
+  /** Another non-archived, non-deleted thread uses the same normalized worktree path. */
+  sharedNonArchivedWorktree: boolean;
   /** Descendant command processes mapped to this chat (including parent/child nesting). */
   processes: RunawayProcess[];
 }
@@ -424,6 +524,7 @@ export function evaluateRunawayKill(
   for (const chat of input.chats) {
     const row = chat.row;
     if (!isLiveThreadRow(row) || waitsOnPerson(row)) continue;
+    if (chat.sharedNonArchivedWorktree) continue;
     if (waitingOnThreadOrWatch(chat)) continue;
     if (chat.updatedAgeSecs === null || chat.updatedAgeSecs < cfg.noProgressSecs) continue;
 

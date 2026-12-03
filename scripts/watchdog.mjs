@@ -16,8 +16,8 @@
 // 4. NEVER modifies or overwrites any saved snapshot!
 
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { readdir, readFile, readlink } from "node:fs/promises";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readdir, readFile, readlink, realpath } from "node:fs/promises";
 import { availableParallelism, homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -56,10 +56,31 @@ const ORPHAN_COMMAND_GRACE_SECS = 300;
 const ORPHAN_COMMAND_CONFIRM_SCANS = 2;
 const DEFAULT_AUTO_KILL_RUNAWAY = { saturatedIoSomeAvg300: 80, saturatedMemAvailPct: 10, saturatedLoadPerCpu: 3.0, confirmScans: 3, noProgressSecs: 900, termGraceMs: 5000, cooldownSecs: 300 };
 const PROTECTED_RUNAWAY_COMMS = new Set(["t3", "klav-forward", "Xorg", "tailscaled", "systemd", "sshd", "dbus-daemon"]);
-const PROVIDER_AGENT_CLIS = new Set(["claude", "devin", "codex", "cursor", "opencode", "antigravity", "gemini", "kiro", "pi", "fx", "muse"]);
+const PROVIDER_AGENT_CLIS = new Set(["claude", "claude-code", "devin", "codex", "cursor", "cursor-agent", "grok", "opencode", "antigravity", "gemini", "kiro", "pi", "fx", "muse"]);
+const DEFAULT_RETIRED_HOME_PREFIX = "/var/lib/ascii-lazy/retired/home";
 const AUTO_KILL_RUNAWAY_KEYS = ["saturatedIoSomeAvg300", "saturatedMemAvailPct", "saturatedLoadPerCpu", "confirmScans", "noProgressSecs", "termGraceMs", "cooldownSecs"];
 const NON_PROVIDER_AGENT_COMMS = new Set(["t3", "t3-server", "t3-code", "bash", "zsh", "sh", "systemd", "sshd", "dbus-daemon", "klav-forward", "supervisord"]);
 const AGENT_RUNTIME_TOKENS = new Set(["node", "node-mainthread", "mainthread", "bun", "bun-mainthread", "deno", "python", "python3"]);
+const RUNTIME_FLAGS_WITH_VALUE = new Set(["--require", "-r", "--import", "--loader", "--experimental-loader", "--inspect", "--inspect-brk", "--inspect-port", "--cpu-prof-name", "--diagnostic-dir"]);
+
+function validAutoKillRunawayValue(key, value) {
+  switch (key) {
+    case "saturatedIoSomeAvg300":
+      return value >= 0 && value <= 100;
+    case "saturatedMemAvailPct":
+      return value >= 0 && value <= 95;
+    case "saturatedLoadPerCpu":
+      return value >= 0;
+    case "confirmScans":
+      return Number.isInteger(value) && value >= 1;
+    case "noProgressSecs":
+      return value >= 60;
+    case "termGraceMs":
+      return value >= 500 && value <= 60_000;
+    case "cooldownSecs":
+      return value >= 30;
+  }
+}
 
 // Mirror of normalizeAutoKillRunawayConfig in src/watchdog-runaway.ts (keep both in step).
 function normalizeAutoKillRunawayConfig(raw) {
@@ -67,9 +88,26 @@ function normalizeAutoKillRunawayConfig(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
   for (const key of AUTO_KILL_RUNAWAY_KEYS) {
     const value = raw[key];
-    if (typeof value === "number" && Number.isFinite(value)) out[key] = value;
+    if (typeof value === "number" && Number.isFinite(value) && validAutoKillRunawayValue(key, value)) out[key] = value;
   }
   return out;
+}
+
+// Mirror of normalizeRetiredHomePath in src/watchdog-runaway.ts (keep both in step).
+function normalizeRetiredHomePath(path, homeDir, extraRetiredPrefixes = []) {
+  const home = homeDir.replace(/\/+$/, "") || "/";
+  const prefixes = [...new Set([DEFAULT_RETIRED_HOME_PREFIX, ...extraRetiredPrefixes])]
+    .filter((prefix) => typeof prefix === "string" && prefix.startsWith("/"))
+    .map((prefix) => prefix.replace(/\/+$/, "") || "/")
+    .sort((a, b) => b.length - a.length);
+  for (const prefix of prefixes) {
+    if (path === prefix) return home;
+    if (path.startsWith(`${prefix}/`)) {
+      const suffix = path.slice(prefix.length);
+      return home === "/" ? suffix : `${home}${suffix}`;
+    }
+  }
+  return path;
 }
 
 function commandTokenBasename(token) {
@@ -81,6 +119,14 @@ function commandLineTokens(cmdline) {
   return cmdline.replaceAll("\0", " ").split(/\s+/).filter((token) => token.length > 0);
 }
 
+function isProviderAgentToken(token) {
+  const clean = token.trim().replace(/^["']+|["']+$/g, "").toLowerCase();
+  const base = commandTokenBasename(token);
+  if (PROVIDER_AGENT_CLIS.has(base)) return true;
+  if (base !== "cli.js" && base !== "cli.mjs") return false;
+  return clean.split("/").some((part) => PROVIDER_AGENT_CLIS.has(part));
+}
+
 // Mirror of isT3ServerCommandLine in src/watchdog-runaway.ts (keep both in step).
 function isT3ServerCommandLine(cmdline) {
   if (!cmdline) return false;
@@ -88,7 +134,15 @@ function isT3ServerCommandLine(cmdline) {
   for (let i = 0; i < tokens.length; i++) {
     const base = commandTokenBasename(tokens[i]);
     if (base === "t3-server" || base === "t3-code") return true;
-    if (base === "t3" && tokens.slice(i + 1).some((token) => commandTokenBasename(token) === "serve")) return true;
+    if (
+      base === "t3" &&
+      tokens.slice(i + 1).some((token) => {
+        const subcommand = commandTokenBasename(token);
+        return subcommand === "serve" || subcommand === "__process-launcher";
+      })
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -104,11 +158,21 @@ function isProviderAgentCli(comm, cmdline = null) {
   const tokens = commandLineTokens(cmdline);
   if (tokens.length === 0) return false;
   const first = commandTokenBasename(tokens[0]);
-  if (PROVIDER_AGENT_CLIS.has(first)) return true;
+  if (isProviderAgentToken(tokens[0])) return true;
   if (!AGENT_RUNTIME_TOKENS.has(normalizedComm) && !AGENT_RUNTIME_TOKENS.has(first)) return false;
+  let skipFlagValue = false;
   for (let i = 1; i < tokens.length; i++) {
-    if (tokens[i].startsWith("-")) continue;
-    return PROVIDER_AGENT_CLIS.has(commandTokenBasename(tokens[i]));
+    const token = tokens[i];
+    if (skipFlagValue) {
+      skipFlagValue = false;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      const flag = token.split("=", 1)[0].toLowerCase();
+      if (RUNTIME_FLAGS_WITH_VALUE.has(flag) && !token.includes("=")) skipFlagValue = true;
+      continue;
+    }
+    return isProviderAgentToken(token);
   }
   return false;
 }
@@ -496,8 +560,10 @@ function updateOrphanCommandScan(state, input) {
     // helper-age descendants, while verification must see zero descendants at all. With no agent,
     // any non-system process at or below the chat path (raw or canonical) is enough to reject it.
     if (chat.commands.agentPid !== null) {
+      if (!isProviderAgentCli(chat.commands.agentComm, chat.agentCmdline ?? null)) continue;
       if (chat.totalDescendants !== 0) continue;
-    } else if (chat.anyProcUnderPath !== false) {
+      if (chat.otherProcUnderPath !== false) continue;
+    } else if (chat.anyProcUnderPath !== false || chat.hasUnmappedRetiredMountProc) {
       continue;
     }
 
@@ -640,6 +706,7 @@ function evaluateRunawayKill(cfg, state, input) {
   for (const chat of input.chats) {
     const row = chat.row;
     if (!isLiveThreadRow(row) || waitsOnPerson(row)) continue;
+    if (chat.sharedNonArchivedWorktree) continue;
     if (waitingOnThreadOrWatch(chat)) continue;
     if (chat.updatedAgeSecs === null || chat.updatedAgeSecs < cfg.noProgressSecs) continue;
 
@@ -742,15 +809,24 @@ async function identifyT3ServerPids(procs, deps) {
 }
 
 function canonicalPath(path, cache = null) {
-  if (cache?.has(path)) return cache.get(path);
-  let out = path;
-  try {
-    out = realpathSync(path);
-  } catch {
-    // A removed or inaccessible path can only be compared in the form the row/process reported.
-  }
-  cache?.set(path, out);
-  return out;
+  return cache?.has(path) ? cache.get(path) : path;
+}
+
+async function canonicalizePaths(paths, cache = new Map()) {
+  const unique = [...new Set(paths.filter((path) => typeof path === "string" && path.length > 0))];
+  await Promise.all(
+    unique.map(async (path) => {
+      if (cache.has(path)) return;
+      let out = path;
+      try {
+        out = await realpath(path);
+      } catch {
+        // A removed or inaccessible path can only be compared in the form the row/process reported.
+      }
+      cache.set(path, out);
+    }),
+  );
+  return cache;
 }
 
 function samePath(a, b, cache = null) {
@@ -765,13 +841,44 @@ function pathAtOrUnder(cwd, root, cache = null) {
   return canonicalCwd === canonicalRoot || canonicalCwd.startsWith(`${canonicalRoot}/`);
 }
 
+function unescapeMountinfoField(value) {
+  return value.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(Number.parseInt(octal, 8)));
+}
+
+function retiredHomePrefixesFromMountinfo(text) {
+  const out = [];
+  for (const line of text.split("\n")) {
+    const fields = line.trim().split(/\s+/);
+    if (fields.length < 5) continue;
+    const target = unescapeMountinfoField(fields[4]).replace(/\/+$/, "") || "/";
+    if (target.endsWith("/retired/home") || target.includes("/ascii-lazy/retired/home")) out.push(target);
+  }
+  return [...new Set(out)];
+}
+
+function createPathCanonicalizer(homeDir, extraRetiredPrefixes = [], cache = new Map()) {
+  const normalize = (path) => normalizeRetiredHomePath(path, homeDir, extraRetiredPrefixes);
+  const canonical = (path) => canonicalPath(normalize(path), cache);
+  return {
+    cache,
+    normalize,
+    canonical,
+    same: (a, b) => samePath(normalize(a), normalize(b), cache),
+    atOrUnder: (cwd, root) => pathAtOrUnder(normalize(cwd), normalize(root), cache),
+    prime: async (paths) => {
+      await canonicalizePaths(paths.filter((path) => typeof path === "string" && path.length > 0).map(normalize), cache);
+      return cache;
+    },
+  };
+}
+
 // Cmdlines are read only for the few processes that can be a topmost agent of an explicit chat path;
 // they are never reported in the heartbeat, only used to distinguish provider CLIs from the T3 server.
-async function readAgentCandidateCmdlines(liveRows, procs, protectedSystemPids) {
-  const cache = new Map();
+async function readAgentCandidateCmdlines(liveRows, procs, protectedSystemPids, pathCanonicalizer = null) {
+  const paths = pathCanonicalizer ?? createPathCanonicalizer(HOME);
   const rowPaths = new Set();
   for (const row of liveRows) {
-    if (typeof row.worktreePath === "string" && row.worktreePath) rowPaths.add(canonicalPath(row.worktreePath, cache));
+    if (typeof row.worktreePath === "string" && row.worktreePath) rowPaths.add(paths.canonical(row.worktreePath));
   }
   const out = new Map();
   if (rowPaths.size === 0) return out;
@@ -779,7 +886,7 @@ async function readAgentCandidateCmdlines(liveRows, procs, protectedSystemPids) 
   for (const p of procs) {
     // Read every process exactly at a chat path, not just the candidate a parent rule would select:
     // the final mapping adds ancestor/system exclusions that this cheap prefetch does not duplicate.
-    if (!p.cwd || protectedSystemPids.has(p.pid) || !rowPaths.has(canonicalPath(p.cwd, cache))) continue;
+    if (!p.cwd || protectedSystemPids.has(p.pid) || !rowPaths.has(paths.canonical(p.cwd))) continue;
     candidates.push(p);
   }
   await Promise.all(
@@ -894,6 +1001,7 @@ function maybeKillRunaway(shell, chats, commandProcesses, vm, procs, nowMs, syst
           tasks,
           commands: chat.commands,
           agentCmdline: "unknown" in chat.commands || chat.commands.agentPid === null ? null : (agentCmdlines.get(chat.commands.agentPid) ?? null),
+          sharedNonArchivedWorktree: chat.sharedNonArchivedWorktree === true,
           processes: commandProcesses.get(String(chat.threadId)) ?? [],
         };
       })
@@ -1026,9 +1134,17 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, opt
   const protectedSystemPids = options.protectedSystemPids ?? new Set();
   const cmdlineByPid = options.cmdlineByPid ?? new Map();
   const projectWorkdir = typeof options.projectWorkdir === "string" && options.projectWorkdir ? options.projectWorkdir : null;
-  const pathCache = new Map();
+  const pathCanonicalizer =
+    options.pathCanonicalizer ?? createPathCanonicalizer(options.homeDir ?? HOME, options.extraRetiredPrefixes ?? [], options.pathCache ?? new Map());
   const worktreePathOf = (row) => (typeof row.worktreePath === "string" && row.worktreePath ? row.worktreePath : "");
   const byPid = new Map(procs.map((p) => [p.pid, p]));
+  const hasUnmappedRetiredMountProc = procs.some(
+    (p) =>
+      !protectedSystemPids.has(p.pid) &&
+      typeof p.cwd === "string" &&
+      p.cwd.startsWith("/var/lib/ascii-lazy/retired/") &&
+      pathCanonicalizer.normalize(p.cwd).startsWith("/var/lib/ascii-lazy/retired/"),
+  );
   const children = new Map();
   for (const p of procs) {
     if (p.ppid === p.pid) continue;
@@ -1040,14 +1156,22 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, opt
   for (const r of liveRows) {
     const path = worktreePathOf(r);
     if (!path) continue;
-    const key = canonicalPath(path, pathCache);
+    const key = pathCanonicalizer.canonical(path);
     rowsByPath.set(key, (rowsByPath.get(key) ?? 0) + 1);
+  }
+  const nonArchivedRowsByPath = new Map();
+  for (const row of threads) {
+    if (row.archivedAt != null || row.deletedAt != null) continue;
+    const path = worktreePathOf(row);
+    if (!path) continue;
+    const key = pathCanonicalizer.canonical(path);
+    nonArchivedRowsByPath.set(key, (nonArchivedRowsByPath.get(key) ?? 0) + 1);
   }
   const notAgent = new Set(protectedSystemPids);
   const atPath = new Map();
   for (const p of procs) {
     if (!p.cwd) continue;
-    const key = canonicalPath(p.cwd, pathCache);
+    const key = pathCanonicalizer.canonical(p.cwd);
     if (!rowsByPath.has(key)) continue;
     const list = atPath.get(key);
     if (list) list.push(p);
@@ -1055,7 +1179,7 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, opt
     const seen = new Set([p.pid]);
     for (let q = byPid.get(p.ppid); q && !seen.has(q.pid); q = byPid.get(q.ppid)) {
       seen.add(q.pid);
-      if (q.cwd && !samePath(q.cwd, p.cwd, pathCache) && rowsByPath.has(canonicalPath(q.cwd, pathCache))) notAgent.add(q.pid);
+      if (q.cwd && !pathCanonicalizer.same(q.cwd, p.cwd) && rowsByPath.has(pathCanonicalizer.canonical(q.cwd))) notAgent.add(q.pid);
     }
   }
   const descendants = (root) => {
@@ -1072,39 +1196,50 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, opt
     return out;
   };
   const anyProcUnderPath = (path) =>
-    Boolean(path) && procs.some((p) => !protectedSystemPids.has(p.pid) && p.cwd && pathAtOrUnder(p.cwd, path, pathCache));
+    Boolean(path) && procs.some((p) => !protectedSystemPids.has(p.pid) && p.cwd && pathCanonicalizer.atOrUnder(p.cwd, path));
+  const otherProcUnderPath = (path, agentPid) => {
+    const excluded = new Set(protectedSystemPids);
+    excluded.add(agentPid);
+    for (const pid of ancestorsOf(agentPid, byPid)) excluded.add(pid);
+    return Boolean(path) && procs.some((p) => !excluded.has(p.pid) && p.cwd && pathCanonicalizer.atOrUnder(p.cwd, path));
+  };
+  const emptyProcFacts = () => ({
+    processes: [],
+    totalDescendants: null,
+    anyProcUnderPath: false,
+    otherProcUnderPath: false,
+    hasUnmappedRetiredMountProc,
+  });
   const commandsOf = (row) => {
     const path = worktreePathOf(row);
-    if (!path) return { health: { unknown: "no-worktree" }, processes: [], totalDescendants: null, anyProcUnderPath: false };
-    const key = canonicalPath(path, pathCache);
+    if (!path) return { health: { unknown: "no-worktree" }, ...emptyProcFacts() };
+    const key = pathCanonicalizer.canonical(path);
     const anyUnderPath = anyProcUnderPath(path);
     if ((rowsByPath.get(key) ?? 0) > 1) {
-      return { health: { unknown: "shared-worktree" }, processes: [], totalDescendants: null, anyProcUnderPath: anyUnderPath };
+      return { health: { unknown: "shared-worktree" }, ...emptyProcFacts(), anyProcUnderPath: anyUnderPath };
     }
     const here = atPath.get(key) ?? [];
     if (here.length === 0) {
       return {
         health: { agentPid: null, agentComm: null, count: 0, dCount: 0, cpuSecs: prev ? 0 : null, top: [] },
-        processes: [],
-        totalDescendants: null,
+        ...emptyProcFacts(),
         anyProcUnderPath: anyUnderPath,
       };
     }
     let candidates = here.filter((p) => {
       if (notAgent.has(p.pid)) return false;
       const parent = byPid.get(p.ppid);
-      return !(parent?.cwd && samePath(parent.cwd, path, pathCache) && !notAgent.has(parent.pid));
+      return !(parent?.cwd && pathCanonicalizer.same(parent.cwd, path) && !notAgent.has(parent.pid));
     });
     // The project root is also the server's natural cwd. Only a verified provider CLI may represent
     // a chat there; shells, supervisors, runtimes without a provider script, and T3 itself never can.
-    if (projectWorkdir && samePath(path, projectWorkdir, pathCache)) {
+    if (projectWorkdir && pathCanonicalizer.same(path, projectWorkdir)) {
       candidates = candidates.filter((p) => isProviderAgentCli(p.comm, cmdlineByPid.get(p.pid) ?? null));
     }
     if (candidates.length !== 1) {
       return {
         health: { unknown: candidates.length === 0 ? "ambiguous-agent" : "several-agents" },
-        processes: [],
-        totalDescendants: null,
+        ...emptyProcFacts(),
         anyProcUnderPath: anyUnderPath,
       };
     }
@@ -1124,6 +1259,8 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, opt
       processes: commands,
       totalDescendants: allDescendants.length,
       anyProcUnderPath: anyUnderPath,
+      otherProcUnderPath: otherProcUnderPath(path, agent.pid),
+      hasUnmappedRetiredMountProc,
     };
   };
   const threadById = new Map(threads.map((t) => [String(t.id ?? ""), t]));
@@ -1162,6 +1299,9 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, opt
       commands: commandInfo.health,
       totalDescendants: commandInfo.totalDescendants,
       anyProcUnderPath: commandInfo.anyProcUnderPath,
+      otherProcUnderPath: commandInfo.otherProcUnderPath,
+      hasUnmappedRetiredMountProc: commandInfo.hasUnmappedRetiredMountProc,
+      sharedNonArchivedWorktree: Boolean(worktreePathOf(r)) && (nonArchivedRowsByPath.get(pathCanonicalizer.canonical(worktreePathOf(r))) ?? 0) > 1,
     };
   });
   return { chats, chatsOmitted: Math.max(0, liveRows.length - chats.length), commandProcesses };
@@ -1238,21 +1378,37 @@ async function collectHealth(shell, nowMs) {
     return { v: 1, windowSecs, vm, top };
   }
   const byPid = new Map(procs.map((p) => [p.pid, p]));
+  let retiredHomePrefixes = [];
+  try {
+    retiredHomePrefixes = retiredHomePrefixesFromMountinfo(await readFile("/proc/self/mountinfo", "utf8"));
+  } catch {
+    retiredHomePrefixes = [];
+  }
+  const pathCanonicalizer = createPathCanonicalizer(HOME, retiredHomePrefixes);
+  const rowWorktreePaths = [...shell.liveRows, ...shell.threads].map((row) =>
+    typeof row.worktreePath === "string" && row.worktreePath ? row.worktreePath : null,
+  );
+  await pathCanonicalizer.prime([config.projectWorkdir || null, ...rowWorktreePaths, ...procs.map((p) => p.cwd)]);
   const t3ServerPids = await identifyT3ServerPids(procs);
   const systemPids = pidsWithAncestors(new Set([...t3ServerPids, process.pid]), byPid);
-  const agentCmdlines = await readAgentCandidateCmdlines(shell.liveRows, procs, systemPids);
+  const agentCmdlines = await readAgentCandidateCmdlines(shell.liveRows, procs, systemPids, pathCanonicalizer);
   const { chats, chatsOmitted, commandProcesses } = buildChatsHealth(shell.liveRows, shell.threads, procs, prev, uptimeSecs, nowMs, {
     projectWorkdir: config.projectWorkdir || null,
     protectedSystemPids: systemPids,
     cmdlineByPid: agentCmdlines,
+    pathCanonicalizer,
   });
   for (const chat of chats) {
     for (const t of chat.commands.top ?? []) t.cmd = await readCommandLine(t.pid, t.comm);
   }
+  const orphanScanChats = chats.map((chat) => ({
+    ...chat,
+    agentCmdline: "unknown" in chat.commands || chat.commands.agentPid === null ? null : (agentCmdlines.get(chat.commands.agentPid) ?? null),
+  }));
   orphanCommandScanState = updateOrphanCommandScan(orphanCommandScanState ?? createOrphanCommandScanState(), {
     liveRows: shell.liveRows,
     threads: shell.threads,
-    chats,
+    chats: orphanScanChats,
     nowMs,
   });
   maybeKillRunaway(shell, chats, commandProcesses, vm, procs, nowMs, systemPids, agentCmdlines);
@@ -1348,6 +1504,13 @@ function checkGitDirty() {
       });
     });
   });
+}
+
+function agentWorkTransition(wasAgentWorking, workingNow, liveAgentCount) {
+  return {
+    notifyFinished: wasAgentWorking && !workingNow && liveAgentCount === 0,
+    nextWasAgentWorking: workingNow,
+  };
 }
 
 async function notifySentinel(event, detail = {}) {
@@ -1453,14 +1616,12 @@ async function tick() {
   const ignoredOrphanThreads = orphanFilter.ignoredThreadIds;
   const effectiveLiveRows = orphanFilter.effectiveLiveRows;
   const workingNow = effectiveLiveRows.length > 0;
-  // Terminal rows kept live only by unverified command tasks are not a turn finishing: they must not
-  // produce a late agent-done notification when their orphan verification completes.
-  const agentWorkingNow = effectiveLiveRows.some((r) => isLiveThreadRow(r));
-  if (wasAgentWorking && !agentWorkingNow) {
+  const agentWork = agentWorkTransition(wasAgentWorking, workingNow, shell.liveAgentCount);
+  if (agentWork.notifyFinished) {
     const kind = shell.waitingOnPersonCount > 0 ? "needs-input" : "agent-done";
     void notifySentinel(kind, { waitingOnPerson: shell.waitingOnPersonCount });
   }
-  wasAgentWorking = agentWorkingNow;
+  wasAgentWorking = agentWork.nextWasAgentWorking;
 
   // 1. All chats archived/deleted -> keep notifying sentinel every tick until VM is deleted/stopped
   if (everHadTopLevelThread && shell.activeTopLevelCount === 0 && shell.liveAgentCount === 0) {
