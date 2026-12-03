@@ -137,6 +137,8 @@ interface FakeVmHandle {
   threads: Map<string, Record<string, unknown>>;
   projections: Map<string, Record<string, unknown>>;
   pushShellUpdate: (thread: Record<string, unknown>) => void;
+  /** Sends a domain event to the open `orchestration.subscribeThread` streams of that thread. */
+  pushThreadEvent: (threadId: string, event: Record<string, unknown>) => void;
   setThreadCompleted: (threadId: string, assistantText: string, runId?: string) => void;
   /** Optional interceptor for `message.dispatch`: return `"drop"` to simulate timeout, `{ fail: string }` to reject, or `undefined` to accept normally. */
   onMessageDispatch?: (payload: Record<string, unknown>) => "drop" | { fail: string } | undefined;
@@ -148,6 +150,7 @@ function startFakeVm(name: string): FakeVmHandle {
   const threads = new Map<string, Record<string, unknown>>();
   const projections = new Map<string, Record<string, unknown>>();
   const shellSubs = new Set<{ ws: Bun.ServerWebSocket<unknown>; reqId: string | number }>();
+  const threadSubs = new Set<{ ws: Bun.ServerWebSocket<unknown>; reqId: string | number; threadId: string }>();
   let seq = 1;
 
   const projectRow = {
@@ -172,6 +175,14 @@ function startFakeVm(name: string): FakeVmHandle {
           values: [{ kind: "thread.updated", sequence: seq, location: "active", thread }],
         }),
       );
+    }
+  };
+
+  const pushThreadEvent = (threadId: string, event: Record<string, unknown>) => {
+    seq += 1;
+    for (const sub of threadSubs) {
+      if (sub.threadId !== threadId) continue;
+      sub.ws.send(JSON.stringify({ _tag: "Chunk", requestId: sub.reqId, values: [{ kind: "event", sequence: seq, event }] }));
     }
   };
 
@@ -445,6 +456,19 @@ function startFakeVm(name: string): FakeVmHandle {
           pushShellUpdate(row);
           return ok({ sequence: ++seq, threadId: tid, runId, status: "running" });
         }
+        if (msg.tag === "orchestration.subscribeThread") {
+          const tid = String(payload.threadId);
+          threadSubs.add({ ws, reqId, threadId: tid });
+          const proj = projections.get(tid);
+          ws.send(
+            JSON.stringify({
+              _tag: "Chunk",
+              requestId: reqId,
+              values: [...(proj ? [{ kind: "snapshot", snapshotSequence: seq, projection: proj }] : []), { kind: "synchronized" }],
+            }),
+          );
+          return;
+        }
         if (msg.tag === "orchestration.getThreadProjection") {
           const tid = String(payload.threadId);
           const proj = projections.get(tid);
@@ -534,6 +558,9 @@ function startFakeVm(name: string): FakeVmHandle {
         for (const sub of shellSubs) {
           if (sub.ws === ws) shellSubs.delete(sub);
         }
+        for (const sub of threadSubs) {
+          if (sub.ws === ws) threadSubs.delete(sub);
+        }
       },
     },
   });
@@ -546,6 +573,7 @@ function startFakeVm(name: string): FakeVmHandle {
     threads,
     projections,
     pushShellUpdate,
+    pushThreadEvent,
     setThreadCompleted,
   };
   return handle;
@@ -733,6 +761,92 @@ function makeMcpCaller(base: string, hubHost: string, token: string, extraHeader
       return { res, result, parsedText: result?.content?.[0]?.text ? JSON.parse(result.content[0].text) : null };
     },
   };
+}
+
+/** A WebSocket client of the Hub, signed in as the paired owner (the T3 app): sends requests and waits for frames. */
+async function connectHubClient(base: string, hubHost: string, ownerToken: string) {
+  const tickRes = await fetch(`${base}/api/auth/websocket-ticket/rpc`, {
+    method: "POST",
+    headers: { host: hubHost, authorization: `Bearer ${ownerToken}` },
+  });
+  expect(tickRes.status).toBe(200);
+  const { ticket } = (await tickRes.json()) as { ticket: string };
+  const ws = new WebSocket(`${base.replace(/^http/, "ws")}/ws?wsTicket=${ticket}&orchestrationProtocol=2`, {
+    headers: { host: hubHost },
+  } as unknown as string[]);
+  cleanups.push(() => ws.close());
+  const inbox: Array<Record<string, unknown>> = [];
+  const waiters: Array<() => void> = [];
+  await new Promise<void>((resolve, reject) => {
+    ws.addEventListener("open", () => resolve());
+    ws.addEventListener("error", () => reject(new Error("hub ws failed")));
+    ws.addEventListener("message", (ev) => {
+      inbox.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+      for (const w of waiters.splice(0)) w();
+    });
+  });
+  const request = (id: string, tag: string, payload: unknown = {}) => ws.send(JSON.stringify({ _tag: "Request", id, tag, payload }));
+  const waitForFrame = async (pred: (f: Record<string, unknown>) => boolean, timeoutMs = 5_000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const idx = inbox.findIndex(pred);
+      if (idx >= 0) return inbox.splice(idx, 1)[0];
+      await new Promise<void>((r) => {
+        waiters.push(r);
+        setTimeout(r, 25);
+      });
+    }
+    throw new Error("Timed out waiting for hub frame");
+  };
+  return { ws, request, waitForFrame };
+}
+
+type ThreadStreamValue = {
+  kind?: string;
+  snapshotSequence?: number;
+  projection?: { thread?: Record<string, unknown>; runs?: Array<{ status?: string }>; messages?: Array<{ text?: string }> };
+  event?: { type?: string; payload?: Record<string, unknown> };
+};
+/** The `subscribeThread` items of a Hub Chunk frame. */
+const threadStreamValues = (f: Record<string, unknown>) => (f._tag === "Chunk" ? ((f.values ?? []) as ThreadStreamValue[]) : []);
+/** The snapshot item of a Hub Chunk frame for request `reqId`, if it has one. */
+const threadSnapshotIn = (f: Record<string, unknown>, reqId: string) =>
+  f.requestId === reqId ? threadStreamValues(f).find((v) => v.kind === "snapshot") : undefined;
+
+/**
+ * A Hub with one chat launched over a peer link with `delegatedFrom`, running on its (fake) VM, whose
+ * T3 never stamps `delegatedFrom` on it (as real T3 does with the Hub's `launchThread`), and an app client.
+ */
+async function launchDelegatedChat(name: string) {
+  const dir = makeTempDir();
+  const cfg = makeHubConfig(dir);
+  const vm = startFakeVm(name);
+  cleanups.push(() => vm.server.stop(true));
+  const boat = new MiniBoatClient();
+  boat.upstreamBaseUrl = vm.baseUrl;
+  const handle = createSentinelServer(cfg, boat, { startBackgroundLoops: false });
+  cleanups.push(() => handle.stop());
+  const base = `http://127.0.0.1:${handle.server.port}`;
+  const hubHost = cfg.hub!.host;
+  const ownerToken = await pairOwnerClient(base, cfg);
+  const peer = await linkPeerViaOAuth(base, hubHost, ownerToken, "full-access", "Mac Coordinator");
+  const mcp = makeMcpCaller(base, hubHost, peer.accessToken);
+  const projList = await mcp.callTool("t3_project_list");
+  const delegatedFrom = { environmentId: "env-mac-local", threadId: "coord-thread-1", title: "Master Coordinator" };
+  const launch = await mcp.callTool("t3_thread_launch", {
+    projectId: String(projList.parsedText.projects[0].id),
+    title: "Phase 1 Worker",
+    message: "Implement phase 1",
+    delegatedFrom,
+  });
+  expect(launch.result?.isError).toBeFalsy();
+  const tid = String(launch.parsedText.threadId);
+  await waitFor(
+    () => vm.projections.has(tid) && handle.state.listHubSandboxes().some((s) => s.threadIds.includes(tid) && s.phase === "running"),
+  );
+  expect((vm.projections.get(tid)!.thread as Record<string, unknown>).delegatedFrom).toBeUndefined();
+  const client = await connectHubClient(base, hubHost, ownerToken);
+  return { handle, boat, vm, mcp, client, tid, delegatedFrom };
 }
 
 describe("Hub Linked Environment (Native T3 Peer Link)", () => {
@@ -1341,40 +1455,9 @@ describe("Hub Linked Environment (Native T3 Peer Link)", () => {
     const peer = await linkPeerViaOAuth(base, hubHost, ownerToken, "full-access", "Mac Coordinator");
 
     const connectShellClient = async () => {
-      const tickRes = await fetch(`${base}/api/auth/websocket-ticket/rpc`, {
-        method: "POST",
-        headers: { host: hubHost, authorization: `Bearer ${ownerToken}` },
-      });
-      expect(tickRes.status).toBe(200);
-      const { ticket } = (await tickRes.json()) as { ticket: string };
-      const ws = new WebSocket(`ws://127.0.0.1:${handle.server.port}/ws?wsTicket=${ticket}&orchestrationProtocol=2`, {
-        headers: { host: hubHost },
-      } as unknown as string[]);
-      cleanups.push(() => ws.close());
-      const inbox: Array<Record<string, unknown>> = [];
-      const waiters: Array<() => void> = [];
-      await new Promise<void>((resolve, reject) => {
-        ws.addEventListener("open", () => resolve());
-        ws.addEventListener("error", () => reject(new Error("hub ws failed")));
-        ws.addEventListener("message", (ev) => {
-          inbox.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
-          for (const w of waiters.splice(0)) w();
-        });
-      });
-      ws.send(JSON.stringify({ _tag: "Request", id: "shell-1", tag: "orchestration.subscribeShell", payload: {} }));
-      const waitForFrame = async (pred: (f: Record<string, unknown>) => boolean, timeoutMs = 5_000) => {
-        const start = Date.now();
-        while (Date.now() - start < timeoutMs) {
-          const idx = inbox.findIndex(pred);
-          if (idx >= 0) return inbox.splice(idx, 1)[0];
-          await new Promise<void>((r) => {
-            waiters.push(r);
-            setTimeout(r, 25);
-          });
-        }
-        throw new Error("Timed out waiting for shell frame");
-      };
-      return { ws, waitForFrame };
+      const client = await connectHubClient(base, hubHost, ownerToken);
+      client.request("shell-1", "orchestration.subscribeShell");
+      return client;
     };
 
     const liveClient = await connectShellClient();
@@ -1446,6 +1529,111 @@ describe("Hub Linked Environment (Native T3 Peer Link)", () => {
     );
     const parkedRow = parkedItem?.snapshot?.threads?.find((t) => t.id === tid);
     expect(parkedRow?.delegatedFrom).toEqual(delegatedFrom);
+  });
+
+  test("subscribeThread from a running VM serves delegatedFrom on its snapshot and on thread events that replace the record", async () => {
+    const { vm, client, tid, delegatedFrom } = await launchDelegatedChat("detail-stream");
+
+    // 1. The VM's subscribeThread snapshot (not the Hub's copy, sequence 0) names the remote parent
+    client.request("sub", "orchestration.subscribeThread", { threadId: tid });
+    const snapFrame = await client.waitForFrame((f) => threadSnapshotIn(f, "sub") !== undefined);
+    const snap = threadSnapshotIn(snapFrame, "sub")!;
+    expect(snap.snapshotSequence).toBeGreaterThan(0);
+    expect(snap.projection?.thread?.delegatedFrom).toEqual(delegatedFrom);
+
+    // 2. A thread event replaces the app's thread record: it keeps the parent too
+    const renamed = { ...vm.threads.get(tid)!, title: "Phase 1 Worker (renamed)" };
+    vm.pushThreadEvent(tid, { type: "thread.metadata-updated", payload: renamed });
+    const eventFrame = await client.waitForFrame(
+      (f) => f.requestId === "sub" && threadStreamValues(f).some((v) => v.kind === "event"),
+    );
+    const event = threadStreamValues(eventFrame).find((v) => v.kind === "event")!.event!;
+    expect(event.type).toBe("thread.metadata-updated");
+    expect(event.payload).toMatchObject({ id: tid, title: renamed.title, delegatedFrom });
+  });
+
+  test("getThreadProjection from a running VM serves delegatedFrom; a parent the VM names and a chat with none are sent as the VM sends them", async () => {
+    const { handle, vm, client, tid, delegatedFrom } = await launchDelegatedChat("detail-projection");
+
+    // 1. getThreadProjection answered by the VM
+    client.request("proj", "orchestration.getThreadProjection", { threadId: tid });
+    const projExit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "proj");
+    expect(projExit.exit).toMatchObject({ _tag: "Success", value: { thread: { id: tid, delegatedFrom } } });
+
+    // 2. A parent the VM names itself is never replaced
+    const vmOwn = { environmentId: "env-other", threadId: "vm-named-parent", title: "Named by the VM" };
+    const vmProjection = vm.projections.get(tid)!;
+    vm.projections.set(tid, { ...vmProjection, thread: { ...(vmProjection.thread as Record<string, unknown>), delegatedFrom: vmOwn } });
+    client.request("proj-own", "orchestration.getThreadProjection", { threadId: tid });
+    const ownExit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "proj-own");
+    expect(ownExit.exit).toMatchObject({ _tag: "Success", value: { thread: { delegatedFrom: vmOwn } } });
+    vm.projections.set(tid, vmProjection);
+
+    // 3. A chat with no stored delegatedFrom (a link launch that named no parent) is served as its VM sends it
+    handle.state.updateHub((h) => {
+      delete h.threadLinkOrigins![tid].delegatedFrom;
+    });
+    client.request("sub-plain", "orchestration.subscribeThread", { threadId: tid });
+    const plainSnap = threadSnapshotIn(await client.waitForFrame((f) => threadSnapshotIn(f, "sub-plain") !== undefined), "sub-plain")!;
+    expect(plainSnap.projection?.thread).not.toHaveProperty("delegatedFrom");
+    client.request("proj-plain", "orchestration.getThreadProjection", { threadId: tid });
+    const plainExit = (await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "proj-plain")).exit as {
+      _tag: string;
+      value: { thread: Record<string, unknown> };
+    };
+    expect(plainExit._tag).toBe("Success");
+    expect(plainExit.value.thread).not.toHaveProperty("delegatedFrom");
+  });
+
+  test("a parked peer-delegated chat's thread detail served by the Hub carries delegatedFrom, through a held message and the hand-off to its VM", async () => {
+    const { handle, boat, vm, mcp, client, tid, delegatedFrom } = await launchDelegatedChat("detail-parked");
+    vm.setThreadCompleted(tid, "Phase 1 complete");
+    const settled = await mcp.callTool("t3_thread_organize", { threadId: tid, action: "settle" });
+    expect(settled.parsedText.sandboxParked).toBe(true);
+    const sandboxId = handle.state.listHubSandboxes().find((s) => s.threadIds.includes(tid))!.sandboxId;
+
+    // 1. Opening the parked chat: the Hub's copy of it (sequence 0, from its projection cache) names the parent
+    client.request("sub", "orchestration.subscribeThread", { threadId: tid });
+    const parked = threadSnapshotIn(await client.waitForFrame((f) => threadSnapshotIn(f, "sub") !== undefined), "sub")!;
+    expect(parked.snapshotSequence).toBe(0);
+    expect(parked.projection?.messages?.map((m) => m.text)).toContain("Phase 1 complete");
+    expect(parked.projection?.thread?.delegatedFrom).toEqual(delegatedFrom);
+    client.request("proj", "orchestration.getThreadProjection", { threadId: tid });
+    const projExit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "proj");
+    expect(projExit.exit).toMatchObject({ _tag: "Success", value: { thread: { id: tid, delegatedFrom } } });
+
+    // 2. A message to it is held while its VM wakes: the queued view the Hub pushes keeps the parent
+    let release!: () => void;
+    boat.resumeGate = new Promise<void>((r) => (release = r));
+    cleanups.push(() => release());
+    client.request("send", "orchestration.dispatchCommand", {
+      type: "message.dispatch",
+      commandId: "cmd-held-1",
+      createdBy: "user",
+      creationSource: "web",
+      threadId: tid,
+      messageId: "msg-held-1",
+      text: "Pick this up again",
+      attachments: [],
+      deliveryIntent: "auto",
+      dispatchMode: { type: "start_immediately" },
+    });
+    expect((await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "send")).exit).toMatchObject({ _tag: "Success" });
+    const queued = threadSnapshotIn(
+      await client.waitForFrame((f) => !!threadSnapshotIn(f, "sub")?.projection?.runs?.some((r) => r.status === "queued")),
+      "sub",
+    )!;
+    expect(queued.snapshotSequence).toBe(0);
+    expect(queued.projection?.thread?.delegatedFrom).toEqual(delegatedFrom);
+
+    // 3. Once the VM takes the message, the open chat moves to the VM: its snapshot keeps the parent
+    release();
+    const handedOver = threadSnapshotIn(
+      await client.waitForFrame((f) => (threadSnapshotIn(f, "sub")?.snapshotSequence ?? 0) > 0, 10_000),
+      "sub",
+    )!;
+    expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("running");
+    expect(handedOver.projection?.thread?.delegatedFrom).toEqual(delegatedFrom);
   });
 
   test("t3_thread_send checks projection on timeout, retries with same commandId, and never falls back to a new commandId on steer timeout", async () => {
