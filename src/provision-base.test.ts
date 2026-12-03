@@ -189,6 +189,28 @@ describe("provision-base.sh BAKE_FAST=1", () => {
   });
 });
 
+
+describe("provision-base.sh Devin browser opener", () => {
+  const openerStep = SCRIPT.slice(SCRIPT.indexOf("# Devin's ACP sign-in opens its browser URL"), SCRIPT.indexOf("\nt3_service_reload", SCRIPT.indexOf("# Devin's ACP sign-in opens its browser URL")));
+
+  test("installs xdg-open in ~/.local/bin and creates no PATH env file or drop-in", () => {
+    const home = fakeHome();
+    const sentinel = join(home, ".t3-sentinel");
+    mkdirSync(sentinel, { recursive: true });
+    writeFileSync(join(sentinel, "devin-auth-xdg-open.mjs"), "#!/usr/bin/env node\n// opener\n");
+    const r = run(
+      home,
+      `units="$HOME/.config/systemd/user"\nmkdir -p "$units"\nrestart_t3=0\n${openerStep}\necho "restart=$restart_t3"`,
+    );
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout.trim()).toBe("restart=1");
+    expect(readFileSync(join(home, ".local", "bin", "xdg-open"), "utf8")).toContain("// opener");
+    expect(existsSync(join(sentinel, "browser-opener.env"))).toBe(false);
+    expect(existsSync(join(sentinel, "browser-opener.env.systemd"))).toBe(false);
+    expect(existsSync(join(home, ".config", "systemd", "user", "t3code.service.d", "browser-opener-env.conf"))).toBe(false);
+  });
+});
+
 describe("provision-base.sh klav-forward install", () => {
   const installStep = SCRIPT.slice(SCRIPT.indexOf("# --- klav-forward install/verify"), SCRIPT.indexOf("# Pick the service manager"));
 

@@ -80,10 +80,11 @@ export class ControlPlane {
           return applySecurityHeaders(Response.json({ error: "unauthorized" }, { status: 401 }));
         }
         this.rateLimiter?.recordSuccess("watchdog", ip);
+        const ack = this.hub.watchdogEventAck(payload);
         void this.hub.handleWatchdogEvent(payload).catch((err) => {
           console.error("[control] hub watchdog event failed:", err);
         });
-        return applySecurityHeaders(Response.json({ accepted: true }));
+        return applySecurityHeaders(Response.json({ accepted: true, ...ack }));
       }
 
       const slot = this.state.getSlot(payload.slot);

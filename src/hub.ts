@@ -157,8 +157,10 @@ import {
 import { BakeCancelledError, type LifecycleManager, type WatchdogEventPayload } from "./lifecycle.ts";
 import {
   DevinAuthCallbackBook,
+  devinCallbackDeliveryNodeScript,
   parseDevinAuthorizationUrl,
   validateDevinCallbackUrl,
+  type PendingDevinAuth,
 } from "./hub-devin-auth.ts";
 import { PROJECT_CLONE_DETAIL_MAX, bakeProgress, type BakeStep } from "./bake-progress.ts";
 import {
@@ -1082,7 +1084,7 @@ export class HubServer {
   private readonly providerBook = new ProviderStatusBook();
   /** The VM each client's provider setup flow runs on, per instance. */
   private readonly providerSetupRouter = new ProviderSetupRouter();
-  private readonly devinAuthCallbacks = new DevinAuthCallbackBook();
+  private readonly devinAuthCallbacks: DevinAuthCallbackBook;
   /** Provider setup streams forwarded per client socket, so a flow that moves VM takes them along. */
   private readonly providerStreams = new WeakMap<
     ServerWebSocket<HubWsData>,
@@ -1298,6 +1300,7 @@ export class HubServer {
     private readonly rateLimiter?: AuthRateLimiter,
   ) {
     this.boat = asSandboxProvider(provider);
+    this.devinAuthCallbacks = new DevinAuthCallbackBook((instanceId) => this.lifecycle.providerSessions.isDevinAcpInstance(instanceId));
     this.vmHealth = new VmHealthMonitor({ thresholds: resolveVmHealthThresholds(config) });
     this.initialConfigT3Version = config.t3.version;
     const persistedUpdate = this.state.getHub()?.selfUpdate;
@@ -1779,6 +1782,20 @@ export class HubServer {
     }
   }
 
+  /** Pushes a captured Devin link into panels whose auth stream is already open on the reporting VM. */
+  private pushDevinAuthReport(sandboxId: string, pending: PendingDevinAuth): void {
+    const state = this.devinAuthCallbacks.rewrittenBoundState(pending, Date.now());
+    if (!state) return;
+    for (const client of this.clients) {
+      const streams = this.providerStreams.get(client);
+      for (const [key, stream] of streams ?? []) {
+        if (stream.tag !== "provider.auth.subscribe" || stream.instanceId !== pending.instanceId) continue;
+        if (client.data.upstreamRequests.get(key)?.sandboxId !== sandboxId) continue;
+        sendRpcFrame(client, { _tag: "Chunk", requestId: stream.rawId, values: [state] });
+      }
+    }
+  }
+
   /** Running VMs that are not being destroyed, oldest first. */
   private liveSandboxIds(): string[] {
     return this.state
@@ -1844,17 +1861,19 @@ export class HubServer {
     const pending = this.devinAuthCallbacks.pendingFor(instanceId, flowId, Date.now());
     if (!pending) return false;
 
-    if (pending.callbackDelivered) {
+    if (!this.devinAuthCallbacks.beginCallbackDelivery(pending)) {
       this.sendDevinCompleteError(ws, reqId, instanceId, "The sign-in response was already sent. Wait for Devin to finish.");
       return true;
     }
     const callback = validateDevinCallbackUrl(pending, (payload as { callbackUrl?: unknown } | null)?.callbackUrl);
     if (!callback.ok) {
+      this.devinAuthCallbacks.finishCallbackDelivery(pending, false);
       this.sendDevinCompleteError(ws, reqId, instanceId, callback.detail);
       return true;
     }
     const sb = this.state.getHubSandbox(pending.sandboxId);
     if (!sb || sb.phase !== "running") {
+      this.devinAuthCallbacks.finishCallbackDelivery(pending, false);
       this.sendDevinCompleteError(ws, reqId, instanceId, "This sign-in is no longer active because its Boat VM is not running.");
       return true;
     }
@@ -1866,12 +1885,7 @@ export class HubServer {
       writeFileSync(localFile, callback.url.toString(), { mode: 0o600 });
       await this.boat.execOk(pending.sandboxId, "mkdir -p ~/.t3-sentinel && chmod 700 ~/.t3-sentinel", 15);
       await this.boat.upload(pending.sandboxId, localFile, remoteFile);
-      const nodeScript =
-        'const fs=require("fs"),http=require("http");' +
-        'let u;try{u=new URL(fs.readFileSync(process.env.CALLBACK_FILE,"utf8").trim())}catch{process.exit(2)}' +
-        'if(u.protocol!=="http:"||(u.hostname!=="127.0.0.1"&&u.hostname!=="localhost"))process.exit(2);' +
-        'const req=http.request({hostname:u.hostname==="localhost"?"127.0.0.1":u.hostname,port:Number(u.port||80),path:u.pathname+u.search,method:"GET",agent:false,timeout:8000},(res)=>{res.resume();res.on("end",()=>process.exit(res.statusCode>=200&&res.statusCode<300?0:3))});' +
-        'req.on("timeout",()=>{req.destroy();process.exit(4)});req.on("error",()=>process.exit(4));req.end();';
+      const nodeScript = devinCallbackDeliveryNodeScript();
       const script = [
         "set -eu",
         `f="$HOME/${remoteFile.slice(2)}"`,
@@ -1881,6 +1895,7 @@ export class HubServer {
       ].join("\n");
       await this.boat.execOk(pending.sandboxId, script, 15);
     } catch {
+      this.devinAuthCallbacks.finishCallbackDelivery(pending, false);
       await this.boat.exec(pending.sandboxId, `rm -f "$HOME/${remoteFile.slice(2)}"`, 10).catch(() => {});
       this.sendDevinCompleteError(ws, reqId, instanceId, "Could not deliver the sign-in response. Start sign-in again.");
       return true;
@@ -1888,7 +1903,7 @@ export class HubServer {
       rmSync(localDir, { recursive: true, force: true });
     }
 
-    this.devinAuthCallbacks.markCallbackDelivered(pending);
+    this.devinAuthCallbacks.finishCallbackDelivery(pending, true);
     sendRpcExitSuccess(ws, reqId, {
       instanceId,
       phase: "verifying",
@@ -6273,6 +6288,7 @@ export class HubServer {
         syncRepoToRemote: !fallbackCloning && project.syncToRemoteOnStart !== false,
         autoUpsize: this.autoUpsizeConfigForSize(projectKey, size),
         autoKillRunaway,
+        installDevinAuthOpener: true,
         ...(klavTask ? { beforeBoot: klavTask } : {}),
       });
 
@@ -6609,6 +6625,7 @@ export class HubServer {
           mintToken: false,
           autoUpsize: !sb.upsizedAt && resolvedAutoUpsize && resolvedAutoUpsize.to !== sb.size ? resolvedAutoUpsize : null,
           autoKillRunaway: resolvedAutoKillRunaway,
+          installDevinAuthOpener: true,
           skipSyncDirs: true,
         });
       }
@@ -6870,6 +6887,7 @@ export class HubServer {
     }
 
     await this.boat.pause(sandboxId);
+    this.devinAuthCallbacks.clearSandbox(sandboxId);
     const now = new Date().toISOString();
     this.state.updateHubSandbox(sandboxId, (s) => {
       s.phase = "sleeping";
@@ -7196,6 +7214,13 @@ export class HubServer {
     }
   }
 
+  /** Synchronous answer metadata for `/internal/watchdog`; the event itself is then handled async. */
+  watchdogEventAck(payload: WatchdogEventPayload): { hold?: boolean; holdUntilMs?: number } {
+    if (payload.event !== "idle") return {};
+    const holdUntilMs = this.devinAuthCallbacks.holdUntilMs(payload.sandboxId, Date.now());
+    return holdUntilMs === undefined ? {} : { hold: true, holdUntilMs };
+  }
+
   async handleWatchdogEvent(payload: WatchdogEventPayload): Promise<void> {
     const sb = this.state.getHubSandbox(payload.sandboxId);
     if (!sb) return;
@@ -7208,7 +7233,12 @@ export class HubServer {
           console.warn(`[hub] sandbox ${sb.sandboxId} reported an invalid Devin sign-in link; ignoring it`);
           break;
         }
-        this.devinAuthCallbacks.report(sb.sandboxId, parsed, Date.now());
+        const pending = this.devinAuthCallbacks.report(sb.sandboxId, parsed, Date.now());
+        if (!pending) {
+          console.warn(`[hub] sandbox ${sb.sandboxId} reported a Devin sign-in link with no active Devin flow; ignoring it`);
+          break;
+        }
+        this.pushDevinAuthReport(sb.sandboxId, pending);
         console.log(`[hub] sandbox ${sb.sandboxId} reported a Devin sign-in link`);
         break;
       }

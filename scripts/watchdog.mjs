@@ -227,6 +227,7 @@ let lastUsedAt = Date.now();
 let lastTickAt = Date.now();
 let lastHeartbeatAt = 0;
 let shellFailingSince = null;
+let idleUnheldSince = null;
 let overloadedSince = null;
 let upsizeNotified = false;
 let lastUpsizeNotifyAttemptAt = 0;
@@ -1519,7 +1520,7 @@ function agentWorkTransition(prevEffectiveLiveIds, liveRowIds, effectiveLiveIds,
   };
 }
 
-async function notifySentinel(event, detail = {}) {
+async function notifySentinel(event, detail = {}, answer = null) {
   if (!config.callbackUrl || !config.watchdogSecret) return false;
   try {
     const res = await fetch(config.callbackUrl, {
@@ -1537,6 +1538,13 @@ async function notifySentinel(event, detail = {}) {
       }),
       signal: AbortSignal.timeout(15_000),
     });
+    if (answer) {
+      try {
+        answer.body = await res.json();
+      } catch {
+        answer.body = null;
+      }
+    }
     return res.ok;
   } catch (err) {
     logThrottled(`callback:${event}`, `callback ${event} failed:`, err.message);
@@ -1559,6 +1567,15 @@ function stopSelfBackstop(reason) {
       resolve();
     });
   });
+}
+
+function idleBackstopDecision(ok, body, now, idleUnheldSince) {
+  const value = body && typeof body === "object" ? body : null;
+  const holdUntilMs = typeof value?.holdUntilMs === "number" ? Math.min(value.holdUntilMs, now + 15 * 60_000) : 0;
+  const held = ok && value?.hold === true && holdUntilMs > now;
+  if (held) return { held: true, stop: false, idleUnheldSince: null };
+  const since = idleUnheldSince ?? now;
+  return { held: false, stop: !ok || now - since >= 60_000, idleUnheldSince: since };
 }
 
 async function tick() {
@@ -1657,11 +1674,20 @@ async function tick() {
   const idleSecs = (now - lastActivityAt) / 1000;
   if (idleSecs >= config.sleepAfterSecs) {
     logThrottled("idle", `idle for ${Math.round(idleSecs)}s -> requesting sentinel to stop VM`);
-    const ok = await notifySentinel("idle", { idleSecs: Math.round(idleSecs), ...(ignoredOrphanThreads.length > 0 ? { ignoredOrphanThreads } : {}) });
-    // If sentinel doesn't stop us within 60s (e.g. sentinel offline), stop self as safety net
-    if (!ok || idleSecs >= config.sleepAfterSecs + 60) {
+    const answer = {};
+    const ok = await notifySentinel(
+      "idle",
+      { idleSecs: Math.round(idleSecs), ...(ignoredOrphanThreads.length > 0 ? { ignoredOrphanThreads } : {}) },
+      answer,
+    );
+    const decision = idleBackstopDecision(ok, answer.body, now, idleUnheldSince);
+    idleUnheldSince = decision.idleUnheldSince;
+    // If sentinel doesn't stop us within 60s after the hold ends (or is unreachable), stop self as safety net
+    if (decision.stop) {
       await stopSelfBackstop("idle-backstop");
     }
+  } else {
+    idleUnheldSince = null;
   }
 }
 

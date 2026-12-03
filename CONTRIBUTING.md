@@ -15,5 +15,6 @@ bun run typecheck
 bash -n scripts/provision-base.sh
 bash -n scripts/install-lxc.sh
 node --check scripts/watchdog.mjs
+node --check scripts/devin-auth-xdg-open.mjs
 bun test
 ```
