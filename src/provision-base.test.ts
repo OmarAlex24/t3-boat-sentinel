@@ -189,6 +189,76 @@ describe("provision-base.sh BAKE_FAST=1", () => {
   });
 });
 
+describe("provision-base.sh pinned Bun", () => {
+  const pinStep = SCRIPT.slice(SCRIPT.indexOf("# --- Pinned Bun in golden-base bakes"), SCRIPT.indexOf("# --- klav-forward install/verify"));
+  const pinned = /bun_version="([^"]+)"/.exec(pinStep)![1]!;
+
+  /** Fake `bun` (reports `found`), `curl` (serves `payload`), `unzip`, `uname`, `sha256sum` and `sudo` (installs into ~/bin). */
+  function runPin(opts: { found: string; payload: string; pinnedSha?: string; env?: Record<string, string> }) {
+    const home = mkdtempSync(join(tmpdir(), "t3-provision-bun-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const bin = join(home, "bin");
+    mkdirSync(join(home, ".t3-sentinel"), { recursive: true });
+    mkdirSync(bin);
+    writeFileSync(join(home, "payload"), opts.payload);
+    const tools: Record<string, string> = {
+      bun: `#!/bin/sh\necho ${opts.found}\n`,
+      curl: '#!/bin/sh\necho "$*" >> "$HOME/curl.log"\nwhile [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done\ncp "$HOME/payload" "$out"\n',
+      unzip: '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "-d" ] && d="$2"; shift; done\nmkdir -p "$d/bun-linux-x64-baseline" && cp "$HOME/payload" "$d/bun-linux-x64-baseline/bun"\n',
+      uname: "#!/bin/sh\necho x86_64\n",
+      sha256sum: '#!/bin/sh\nshasum -a 256 "$@"\n',
+      // sudo -n install -m 0755 -o root -g root <src> /usr/local/bin/bun, redirected into the fake PATH
+      sudo: '#!/bin/sh\ncp "$9" "$HOME/bin/bun" && chmod 755 "$HOME/bin/bun"\n',
+    };
+    for (const [name, body] of Object.entries(tools)) {
+      writeFileSync(join(bin, name), body);
+      chmodSync(join(bin, name), 0o755);
+    }
+    const sha = opts.pinnedSha ?? createHash("sha256").update(opts.payload).digest("hex");
+    const file = join(home, "pin-snippet.sh");
+    writeFileSync(
+      file,
+      `set -Eeuo pipefail\nBAKE_CLEAN="\${BAKE_CLEAN:-0}"\nsentinel_dir="$HOME/.t3-sentinel"\n${pinStep.replace(/bun_zip_sha256="[0-9a-f]+"/, `bun_zip_sha256="${sha}"`)}`,
+    );
+    const proc = Bun.spawnSync(["bash", file], {
+      env: { ...process.env, HOME: home, PATH: `${bin}:/usr/bin:/bin`, BAKE_CLEAN: "1", BAKE_PIN_BUN: "1", ...opts.env },
+    });
+    return {
+      exitCode: proc.exitCode,
+      stderr: proc.stderr.toString(),
+      downloads: existsSync(join(home, "curl.log")) ? readFileSync(join(home, "curl.log"), "utf8").trim().split("\n") : [],
+      installed: Bun.spawnSync([join(bin, "bun")]).stdout.toString().trim(),
+    };
+  }
+
+  const newBun = `#!/bin/sh\necho ${pinned}\n`;
+
+  test("a base bake replaces an older Bun with the pinned release, checksum-verified; the pinned one stays as is", () => {
+    const old = runPin({ found: "1.3.14", payload: newBun });
+    expect(old.exitCode).toBe(0);
+    expect(old.downloads).toHaveLength(1);
+    expect(old.downloads[0]).toContain(`/bun-v${pinned}/bun-linux-x64-baseline.zip`);
+    expect(old.stderr).toContain(`[provision] Bun ${pinned} SHA-256 verified and installed to /usr/local/bin/bun`);
+    expect(old.installed).toBe(pinned);
+
+    const current = runPin({ found: pinned, payload: newBun });
+    expect(current.exitCode).toBe(0);
+    expect(current.downloads).toEqual([]);
+    // Not asked for (project bakes, chat boots): nothing happens
+    const notAsked = runPin({ found: "1.3.14", payload: newBun, env: { BAKE_PIN_BUN: "0" } });
+    expect(notAsked.exitCode).toBe(0);
+    expect(notAsked.downloads).toEqual([]);
+    expect(notAsked.installed).toBe("1.3.14");
+  });
+
+  test("refuses a download whose SHA-256 is not the pinned one, and keeps the old Bun", () => {
+    const r = runPin({ found: "1.3.14", payload: newBun, pinnedSha: "0".repeat(64) });
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toContain(`[provision] Bun ${pinned} SHA-256 mismatch; refusing to install`);
+    expect(r.installed).toBe("1.3.14");
+  });
+});
+
 describe("provision-base.sh klav-forward install", () => {
   const installStep = SCRIPT.slice(SCRIPT.indexOf("# --- klav-forward install/verify"), SCRIPT.indexOf("# Pick the service manager"));
 

@@ -833,6 +833,7 @@ describe("LifecycleManager hardening", () => {
     expect(bakeScript()).toContain("T3_PREPARE_ACP_AGENTS='devin'");
     expect(bakeScript()).toContain("T3_INSTALL_PROVIDERS='antigravity'");
     expect(bakeScript()).toContain("T3_PREINSTALL_BROWSER=1");
+    expect(bakeScript()).toContain("BAKE_PIN_BUN=1");
     expect(bakeScript()).not.toContain("T3_VERIFY_");
     expect(settingsUploads().map((u) => u.local)).toEqual([settingsFile]);
 
@@ -840,6 +841,7 @@ describe("LifecycleManager hardening", () => {
     expect(bakeScript()).toContain("T3_VERIFY_ACP_AGENTS='devin'");
     expect(bakeScript()).toContain("T3_VERIFY_PROVIDERS='antigravity'");
     expect(bakeScript()).not.toContain("T3_PREINSTALL_BROWSER=1");
+    expect(bakeScript()).not.toContain("BAKE_PIN_BUN=1");
     expect(bakeScript()).not.toContain("T3_PREPARE_ACP_AGENTS");
     expect(bakeScript()).not.toContain("T3_INSTALL_PROVIDERS");
     expect(bakeScript()).not.toContain("BAKE_FAST=1");
