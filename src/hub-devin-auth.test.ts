@@ -224,6 +224,9 @@ describe("Devin callback validation", () => {
     ["wrong port", "http://127.0.0.1:43211/callback?state=state-1&code=code-1"],
     ["wrong path", "http://127.0.0.1:43210/other?state=state-1&code=code-1"],
     ["wrong state", "http://127.0.0.1:43210/callback?state=state-2&code=code-1"],
+    // Devin's listener answers an error and keeps waiting: delivering it would block the real code
+    ["error callback", "http://127.0.0.1:43210/callback?state=state-1&error=access_denied"],
+    ["code plus error", "http://127.0.0.1:43210/callback?state=state-1&code=code-1&error=access_denied"],
   ])("rejects a %s", (_name, url) => {
     const result = validateDevinCallbackUrl(pending, url);
     expect(result.ok).toBe(false);

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -198,13 +198,18 @@ describe("provision-base.sh Devin browser opener", () => {
     const sentinel = join(home, ".t3-sentinel");
     mkdirSync(sentinel, { recursive: true });
     writeFileSync(join(sentinel, "devin-auth-xdg-open.mjs"), "#!/usr/bin/env node\n// opener\n");
+    // ~/.local/bin already holds other tools (t3, uv): its mode must not change
+    mkdirSync(join(home, ".local", "bin"), { recursive: true, mode: 0o755 });
+    chmodSync(join(home, ".local", "bin"), 0o755);
     const r = run(
       home,
       `units="$HOME/.config/systemd/user"\nmkdir -p "$units"\nrestart_t3=0\n${openerStep}\necho "restart=$restart_t3"`,
     );
     expect(r.exitCode).toBe(0);
-    expect(r.stdout.trim()).toBe("restart=1");
+    // xdg-open is looked up when Devin runs it, so installing it needs no T3 restart
+    expect(r.stdout.trim()).toBe("restart=0");
     expect(readFileSync(join(home, ".local", "bin", "xdg-open"), "utf8")).toContain("// opener");
+    expect(statSync(join(home, ".local", "bin")).mode & 0o777).toBe(0o755);
     expect(existsSync(join(sentinel, "browser-opener.env"))).toBe(false);
     expect(existsSync(join(sentinel, "browser-opener.env.systemd"))).toBe(false);
     expect(existsSync(join(home, ".config", "systemd", "user", "t3code.service.d", "browser-opener-env.conf"))).toBe(false);

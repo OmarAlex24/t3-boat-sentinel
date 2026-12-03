@@ -109,7 +109,12 @@ export function validateDevinCallbackUrl(
   }
   const codes = callback.searchParams.getAll("code");
   const errors = callback.searchParams.getAll("error");
-  if (!((codes.length === 1 && Boolean(codes[0]) && errors.length === 0) || (errors.length === 1 && Boolean(errors[0]) && codes.length === 0))) {
+  // Devin's listener answers an error callback and keeps waiting, so delivering one would use up
+  // the flow's single delivery and block the real sign-in that follows
+  if (errors.length > 0) {
+    return invalid("The Devin sign-in page returned an error. Sign in again in the browser, then paste the new URL.");
+  }
+  if (codes.length !== 1 || !codes[0]) {
     return invalid("The redirect URL must contain one Devin sign-in response.");
   }
   return { ok: true, url: callback };

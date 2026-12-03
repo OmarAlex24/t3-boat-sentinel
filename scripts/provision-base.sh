@@ -1022,22 +1022,17 @@ EnvironmentFile=-%h/.t3-sentinel/preview.env"
   done
 fi
 
-# Devin's ACP sign-in opens its browser URL with xdg-open looked up on PATH. Install sentinel's
-# opener in ~/.local/bin: the user manager already puts that first, with and without Klav, so no
-# PATH drop-in is needed (and no Klav/env file can overwrite one).
+# Devin's ACP sign-in opens its browser URL with xdg-open, looked up on PATH when it runs. T3's PATH
+# has ~/.local/bin before /usr/bin with and without Klav, in both service modes, so the opener goes
+# there: no PATH change, and no T3 restart. ~/.local/bin is shared (t3, uv): keep its mode.
 opener_src="$sentinel_dir/devin-auth-xdg-open.mjs"
 if [ -f "$opener_src" ]; then
-  opener_bin_dir="$HOME/.local/bin"
-  opener_bin="$opener_bin_dir/xdg-open"
-  mkdir -p "$opener_bin_dir"
-  chmod 700 "$opener_bin_dir"
+  opener_bin="$HOME/.local/bin/xdg-open"
+  mkdir -p "$HOME/.local/bin"
   if [ ! -x "$opener_bin" ] || ! cmp -s "$opener_src" "$opener_bin"; then
     install -m 700 "$opener_src" "$opener_bin"
-    restart_t3=1
   fi
 fi
-# Retire the PATH-owned opener integration from the first version of this feature.
-rm -f "$sentinel_dir/browser-opener.env" "$sentinel_dir/browser-opener.env.systemd" "$units/t3code.service.d/browser-opener-env.conf"
 
 t3_service_reload
 t3_service_is_active || restart_t3=1
