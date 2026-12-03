@@ -66,8 +66,8 @@ export function klavT3McpServersFromSetup(setupLines: readonly string[]): Record
 
 /**
  * Writes `klav-forward env` output as t3code.service's `EnvironmentFile=`. systemd expands nothing, so its
- * `PATH=<shims>:"$PATH"` line left T3 with that literal PATH: no `tar`, `sh` or `gh`, so provider updates and
- * git fetches failed. `$PATH` becomes the user manager's PATH (what the unit has without this file), else this
+ * `PATH=<shims>:"$PATH"` line left T3 with that literal PATH: no `tar` or `sh`, so provider updates failed and
+ * Antigravity's shell tool found no `bash`. `$PATH` becomes the user manager's PATH (what the unit has without this file), else this
  * shell's. The supervisor loop in provision-base.sh sources the same file with bash and gets the same value.
  */
 export function buildKlavSystemdEnvCommand(envShPath: string, envSystemdPath: string): string {
