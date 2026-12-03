@@ -13,6 +13,12 @@ stateDir: ./data                     # Persistent state (hashed client tokens, d
 # Bearer secret for control API / Dashboard / MCP / iOS Shortcuts (generate: `openssl rand -hex 32`)
 controlSecret: ${CONTROL_SECRET}
 
+# Secrets ownership mode: "standalone" (default when omitted) or "klav".
+# standalone preserves the optional llmProxy / mcpProxy / projects.*.envFile mechanisms below.
+# klav requires klav.mode: proxy and rejects llmProxy, mcpProxy, klav.masterPassword, and projects.*.envFile:
+# LLM profiles, remote MCP servers, API keys, DB URLs, and .env values are managed in Klav instead.
+# secretsMode: standalone
+
 # Optional push notification webhook (e.g., https://ntfy.sh/your-private-topic)
 # notifyUrl: https://ntfy.sh/t3-boat-alerts
 
@@ -229,7 +235,8 @@ boat:
   #     to: "~"
   # For a Claude-only setup, use `from: ~/.claude/skills` and `to: ~/.claude/skills` instead.
 
-# Optional: Zero-trust per-sandbox upstream MCP proxy (Composio Connect / Klav / any Streamable HTTP MCP).
+# Optional standalone mode: Zero-trust per-sandbox upstream MCP proxy (Composio Connect / Klav / any Streamable HTTP MCP).
+# Not allowed with secretsMode: klav; configure those remote MCP servers in Klav instead.
 # Every chat VM gets an ephemeral `t3mcp_...` token (revoked on sleep/destroy) and auto-registers these
 # servers in Claude Code, Codex, and OpenCode — real Composio / SaaS API keys never enter a Boat VM!
 # mcpProxy:
@@ -240,7 +247,8 @@ boat:
 #       headers:
 #         x-consumer-api-key: ${COMPOSIO_API_KEY}
 
-# Optional: Zero-trust per-sandbox LLM API proxy (e.g. forwarding to a private LAN/Tailscale CLIProxy).
+# Optional standalone mode: Zero-trust per-sandbox LLM API proxy (e.g. forwarding to a private LAN/Tailscale CLIProxy).
+# Not allowed with secretsMode: klav; use klav.anthropicProfile / klav.openaiProfile instead.
 # Boat VMs NEVER join your LAN/Tailnet for LLM calls and NEVER see `upstreamApiKey` — each running VM
 # receives a unique ephemeral `t3llm_...` token that immediately returns 401 when the VM sleeps or is deleted!
 # llmProxy:
@@ -249,6 +257,7 @@ boat:
 #   upstreamApiKey: ${LLM_UPSTREAM_API_KEY}
 
 # Optional: Klav (https://klav.dev) zero-knowledge secrets provider.
+# For the clean Klav-owned boundary, set top-level `secretsMode: klav` and keep `mode: proxy`.
 # Klav Cloud hosted proxy (ADR 0051, recommended): omit `proxyPort`; the issuer grant itself routes
 # sandboxes to `tls://a<issuer-id>.proxy.klav.dev:443`. No Tailscale OAuth file, no klav-tailnet-up and
 # no tailscaled are needed in the VMs. Real API keys still never enter a Boat VM.

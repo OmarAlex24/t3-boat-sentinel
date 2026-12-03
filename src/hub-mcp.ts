@@ -13,7 +13,7 @@ import {
   type ProviderInteractionMode,
   type RuntimeMode,
 } from "./auth.ts";
-import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, type ProjectConfig, type SentinelConfig } from "./config.ts";
+import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, effectiveSecretsMode, secretsModeStatus, type ProjectConfig, type SentinelConfig } from "./config.ts";
 import { requestOrigin } from "./hub-mcp-oauth.ts";
 import { isChildThreadRow, vmCloseBlocker } from "./hub-park-guard.ts";
 import { repositoryIdentityFor } from "./repository-identity.ts";
@@ -3377,6 +3377,8 @@ export class HubMcpHandler {
     const sandboxes = this.state.listHubSandboxes();
     return {
       ok: true,
+      secretsMode: effectiveSecretsMode(this.config),
+      secrets: secretsModeStatus(this.config),
       environmentId: hub.environmentId,
       label: hub.label,
       provider: this.bridge.providerName(),
