@@ -56,13 +56,14 @@ import { BAKE_STEPS, formatElapsed, type BakeStep } from "./bake-progress.ts";
 const SCRIPTS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "scripts");
 const PROVISION_SCRIPT = join(SCRIPTS_DIR, "provision-base.sh");
 const WATCHDOG_SCRIPT = join(SCRIPTS_DIR, "watchdog.mjs");
+const DEVIN_AUTH_OPENER_SCRIPT = join(SCRIPTS_DIR, "devin-auth-xdg-open.mjs");
 /** Bundle group of the staged provider sign-ins: all or none land in the VM. */
 const SESSIONS_GROUP = "provider-sessions";
 
 export interface WatchdogEventPayload {
   slot: string;
   sandboxId: string;
-  event: "all-archived" | "idle" | "heartbeat" | "agent-done" | "needs-input" | "overloaded" | "runaway-killed";
+  event: "all-archived" | "idle" | "heartbeat" | "agent-done" | "needs-input" | "overloaded" | "runaway-killed" | "provider-auth-url";
   detail?: Record<string, unknown>;
 }
 
@@ -887,6 +888,7 @@ export class LifecycleManager {
       const uploads: Array<Promise<void>> = [
         upload(PROVISION_SCRIPT, "~/.t3-sentinel/provision-base.sh"),
         upload(WATCHDOG_SCRIPT, "~/.t3-sentinel/watchdog.mjs"),
+        upload(DEVIN_AUTH_OPENER_SCRIPT, "~/.t3-sentinel/devin-auth-xdg-open.mjs"),
       ];
       if (hasSettingsFile) uploads.push(upload(this.config.t3.settingsFile!, "~/.t3-sentinel/t3-settings.json"));
       if (hasForwardBin) uploads.push(upload(this.config.klav!.forwardBinaryPath!, "/tmp/klav-forward-bin"));
@@ -1619,6 +1621,7 @@ export class LifecycleManager {
     const files: BundleFile[] = [
       { source: PROVISION_SCRIPT, dest: "~/.t3-sentinel/provision-base.sh" },
       { source: WATCHDOG_SCRIPT, dest: "~/.t3-sentinel/watchdog.mjs" },
+      { source: DEVIN_AUTH_OPENER_SCRIPT, dest: "~/.t3-sentinel/devin-auth-xdg-open.mjs", mode: "700", forceMode: "700" },
       ...input.extraFiles,
       ...input.syncCacheFiles,
     ];
@@ -1718,6 +1721,8 @@ export class LifecycleManager {
     }
     await this.boat.upload(sandboxId, PROVISION_SCRIPT, "~/.t3-sentinel/provision-base.sh");
     await this.boat.upload(sandboxId, WATCHDOG_SCRIPT, "~/.t3-sentinel/watchdog.mjs");
+    await this.boat.upload(sandboxId, DEVIN_AUTH_OPENER_SCRIPT, "~/.t3-sentinel/devin-auth-xdg-open.mjs");
+    await this.boat.execOk(sandboxId, "chmod 700 ~/.t3-sentinel/devin-auth-xdg-open.mjs", 30);
 
     const tmpDir = mkdtempSync(join(tmpdir(), "t3-sentinel-boot-"));
     try {

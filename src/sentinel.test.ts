@@ -7246,6 +7246,10 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       );
       expect(mode(at(".t3-sentinel/provision-base.sh"))).toBe(scriptMode("provision-base.sh"));
       expect(mode(at(".t3-sentinel/watchdog.mjs"))).toBe(scriptMode("watchdog.mjs"));
+      expect(readFileSync(at(".t3-sentinel/devin-auth-xdg-open.mjs"), "utf8")).toBe(
+        readFileSync(join(import.meta.dir, "..", "scripts", "devin-auth-xdg-open.mjs"), "utf8"),
+      );
+      expect(mode(at(".t3-sentinel/devin-auth-xdg-open.mjs"))).toBe(0o700);
       expect(mode(at(".t3-sentinel"))).toBe(0o700);
 
       const bootSecrets = JSON.parse(readFileSync(at(".t3-sentinel/boot-secrets.json"), "utf8"));
@@ -7280,7 +7284,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
 
       // Only what provision-base.sh expects stays in the staging dir: no archive, extraction dir or deferred copy
       expect(readdirSync(at(".t3-sentinel")).sort()).toEqual(
-        ["boot-secrets.json", "provider-sessions", "provision-base.sh", "t3-settings.json", "watchdog.mjs"].sort(),
+        ["boot-secrets.json", "devin-auth-xdg-open.mjs", "provider-sessions", "provision-base.sh", "t3-settings.json", "watchdog.mjs"].sort(),
       );
     });
 

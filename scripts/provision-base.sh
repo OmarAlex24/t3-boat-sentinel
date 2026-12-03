@@ -157,6 +157,7 @@ while true; do
   (
     if [ -f "$HOME/.klav-forward/env.systemd" ]; then set -a; . "$HOME/.klav-forward/env.systemd"; set +a; fi
     if [ -f "$HOME/.t3-sentinel/preview.env" ]; then set -a; . "$HOME/.t3-sentinel/preview.env"; set +a; fi
+    if [ -f "$HOME/.t3-sentinel/browser-opener.env" ]; then set -a; . "$HOME/.t3-sentinel/browser-opener.env"; set +a; fi
     exec 9>&- "${cmd[@]}"
   ) >>"$log" 2>&1 </dev/null &
   child=$!
@@ -676,7 +677,7 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       "$userdata_dir/environment-id" "$userdata_dir/settings.json" "$userdata_dir/keybindings.json" \
       "$userdata_dir/logs" "$userdata_dir/worktrees" "$userdata_dir/attachments" "$userdata_dir/auth" \
       "$userdata_dir/browser-profiles" "$userdata_dir/preview-downloads" \
-      "$sentinel_dir/watchdog.json" "$sentinel_dir/boot-secrets.json" "$sentinel_dir/t3-settings.json" "$sentinel_dir/mcp-servers.json" "$sentinel_dir/saw-thread" "$sentinel_dir/browser-setup.log" "$sentinel_dir/preview.env" \
+      "$sentinel_dir/watchdog.json" "$sentinel_dir/boot-secrets.json" "$sentinel_dir/t3-settings.json" "$sentinel_dir/mcp-servers.json" "$sentinel_dir/saw-thread" "$sentinel_dir/browser-setup.log" "$sentinel_dir/preview.env" "$sentinel_dir/devin-auth-url.json" \
       "$HOME/.klav-forward" "$units/t3code.service.d/klav-env.conf" "$units/t3code.service.d/preview-env.conf" \
       "$sentinel_dir/provider-sessions" \
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/antigravity-oauth-token \
@@ -1021,6 +1022,61 @@ EnvironmentFile=-%h/.t3-sentinel/preview.env"
     fi
   done
 fi
+
+# Devin's ACP sign-in opens its browser URL with xdg-open looked up on PATH. Put sentinel's opener
+# first for T3 only: it reports Devin login URLs to the Hub and passes everything else through.
+opener_src="$sentinel_dir/devin-auth-xdg-open.mjs"
+if [ -f "$opener_src" ]; then
+  opener_bin_dir="$sentinel_dir/bin"
+  opener_bin="$opener_bin_dir/xdg-open"
+  mkdir -p "$opener_bin_dir"
+  chmod 700 "$opener_bin_dir"
+  if [ ! -x "$opener_bin" ] || ! cmp -s "$opener_src" "$opener_bin"; then
+    install -m 700 "$opener_src" "$opener_bin"
+    restart_t3=1
+  fi
+
+  opener_base_path="$PATH"
+  if [ "$supervisor_mode" != "1" ]; then
+    systemd_path="$(systemctl --user show-environment 2>/dev/null | sed -n 's/^PATH=//p' | head -n 1)"
+    [ -n "$systemd_path" ] && opener_base_path="$systemd_path"
+  fi
+  case ":$opener_base_path:" in
+    *":$opener_bin_dir:"*) opener_path="$opener_base_path" ;;
+    *) opener_path="$opener_bin_dir${opener_base_path:+:$opener_base_path}" ;;
+  esac
+
+  opener_shell_env="$sentinel_dir/browser-opener.env"
+  printf 'PATH=%q\n' "$opener_path" >"$opener_shell_env.tmp"
+  chmod 600 "$opener_shell_env.tmp"
+  if [ ! -f "$opener_shell_env" ] || ! cmp -s "$opener_shell_env.tmp" "$opener_shell_env"; then
+    mv -f "$opener_shell_env.tmp" "$opener_shell_env"
+    restart_t3=1
+  else
+    rm -f "$opener_shell_env.tmp"
+  fi
+
+  if [ "$supervisor_mode" != "1" ]; then
+    opener_systemd_env="$sentinel_dir/browser-opener.env.systemd"
+    printf 'PATH=%s\n' "$opener_path" >"$opener_systemd_env.tmp"
+    chmod 600 "$opener_systemd_env.tmp"
+    if [ ! -f "$opener_systemd_env" ] || ! cmp -s "$opener_systemd_env.tmp" "$opener_systemd_env"; then
+      mv -f "$opener_systemd_env.tmp" "$opener_systemd_env"
+      restart_t3=1
+    else
+      rm -f "$opener_systemd_env.tmp"
+    fi
+    mkdir -p "$units/t3code.service.d"
+    opener_dropin="$units/t3code.service.d/browser-opener-env.conf"
+    new_opener_dropin="[Service]
+EnvironmentFile=-%h/.t3-sentinel/browser-opener.env.systemd"
+    if [ ! -f "$opener_dropin" ] || [ "$(cat "$opener_dropin" 2>/dev/null || true)" != "$new_opener_dropin" ]; then
+      printf '%s\n' "$new_opener_dropin" > "$opener_dropin"
+      restart_t3=1
+    fi
+  fi
+fi
+
 t3_service_reload
 t3_service_is_active || restart_t3=1
 if [ "$restart_t3" != "0" ]; then
