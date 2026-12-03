@@ -40,6 +40,8 @@ export interface CreateSandboxOptions {
   name: string;
   size: string;
   fromSnapshot?: string;
+  /** Optional named Boat environment for a brand-new sandbox; providers without environments ignore it. */
+  environment?: string;
   labels?: Record<string, string>;
 }
 

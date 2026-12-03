@@ -263,6 +263,8 @@ export interface KlavGlobalConfig {
 export interface ProjectConfig {
   snapshot: string;
   size?: string;
+  /** Named Boat environment used only when creating brand-new chat VMs (not bakes or resumed VMs); it must already exist in Boat. */
+  boatEnvironment?: string;
   repo?: string;
   workdir: string;
   registerProject?: boolean;
@@ -579,6 +581,7 @@ export interface SentinelConfig {
 }
 
 const SLOT_NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+const BOAT_ENVIRONMENT_NAME_RE = /^[A-Za-z0-9._-]+$/;
 const ENV_PLACEHOLDER_RE = /\$\{([A-Z0-9_]+)\}/g;
 
 export function expandEnvPlaceholders(raw: string, env: Record<string, string | undefined> = process.env): string {
@@ -1046,6 +1049,13 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     }
     if (proj.syncToRemoteOnStart !== undefined && typeof proj.syncToRemoteOnStart !== "boolean") {
       throw new Error(`Project "${key}": \`syncToRemoteOnStart\` must be true or false`);
+    }
+    if (proj.boatEnvironment !== undefined) {
+      if (typeof proj.boatEnvironment !== "string" || !BOAT_ENVIRONMENT_NAME_RE.test(proj.boatEnvironment)) {
+        throw new Error(
+          `Project "${key}": \`boatEnvironment\` must be a non-empty Boat environment name (letters, digits, ".", "_" and "-" only)`,
+        );
+      }
     }
     validateAutoUpsizeConfig(proj.autoUpsize, `projects.${key}.autoUpsize`);
     validateAutoKillRunawayConfig(proj.autoKillRunaway, `projects.${key}.autoKillRunaway`);

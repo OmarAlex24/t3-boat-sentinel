@@ -284,6 +284,7 @@ export class BoatApiProvider implements SandboxProvider {
       type: opts.size,
       ttlSeconds: null,
       ...(opts.fromSnapshot ? { from: opts.fromSnapshot } : {}),
+      ...(opts.environment ? { environment: opts.environment } : {}),
     };
     const { data } = await this.requestJson<{ sandbox?: { id?: string; state?: string } }>("POST", "/sandboxes", {
       body,

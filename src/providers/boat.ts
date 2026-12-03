@@ -131,6 +131,7 @@ export class BoatProvider implements SandboxProvider, LegacyBoatClient {
         : optsOrName;
     const args = ["new", "--name", opts.name, "--type", opts.size, "--no-auto-stop"];
     if (opts.fromSnapshot) args.push("--from", opts.fromSnapshot);
+    if (opts.environment) args.push("--environment", opts.environment);
     const out = await this.run(args, 300_000);
     const v = BoatProvider.lastJson<{ id?: string }>(out);
     if (!v.id) throw new Error("boat new returned no id");

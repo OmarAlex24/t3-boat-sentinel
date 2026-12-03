@@ -203,13 +203,13 @@ describe("CelestoProvider", () => {
   test("create sends Idempotency-Key + size_id and never cpus or RAM, then waits for running", async () => {
     const { fake, provider } = setup();
     const id = await provider.create({ name: "t3s-hub-abc-1", size: "default" });
-    const id2 = await provider.create({ name: "t3s-hub-def-2", size: "small" });
+    const id2 = await provider.create({ name: "t3s-hub-def-2", size: "small", environment: "team-env" });
     const posts = fake.calls.filter((c) => c.method === "POST" && c.path === "/computers");
     expect(posts).toHaveLength(2);
     for (const p of posts) {
       expect(p.headers["Idempotency-Key"]).toMatch(/^[0-9a-f-]{36}$/);
       expect(Object.keys(p.body!).sort()).toEqual(["size_id", "template_id"]);
-      for (const banned of ["cpus", "vcpus", "ram_mb", "disk_size_mb", "name", "labels", "size"]) {
+      for (const banned of ["cpus", "vcpus", "ram_mb", "disk_size_mb", "name", "labels", "size", "environment"]) {
         expect(p.body).not.toHaveProperty(banned);
       }
       expect(p.headers.Authorization).toBe("Bearer cel_test_key");
