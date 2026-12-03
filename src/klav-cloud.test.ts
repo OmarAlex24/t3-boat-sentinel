@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import { loadConfig, resolveKlavLlmRouting } from "./config.ts";
 import {
+  buildKlavSystemdEnvCommand,
   buildKlavT3McpMergeCommand,
   formatKlavCommandFailure,
   KlavCliProvider,
@@ -237,6 +238,56 @@ function runKlavT3Merge(home: string, servers: Record<string, KlavT3McpServerEnt
     stderr: proc.stderr.toString(),
   };
 }
+
+describe("Klav systemd env file", () => {
+  // What `klav-forward env` writes (klav-forward 0.13.1), as seen in a chat VM
+  const ENV_SH = [
+    "# Written by klav-forward up (ADR 0036): local URLs only, no secrets.",
+    "export KLAV_FORWARD_URL='http://127.0.0.1:8790'",
+    "# Mode (b) (ADR 0052): shims that run these commands through klav-forwards HTTPS_PROXY.",
+    `export PATH='/home/user/.klav-forward/bin':"$PATH"`,
+  ].join("\n");
+
+  function convert(systemctl: string): { exitCode: number | null; out: string; sourced: string } {
+    const dir = tempDir("t3-klav-env-");
+    try {
+      const bin = join(dir, "bin");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "systemctl"), `#!/bin/sh\n${systemctl}\n`);
+      chmodSync(join(bin, "systemctl"), 0o755);
+      writeFileSync(join(dir, "env.sh"), `${ENV_SH}\n`);
+      const command = buildKlavSystemdEnvCommand(join(dir, "env.sh"), join(dir, "env.systemd"));
+      const shellPath = `${bin}:/usr/bin:/bin`;
+      // Bun looks the executable up in the child's PATH, which these runs replace
+      const bash = Bun.which("bash")!;
+      const proc = Bun.spawnSync([bash, "-c", `set -euo pipefail\n${command}`], { env: { PATH: shellPath } });
+      const out = existsSync(join(dir, "env.systemd")) ? readFileSync(join(dir, "env.systemd"), "utf8") : "";
+      // The supervisor loop's reader: bash sources the file with `set -a`
+      const sourced = Bun.spawnSync([bash, "-c",`set -a; . ${join(dir, "env.systemd")}; printf %s "$PATH"`], {
+        env: { PATH: "/should/not/appear" },
+      }).stdout.toString();
+      return { exitCode: proc.exitCode, out, sourced };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("resolves $PATH to the user manager's PATH, since systemd expands nothing", () => {
+    const r = convert(`printf 'HOME=/home/user\\nPATH=/home/user/.local/bin:/usr/local/bin:/usr/bin:/bin\\n'`);
+    expect(r.exitCode).toBe(0);
+    expect(r.out).toContain("KLAV_FORWARD_URL=http://127.0.0.1:8790\n");
+    expect(r.out).toContain("PATH=/home/user/.klav-forward/bin:/home/user/.local/bin:/usr/local/bin:/usr/bin:/bin\n");
+    expect(r.out).not.toContain("$PATH");
+    expect(r.sourced).toBe("/home/user/.klav-forward/bin:/home/user/.local/bin:/usr/local/bin:/usr/bin:/bin");
+  });
+
+  test("falls back to the shell's PATH when there is no user manager", () => {
+    const r = convert("exit 1");
+    expect(r.exitCode).toBe(0);
+    expect(r.out).toMatch(/^PATH=\/home\/user\/\.klav-forward\/bin:.+\/bin:\/usr\/bin:\/bin$/m);
+    expect(r.out).not.toContain("$PATH");
+  });
+});
 
 describe("Klav T3 settings merge", () => {
   test("atomically merges Klav entries by key, preserves user entries, and does not print secrets", () => {
