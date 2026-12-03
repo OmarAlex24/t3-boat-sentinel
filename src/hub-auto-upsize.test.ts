@@ -831,6 +831,43 @@ test("Stop while that chat's continue is being sent goes to the VM (the continue
   expect(boat.resumed).toHaveLength(1);
 });
 
+test("a sleeping VM strips dead VM process tasks even when the chat was not stopped mid-run", async () => {
+  const { handle } = await setupHub();
+  const projectId = handle.state.getHub()!.projectIds["my-app"];
+  for (const status of ["interrupted", "failed"]) {
+    const threadId = `thread-${status}`;
+    seedThread(handle, "sb-1", threadRow(threadId, projectId, false, {
+      status,
+      pendingBackgroundTasks: [
+        { taskId: "bash:1", kind: "command" },
+        { taskId: "pull-request-watch:7", kind: "watch" },
+      ],
+    }));
+    internals(handle).storeProjectionCache(threadId, {
+      thread: { id: threadId },
+      runs: [],
+      turnItems: [],
+      visibleTurnItems: [],
+      providerThreads: [{
+        id: `pt-${status}`,
+        pendingBackgroundTasks: [{ taskId: "bash:1", kind: "command" }],
+      }],
+    });
+  }
+  handle.state.updateHubSandbox("sb-1", (s) => {
+    s.phase = "sleeping";
+  });
+
+  for (const status of ["interrupted", "failed"]) {
+    const threadId = `thread-${status}`;
+    const row = served(handle, threadId);
+    expect(row.status).toBe(status);
+    expect((row.pendingBackgroundTasks as Array<{ taskId: string }>).map((t) => t.taskId)).toEqual(["pull-request-watch:7"]);
+    const view = internals(handle).sleepingThreadView(threadId, "sb-1")!;
+    expect((view.providerThreads as Array<Record<string, unknown>>)[0]!.pendingBackgroundTasks).toEqual([]);
+  }
+});
+
 describe("watchdog autoUpsize propagation", () => {
   test("wake writes resolved thresholds to watchdog boot secrets and omits them at target size", async () => {
     const { handle, boat } = await setupHub();
@@ -895,6 +932,38 @@ describe("watchdog autoUpsize propagation", () => {
     await handle.hub!.wakeHubSandbox("sb-1");
     expect(bootSecrets().at(-1)?.autoKillRunaway).toMatchObject({ noProgressSecs: 600, confirmScans: 4, termGraceMs: 5000 });
     expect(handle.state.getHubSandbox("sb-1")?.autoKillRunaway).toEqual(bootSecrets().at(-1)?.autoKillRunaway as ResolvedAutoKillRunawayConfig | false | undefined);
+  });
+
+  test("autoKillRunaway alone re-provisions only when the resolved value changes", async () => {
+    const provisionCounts = async (setValue: false | { confirmScans: number } | undefined) => {
+      const { handle } = await setupHub((c) => {
+        delete c.boat.autoUpsize;
+        if (setValue !== undefined) c.boat.autoKillRunaway = setValue;
+      });
+      const lifecycle = handle.lifecycle as unknown as {
+        provisionStandaloneVm: (opts: Record<string, unknown>) => Promise<unknown>;
+      };
+      const original = lifecycle.provisionStandaloneVm.bind(lifecycle);
+      let provisions = 0;
+      lifecycle.provisionStandaloneVm = async (opts) => {
+        provisions++;
+        return original(opts);
+      };
+      const counts: number[] = [];
+      for (let i = 0; i < 3; i++) {
+        handle.state.updateHubSandbox("sb-1", (s) => {
+          s.phase = "sleeping";
+        });
+        const before = provisions;
+        await handle.hub!.wakeHubSandbox("sb-1");
+        counts.push(provisions - before);
+      }
+      return counts;
+    };
+
+    expect(await provisionCounts(undefined)).toEqual([0, 0, 0]);
+    expect(await provisionCounts(false)).toEqual([1, 0, 0]);
+    expect(await provisionCounts({ confirmScans: 4 })).toEqual([1, 0, 0]);
   });
 });
 

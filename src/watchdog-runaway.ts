@@ -43,6 +43,88 @@ export const DEFAULT_AUTO_KILL_RUNAWAY: ResolvedAutoKillRunawayConfig = {
 };
 
 export const PROTECTED_RUNAWAY_COMMS = new Set(["t3", "klav-forward", "Xorg", "tailscaled", "systemd", "sshd", "dbus-daemon"]);
+export const PROVIDER_AGENT_CLIS = new Set(["claude", "devin", "codex", "cursor", "opencode", "antigravity", "gemini", "kiro", "pi", "fx", "muse"]);
+
+const AUTO_KILL_RUNAWAY_KEYS = [
+  "saturatedIoSomeAvg300",
+  "saturatedMemAvailPct",
+  "saturatedLoadPerCpu",
+  "confirmScans",
+  "noProgressSecs",
+  "termGraceMs",
+  "cooldownSecs",
+] as const;
+
+/** Numeric auto-kill settings with defaults; non-finite, null and unknown input never disables a safeguard. */
+export function normalizeAutoKillRunawayConfig(raw: unknown): ResolvedAutoKillRunawayConfig {
+  const out: ResolvedAutoKillRunawayConfig = { ...DEFAULT_AUTO_KILL_RUNAWAY };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  const record = raw as Record<string, unknown>;
+  for (const key of AUTO_KILL_RUNAWAY_KEYS) {
+    const value = record[key];
+    if (typeof value === "number" && Number.isFinite(value)) out[key] = value;
+  }
+  return out;
+}
+
+const NON_PROVIDER_AGENT_COMMS = new Set([
+  "t3",
+  "t3-server",
+  "t3-code",
+  "bash",
+  "zsh",
+  "sh",
+  "systemd",
+  "sshd",
+  "dbus-daemon",
+  "klav-forward",
+  "supervisord",
+]);
+const AGENT_RUNTIME_TOKENS = new Set(["node", "node-mainthread", "mainthread", "bun", "bun-mainthread", "deno", "python", "python3"]);
+
+function commandTokenBasename(token: string): string {
+  const clean = token.trim().replace(/^["']+|["']+$/g, "");
+  return (clean.split("/").pop() ?? clean).toLowerCase();
+}
+
+function commandLineTokens(cmdline: string): string[] {
+  return cmdline.replaceAll("\0", " ").split(/\s+/).filter((token) => token.length > 0);
+}
+
+/** True when a command line is the T3 server, whatever runtime name the kernel comm carries. */
+export function isT3ServerCommandLine(cmdline: string | null | undefined): boolean {
+  if (!cmdline) return false;
+  const tokens = commandLineTokens(cmdline);
+  for (let i = 0; i < tokens.length; i++) {
+    const base = commandTokenBasename(tokens[i]!);
+    if (base === "t3-server" || base === "t3-code") return true;
+    if (base === "t3" && tokens.slice(i + 1).some((token) => commandTokenBasename(token) === "serve")) return true;
+  }
+  return false;
+}
+
+/**
+ * True only for a known provider agent CLI. Runtime-hosted CLIs (`node-MainThread`, `bun`, ...) need
+ * their executable or first script token in the allowlist; shells, supervisors and T3 server entrypoints never qualify.
+ */
+export function isProviderAgentCli(comm: string | null | undefined, cmdline?: string | null): boolean {
+  if (!comm) return false;
+  if (isT3ServerCommandLine(cmdline)) return false;
+  const normalizedComm = comm.trim().toLowerCase();
+  if (NON_PROVIDER_AGENT_COMMS.has(normalizedComm)) return false;
+  if (PROVIDER_AGENT_CLIS.has(normalizedComm)) return true;
+  if (!cmdline) return false;
+  const tokens = commandLineTokens(cmdline);
+  if (tokens.length === 0) return false;
+  const first = commandTokenBasename(tokens[0]!);
+  if (PROVIDER_AGENT_CLIS.has(first)) return true;
+  if (!AGENT_RUNTIME_TOKENS.has(normalizedComm) && !AGENT_RUNTIME_TOKENS.has(first)) return false;
+  for (let i = 1; i < tokens.length; i++) {
+    if (tokens[i]!.startsWith("-")) continue;
+    return PROVIDER_AGENT_CLIS.has(commandTokenBasename(tokens[i]!));
+  }
+  return false;
+}
 
 const LIVE_STATUSES = new Set(["queued", "preparing", "starting", "running", "waiting"]);
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted"]);
@@ -55,16 +137,21 @@ type Row = Record<string, unknown>;
 export interface OrphanCommandChatFact {
   threadId: string;
   updatedAgeSecs: number | null;
-  commands: { unknown: string } | { count: number };
+  commands: { unknown: string } | { count: number; agentPid: number | null };
+  /** Every descendant of the mapped agent, with no helper/age filter; null when no agent is mapped. */
+  totalDescendants: number | null;
+  /** Any non-system process whose cwd is the chat path or below it (raw or canonicalized). */
+  anyProcUnderPath: boolean;
 }
 
 export interface OrphanCommandScanState {
   scans: Map<string, { count: number; updatedAt: string | null }>;
-  verified: Set<string>;
+  /** threadId -> the exact row `updatedAt` whose `/proc` facts were verified. */
+  verified: Map<string, string>;
 }
 
 export function createOrphanCommandScanState(): OrphanCommandScanState {
-  return { scans: new Map(), verified: new Set() };
+  return { scans: new Map(), verified: new Map() };
 }
 
 const isWorkTask = (task: Row) => !(String(task.taskId ?? "").startsWith("pull-request-watch:") && task.awaited !== true);
@@ -94,7 +181,7 @@ export function updateOrphanCommandScan(
   const threadById = new Map(rows.map((row) => [String(row.id ?? ""), row]));
   const chatById = new Map(input.chats.map((chat) => [chat.threadId, chat]));
   const scans = new Map<string, { count: number; updatedAt: string | null }>();
-  const verified = new Set<string>();
+  const verified = new Map<string, string>();
 
   for (const row of input.liveRows) {
     const threadId = String(row.id ?? "");
@@ -106,6 +193,14 @@ export function updateOrphanCommandScan(
     if (!tasks.every((task) => task.kind === "command" && typeof task.childThreadId !== "string")) continue;
     if (chat.updatedAgeSecs === null || chat.updatedAgeSecs < graceSecs) continue;
     if ("unknown" in chat.commands || chat.commands.count !== 0) continue;
+    // Orphan proof is stronger than the heartbeat's command count: the count deliberately ignores
+    // helper-age descendants, while verification must see zero descendants at all. With no agent,
+    // any non-system process at or below the chat path (raw or canonical) is enough to reject it.
+    if (chat.commands.agentPid !== null) {
+      if (chat.totalDescendants !== 0) continue;
+    } else if (chat.anyProcUnderPath !== false) {
+      continue;
+    }
 
     const updatedAt = typeof row.updatedAt === "string" ? row.updatedAt : null;
     const prior = state.scans.get(threadId);
@@ -113,9 +208,48 @@ export function updateOrphanCommandScan(
     scans.set(threadId, { count, updatedAt });
     // Verification survives only while the exact same row keeps matching: a continuation, row update
     // or new process fact must earn its confirmation scans again rather than being hidden from idle detection.
-    if ((state.verified.has(threadId) && prior?.updatedAt === updatedAt) || count >= confirmScans) verified.add(threadId);
+    if (typeof updatedAt === "string" && ((state.verified.get(threadId) === updatedAt && prior?.updatedAt === updatedAt) || count >= confirmScans)) {
+      verified.set(threadId, updatedAt);
+    }
   }
   return { scans, verified };
+}
+
+export interface FilteredVerifiedOrphans {
+  effectiveLiveRows: Row[];
+  ignoredThreadIds: string[];
+  revokedThreadIds: string[];
+}
+
+/**
+ * The live rows after hiding only the exact terminal row version verified as an orphan. The caller
+ * applies `revokedThreadIds` to its scan state; a row that started again (or changed in any way) is
+ * never hidden behind a stale verification.
+ */
+export function filterVerifiedOrphans(liveRows: Row[], verifiedMap: Map<string, string>): FilteredVerifiedOrphans {
+  const effectiveLiveRows: Row[] = [];
+  const ignoredThreadIds: string[] = [];
+  const revokedThreadIds: string[] = [];
+  for (const row of liveRows) {
+    const threadId = String(row.id ?? "");
+    const verifiedUpdatedAt = verifiedMap.get(threadId);
+    if (verifiedUpdatedAt === undefined) {
+      effectiveLiveRows.push(row);
+      continue;
+    }
+    const stillVerified =
+      !isLiveThreadRow(row) &&
+      TERMINAL_STATUSES.has(String(row.status)) &&
+      typeof row.updatedAt === "string" &&
+      row.updatedAt === verifiedUpdatedAt;
+    if (stillVerified) {
+      ignoredThreadIds.push(threadId);
+    } else {
+      revokedThreadIds.push(threadId);
+      effectiveLiveRows.push(row);
+    }
+  }
+  return { effectiveLiveRows, ignoredThreadIds, revokedThreadIds };
 }
 
 export interface RunawayProcess {
@@ -147,6 +281,8 @@ export interface RunawayChatInput {
   blockedOnThreadWait: boolean;
   tasks: RunawayTaskFact[];
   commands: RunawayCommands;
+  /** Raw cmdline of the mapped agent, used only to recognize runtime-hosted provider CLIs (never logged). */
+  agentCmdline?: string | null;
   /** Descendant command processes mapped to this chat (including parent/child nesting). */
   processes: RunawayProcess[];
 }
@@ -237,11 +373,22 @@ export function evaluateRunawayKill(
   input: RunawayKillInput,
 ): { nextState: RunawayKillState; action: RunawayKillAction | null } {
   const nextState = copyRunawayState(state);
-  if (!cfg || input.canUpsize) {
+  if (!cfg) {
     nextState.saturatedScans = 0;
     return { nextState, action: null };
   }
-  if (!input.chats) return { nextState, action: null };
+  for (const [threadId, killedAt] of nextState.lastKilledByThread) {
+    if (input.nowMs - killedAt >= cfg.cooldownSecs * 1000) nextState.lastKilledByThread.delete(threadId);
+  }
+  if (input.canUpsize) {
+    nextState.saturatedScans = 0;
+    return { nextState, action: null };
+  }
+  if (!input.chats) {
+    // A shell-unavailable scan breaks the consecutive-saturation streak instead of letting it span the gap.
+    nextState.saturatedScans = 0;
+    return { nextState, action: null };
+  }
 
   const liveIds = new Set(input.chats.map((chat) => chat.threadId));
   for (const threadId of nextState.chatProgress.keys()) {
@@ -286,6 +433,9 @@ export function evaluateRunawayKill(
     if (lastKilledAt !== undefined && input.nowMs - lastKilledAt < cfg.cooldownSecs * 1000) continue;
     if ("unknown" in chat.commands || chat.commands.agentPid === null) continue;
     const agentPid = chat.commands.agentPid;
+    // A kill is never derived from an unknown server, shell or runtime process: the mapped topmost
+    // process must itself be a provider CLI (for runtime-hosted CLIs, its cmdline script token decides).
+    if (!isProviderAgentCli(chat.commands.agentComm, chat.agentCmdline ?? null)) continue;
 
     const targets = chat.processes.filter(
       (p) => p.pid > 1 && p.pid !== input.selfPid && p.pid !== agentPid && !protectedPids.has(p.pid) && !PROTECTED_RUNAWAY_COMMS.has(p.comm),

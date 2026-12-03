@@ -437,6 +437,31 @@ function withoutVmProcessTasks(tasks: unknown): unknown {
   return Array.isArray(tasks) && tasks.some(isVmProcessTask) ? tasks.filter((t) => !isVmProcessTask(t)) : tasks;
 }
 
+/** True when the unfiltered row still carries a task whose process lived on the VM. */
+export function hasRawVmProcessTasks(row: Record<string, unknown> | undefined): boolean {
+  return Array.isArray(row?.pendingBackgroundTasks) && row.pendingBackgroundTasks.some(isVmProcessTask);
+}
+
+/** The row with dead VM process tasks removed, without rewriting its status or run fields. */
+export function stripStoppedVmTasksFromShell(row: Record<string, unknown>): Record<string, unknown> {
+  if (!hasRawVmProcessTasks(row)) return row;
+  return { ...row, pendingBackgroundTasks: withoutVmProcessTasks(row.pendingBackgroundTasks) };
+}
+
+/** The projection with dead VM process tasks removed from provider threads, without rewriting run statuses. */
+export function stripStoppedVmTasksFromProjection(projection: Record<string, unknown>): Record<string, unknown> {
+  const providerThreads = (projection.providerThreads as Array<Record<string, unknown>> | undefined) ?? [];
+  let changed = false;
+  const stripped = providerThreads.map((thread) => {
+    if (!("pendingBackgroundTasks" in thread)) return thread;
+    const tasks = withoutVmProcessTasks(thread.pendingBackgroundTasks);
+    if (tasks === thread.pendingBackgroundTasks) return thread;
+    changed = true;
+    return { ...thread, pendingBackgroundTasks: tasks };
+  });
+  return changed ? { ...projection, providerThreads: stripped } : projection;
+}
+
 /**
  * True when a chat's row says a run or background work (a command, a monitor...) was under way and
  * not just waiting on the person. A VM stopped like that (parked, or stopped by its watchdog)
@@ -500,18 +525,14 @@ function withRunsInProgressAs(projection: Record<string, unknown>, runStatus: "i
   const endItem = (item: Record<string, unknown>) =>
     ended.has(item.runId) && ITEM_IN_PROGRESS.has(String(item.status)) ? { ...item, status: "interrupted" } : item;
   const visible = (projection.visibleTurnItems as Array<Record<string, unknown>> | undefined) ?? [];
-  const providerThreads = (projection.providerThreads as Array<Record<string, unknown>> | undefined) ?? [];
-  return {
+  return stripStoppedVmTasksFromProjection({
     ...projection,
     runs: runs.map((r) => (ended.has(r.id) ? { ...r, status: runStatus } : r)),
     turnItems: ((projection.turnItems as Array<Record<string, unknown>> | undefined) ?? []).map(endItem),
     visibleTurnItems: visible.map((row) =>
       row.item && typeof row.item === "object" ? { ...row, item: endItem(row.item as Record<string, unknown>) } : row,
     ),
-    providerThreads: providerThreads.map((t) =>
-      "pendingBackgroundTasks" in t ? { ...t, pendingBackgroundTasks: withoutVmProcessTasks(t.pendingBackgroundTasks) } : t,
-    ),
-  };
+  });
 }
 
 /**

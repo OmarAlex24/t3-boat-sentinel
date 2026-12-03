@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import YAML from "yaml";
 import { PROVIDER_INSTANCE_ID_RE } from "./provider-sessions.ts";
 import type { SyncDirConfig } from "./sync-dirs.ts";
-import { DEFAULT_AUTO_KILL_RUNAWAY, type AutoKillRunawayConfig, type ResolvedAutoKillRunawayConfig } from "./watchdog-runaway.ts";
+import { normalizeAutoKillRunawayConfig, type AutoKillRunawayConfig, type ResolvedAutoKillRunawayConfig } from "./watchdog-runaway.ts";
 
 export type { AutoKillRunawayConfig, ResolvedAutoKillRunawayConfig } from "./watchdog-runaway.ts";
 
@@ -79,10 +79,10 @@ export function resolveAutoKillRunawayConfig(config: SentinelConfig, project?: P
   const global = config.boat.autoKillRunaway;
   const local = project?.autoKillRunaway;
   if (local === false) return null;
-  if (typeof local === "object" && local !== null) return { ...DEFAULT_AUTO_KILL_RUNAWAY, ...local };
+  if (typeof local === "object" && local !== null) return normalizeAutoKillRunawayConfig(local);
   if (global === false) return null;
   const globalObject = typeof global === "object" && global !== null ? global : undefined;
-  return { ...DEFAULT_AUTO_KILL_RUNAWAY, ...(globalObject ?? {}) };
+  return normalizeAutoKillRunawayConfig(globalObject);
 }
 
 /**
@@ -1035,14 +1035,27 @@ function parseForwarderDownload(urlRaw: unknown, shaRaw: unknown): { forwarderUr
 }
 
 export function validateAutoKillRunawayConfig(raw: unknown, name: string): void {
-  if (raw === undefined || raw === null || raw === false) return;
+  if (raw === undefined || raw === false) return;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error(`Config "${name}" must be an object or false`);
   }
   const cfg = raw as Record<string, unknown>;
+  const allowed = new Set<keyof AutoKillRunawayConfig>([
+    "saturatedIoSomeAvg300",
+    "saturatedMemAvailPct",
+    "saturatedLoadPerCpu",
+    "confirmScans",
+    "noProgressSecs",
+    "termGraceMs",
+    "cooldownSecs",
+  ]);
+  for (const key of Object.keys(cfg)) {
+    if (!allowed.has(key as keyof AutoKillRunawayConfig)) throw new Error(`Config "${name}.${key}" is not a known autoKillRunaway setting`);
+  }
   const numberField = (key: keyof AutoKillRunawayConfig): number | undefined => {
     const val = cfg[key];
-    if (val === undefined || val === null) return undefined;
+    if (val === undefined) return undefined;
+    if (val === null) throw new Error(`Config "${name}.${key}" must be a finite number, not null`);
     if (typeof val !== "number" || !Number.isFinite(val)) {
       throw new Error(`Config "${name}.${key}" must be a finite number`);
     }

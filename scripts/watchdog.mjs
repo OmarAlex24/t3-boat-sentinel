@@ -16,7 +16,7 @@
 // 4. NEVER modifies or overwrites any saved snapshot!
 
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { readdir, readFile, readlink } from "node:fs/promises";
 import { availableParallelism, homedir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -56,6 +56,63 @@ const ORPHAN_COMMAND_GRACE_SECS = 300;
 const ORPHAN_COMMAND_CONFIRM_SCANS = 2;
 const DEFAULT_AUTO_KILL_RUNAWAY = { saturatedIoSomeAvg300: 80, saturatedMemAvailPct: 10, saturatedLoadPerCpu: 3.0, confirmScans: 3, noProgressSecs: 900, termGraceMs: 5000, cooldownSecs: 300 };
 const PROTECTED_RUNAWAY_COMMS = new Set(["t3", "klav-forward", "Xorg", "tailscaled", "systemd", "sshd", "dbus-daemon"]);
+const PROVIDER_AGENT_CLIS = new Set(["claude", "devin", "codex", "cursor", "opencode", "antigravity", "gemini", "kiro", "pi", "fx", "muse"]);
+const AUTO_KILL_RUNAWAY_KEYS = ["saturatedIoSomeAvg300", "saturatedMemAvailPct", "saturatedLoadPerCpu", "confirmScans", "noProgressSecs", "termGraceMs", "cooldownSecs"];
+const NON_PROVIDER_AGENT_COMMS = new Set(["t3", "t3-server", "t3-code", "bash", "zsh", "sh", "systemd", "sshd", "dbus-daemon", "klav-forward", "supervisord"]);
+const AGENT_RUNTIME_TOKENS = new Set(["node", "node-mainthread", "mainthread", "bun", "bun-mainthread", "deno", "python", "python3"]);
+
+// Mirror of normalizeAutoKillRunawayConfig in src/watchdog-runaway.ts (keep both in step).
+function normalizeAutoKillRunawayConfig(raw) {
+  const out = { ...DEFAULT_AUTO_KILL_RUNAWAY };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const key of AUTO_KILL_RUNAWAY_KEYS) {
+    const value = raw[key];
+    if (typeof value === "number" && Number.isFinite(value)) out[key] = value;
+  }
+  return out;
+}
+
+function commandTokenBasename(token) {
+  const clean = token.trim().replace(/^["']+|["']+$/g, "");
+  return (clean.split("/").pop() ?? clean).toLowerCase();
+}
+
+function commandLineTokens(cmdline) {
+  return cmdline.replaceAll("\0", " ").split(/\s+/).filter((token) => token.length > 0);
+}
+
+// Mirror of isT3ServerCommandLine in src/watchdog-runaway.ts (keep both in step).
+function isT3ServerCommandLine(cmdline) {
+  if (!cmdline) return false;
+  const tokens = commandLineTokens(cmdline);
+  for (let i = 0; i < tokens.length; i++) {
+    const base = commandTokenBasename(tokens[i]);
+    if (base === "t3-server" || base === "t3-code") return true;
+    if (base === "t3" && tokens.slice(i + 1).some((token) => commandTokenBasename(token) === "serve")) return true;
+  }
+  return false;
+}
+
+// Mirror of isProviderAgentCli in src/watchdog-runaway.ts (keep both in step).
+function isProviderAgentCli(comm, cmdline = null) {
+  if (!comm) return false;
+  if (isT3ServerCommandLine(cmdline)) return false;
+  const normalizedComm = comm.trim().toLowerCase();
+  if (NON_PROVIDER_AGENT_COMMS.has(normalizedComm)) return false;
+  if (PROVIDER_AGENT_CLIS.has(normalizedComm)) return true;
+  if (!cmdline) return false;
+  const tokens = commandLineTokens(cmdline);
+  if (tokens.length === 0) return false;
+  const first = commandTokenBasename(tokens[0]);
+  if (PROVIDER_AGENT_CLIS.has(first)) return true;
+  if (!AGENT_RUNTIME_TOKENS.has(normalizedComm) && !AGENT_RUNTIME_TOKENS.has(first)) return false;
+  for (let i = 1; i < tokens.length; i++) {
+    if (tokens[i].startsWith("-")) continue;
+    return PROVIDER_AGENT_CLIS.has(commandTokenBasename(tokens[i]));
+  }
+  return false;
+}
+
 const SELF_SETTLED = new Set(["auth_refresh", "dynamic_tool_call"]);
 const PERSON_EVENTS = [
   "thread.created",
@@ -74,10 +131,7 @@ const PERSON_EVENTS = [
 
 const config = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
 // Enabled with defaults even when an older boot payload omitted it; only explicit false disables it.
-const autoKillRunawayConfig =
-  config.autoKillRunaway === false
-    ? null
-    : { ...DEFAULT_AUTO_KILL_RUNAWAY, ...(config.autoKillRunaway && typeof config.autoKillRunaway === "object" ? config.autoKillRunaway : {}) };
+const autoKillRunawayConfig = config.autoKillRunaway === false ? null : normalizeAutoKillRunawayConfig(config.autoKillRunaway);
 const log = (...args) => console.log(new Date().toISOString(), "[watchdog]", ...args);
 // Lines that would otherwise repeat every tick while sentinel or T3 is down: at most one per key per window
 const THROTTLE_MS = 5 * 60_000;
@@ -397,10 +451,19 @@ function hasPendingBackgroundWork(t, ctx) {
   return pendingBackgroundWork(t, ctx).some((task) => !(String(task.taskId ?? "").startsWith("pull-request-watch:") && task.awaited !== true));
 }
 
+// Heartbeat tasks are observational, not a liveness decision: apply the terminal-row command filter
+// but never the Rule A2 terminal-child grace filter, so the Hub can diagnose orphanChildTasks.
+function heartbeatBackgroundTasks(t) {
+  if (!Array.isArray(t.pendingBackgroundTasks)) return [];
+  if (t.status === "cancelled" && t.activeRunId == null && t.activityRunStatus == null) return [];
+  const failedWithoutRun = (t.status === "failed" || t.status === "interrupted") && t.activeRunId == null && t.activityRunStatus == null;
+  return t.pendingBackgroundTasks.filter((task) => !(failedWithoutRun && task.kind === "command"));
+}
+
 // ---- Pure orphan/runaway evaluators mirrored from src/watchdog-runaway.ts ----
 
 function createOrphanCommandScanState() {
-  return { scans: new Map(), verified: new Set() };
+  return { scans: new Map(), verified: new Map() };
 }
 
 function isWorkBackgroundTask(task) {
@@ -417,7 +480,7 @@ function updateOrphanCommandScan(state, input) {
   const threadById = new Map(rows.map((row) => [String(row.id ?? ""), row]));
   const chatById = new Map(input.chats.map((chat) => [chat.threadId, chat]));
   const scans = new Map();
-  const verified = new Set();
+  const verified = new Map();
 
   for (const row of input.liveRows) {
     const threadId = String(row.id ?? "");
@@ -429,6 +492,14 @@ function updateOrphanCommandScan(state, input) {
     if (!tasks.every((task) => task.kind === "command" && typeof task.childThreadId !== "string")) continue;
     if (chat.updatedAgeSecs === null || chat.updatedAgeSecs < graceSecs) continue;
     if ("unknown" in chat.commands || chat.commands.count !== 0) continue;
+    // Orphan proof is stronger than the heartbeat's command count: the count deliberately ignores
+    // helper-age descendants, while verification must see zero descendants at all. With no agent,
+    // any non-system process at or below the chat path (raw or canonical) is enough to reject it.
+    if (chat.commands.agentPid !== null) {
+      if (chat.totalDescendants !== 0) continue;
+    } else if (chat.anyProcUnderPath !== false) {
+      continue;
+    }
 
     const updatedAt = typeof row.updatedAt === "string" ? row.updatedAt : null;
     const prior = state.scans.get(threadId);
@@ -436,9 +507,38 @@ function updateOrphanCommandScan(state, input) {
     scans.set(threadId, { count, updatedAt });
     // Verification survives only while the exact same row keeps matching: a continuation, row update
     // or new process fact must earn its confirmation scans again rather than being hidden from idle detection.
-    if ((state.verified.has(threadId) && prior?.updatedAt === updatedAt) || count >= confirmScans) verified.add(threadId);
+    if (typeof updatedAt === "string" && ((state.verified.get(threadId) === updatedAt && prior?.updatedAt === updatedAt) || count >= confirmScans)) {
+      verified.set(threadId, updatedAt);
+    }
   }
   return { scans, verified };
+}
+
+// Mirror of filterVerifiedOrphans in src/watchdog-runaway.ts (keep both in step).
+function filterVerifiedOrphans(liveRows, verifiedMap) {
+  const effectiveLiveRows = [];
+  const ignoredThreadIds = [];
+  const revokedThreadIds = [];
+  for (const row of liveRows) {
+    const threadId = String(row.id ?? "");
+    const verifiedUpdatedAt = verifiedMap.get(threadId);
+    if (verifiedUpdatedAt === undefined) {
+      effectiveLiveRows.push(row);
+      continue;
+    }
+    const stillVerified =
+      !isLiveThreadRow(row) &&
+      TERMINAL_STATUSES.has(String(row.status)) &&
+      typeof row.updatedAt === "string" &&
+      row.updatedAt === verifiedUpdatedAt;
+    if (stillVerified) {
+      ignoredThreadIds.push(threadId);
+    } else {
+      revokedThreadIds.push(threadId);
+      effectiveLiveRows.push(row);
+    }
+  }
+  return { effectiveLiveRows, ignoredThreadIds, revokedThreadIds };
 }
 
 function createRunawayKillState() {
@@ -489,11 +589,22 @@ function deepestFirst(processes) {
 // or only protected/system PIDs all mean no action.
 function evaluateRunawayKill(cfg, state, input) {
   const nextState = copyRunawayKillState(state);
-  if (!cfg || input.canUpsize) {
+  if (!cfg) {
     nextState.saturatedScans = 0;
     return { nextState, action: null };
   }
-  if (!input.chats) return { nextState, action: null };
+  for (const [threadId, killedAt] of nextState.lastKilledByThread) {
+    if (input.nowMs - killedAt >= cfg.cooldownSecs * 1000) nextState.lastKilledByThread.delete(threadId);
+  }
+  if (input.canUpsize) {
+    nextState.saturatedScans = 0;
+    return { nextState, action: null };
+  }
+  if (!input.chats) {
+    // A shell-unavailable scan breaks the consecutive-saturation streak instead of letting it span the gap.
+    nextState.saturatedScans = 0;
+    return { nextState, action: null };
+  }
 
   const liveIds = new Set(input.chats.map((chat) => chat.threadId));
   for (const threadId of nextState.chatProgress.keys()) {
@@ -538,6 +649,9 @@ function evaluateRunawayKill(cfg, state, input) {
     if (lastKilledAt !== undefined && input.nowMs - lastKilledAt < cfg.cooldownSecs * 1000) continue;
     if ("unknown" in chat.commands || chat.commands.agentPid === null) continue;
     const agentPid = chat.commands.agentPid;
+    // A kill is never derived from an unknown server, shell or runtime process: the mapped topmost
+    // process must itself be a provider CLI (for runtime-hosted CLIs, its cmdline script token decides).
+    if (!isProviderAgentCli(chat.commands.agentComm, chat.agentCmdline ?? null)) continue;
 
     const targets = chat.processes.filter(
       (p) => p.pid > 1 && p.pid !== input.selfPid && p.pid !== agentPid && !protectedPids.has(p.pid) && !PROTECTED_RUNAWAY_COMMS.has(p.comm),
@@ -587,6 +701,92 @@ function ancestorsOf(pid, byPid) {
     out.add(parent.pid);
     current = parent;
   }
+  return out;
+}
+
+function pidsWithAncestors(pids, byPid) {
+  const out = new Set();
+  for (const pid of pids) {
+    out.add(pid);
+    for (const ancestor of ancestorsOf(pid, byPid)) out.add(ancestor);
+  }
+  return out;
+}
+
+async function readProcessCmdline(pid) {
+  try {
+    return (await readFile(`/proc/${pid}/cmdline`, "utf8")).replaceAll("\0", " ").trim();
+  } catch {
+    return null;
+  }
+}
+
+// The server's comm is runtime-dependent (`node-MainThread` on current Boat VMs), so comm alone is
+// never enough: runtime-shaped candidates are identified by their cmdline, while a real `t3` comm is protected too.
+async function identifyT3ServerPids(procs, deps) {
+  deps = deps ?? {};
+  const readCmdline = deps.readCmdline ?? readProcessCmdline;
+  const out = new Set();
+  for (const p of procs) {
+    const comm = String(p.comm ?? "");
+    const normalized = comm.toLowerCase();
+    if (normalized === "t3" || normalized === "t3-server" || normalized === "t3-code") {
+      out.add(p.pid);
+      continue;
+    }
+    if (!AGENT_RUNTIME_TOKENS.has(normalized)) continue;
+    const cmdline = await readCmdline(p.pid);
+    if (isT3ServerCommandLine(cmdline)) out.add(p.pid);
+  }
+  return out;
+}
+
+function canonicalPath(path, cache = null) {
+  if (cache?.has(path)) return cache.get(path);
+  let out = path;
+  try {
+    out = realpathSync(path);
+  } catch {
+    // A removed or inaccessible path can only be compared in the form the row/process reported.
+  }
+  cache?.set(path, out);
+  return out;
+}
+
+function samePath(a, b, cache = null) {
+  return a === b || canonicalPath(a, cache) === canonicalPath(b, cache);
+}
+
+function pathAtOrUnder(cwd, root, cache = null) {
+  if (!cwd || !root) return false;
+  if (cwd === root || cwd.startsWith(`${root}/`)) return true;
+  const canonicalCwd = canonicalPath(cwd, cache);
+  const canonicalRoot = canonicalPath(root, cache);
+  return canonicalCwd === canonicalRoot || canonicalCwd.startsWith(`${canonicalRoot}/`);
+}
+
+// Cmdlines are read only for the few processes that can be a topmost agent of an explicit chat path;
+// they are never reported in the heartbeat, only used to distinguish provider CLIs from the T3 server.
+async function readAgentCandidateCmdlines(liveRows, procs, protectedSystemPids) {
+  const cache = new Map();
+  const rowPaths = new Set();
+  for (const row of liveRows) {
+    if (typeof row.worktreePath === "string" && row.worktreePath) rowPaths.add(canonicalPath(row.worktreePath, cache));
+  }
+  const out = new Map();
+  if (rowPaths.size === 0) return out;
+  const candidates = [];
+  for (const p of procs) {
+    // Read every process exactly at a chat path, not just the candidate a parent rule would select:
+    // the final mapping adds ancestor/system exclusions that this cheap prefetch does not duplicate.
+    if (!p.cwd || protectedSystemPids.has(p.pid) || !rowPaths.has(canonicalPath(p.cwd, cache))) continue;
+    candidates.push(p);
+  }
+  await Promise.all(
+    candidates.map(async (p) => {
+      out.set(p.pid, await readProcessCmdline(p.pid));
+    }),
+  );
   return out;
 }
 
@@ -656,11 +856,12 @@ async function executeRunawayKill(action, cfg, deps) {
   });
 }
 
-function maybeKillRunaway(shell, chats, commandProcesses, vm, procs, nowMs) {
+function maybeKillRunaway(shell, chats, commandProcesses, vm, procs, nowMs, systemPids = new Set(), agentCmdlines = new Map()) {
   if (runawayKillInFlight) return;
   try {
     const byPid = new Map(procs.map((p) => [p.pid, p]));
-    const protectedPids = ancestorsOf(process.pid, byPid);
+    const protectedPids = new Set(systemPids);
+    for (const ancestor of ancestorsOf(process.pid, byPid)) protectedPids.add(ancestor);
     const rowsById = new Map(shell.liveRows.map((row) => [String(row.id ?? ""), row]));
     const threadById = new Map(shell.threads.map((row) => [String(row.id ?? ""), row]));
     const chatInputs = chats
@@ -692,6 +893,7 @@ function maybeKillRunaway(shell, chats, commandProcesses, vm, procs, nowMs) {
           blockedOnThreadWait: chat.blockedOnThreadWait,
           tasks,
           commands: chat.commands,
+          agentCmdline: "unknown" in chat.commands || chat.commands.agentPid === null ? null : (agentCmdlines.get(chat.commands.agentPid) ?? null),
           processes: commandProcesses.get(String(chat.threadId)) ?? [],
         };
       })
@@ -812,16 +1014,20 @@ function isoAgeSecs(value, nowMs) {
 
 /**
  * Per live chat: its row's facts, its background tasks and the commands its agent runs. The agent is
- * the topmost process whose cwd is the row's `worktreePath` (or the configured project workdir when
- * the row carries none; rows sharing a path, or several such processes, leave it unknown). Processes that are ancestors of another live path's processes (the
- * T3 server running in the project root, say) are never an agent. The agent's descendants that
- * started COMMAND_AFTER_SECS or more after it are commands; earlier ones are its helpers.
+ * the topmost process whose cwd is the row's explicit `worktreePath`; a row without one is never
+ * mapped onto the project root (that fallback made the T3 server look like an agent). Paths compare
+ * in raw and canonical form. Processes that are ancestors of another live path's processes, the T3
+ * server or the watchdog/system ancestors are never an agent. At the project root only a known
+ * provider CLI can be mapped. The agent's descendants that started COMMAND_AFTER_SECS or more after
+ * it are heartbeat commands; orphan verification separately receives the unfiltered descendant count.
  */
-function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, fallbackWorkdir = null) {
-  const worktreePathOf = (row) => {
-    if (typeof row.worktreePath === "string" && row.worktreePath) return row.worktreePath;
-    return typeof fallbackWorkdir === "string" && fallbackWorkdir ? fallbackWorkdir : "";
-  };
+function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, options) {
+  options = options ?? {};
+  const protectedSystemPids = options.protectedSystemPids ?? new Set();
+  const cmdlineByPid = options.cmdlineByPid ?? new Map();
+  const projectWorkdir = typeof options.projectWorkdir === "string" && options.projectWorkdir ? options.projectWorkdir : null;
+  const pathCache = new Map();
+  const worktreePathOf = (row) => (typeof row.worktreePath === "string" && row.worktreePath ? row.worktreePath : "");
   const byPid = new Map(procs.map((p) => [p.pid, p]));
   const children = new Map();
   for (const p of procs) {
@@ -833,19 +1039,23 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, fal
   const rowsByPath = new Map();
   for (const r of liveRows) {
     const path = worktreePathOf(r);
-    if (path) rowsByPath.set(path, (rowsByPath.get(path) ?? 0) + 1);
+    if (!path) continue;
+    const key = canonicalPath(path, pathCache);
+    rowsByPath.set(key, (rowsByPath.get(key) ?? 0) + 1);
   }
-  const notAgent = new Set();
+  const notAgent = new Set(protectedSystemPids);
   const atPath = new Map();
   for (const p of procs) {
-    if (!p.cwd || !rowsByPath.has(p.cwd)) continue;
-    const list = atPath.get(p.cwd);
+    if (!p.cwd) continue;
+    const key = canonicalPath(p.cwd, pathCache);
+    if (!rowsByPath.has(key)) continue;
+    const list = atPath.get(key);
     if (list) list.push(p);
-    else atPath.set(p.cwd, [p]);
+    else atPath.set(key, [p]);
     const seen = new Set([p.pid]);
     for (let q = byPid.get(p.ppid); q && !seen.has(q.pid); q = byPid.get(q.ppid)) {
       seen.add(q.pid);
-      if (q.cwd && q.cwd !== p.cwd && rowsByPath.has(q.cwd)) notAgent.add(q.pid);
+      if (q.cwd && !samePath(q.cwd, p.cwd, pathCache) && rowsByPath.has(canonicalPath(q.cwd, pathCache))) notAgent.add(q.pid);
     }
   }
   const descendants = (root) => {
@@ -861,22 +1071,46 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, fal
     }
     return out;
   };
+  const anyProcUnderPath = (path) =>
+    Boolean(path) && procs.some((p) => !protectedSystemPids.has(p.pid) && p.cwd && pathAtOrUnder(p.cwd, path, pathCache));
   const commandsOf = (row) => {
     const path = worktreePathOf(row);
-    if (!path) return { health: { unknown: "no-worktree" }, processes: [] };
-    if ((rowsByPath.get(path) ?? 0) > 1) return { health: { unknown: "shared-worktree" }, processes: [] };
-    const here = atPath.get(path) ?? [];
-    if (here.length === 0) {
-      return { health: { agentPid: null, agentComm: null, count: 0, dCount: 0, cpuSecs: prev ? 0 : null, top: [] }, processes: [] };
+    if (!path) return { health: { unknown: "no-worktree" }, processes: [], totalDescendants: null, anyProcUnderPath: false };
+    const key = canonicalPath(path, pathCache);
+    const anyUnderPath = anyProcUnderPath(path);
+    if ((rowsByPath.get(key) ?? 0) > 1) {
+      return { health: { unknown: "shared-worktree" }, processes: [], totalDescendants: null, anyProcUnderPath: anyUnderPath };
     }
-    const candidates = here.filter((p) => {
+    const here = atPath.get(key) ?? [];
+    if (here.length === 0) {
+      return {
+        health: { agentPid: null, agentComm: null, count: 0, dCount: 0, cpuSecs: prev ? 0 : null, top: [] },
+        processes: [],
+        totalDescendants: null,
+        anyProcUnderPath: anyUnderPath,
+      };
+    }
+    let candidates = here.filter((p) => {
       if (notAgent.has(p.pid)) return false;
       const parent = byPid.get(p.ppid);
-      return !(parent && parent.cwd === path && !notAgent.has(parent.pid));
+      return !(parent?.cwd && samePath(parent.cwd, path, pathCache) && !notAgent.has(parent.pid));
     });
-    if (candidates.length !== 1) return { health: { unknown: candidates.length === 0 ? "ambiguous-agent" : "several-agents" }, processes: [] };
+    // The project root is also the server's natural cwd. Only a verified provider CLI may represent
+    // a chat there; shells, supervisors, runtimes without a provider script, and T3 itself never can.
+    if (projectWorkdir && samePath(path, projectWorkdir, pathCache)) {
+      candidates = candidates.filter((p) => isProviderAgentCli(p.comm, cmdlineByPid.get(p.pid) ?? null));
+    }
+    if (candidates.length !== 1) {
+      return {
+        health: { unknown: candidates.length === 0 ? "ambiguous-agent" : "several-agents" },
+        processes: [],
+        totalDescendants: null,
+        anyProcUnderPath: anyUnderPath,
+      };
+    }
     const agent = candidates[0];
-    const commands = descendants(agent).filter((p) => p.startTicks - agent.startTicks >= COMMAND_AFTER_SECS * CLK_TCK);
+    const allDescendants = descendants(agent);
+    const commands = allDescendants.filter((p) => p.startTicks - agent.startTicks >= COMMAND_AFTER_SECS * CLK_TCK);
     const cpu = prev ? commands.reduce((sum, p) => sum + (procCpuSecs(p, prev) ?? 0), 0) : null;
     return {
       health: {
@@ -888,6 +1122,8 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, fal
         top: rankByCpu(commands, prev, uptimeSecs, HEALTH_TOP),
       },
       processes: commands,
+      totalDescendants: allDescendants.length,
+      anyProcUnderPath: anyUnderPath,
     };
   };
   const threadById = new Map(threads.map((t) => [String(t.id ?? ""), t]));
@@ -913,6 +1149,7 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, fal
   const chats = liveRows.slice(0, HEALTH_MAX_CHATS).map((r) => {
     const commandInfo = commandsOf(r);
     if (commandInfo.processes.length > 0) commandProcesses.set(String(r.id ?? ""), commandInfo.processes);
+    const heartbeatTasks = heartbeatBackgroundTasks(r);
     return {
       threadId: r.id,
       subagent: r.lineage?.relationshipToParent === "subagent",
@@ -921,8 +1158,10 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, fal
       updatedAgeSecs: isoAgeSecs(r.updatedAt, nowMs),
       itemCount: typeof r.itemCount === "number" ? r.itemCount : null,
       blockedOnThreadWait: r.blockedOnThreadWait === true,
-      tasks: pendingBackgroundWork(r, { threadById, nowMs, visited: new Set([String(r.id ?? "")]) }).slice(0, HEALTH_MAX_TASKS).map(taskOf),
+      tasks: heartbeatTasks.slice(0, HEALTH_MAX_TASKS).map(taskOf),
       commands: commandInfo.health,
+      totalDescendants: commandInfo.totalDescendants,
+      anyProcUnderPath: commandInfo.anyProcUnderPath,
     };
   });
   return { chats, chatsOmitted: Math.max(0, liveRows.length - chats.length), commandProcesses };
@@ -998,7 +1237,15 @@ async function collectHealth(shell, nowMs) {
     for (const t of top) t.cmd = await readCommandLine(t.pid, t.comm);
     return { v: 1, windowSecs, vm, top };
   }
-  const { chats, chatsOmitted, commandProcesses } = buildChatsHealth(shell.liveRows, shell.threads, procs, prev, uptimeSecs, nowMs, config.projectWorkdir || null);
+  const byPid = new Map(procs.map((p) => [p.pid, p]));
+  const t3ServerPids = await identifyT3ServerPids(procs);
+  const systemPids = pidsWithAncestors(new Set([...t3ServerPids, process.pid]), byPid);
+  const agentCmdlines = await readAgentCandidateCmdlines(shell.liveRows, procs, systemPids);
+  const { chats, chatsOmitted, commandProcesses } = buildChatsHealth(shell.liveRows, shell.threads, procs, prev, uptimeSecs, nowMs, {
+    projectWorkdir: config.projectWorkdir || null,
+    protectedSystemPids: systemPids,
+    cmdlineByPid: agentCmdlines,
+  });
   for (const chat of chats) {
     for (const t of chat.commands.top ?? []) t.cmd = await readCommandLine(t.pid, t.comm);
   }
@@ -1008,7 +1255,7 @@ async function collectHealth(shell, nowMs) {
     chats,
     nowMs,
   });
-  maybeKillRunaway(shell, chats, commandProcesses, vm, procs, nowMs);
+  maybeKillRunaway(shell, chats, commandProcesses, vm, procs, nowMs, systemPids, agentCmdlines);
   return { v: 1, windowSecs, vm, chats, ...(chatsOmitted > 0 ? { chatsOmitted } : {}) };
 }
 
@@ -1198,14 +1445,22 @@ async function tick() {
   // Periodic heartbeat so sentinel knows VM is healthy and alive
   maybeSendHeartbeat(now, shell);
 
-  const ignoredOrphanThreads = shell.liveRows.filter((r) => orphanCommandScanState?.verified.has(String(r.id ?? ""))).map((r) => String(r.id ?? ""));
-  const effectiveLiveRows = shell.liveRows.filter((r) => !orphanCommandScanState?.verified.has(String(r.id ?? "")));
+  const orphanFilter = filterVerifiedOrphans(shell.liveRows, orphanCommandScanState?.verified ?? new Map());
+  for (const threadId of orphanFilter.revokedThreadIds) {
+    orphanCommandScanState?.verified.delete(threadId);
+    orphanCommandScanState?.scans.delete(threadId);
+  }
+  const ignoredOrphanThreads = orphanFilter.ignoredThreadIds;
+  const effectiveLiveRows = orphanFilter.effectiveLiveRows;
   const workingNow = effectiveLiveRows.length > 0;
-  if (wasAgentWorking && !workingNow) {
+  // Terminal rows kept live only by unverified command tasks are not a turn finishing: they must not
+  // produce a late agent-done notification when their orphan verification completes.
+  const agentWorkingNow = effectiveLiveRows.some((r) => isLiveThreadRow(r));
+  if (wasAgentWorking && !agentWorkingNow) {
     const kind = shell.waitingOnPersonCount > 0 ? "needs-input" : "agent-done";
     void notifySentinel(kind, { waitingOnPerson: shell.waitingOnPersonCount });
   }
-  wasAgentWorking = workingNow;
+  wasAgentWorking = agentWorkingNow;
 
   // 1. All chats archived/deleted -> keep notifying sentinel every tick until VM is deleted/stopped
   if (everHadTopLevelThread && shell.activeTopLevelCount === 0 && shell.liveAgentCount === 0) {

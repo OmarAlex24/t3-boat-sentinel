@@ -19,7 +19,7 @@ import {
   type ResolvedAutoUpsizeConfig,
   type SentinelConfig,
 } from "./config.ts";
-import { redactCommand } from "./hub-vm-health.ts";
+import { parseRunawayKilledDetail } from "./hub-vm-health.ts";
 import { KLAV_FORWARD_PORT, type KlavClient } from "./klav.ts";
 import { ProviderSessionStore, STAGED_SESSIONS_DIR, type StagedCredential } from "./provider-sessions.ts";
 import {
@@ -759,11 +759,10 @@ export class LifecycleManager {
         break;
 
       case "runaway-killed": {
-        const detail = payload.detail ?? {};
-        const topCommands = Array.isArray(detail.topCommands) ? detail.topCommands.slice(0, 3).map((cmd) => redactCommand(String(cmd))) : [];
+        const detail = parseRunawayKilledDetail(payload.detail);
         console.log(
-          `[lifecycle] sandbox ${payload.sandboxId} (${slot.project ?? slot.name}) killed ${Number(detail.killedCount ?? 0)} runaway process(es) ` +
-            `(sigkill=${Number(detail.sigkillCount ?? 0)}) for chat ${String(detail.threadId ?? "?")} (${String(detail.reason ?? "unknown")}) top=${JSON.stringify(topCommands)}`,
+          `[lifecycle] sandbox ${payload.sandboxId} (${slot.project ?? slot.name}) killed ${detail.killedCount} runaway process(es) ` +
+            `(sigkill=${detail.sigkillCount}) for chat ${detail.threadId} (${detail.reason}) top=${JSON.stringify(detail.topCommands)}`,
         );
         break;
       }

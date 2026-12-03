@@ -287,6 +287,12 @@ export function classifyVmHealth(input: ClassifyInput): VmHealthClassification {
   };
 }
 
+export interface RunawayKillVm {
+  ioSomeAvg300: number | null;
+  memAvailPct: number | null;
+  load1PerCpu: number | null;
+}
+
 /** The latest automatic runaway-process kill reported by a VM watchdog. */
 export interface RunawayKillRecord {
   at: string;
@@ -296,7 +302,45 @@ export interface RunawayKillRecord {
   killedCount: number;
   sigkillCount: number;
   topCommands: string[];
-  vm?: unknown;
+  vm?: RunawayKillVm;
+}
+
+const boundedSingleLine = (value: unknown, max: number): string =>
+  String(value)
+    .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
+    .trim()
+    .slice(0, max);
+const clampedKillCount = (value: unknown): number =>
+  typeof value === "number" && Number.isFinite(value) ? Math.min(10_000, Math.max(0, Math.floor(value))) : 0;
+
+/**
+ * A `runaway-killed` callback detail safe to store in memory and log: single-line bounded strings,
+ * redacted/bounded commands, clamped counts, and only the three numeric VM fields the watchdog defines.
+ */
+export function parseRunawayKilledDetail(detail: unknown): Omit<RunawayKillRecord, "at"> {
+  const raw = isObj(detail) ? detail : {};
+  const threadId = boundedSingleLine(raw.threadId ?? "?", 128) || "?";
+  const agentCommRaw = typeof raw.agentComm === "string" ? boundedSingleLine(raw.agentComm, 32) : "";
+  const reason = boundedSingleLine(raw.reason ?? "unknown", 256) || "unknown";
+  const topCommands = Array.isArray(raw.topCommands)
+    ? raw.topCommands.slice(0, 3).map((cmd) => boundedSingleLine(redactCommand(String(cmd)), 128))
+    : [];
+  const out: Omit<RunawayKillRecord, "at"> = {
+    threadId,
+    agentComm: agentCommRaw || null,
+    reason,
+    killedCount: clampedKillCount(raw.killedCount),
+    sigkillCount: clampedKillCount(raw.sigkillCount),
+    topCommands,
+  };
+  if (isObj(raw.vm)) {
+    out.vm = {
+      ioSomeAvg300: num(raw.vm.ioSomeAvg300),
+      memAvailPct: num(raw.vm.memAvailPct),
+      load1PerCpu: num(raw.vm.load1PerCpu),
+    };
+  }
+  return out;
 }
 
 /** What the monitor needs to know about a Hub sandbox. */

@@ -17,6 +17,9 @@ import {
   createOrphanCommandScanState,
   createRunawayKillState,
   evaluateRunawayKill,
+  filterVerifiedOrphans,
+  isProviderAgentCli,
+  normalizeAutoKillRunawayConfig,
   updateOrphanCommandScan,
   type ResolvedAutoKillRunawayConfig,
   type RunawayChatInput,
@@ -182,6 +185,65 @@ projects:
     });
   });
 
+  test("loadConfig rejects blank YAML values, explicit nulls, and unknown autoKillRunaway keys", () => {
+    const yamlFor = (autoKillLines: string) => `
+domain: example.com
+controlSecret: test-secret-0123456789abcdef
+stateDir: ./data
+hub:
+  host: boat.example.com
+  label: Boat
+t3:
+  version: latest
+boat:
+  defaultSize: large
+  baseSnapshot: base-t3
+  sleepAfterSecs: 600
+  archiveGraceSecs: 20
+  deleteWhen: archived-or-settled
+  archiveAction: delete
+  settleAction: park
+  reaperIntervalSecs: 300
+  maxSleepingHours: 0
+  sandboxPrefix: t3s-
+  injectFiles: []
+  autoKillRunaway:
+${autoKillLines}
+wakePolicy: manual
+slots: []
+projects:
+  app:
+    snapshot: env-app
+    workdir: /home/user/app
+`;
+    const dir = tempDir();
+    const file = join(dir, "sentinel.yaml");
+    for (const field of ["confirmScans", "noProgressSecs", "cooldownSecs", "termGraceMs"]) {
+      for (const value of ["", " null"]) {
+        writeFileSync(file, yamlFor(`    ${field}:${value}`));
+        expect(() => loadConfig(file), `${field}${value || " blank"}`).toThrow(/autoKillRunaway/);
+      }
+    }
+    writeFileSync(file, yamlFor("    notASetting: 3"));
+    expect(() => loadConfig(file)).toThrow(/notASetting/);
+    writeFileSync(file, yamlFor(""));
+    expect(() => loadConfig(file)).toThrow(/autoKillRunaway/);
+  });
+
+  test("validation rejects null and unknown values, and normalization never lets them disable safeguards", () => {
+    expect(() => validateAutoKillRunawayConfig(null, "boat.autoKillRunaway")).toThrow(/autoKillRunaway/);
+    expect(() => validateAutoKillRunawayConfig({ confirmScans: null }, "boat.autoKillRunaway")).toThrow(/confirmScans/);
+    expect(() => validateAutoKillRunawayConfig({ unknown: 1 }, "boat.autoKillRunaway")).toThrow(/unknown/);
+    expect(normalizeAutoKillRunawayConfig({
+      confirmScans: null,
+      noProgressSecs: Number.NaN,
+      cooldownSecs: Number.POSITIVE_INFINITY,
+      termGraceMs: "0",
+      saturatedLoadPerCpu: 2.5,
+      unknown: 0,
+    })).toEqual({ ...DEFAULT_AUTO_KILL_RUNAWAY, saturatedLoadPerCpu: 2.5 });
+  });
+
   test("validation rejects out-of-range values", () => {
     expect(() => validateAutoKillRunawayConfig(false, "x")).not.toThrow();
     for (const raw of [
@@ -226,6 +288,45 @@ describe("runaway kill evaluator", () => {
     expect(cool.action).toBeNull();
     expect(cool.nextState.saturatedScans).toBe(0);
     expect(evaluateRunawayKill(false, createRunawayKillState(), input([chat])).action).toBeNull();
+  });
+
+  test("only a known provider CLI can be the mapped agent for a kill decision", () => {
+    expect(isProviderAgentCli("claude", null)).toBe(true);
+    expect(isProviderAgentCli("node-MainThread", "node /opt/providers/bin/claude --verbose")).toBe(true);
+    expect(isProviderAgentCli("node-MainThread", "node /opt/t3/bin/t3 serve")).toBe(false);
+    expect(isProviderAgentCli("node-MainThread", "node /opt/t3/bin/t3-code")).toBe(false);
+    for (const comm of ["t3", "t3-server", "bash", "zsh", "sh", "systemd", "supervisord"]) {
+      expect(isProviderAgentCli(comm, `/usr/bin/${comm}`)).toBe(false);
+    }
+
+    const baseCommands = { agentPid: 100, count: 2, dCount: 1, cpuSecs: 8 };
+    const t3Server = runawayChat({
+      commands: { ...baseCommands, agentComm: "node-MainThread" },
+      agentCmdline: "node /opt/t3/bin/t3 serve",
+    });
+    expect(saturatedToAction(createRunawayKillState(), t3Server).second.action).toBeNull();
+    for (const comm of ["zsh", "bash", "t3-server", "node-MainThread"]) {
+      const unknown = runawayChat({
+        commands: { ...baseCommands, agentComm: comm },
+        agentCmdline: comm === "node-MainThread" ? "node /opt/unknown/server.js" : `/bin/${comm}`,
+      });
+      expect(saturatedToAction(createRunawayKillState(), unknown).second.action).toBeNull();
+    }
+
+    const hostedProvider = runawayChat({
+      commands: { ...baseCommands, agentComm: "node-MainThread" },
+      agentCmdline: "node /opt/provider-cli/bin/claude",
+    });
+    expect(saturatedToAction(createRunawayKillState(), hostedProvider).second.action).not.toBeNull();
+  });
+
+  test("shell-unavailable scans reset saturation streaks and expired cooldown entries are pruned", () => {
+    const state = createRunawayKillState();
+    state.saturatedScans = 2;
+    state.lastKilledByThread.set("old", NOW - cfg.cooldownSecs * 1000);
+    const missing = evaluateRunawayKill(cfg, state, input(null));
+    expect(missing.nextState.saturatedScans).toBe(0);
+    expect(missing.nextState.lastKilledByThread.has("old")).toBe(false);
   });
 
   test("an itemCount increase makes the chat ineligible on that scan", () => {
@@ -277,6 +378,9 @@ describe("runaway kill evaluator", () => {
     const fns = loadWatchdogDeclarations<{
       evaluateRunawayKill: typeof evaluateRunawayKill;
       createRunawayKillState: typeof createRunawayKillState;
+      normalizeAutoKillRunawayConfig: typeof normalizeAutoKillRunawayConfig;
+      isProviderAgentCli: typeof isProviderAgentCli;
+      filterVerifiedOrphans: typeof filterVerifiedOrphans;
     }>([
       "LIVE_STATUSES",
       "TERMINAL_STATUSES",
@@ -285,6 +389,16 @@ describe("runaway kill evaluator", () => {
       "ORPHAN_COMMAND_CONFIRM_SCANS",
       "DEFAULT_AUTO_KILL_RUNAWAY",
       "PROTECTED_RUNAWAY_COMMS",
+      "PROVIDER_AGENT_CLIS",
+      "AUTO_KILL_RUNAWAY_KEYS",
+      "NON_PROVIDER_AGENT_COMMS",
+      "AGENT_RUNTIME_TOKENS",
+      "normalizeAutoKillRunawayConfig",
+      "commandTokenBasename",
+      "commandLineTokens",
+      "isT3ServerCommandLine",
+      "isProviderAgentCli",
+      "filterVerifiedOrphans",
       "SELF_SETTLED",
       "waitsOnPerson",
       "isLiveThreadRow",
@@ -298,17 +412,45 @@ describe("runaway kill evaluator", () => {
       "copyRunawayKillState",
       "evaluateRunawayKill",
     ]);
-    const chat = runawayChat();
-    let tsState = createRunawayKillState();
-    let jsState = fns.createRunawayKillState();
-    for (const at of [NOW, NOW + 60_000]) {
-      const ts = evaluateRunawayKill(cfg, tsState, input([chat], { nowMs: at }));
-      const js = fns.evaluateRunawayKill(cfg, jsState, input([chat], { nowMs: at }));
-      expect(js.action).toEqual(ts.action);
-      expect(js.nextState.saturatedScans).toBe(ts.nextState.saturatedScans);
-      expect([...js.nextState.lastKilledByThread.entries()]).toEqual([...ts.nextState.lastKilledByThread.entries()]);
-      tsState = ts.nextState;
-      jsState = js.nextState;
+    expect(fns.normalizeAutoKillRunawayConfig({ confirmScans: null, noProgressSecs: Number.NaN, saturatedLoadPerCpu: 2.5 })).toEqual(
+      normalizeAutoKillRunawayConfig({ confirmScans: null, noProgressSecs: Number.NaN, saturatedLoadPerCpu: 2.5 }),
+    );
+    for (const [comm, cmdline] of [
+      ["claude", null],
+      ["node-MainThread", "node /opt/providers/bin/claude"],
+      ["node-MainThread", "node /opt/t3/bin/t3 serve"],
+      ["zsh", "/bin/zsh"],
+    ] as Array<[string, string | null]>) {
+      expect(fns.isProviderAgentCli(comm, cmdline)).toBe(isProviderAgentCli(comm, cmdline));
+    }
+    const terminalOrphanRow = { id: "done", status: "completed", activeRunId: null, activityRunStatus: null, updatedAt: oldIso, pendingBackgroundTasks: [{ taskId: "exec:0#1", kind: "command" }] };
+    const verifiedRows = [terminalOrphanRow, { ...terminalOrphanRow, id: "again", status: "running", activeRunId: "run-2" }];
+    const verifiedMap = new Map([
+      ["done", oldIso],
+      ["again", oldIso],
+    ]);
+    expect(fns.filterVerifiedOrphans(verifiedRows, verifiedMap)).toEqual(filterVerifiedOrphans(verifiedRows, verifiedMap));
+
+    const providerRuntime = runawayChat({
+      commands: { agentPid: 100, agentComm: "node-MainThread", count: 2, dCount: 1, cpuSecs: 8 },
+      agentCmdline: "node /opt/provider-cli/bin/claude",
+    });
+    const t3Server = runawayChat({
+      commands: { agentPid: 100, agentComm: "node-MainThread", count: 2, dCount: 1, cpuSecs: 8 },
+      agentCmdline: "node /opt/t3/bin/t3 serve",
+    });
+    for (const chat of [runawayChat(), providerRuntime, t3Server]) {
+      let tsState = createRunawayKillState();
+      let jsState = fns.createRunawayKillState();
+      for (const at of [NOW, NOW + 60_000]) {
+        const ts = evaluateRunawayKill(cfg, tsState, input([chat], { nowMs: at }));
+        const js = fns.evaluateRunawayKill(cfg, jsState, input([chat], { nowMs: at }));
+        expect(js.action).toEqual(ts.action);
+        expect(js.nextState.saturatedScans).toBe(ts.nextState.saturatedScans);
+        expect([...js.nextState.lastKilledByThread.entries()]).toEqual([...ts.nextState.lastKilledByThread.entries()]);
+        tsState = ts.nextState;
+        jsState = js.nextState;
+      }
     }
   });
 });
@@ -407,7 +549,7 @@ describe("verified orphan command scan", () => {
     updatedAt,
     pendingBackgroundTasks: [{ taskId: "exec:0#1", kind: "command" }],
   });
-  const fact = { threadId: "done", updatedAgeSecs: 400, commands: { count: 0 } };
+  const fact = { threadId: "done", updatedAgeSecs: 400, commands: { count: 0, agentPid: null }, totalDescendants: null, anyProcUnderPath: false };
 
   test("requires two matching scans and resets when updatedAt changes", () => {
     let state = createOrphanCommandScanState();
@@ -432,7 +574,7 @@ describe("verified orphan command scan", () => {
   test("rejects commands still present, unknown process facts, child tasks, non-terminal or fresh rows", () => {
     const base = orphanRow();
     const cases = [
-      { row: base, chat: { ...fact, commands: { count: 1 } } },
+      { row: base, chat: { ...fact, commands: { count: 1, agentPid: null } } },
       { row: base, chat: { ...fact, commands: { unknown: "shared-worktree" } } },
       { row: { ...base, pendingBackgroundTasks: [{ taskId: "turn:1", childThreadId: "child" }] }, chat: fact },
       { row: { ...base, status: "running", activeRunId: "run" }, chat: fact },
@@ -444,6 +586,42 @@ describe("verified orphan command scan", () => {
       state = updateOrphanCommandScan(state, { liveRows: [c.row], threads: [c.row], chats: [c.chat], nowMs: NOW + 60_000 });
       expect(state.verified.size).toBe(0);
     }
+  });
+
+  test("never verifies while an unfiltered descendant or any process under the chat path remains", () => {
+    const cases = [
+      // A command started two seconds after the agent is absent from commands.count by design, but is still a descendant.
+      { ...fact, commands: { count: 0, agentPid: 100 }, totalDescendants: 1, anyProcUnderPath: true },
+      // The agent is gone, but a reparented child still runs in a subdirectory of the worktree.
+      { ...fact, commands: { count: 0, agentPid: null }, totalDescendants: null, anyProcUnderPath: true },
+    ];
+    for (const chat of cases) {
+      let state = createOrphanCommandScanState();
+      state = updateOrphanCommandScan(state, { liveRows: [orphanRow()], threads: [orphanRow()], chats: [chat], nowMs: NOW });
+      state = updateOrphanCommandScan(state, { liveRows: [orphanRow()], threads: [orphanRow()], chats: [chat], nowMs: NOW + 60_000 });
+      expect(state.verified.size).toBe(0);
+    }
+
+    let clean = createOrphanCommandScanState();
+    const agentDone = { ...fact, commands: { count: 0, agentPid: 100 }, totalDescendants: 0, anyProcUnderPath: true };
+    clean = updateOrphanCommandScan(clean, { liveRows: [orphanRow()], threads: [orphanRow()], chats: [agentDone], nowMs: NOW });
+    clean = updateOrphanCommandScan(clean, { liveRows: [orphanRow()], threads: [orphanRow()], chats: [agentDone], nowMs: NOW + 60_000 });
+    expect(clean.verified.get("done")).toBe(oldIso);
+  });
+
+  test("filterVerifiedOrphans hides only the exact terminal row and revokes a chat that runs again", () => {
+    const verified = new Map([["done", oldIso]]);
+    const terminal = orphanRow();
+    expect(filterVerifiedOrphans([terminal], verified)).toEqual({ effectiveLiveRows: [], ignoredThreadIds: ["done"], revokedThreadIds: [] });
+
+    const runningAgain = { ...terminal, status: "running", activeRunId: "run-2" };
+    const filtered = filterVerifiedOrphans([runningAgain], verified);
+    expect(filtered.effectiveLiveRows).toEqual([runningAgain]);
+    expect(filtered.ignoredThreadIds).toEqual([]);
+    expect(filtered.revokedThreadIds).toEqual(["done"]);
+
+    const changed = { ...terminal, updatedAt: new Date(NOW).toISOString() };
+    expect(filterVerifiedOrphans([changed], verified).revokedThreadIds).toEqual(["done"]);
   });
 });
 
@@ -516,5 +694,83 @@ describe("Hub runaway-killed event", () => {
     expect((status.lastRunawayKill as { topCommands: string[] }).topCommands[0]).toBe("bun test --token <redacted>");
     hub.vmHealth.forget("sb-1");
     expect(hub.vmHealth.status({ sandboxId: "sb-1", project: "app", phase: "running", size: "xlarge", canUpsize: false, lastHeartbeatAt: now }, Date.now(), false)).not.toHaveProperty("lastRunawayKill");
+  });
+
+  test("sanitizes hostile callback detail before logging and storing it", async () => {
+    const dir = tempDir();
+    const cfg = configWith((c) => {
+      c.stateDir = dir;
+      c.hub = { host: "boat.example.com", label: "Boat", maxSandboxes: 2 };
+    });
+    const fakeBoat = {
+      name: "fake",
+      capabilities: new Set(),
+      info: async () => ({ id: "sb-1", name: "sb-1", state: "running", stoppedAt: null }),
+      list: async () => [],
+    };
+    const handle = createSentinelServer(cfg, fakeBoat as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const now = new Date().toISOString();
+    handle.state.setHubSandbox({
+      sandboxId: "sb-1",
+      project: "app",
+      hubProjectId: "hub-proj",
+      vmProjectId: "vm-proj",
+      snapshot: "env-app",
+      size: "xlarge",
+      upstreamUrl: "http://127.0.0.1:1",
+      upstreamToken: "u",
+      watchdogSecret: "w",
+      llmToken: null,
+      klavAgentName: null,
+      threadIds: [],
+      worktreePaths: [],
+      phase: "running",
+      createdAt: now,
+      lastActiveAt: now,
+      lastHeartbeatAt: now,
+      sleepingSince: null,
+    });
+
+    const lines: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => lines.push(args.map(String).join(" "));
+    try {
+      await handle.hub!.handleWatchdogEvent({
+        slot: "hub:sb-1",
+        sandboxId: "sb-1",
+        event: "runaway-killed",
+        detail: {
+          threadId: `chat-\nforged${"x".repeat(200_000)}`,
+          agentComm: `claude\n${"y".repeat(100)}`,
+          reason: `saturated\r\nforged-log-line${"z".repeat(200_000)}`,
+          killedCount: Number.POSITIVE_INFINITY,
+          sigkillCount: -5,
+          topCommands: [`bun test\nforged --token verysecretvalue`, ...Array.from({ length: 8 }, (_, i) => `extra-${i}`)],
+          vm: { ioSomeAvg300: 90, memAvailPct: Number.NaN, load1PerCpu: 4, huge: "x".repeat(200_000), nested: { deep: true } },
+        },
+      });
+    } finally {
+      console.log = originalLog;
+    }
+
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).not.toContain("\n");
+    expect(lines[0]).not.toContain("forged-log-line\r");
+    expect(lines[0]).toContain("killed 0 runaway process(es) (sigkill=0)");
+    expect(lines[0]).toContain("--token <redacted>");
+    expect(lines[0]).not.toContain("verysecretvalue");
+    expect(lines[0]!.length).toBeLessThan(1000);
+
+    const hub = handle.hub as unknown as { vmHealth: VmHealthMonitor };
+    const status = hub.vmHealth.status({ sandboxId: "sb-1", project: "app", phase: "running", size: "xlarge", canUpsize: false, lastHeartbeatAt: now }, Date.now(), false);
+    const kill = status.lastRunawayKill as Record<string, unknown>;
+    expect((kill.threadId as string).length).toBeLessThanOrEqual(128);
+    expect((kill.agentComm as string).length).toBeLessThanOrEqual(32);
+    expect((kill.reason as string).length).toBeLessThanOrEqual(256);
+    expect(kill.killedCount).toBe(0);
+    expect(kill.sigkillCount).toBe(0);
+    expect(kill.topCommands).toHaveLength(3);
+    expect(kill.vm).toEqual({ ioSomeAvg300: 90, memAvailPct: null, load1PerCpu: 4 });
   });
 });

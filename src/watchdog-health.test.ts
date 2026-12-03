@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { readdir, readFile, readlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DEFAULT_VM_HEALTH_THRESHOLDS } from "./config.ts";
+import { classifyVmHealth } from "./hub-vm-health.ts";
 import { WATCHDOG_SCRIPT, loadWatchdogDeclarations } from "./testing/watchdog-script.ts";
 
 /**
@@ -33,6 +38,8 @@ type Chat = {
   blockedOnThreadWait: boolean;
   tasks: Array<{ id: string; kind: string | null; awaited: boolean; childThreadId: string | null; child: Record<string, unknown> | null }>;
   commands: Commands;
+  totalDescendants: number | null;
+  anyProcUnderPath: boolean;
 };
 
 const fns = loadWatchdogDeclarations<{
@@ -46,13 +53,13 @@ const fns = loadWatchdogDeclarations<{
     prev: Sample | null,
     uptimeSecs: number,
     nowMs: number,
-    fallbackWorkdir?: string | null,
-  ) => { chats: Chat[]; chatsOmitted: number };
+    options?: { projectWorkdir?: string | null; protectedSystemPids?: Set<number>; cmdlineByPid?: Map<number, string | null> },
+  ) => { chats: Chat[]; chatsOmitted: number; commandProcesses: Map<string, Proc[]> };
   topProcesses: (procs: Proc[], prev: Sample | null, uptimeSecs: number, n: number) => Top[];
   cpuSampleOf: (procs: Proc[], atMs: number) => Sample;
-  createOrphanCommandScanState: () => { scans: Map<string, { count: number; updatedAt: string | null }>; verified: Set<string> };
+  createOrphanCommandScanState: () => { scans: Map<string, { count: number; updatedAt: string | null }>; verified: Map<string, string> };
   updateOrphanCommandScan: (
-    state: { scans: Map<string, { count: number; updatedAt: string | null }>; verified: Set<string> },
+    state: { scans: Map<string, { count: number; updatedAt: string | null }>; verified: Map<string, string> },
     input: {
       liveRows: Array<Record<string, unknown>>;
       threads: Array<Record<string, unknown>>;
@@ -60,7 +67,9 @@ const fns = loadWatchdogDeclarations<{
       nowMs: number;
       sleepGap?: boolean;
     },
-  ) => { scans: Map<string, { count: number; updatedAt: string | null }>; verified: Set<string> };
+  ) => { scans: Map<string, { count: number; updatedAt: string | null }>; verified: Map<string, string> };
+  identifyT3ServerPids: (procs: Proc[], deps?: { readCmdline?: (pid: number) => Promise<string | null> }) => Promise<Set<number>>;
+  pidsWithAncestors: (pids: Iterable<number>, byPid: Map<number, Proc>) => Set<number>;
 }>(
   [
     "CLK_TCK",
@@ -76,7 +85,22 @@ const fns = loadWatchdogDeclarations<{
     "pendingBackgroundWork",
     "isOrphanChildThreadTask",
     "hasPendingBackgroundWork",
+    "heartbeatBackgroundTasks",
     "isWorkBackgroundTask",
+    "PROVIDER_AGENT_CLIS",
+    "NON_PROVIDER_AGENT_COMMS",
+    "AGENT_RUNTIME_TOKENS",
+    "commandTokenBasename",
+    "commandLineTokens",
+    "isT3ServerCommandLine",
+    "isProviderAgentCli",
+    "ancestorsOf",
+    "pidsWithAncestors",
+    "readProcessCmdline",
+    "identifyT3ServerPids",
+    "canonicalPath",
+    "samePath",
+    "pathAtOrUnder",
     "parseProcStat",
     "parsePressure",
     "REDACTIONS",
@@ -94,6 +118,7 @@ const fns = loadWatchdogDeclarations<{
     "createOrphanCommandScanState",
     "updateOrphanCommandScan",
   ],
+  { realpathSync, readFile },
 );
 
 const WT = "/home/user/.t3/worktrees/zumith-v2";
@@ -335,14 +360,34 @@ describe("watchdog chat health from processes", () => {
       { id: "exec:0#32f2", kind: "command", awaited: false, childThreadId: null, child: null },
     ]);
 
-    const done = row("kid", { status: "completed", activityRunStatus: null, updatedAt: minsAgo(1) });
+    const done = row("kid", { status: "completed", activityRunStatus: null, updatedAt: minsAgo(20) });
     const parent = row("p", { pendingBackgroundTasks: [{ taskId: "turn-item-1", childThreadId: "kid" }] });
-    expect(fns.buildChatsHealth([parent], [parent, done], [], null, 1000, NOW).chats[0]!.tasks[0]!.child).toEqual({
+    const built = fns.buildChatsHealth([parent], [parent, done], [], null, 1000, NOW);
+    expect(built.chats[0]!.tasks[0]!.child).toEqual({
       status: "completed",
       activeRun: false,
       activityRunStatus: null,
-      updatedAgeSecs: 60,
+      updatedAgeSecs: 20 * 60,
     });
+    // The heartbeat keeps terminal child tasks past the liveness orphan grace, so the Hub can diagnose them.
+    const classified = classifyVmHealth({
+      facts: {
+        shellUnavailable: false,
+        windowSecs: 60,
+        vm: { cpus: 8, load1PerCpu: 0.5, memAvailPct: 90, io: null },
+        chats: [built.chats[0] as never],
+        top: [],
+      },
+      receivedAtMs: NOW,
+      lastHeartbeatAtMs: NOW,
+      checkSilent: false,
+      sandbox: { size: "large", canUpsize: true },
+      thresholds: DEFAULT_VM_HEALTH_THRESHOLDS,
+      nowMs: NOW,
+    });
+    expect(classified.orphanChildTasks).toEqual([
+      { threadId: "p", taskId: "turn-item-1", childThreadId: "kid", childStatus: "completed", childAgeSecs: 20 * 60 },
+    ]);
   });
 
   test("bounds the payload", () => {
@@ -483,29 +528,107 @@ describe.skipIf(process.platform !== "linux")("watchdog reads the real /proc (Li
 
 
 describe("project workdir fallback and /proc-verified orphan commands", () => {
-  test("fallbackWorkdir maps a row without worktreePath; six callers keep unknown: no-worktree", () => {
+  test("a row without worktreePath is never mapped through the project root", () => {
     const fallback = "/home/user/project";
     const agent = proc(1, "claude", { cwd: fallback, start: 10, cpu: 10 });
     const cmd = proc(agent.pid, "bun", { cwd: fallback, start: 80, cpu: 4, state: "D" });
     const noPath = row("no-path", { worktreePath: null });
 
-    const sixArgs = fns.buildChatsHealth([noPath], [noPath], [agent, cmd], null, 100, NOW);
-    expect(sixArgs.chats[0].commands).toEqual({ unknown: "no-worktree" });
-
-    const withFallback = fns.buildChatsHealth([noPath], [noPath], [agent, cmd], null, 100, NOW, fallback);
-    expect(mapped(withFallback.chats[0].commands)).toMatchObject({ agentPid: agent.pid, agentComm: "claude", count: 1, dCount: 1 });
+    for (const options of [undefined, { projectWorkdir: fallback }]) {
+      const built = fns.buildChatsHealth([noPath], [noPath], [agent, cmd], null, 100, NOW, options);
+      expect(built.chats[0]!.commands).toEqual({ unknown: "no-worktree" });
+      expect(built.commandProcesses.size).toBe(0);
+    }
   });
 
-  test("shared fallback rows and paths with no agent process are still not guessed", () => {
-    const fallback = "/home/user/project";
-    const a = row("a", { worktreePath: null });
-    const b = row("b", { worktreePath: null });
-    const agent = proc(1, "claude", { cwd: fallback, start: 10, cpu: 10 });
-    const shared = fns.buildChatsHealth([a, b], [a, b], [agent], null, 100, NOW, fallback);
-    expect(shared.chats.map((c) => c.commands)).toEqual([{ unknown: "shared-worktree" }, { unknown: "shared-worktree" }]);
+  test("the T3 server is identified by cmdline and project-root sibling sessions are never a kill tree", async () => {
+    const project = "/home/user/project";
+    const t3 = proc(1, "node-MainThread", { cwd: project, start: 10 });
+    const claude = proc(t3.pid, "claude", { cwd: project, start: 20, cpu: 5 });
+    const codex = proc(t3.pid, "codex", { cwd: project, start: 30, cpu: 5 });
+    const zsh = proc(t3.pid, "zsh", { cwd: project, start: 40 });
+    const procs = [t3, claude, codex, zsh];
+    const cmdlineByPid = new Map<number, string | null>([
+      [t3.pid, "node /opt/t3/bin/t3 serve"],
+      [claude.pid, "node /opt/providers/bin/claude"],
+      [codex.pid, "codex"],
+      [zsh.pid, "zsh"],
+    ]);
+    const serverPids = await fns.identifyT3ServerPids(procs, { readCmdline: async (pid) => cmdlineByPid.get(pid) ?? null });
+    expect(serverPids.has(t3.pid)).toBe(true);
+    const systemPids = fns.pidsWithAncestors(serverPids, new Map(procs.map((p) => [p.pid, p])));
+    const options = { projectWorkdir: project, protectedSystemPids: systemPids, cmdlineByPid };
 
-    const absent = fns.buildChatsHealth([a], [a], [], null, 100, NOW, fallback);
-    expect(mapped(absent.chats[0].commands)).toMatchObject({ agentPid: null, count: 0, dCount: 0 });
+    // A null worktreePath has no process mapping at all, even though the project root is configured.
+    const nullPath = row("null-path", { worktreePath: null });
+    const unmapped = fns.buildChatsHealth([nullPath], [nullPath], procs, null, 100, NOW, options);
+    expect(unmapped.chats[0]!.commands).toEqual({ unknown: "no-worktree" });
+    expect(unmapped.commandProcesses.size).toBe(0);
+
+    // Explicitly at the project root, two provider sessions make the agent ambiguous. T3 is not a
+    // candidate, and neither provider CLI nor the sibling shell enters the kill process list.
+    const explicit = row("explicit-root", { worktreePath: project });
+    const shared = fns.buildChatsHealth([explicit], [explicit], procs, null, 100, NOW, options);
+    expect(shared.chats[0]!.commands).toEqual({ unknown: "several-agents" });
+    expect(shared.commandProcesses.size).toBe(0);
+
+    // With exactly one provider CLI the project-root chat can still map: the server is excluded and
+    // the non-provider shell is not counted as an agent candidate.
+    const oneProvider = [t3, claude, zsh];
+    const oneServerPids = await fns.identifyT3ServerPids(oneProvider, { readCmdline: async (pid) => cmdlineByPid.get(pid) ?? null });
+    const oneOptions = {
+      ...options,
+      protectedSystemPids: fns.pidsWithAncestors(oneServerPids, new Map(oneProvider.map((p) => [p.pid, p]))),
+    };
+    const one = fns.buildChatsHealth([explicit], [explicit], oneProvider, null, 100, NOW, oneOptions);
+    expect(mapped(one.chats[0]!.commands)).toMatchObject({ agentPid: claude.pid, agentComm: "claude", count: 0 });
+  });
+
+  test("symlinked worktree paths match canonical /proc cwd values", () => {
+    const base = mkdtempSync(join(tmpdir(), "t3-watchdog-link-"));
+    try {
+      const target = join(base, "target");
+      const link = join(base, "link");
+      mkdirSync(target);
+      symlinkSync(target, link);
+      const agent = proc(1, "claude", { cwd: target, start: 10, cpu: 2 });
+      expect(realpathSync(link)).toBe(target);
+      const built = fns.buildChatsHealth([row("linked", { worktreePath: link })], [], [agent], null, 100, NOW);
+      expect(mapped(built.chats[0]!.commands)).toMatchObject({ agentPid: agent.pid, agentComm: "claude" });
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test("orphan verification rejects a +2s background descendant and a reparented child in a subdirectory", () => {
+    const wt = `${WT}/t3-orphan-facts`;
+    const terminal = row("done", {
+      status: "completed",
+      activeRunId: null,
+      activityRunStatus: null,
+      worktreePath: wt,
+      updatedAt: minsAgo(10),
+      pendingBackgroundTasks: [{ taskId: "exec:0#1", kind: "command" }],
+    });
+    const scanTwice = (chat: Record<string, unknown>) => {
+      let state = fns.createOrphanCommandScanState();
+      state = fns.updateOrphanCommandScan(state, { liveRows: [terminal], threads: [terminal], chats: [chat], nowMs: NOW });
+      state = fns.updateOrphanCommandScan(state, { liveRows: [terminal], threads: [terminal], chats: [chat], nowMs: NOW + 60_000 });
+      return state;
+    };
+
+    const agent = proc(1, "claude", { cwd: wt, start: 100 });
+    const earlyCommand = proc(agent.pid, "bash", { cwd: wt, start: 102 });
+    const early = fns.buildChatsHealth([terminal], [terminal], [agent, earlyCommand], null, 1000, NOW).chats[0]!;
+    expect(mapped(early.commands).count).toBe(0);
+    expect(early.totalDescendants).toBe(1);
+    expect(scanTwice(early).verified.size).toBe(0);
+
+    const childInSubdir = proc(1, "bash", { cwd: `${wt}/subdir`, start: 102 });
+    const reparented = fns.buildChatsHealth([terminal], [terminal], [childInSubdir], null, 1000, NOW).chats[0]!;
+    expect(mapped(reparented.commands).agentPid).toBeNull();
+    expect(reparented.anyProcUnderPath).toBe(true);
+    expect(scanTwice(reparented).verified.size).toBe(0);
   });
 
   test("a terminal completed row with only leaked command tasks and zero /proc commands verifies after two scans", () => {
@@ -516,7 +639,7 @@ describe("project workdir fallback and /proc-verified orphan commands", () => {
       updatedAt: minsAgo(10),
       pendingBackgroundTasks: [{ taskId: "exec:0#1", kind: "command" }],
     });
-    const fact = { threadId: "done", updatedAgeSecs: 600, commands: { count: 0 } };
+    const fact = { threadId: "done", updatedAgeSecs: 600, commands: { count: 0, agentPid: null }, totalDescendants: null, anyProcUnderPath: false };
     let state = fns.createOrphanCommandScanState();
     state = fns.updateOrphanCommandScan(state, { liveRows: [done], threads: [done], chats: [fact], nowMs: NOW });
     expect(state.verified.has("done")).toBe(false);
@@ -525,7 +648,7 @@ describe("project workdir fallback and /proc-verified orphan commands", () => {
 
     // A command still visible in /proc, an unknown mapping, live work, or a fresh update never verifies.
     for (const [chatPatch, rowPatch] of [
-      [{ commands: { count: 1 } }, {}],
+      [{ commands: { count: 1, agentPid: null } }, {}],
       [{ commands: { unknown: "shared-worktree" } }, {}],
       [{}, { pendingBackgroundTasks: [{ taskId: "turn:1", childThreadId: "missing" }] }],
       [{}, { status: "running", activeRunId: "run" }],
@@ -541,8 +664,10 @@ describe("project workdir fallback and /proc-verified orphan commands", () => {
   });
 
   test("tick gates workingNow on effective live rows and reports ignored orphan threads in idle sleep", () => {
-    expect(WATCHDOG_SCRIPT).toContain("const effectiveLiveRows = shell.liveRows.filter((r) => !orphanCommandScanState?.verified.has(String(r.id ?? \"\")));");
+    expect(WATCHDOG_SCRIPT).toContain("const orphanFilter = filterVerifiedOrphans(shell.liveRows, orphanCommandScanState?.verified ?? new Map());");
+    expect(WATCHDOG_SCRIPT).toContain("orphanCommandScanState?.scans.delete(threadId);");
     expect(WATCHDOG_SCRIPT).toContain("const workingNow = effectiveLiveRows.length > 0;");
+    expect(WATCHDOG_SCRIPT).toContain("const agentWorkingNow = effectiveLiveRows.some((r) => isLiveThreadRow(r));");
     expect(WATCHDOG_SCRIPT).toContain("ignoredOrphanThreads");
     expect(WATCHDOG_SCRIPT.indexOf("updateOrphanCommandScan(orphanCommandScanState")).toBeGreaterThan(-1);
     expect(WATCHDOG_SCRIPT.indexOf("orphanCommandScanState = createOrphanCommandScanState();")).toBeGreaterThan(-1);
