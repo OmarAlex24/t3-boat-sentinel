@@ -311,6 +311,10 @@ projects:
     # for this project start from. Bakes and resumed VMs never use it.
     # The environment must already exist in Boat (`boat env list`).
     # boatEnvironment: my-app
+    # Optional absolute path inside the VM sourced by every non-interactive bash agents start
+    # (sentinel sets BASH_ENV on t3code.service). The file need not exist at provision time;
+    # a named Boat environment can hydrate it. For ci-cache, use:
+    # bashEnv: /home/user/.ci-cache/ci-cache-hook.sh
     # Optional per-repo auto-upsize override. An object replaces boat.autoUpsize for this repo;
     # use `autoUpsize: false` to keep this repo on its original size even when the global default is set.
     # autoUpsize:

@@ -195,7 +195,18 @@ projects:
 
 A named Boat environment carries repos, variables, and secret files. It is used only when a new chat VM is created: bakes never use it (so environment secrets are not frozen into snapshots), and resumed or woken VMs never re-read it. The environment must already exist in Boat (`boat env list`). If Boat rejects the name, the spawn fails with the project and environment names; Sentinel does not fall back to `base` silently. Remove the line to return new chats to the default behavior.
 
-> Want a shared build cache between your chat VMs and CI? [OmarAlex24/ci-cache](https://github.com/OmarAlex24/ci-cache) (Apache-2.0) is a Cloudflare Worker on R2 that serves a Turbo remote cache and an sccache backend per branch. Put its sandbox key and client in a named Boat environment (its `skill/ci-cache/scripts/connect-sandbox.sh` does it) and set `boatEnvironment` on the project.
+Set `bashEnv` on a project when every non-interactive bash that coding agents start inside that project's VMs should source one shell file:
+
+```yaml
+projects:
+  my-app:
+    boatEnvironment: my-app
+    bashEnv: /home/user/.ci-cache/ci-cache-hook.sh
+```
+
+Sentinel writes a systemd user drop-in for `t3code.service` with `Environment=BASH_ENV=<path>`, so the `t3 serve` process and every `bash -c` child inherit it. The path must be absolute and safe for a systemd `Environment=` line: no whitespace or control characters, quotes, backslashes, `=`, `$`, or `%`. The target file does not have to exist when the VM is provisioned — bash treats a missing `BASH_ENV` file as empty — so a Boat environment may hydrate it independently. Bakes remove the drop-in before saving a snapshot, and omitting `bashEnv` removes it the next time that VM is provisioned.
+
+> Want a shared build cache between your chat VMs and CI? [OmarAlex24/ci-cache](https://github.com/OmarAlex24/ci-cache) (Apache-2.0) is a Cloudflare Worker on R2 that serves a Turbo remote cache and an sccache backend per branch. Put its sandbox key and client in a named Boat environment (its `skill/ci-cache/scripts/connect-sandbox.sh` does it), set `boatEnvironment` on the project, and point `bashEnv` at `/home/user/.ci-cache/ci-cache-hook.sh` as above.
 
 ---
 

@@ -1537,6 +1537,9 @@ export class LifecycleManager {
       envVars.push(`PROJECT_WORKDIR=${shellQuote(project.workdir)}`);
       envVars.push(`PROJECT_TITLE=${shellQuote(projectName)}`);
     }
+    if (project?.bashEnv) {
+      envVars.push(`T3_BASH_ENV=${shellQuote(project.bashEnv)}`);
+    }
     const previewAllowedHosts = defaultPreviewAllowedHosts(this.config);
     if (previewAllowedHosts) {
       envVars.push(`T3_PREVIEW_ALLOWED_HOSTS=${shellQuote(previewAllowedHosts)}`);
