@@ -165,6 +165,9 @@ describe("provision-base.sh BAKE_FAST=1", () => {
     writeFileSync(join(cachesDir, "antigravity.json"), JSON.stringify({ installed: true }));
     writeFileSync(join(syncCacheDir, "root-hash"), "sync-cache-hash\n");
     writeFileSync(join(syncCacheDir, "materialize.sh"), "#!/bin/sh\nexit 0\n");
+    const bashEnvDropin = join(home, ".config", "systemd", "user", "t3code.service.d", "bash-env.conf");
+    mkdirSync(join(home, ".config", "systemd", "user", "t3code.service.d"), { recursive: true });
+    writeFileSync(bashEnvDropin, "[Service]\nEnvironment=BASH_ENV=/home/user/.ci-cache/ci-cache-hook.sh\n");
 
     // Run the full script in supervisor mode: if BAKE_FAST were bypassed, `t3 service install` or `wait_for_t3` would fail
     const proc = Bun.spawnSync(["bash", join(import.meta.dir, "..", "scripts", "provision-base.sh")], {
@@ -186,6 +189,51 @@ describe("provision-base.sh BAKE_FAST=1", () => {
     expect(readFileSync(join(cachesDir, "antigravity.json"), "utf8")).toContain('"installed":true');
     expect(readFileSync(join(syncCacheDir, "root-hash"), "utf8")).toBe("sync-cache-hash\n");
     expect(existsSync(join(syncCacheDir, "materialize.sh"))).toBe(true);
+    expect(existsSync(bashEnvDropin)).toBe(false);
+  });
+});
+
+describe("provision-base.sh BASH_ENV drop-in", () => {
+  const bashEnvStep = SCRIPT.slice(
+    SCRIPT.indexOf("# Optional per-project BASH_ENV"),
+    SCRIPT.indexOf('if [ -n "${T3_PREVIEW_ALLOWED_HOSTS:-}" ]; then'),
+  );
+  const hook = "/home/user/.ci-cache/ci-cache-hook.sh";
+  const dropinText = `[Service]\nEnvironment=BASH_ENV=${hook}\n`;
+
+  function runBashEnv(home: string, env: Record<string, string> = {}) {
+    return run(home, `supervisor_mode=0\nrestart_t3=0\n${bashEnvStep}\necho "restart=$restart_t3"`, env);
+  }
+
+  test("writes the t3code drop-in only when its content changes", () => {
+    const home = fakeHome();
+    const first = runBashEnv(home, { T3_BASH_ENV: hook });
+    expect(first.exitCode).toBe(0);
+    expect(first.stdout.trim()).toBe("restart=1");
+    const dropin = join(home, ".config", "systemd", "user", "t3code.service.d", "bash-env.conf");
+    expect(readFileSync(dropin, "utf8")).toBe(dropinText);
+
+    const unchanged = runBashEnv(home, { T3_BASH_ENV: hook });
+    expect(unchanged.exitCode).toBe(0);
+    expect(unchanged.stdout.trim()).toBe("restart=0");
+    expect(readFileSync(dropin, "utf8")).toBe(dropinText);
+  });
+
+  test("removes the drop-in when bashEnv is absent and does not restart when nothing changed", () => {
+    const home = fakeHome();
+    const dropin = join(home, ".config", "systemd", "user", "t3code.service.d", "bash-env.conf");
+    mkdirSync(join(home, ".config", "systemd", "user", "t3code.service.d"), { recursive: true });
+    writeFileSync(dropin, dropinText);
+
+    const removed = runBashEnv(home);
+    expect(removed.exitCode).toBe(0);
+    expect(removed.stdout.trim()).toBe("restart=1");
+    expect(existsSync(dropin)).toBe(false);
+
+    const alreadyAbsent = runBashEnv(home);
+    expect(alreadyAbsent.exitCode).toBe(0);
+    expect(alreadyAbsent.stdout.trim()).toBe("restart=0");
+    expect(existsSync(dropin)).toBe(false);
   });
 });
 

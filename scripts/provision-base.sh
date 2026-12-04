@@ -713,7 +713,7 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       "$userdata_dir/logs" "$userdata_dir/worktrees" "$userdata_dir/attachments" "$userdata_dir/auth" \
       "$userdata_dir/browser-profiles" "$userdata_dir/preview-downloads" \
       "$sentinel_dir/watchdog.json" "$sentinel_dir/boot-secrets.json" "$sentinel_dir/t3-settings.json" "$sentinel_dir/mcp-servers.json" "$sentinel_dir/saw-thread" "$sentinel_dir/browser-setup.log" "$sentinel_dir/preview.env" \
-      "$HOME/.klav-forward" "$units/t3code.service.d/klav-env.conf" "$units/t3code.service.d/preview-env.conf" \
+      "$HOME/.klav-forward" "$units/t3code.service.d/klav-env.conf" "$units/t3code.service.d/preview-env.conf" "$units/t3code.service.d/bash-env.conf" \
       "$sentinel_dir/provider-sessions" \
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/antigravity-oauth-token \
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/acp_token.json \
@@ -1033,6 +1033,25 @@ if [ -f "$HOME/.klav-forward/env.systemd" ]; then
   fi
   restart_t3=1
 fi
+
+# Optional per-project BASH_ENV: every non-interactive bash started under T3 sources this file.
+# The target need not exist yet (a Boat environment may hydrate it later); bash ignores a missing BASH_ENV file.
+bash_env_dropin="$units/t3code.service.d/bash-env.conf"
+if [ -n "${T3_BASH_ENV:-}" ]; then
+  if [ "$supervisor_mode" != "1" ]; then
+    new_bash_env_dropin="[Service]
+Environment=BASH_ENV=${T3_BASH_ENV}"
+    if [ ! -f "$bash_env_dropin" ] || [ "$(cat "$bash_env_dropin" 2>/dev/null || true)" != "$new_bash_env_dropin" ]; then
+      mkdir -p "$units/t3code.service.d"
+      printf '%s\n' "$new_bash_env_dropin" > "$bash_env_dropin"
+      restart_t3=1
+    fi
+  fi
+elif [ -f "$bash_env_dropin" ]; then
+  rm -f "$bash_env_dropin"
+  [ "$supervisor_mode" = "1" ] || restart_t3=1
+fi
+
 if [ -n "${T3_PREVIEW_ALLOWED_HOSTS:-}" ]; then
   preview_env_file="$sentinel_dir/preview.env"
   new_preview_env="__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS=${T3_PREVIEW_ALLOWED_HOSTS}"

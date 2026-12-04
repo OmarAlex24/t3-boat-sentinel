@@ -265,6 +265,8 @@ export interface ProjectConfig {
   size?: string;
   /** Named Boat environment used only when creating brand-new chat VMs (not bakes or resumed VMs); it must already exist in Boat. */
   boatEnvironment?: string;
+  /** Absolute path inside the VM sourced by every non-interactive bash through `BASH_ENV`; the file may be supplied later by the Boat environment. */
+  bashEnv?: string;
   repo?: string;
   workdir: string;
   registerProject?: boolean;
@@ -582,6 +584,7 @@ export interface SentinelConfig {
 
 const SLOT_NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 const BOAT_ENVIRONMENT_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const BASH_ENV_UNSAFE_RE = /[\s\x00-\x1f\x7f-\x9f"'\\$%=]/;
 const ENV_PLACEHOLDER_RE = /\$\{([A-Z0-9_]+)\}/g;
 
 export function expandEnvPlaceholders(raw: string, env: Record<string, string | undefined> = process.env): string {
@@ -1054,6 +1057,13 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       if (typeof proj.boatEnvironment !== "string" || !BOAT_ENVIRONMENT_NAME_RE.test(proj.boatEnvironment)) {
         throw new Error(
           `Project "${key}": \`boatEnvironment\` must be a non-empty Boat environment name (letters, digits, ".", "_" and "-" only)`,
+        );
+      }
+    }
+    if (proj.bashEnv !== undefined) {
+      if (typeof proj.bashEnv !== "string" || !proj.bashEnv.startsWith("/") || BASH_ENV_UNSAFE_RE.test(proj.bashEnv)) {
+        throw new Error(
+          `Project "${key}": \`bashEnv\` must be an absolute path safe for a systemd Environment= line (no whitespace or control characters, quotes, backslashes, "=", "$" or "%")`,
         );
       }
     }
