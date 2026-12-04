@@ -168,6 +168,7 @@ describe("provision-base.sh BAKE_FAST=1", () => {
     const bashEnvDropin = join(home, ".config", "systemd", "user", "t3code.service.d", "bash-env.conf");
     mkdirSync(join(home, ".config", "systemd", "user", "t3code.service.d"), { recursive: true });
     writeFileSync(bashEnvDropin, "[Service]\nEnvironment=BASH_ENV=/home/user/.ci-cache/ci-cache-hook.sh\n");
+    writeFileSync(join(home, ".bashrc"), "# t3-sentinel-bash-env START\nstale\n# t3-sentinel-bash-env END\n# user bashrc\n");
 
     // Run the full script in supervisor mode: if BAKE_FAST were bypassed, `t3 service install` or `wait_for_t3` would fail
     const proc = Bun.spawnSync(["bash", join(import.meta.dir, "..", "scripts", "provision-base.sh")], {
@@ -190,10 +191,12 @@ describe("provision-base.sh BAKE_FAST=1", () => {
     expect(readFileSync(join(syncCacheDir, "root-hash"), "utf8")).toBe("sync-cache-hash\n");
     expect(existsSync(join(syncCacheDir, "materialize.sh"))).toBe(true);
     expect(existsSync(bashEnvDropin)).toBe(false);
+    expect(readFileSync(join(home, ".bashrc"), "utf8")).toBe("# user bashrc\n");
   });
 });
 
 describe("provision-base.sh BASH_ENV drop-in", () => {
+  const bashrcHelpers = SCRIPT.slice(SCRIPT.indexOf("bash_env_bashrc_block()"), SCRIPT.indexOf("# Installs provider runtimes"));
   const bashEnvStep = SCRIPT.slice(
     SCRIPT.indexOf("# Optional per-project BASH_ENV"),
     SCRIPT.indexOf('if [ -n "${T3_PREVIEW_ALLOWED_HOSTS:-}" ]; then'),
@@ -201,8 +204,29 @@ describe("provision-base.sh BASH_ENV drop-in", () => {
   const hook = "/home/user/.ci-cache/ci-cache-hook.sh";
   const dropinText = `[Service]\nEnvironment=BASH_ENV=${hook}\n`;
 
-  function runBashEnv(home: string, env: Record<string, string> = {}) {
-    return run(home, `supervisor_mode=0\nrestart_t3=0\n${bashEnvStep}\necho "restart=$restart_t3"`, env);
+  function runBashEnv(home: string, env: Record<string, string> = {}, supervisorMode = "0") {
+    return run(home, `${bashrcHelpers}
+supervisor_mode=${supervisorMode}\nrestart_t3=0\n${bashEnvStep}\necho "restart=$restart_t3"`, { T3_BASH_ENV: "", ...env });
+  }
+
+  function bashWithSocketInput(home: string, bashEnv: string, interactive: boolean) {
+    const python = String.raw`
+import json, os, socket, subprocess, sys
+home, bash_env, interactive = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+a, b = socket.socketpair()
+env = os.environ.copy()
+env.update({"HOME": home, "BASH_ENV": bash_env, "SHLVL": "0"})
+env.pop("T3_BASH_ENV_MARKER", None)
+cmd = 'printf "%s" "' + chr(36) + '{T3_BASH_ENV_MARKER:-missing}"'
+argv = ["bash", "-ic" if interactive else "-c", cmd]
+proc = subprocess.run(argv, stdin=b, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, close_fds=True)
+a.close()
+b.close()
+print(json.dumps({"stdout": proc.stdout.decode(), "stderr": proc.stderr.decode(), "exitCode": proc.returncode}))
+`;
+    const proc = Bun.spawnSync(["python3", "-c", python, home, bashEnv, interactive ? "1" : "0"]);
+    expect(proc.exitCode).toBe(0);
+    return JSON.parse(proc.stdout.toString()) as { stdout: string; stderr: string; exitCode: number };
   }
 
   test("writes the t3code drop-in only when its content changes", () => {
@@ -234,6 +258,84 @@ describe("provision-base.sh BASH_ENV drop-in", () => {
     expect(alreadyAbsent.exitCode).toBe(0);
     expect(alreadyAbsent.stdout.trim()).toBe("restart=0");
     expect(existsSync(dropin)).toBe(false);
+  });
+
+  test("writes the managed bootstrap at the top of .bashrc before any return", () => {
+    const home = fakeHome();
+    const bashrc = join(home, ".bashrc");
+    const original = "# Boat ascii block\necho interactive-only\ncase $- in\n  *i*) ;;\n  *) return;;\nesac\n";
+    writeFileSync(bashrc, original);
+
+    const r = runBashEnv(home, { T3_BASH_ENV: hook });
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout.trim()).toBe("restart=1");
+    const text = readFileSync(bashrc, "utf8");
+    expect(text.startsWith("# t3-sentinel-bash-env START\n")).toBe(true);
+    expect(text.indexOf("# t3-sentinel-bash-env START")).toBeLessThan(text.indexOf("*) return;;"));
+    expect(text).toContain('if [[ $- != *i* && -n ${BASH_ENV:-} && -r "$BASH_ENV" ]]; then\n  . "$BASH_ENV"\nfi');
+    expect(text.endsWith(original)).toBe(true);
+  });
+
+  test("writes the .bashrc bootstrap in supervisor mode without a systemd drop-in", () => {
+    const home = fakeHome();
+    const r = runBashEnv(home, { T3_BASH_ENV: hook }, "1");
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout.trim()).toBe("restart=0");
+    expect(readFileSync(join(home, ".bashrc"), "utf8")).toContain("# t3-sentinel-bash-env START");
+    expect(existsSync(join(home, ".config", "systemd", "user", "t3code.service.d", "bash-env.conf"))).toBe(false);
+  });
+
+  test("does not duplicate or rewrite an unchanged managed bootstrap", () => {
+    const home = fakeHome();
+    const bashrc = join(home, ".bashrc");
+    writeFileSync(bashrc, "# user bashrc\n");
+
+    expect(runBashEnv(home, { T3_BASH_ENV: hook }).exitCode).toBe(0);
+    const first = readFileSync(bashrc, "utf8");
+    expect(runBashEnv(home, { T3_BASH_ENV: hook }).exitCode).toBe(0);
+    expect(readFileSync(bashrc, "utf8")).toBe(first);
+    expect(first.match(/^# t3-sentinel-bash-env START$/gm)).toHaveLength(1);
+  });
+
+  test("replaces a stale managed bootstrap instead of duplicating it", () => {
+    const home = fakeHome();
+    const bashrc = join(home, ".bashrc");
+    writeFileSync(bashrc, "# user bashrc\n# t3-sentinel-bash-env START\nstale\n# t3-sentinel-bash-env END\n");
+
+    expect(runBashEnv(home, { T3_BASH_ENV: hook }).exitCode).toBe(0);
+    const text = readFileSync(bashrc, "utf8");
+    expect(text.startsWith("# t3-sentinel-bash-env START\n")).toBe(true);
+    expect(text.match(/^# t3-sentinel-bash-env START$/gm)).toHaveLength(1);
+    expect(text).not.toContain("stale");
+    expect(text).toContain("# user bashrc\n");
+  });
+
+  test("removes the managed bootstrap when bashEnv is absent", () => {
+    const home = fakeHome();
+    const bashrc = join(home, ".bashrc");
+    const original = "# user bashrc\ncase $- in\n  *i*) ;;\n  *) return;;\nesac\n";
+    writeFileSync(bashrc, original);
+
+    expect(runBashEnv(home, { T3_BASH_ENV: hook }).exitCode).toBe(0);
+    expect(readFileSync(bashrc, "utf8")).toContain("# t3-sentinel-bash-env START");
+    expect(runBashEnv(home).exitCode).toBe(0);
+    expect(readFileSync(bashrc, "utf8")).toBe(original);
+  });
+
+  test("a real socket-stdin non-interactive bash loads BASH_ENV through the generated .bashrc; an interactive one does not", () => {
+    const home = fakeHome();
+    const bashEnv = join(home, "hook.sh");
+    writeFileSync(bashEnv, "T3_BASH_ENV_MARKER=loaded\nexport T3_BASH_ENV_MARKER\n");
+    writeFileSync(join(home, ".bashrc"), "case $- in\n  *i*) ;;\n  *) return;;\nesac\n");
+    expect(runBashEnv(home, { T3_BASH_ENV: hook }).exitCode).toBe(0);
+
+    const nonInteractive = bashWithSocketInput(home, bashEnv, false);
+    expect(nonInteractive.exitCode).toBe(0);
+    expect(nonInteractive.stdout).toBe("loaded");
+
+    const interactiveShell = bashWithSocketInput(home, bashEnv, true);
+    expect(interactiveShell.exitCode).toBe(0);
+    expect(interactiveShell.stdout).toBe("missing");
   });
 });
 
