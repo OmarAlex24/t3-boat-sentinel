@@ -353,6 +353,58 @@ wait_for_t3() {
   return 1
 }
 
+# bash_env_bashrc_sync keeps a managed bootstrap at the very top of ~/.bashrc. Bash treats a
+# first-level non-interactive shell whose stdin is a socket as rshd/sshd-spawned: it reads ~/.bashrc
+# instead of BASH_ENV. The bootstrap covers those agent shells and needs no t3 restart.
+bash_env_bashrc_block() {
+  cat <<'EOF'
+# t3-sentinel-bash-env START
+# First-level non-interactive bash on socket stdin reads ~/.bashrc instead of BASH_ENV.
+if [[ $- != *i* && -n ${BASH_ENV:-} && -r "$BASH_ENV" ]]; then
+  . "$BASH_ENV"
+fi
+# t3-sentinel-bash-env END
+EOF
+}
+
+bash_env_bashrc_strip() {
+  awk '
+    $0 == "# t3-sentinel-bash-env START" { skipping = 1; next }
+    skipping && $0 == "# t3-sentinel-bash-env END" { skipping = 0; next }
+    !skipping { print }
+  ' "$1"
+}
+
+bash_env_bashrc_sync() {
+  local bashrc="$HOME/.bashrc"
+  if [ -z "${T3_BASH_ENV:-}" ]; then
+    if [ ! -f "$bashrc" ] || ! grep -q '^# t3-sentinel-bash-env START$' "$bashrc"; then
+      return 0
+    fi
+  fi
+
+  local stripped desired
+  stripped="$(mktemp "$sentinel_dir/bashrc-stripped.XXXXXX")"
+  desired="$(mktemp "$sentinel_dir/bashrc-desired.XXXXXX")"
+  if [ -f "$bashrc" ]; then
+    bash_env_bashrc_strip "$bashrc" >"$stripped"
+  else
+    : >"$stripped"
+  fi
+  if [ -n "${T3_BASH_ENV:-}" ]; then
+    {
+      bash_env_bashrc_block
+      cat "$stripped"
+    } >"$desired"
+  else
+    cat "$stripped" >"$desired"
+  fi
+  if [ ! -f "$bashrc" ] || ! cmp -s "$desired" "$bashrc"; then
+    cat "$desired" >"$bashrc"
+  fi
+  rm -f "$stripped" "$desired"
+}
+
 # Installs provider runtimes (T3_PREPARE_ACP_AGENTS / T3_INSTALL_PROVIDERS) through the local T3 server,
 # then waits until their status caches report installed. Usage: run_provider_setup <t3 bearer token>
 run_provider_setup() {
@@ -719,6 +771,7 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/acp_token.json \
       "$HOME/.local/share/devin/credentials.toml" \
       "$HOME"/.t3/caches/acp-auth-*.json
+    ( T3_BASH_ENV=''; bash_env_bashrc_sync )
   }
   wipe_and_verify_clean() {
     t3_services_stop
@@ -1036,6 +1089,7 @@ fi
 
 # Optional per-project BASH_ENV: every non-interactive bash started under T3 sources this file.
 # The target need not exist yet (a Boat environment may hydrate it later); bash ignores a missing BASH_ENV file.
+# The ~/.bashrc bootstrap covers agent shells that bash itself starts through the socket-stdin heuristic.
 bash_env_dropin="$units/t3code.service.d/bash-env.conf"
 if [ -n "${T3_BASH_ENV:-}" ]; then
   if [ "$supervisor_mode" != "1" ]; then
@@ -1051,6 +1105,7 @@ elif [ -f "$bash_env_dropin" ]; then
   rm -f "$bash_env_dropin"
   [ "$supervisor_mode" = "1" ] || restart_t3=1
 fi
+bash_env_bashrc_sync
 
 if [ -n "${T3_PREVIEW_ALLOWED_HOSTS:-}" ]; then
   preview_env_file="$sentinel_dir/preview.env"
