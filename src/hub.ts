@@ -35,6 +35,7 @@ import {
   DEFAULT_MAX_PARKED_SANDBOXES,
   DEFAULT_PARKED_TTL_HOURS,
   effectiveSecretsMode,
+  hasAnyLlmProxy,
   resolveAutoKillRunawayConfig,
   resolveAutoUpsizeConfig,
   resolveVmHealthThresholds,
@@ -6177,7 +6178,7 @@ export class HubServer {
     const shortThread = threadId.replace(/[^a-z0-9]/gi, "").slice(0, 6).toLowerCase() || "chat";
     const sandboxName = `${this.config.boat.sandboxPrefix}hub-${shortThread}-${Date.now().toString(36)}`;
     const watchdogSecret = randomToken(32);
-    const llmToken = this.config.llmProxy ? `t3llm_${randomToken(24)}` : null;
+    const llmToken = hasAnyLlmProxy(this.config) ? `t3llm_${randomToken(24)}` : null;
     const mcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
 
     let sandboxId: string | null = null;
@@ -6663,7 +6664,7 @@ export class HubServer {
         nextKlavAgent = prov.agentName;
       }
 
-      const llmToken = this.config.llmProxy ? `t3llm_${randomToken(24)}` : null;
+      const llmToken = hasAnyLlmProxy(this.config) ? `t3llm_${randomToken(24)}` : null;
       const mcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
       const resolvedAutoUpsize = resolveAutoUpsizeConfig(this.config, project);
       const resolvedAutoKillRunaway = resolveAutoKillRunawayConfig(this.config, project) ?? false;

@@ -120,7 +120,13 @@ export function createSentinelServer(
     selfUpdater,
     agentConfigSync,
   );
-  const llmProxy = config.llmProxy ? new LlmProxy(config.llmProxy, state, rateLimiter) : null;
+  const llmProxies = new Map<string, LlmProxy>();
+  if (config.llmProxy) {
+    llmProxies.set(config.llmProxy.host.toLowerCase(), new LlmProxy(config.llmProxy, state, rateLimiter));
+  }
+  for (const extraProxy of config.extraLlmProxies ?? []) {
+    llmProxies.set(extraProxy.host.toLowerCase(), new LlmProxy(extraProxy, state, rateLimiter));
+  }
   const mcpProxy = config.mcpProxy ? new UpstreamMcpProxy(config.mcpProxy, state, rateLimiter) : null;
 
   if (opts.startBackgroundLoops !== false) {
@@ -139,8 +145,9 @@ export function createSentinelServer(
     idleTimeout: 255,
     fetch(req, srv) {
       const host = (req.headers.get("host") ?? "").split(":")[0].toLowerCase();
-      if (llmProxy && config.llmProxy && host === config.llmProxy.host) {
-        return llmProxy.handle(req);
+      const matchedLlmProxy = llmProxies.get(host);
+      if (matchedLlmProxy) {
+        return matchedLlmProxy.handle(req);
       }
       if (mcpProxy && config.mcpProxy && host === config.mcpProxy.host) {
         return mcpProxy.handle(req);
@@ -320,6 +327,13 @@ async function main(): Promise<void> {
       console.log(`[sentinel] listening on http://${handle.server.hostname}:${handle.server.port}`);
       console.log(secretsModeStartupLog(config));
       console.log(`[sentinel] control panel: https://${config.controlHost}`);
+      const llmProxyHosts = [
+        ...(config.llmProxy ? [config.llmProxy.host] : []),
+        ...(config.extraLlmProxies ?? []).map((proxy) => proxy.host),
+      ];
+      if (llmProxyHosts.length > 0) {
+        console.log(`[sentinel] llm proxies: ${llmProxyHosts.map((host) => `https://${host}`).join(", ")}`);
+      }
       if (config.hub) {
         console.log(`[sentinel] hub (1-env multiplexer): https://${config.hub.host} (max ${config.hub.maxSandboxes} sandboxes)`);
       }
