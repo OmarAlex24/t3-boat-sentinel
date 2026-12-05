@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import net from "node:net";
+import { createSentinelServer } from "./index.ts";
 import { LlmProxy } from "./llm-proxy.ts";
 import { StateStore } from "./state.ts";
 import type { SentinelConfig } from "./config.ts";
@@ -43,12 +44,10 @@ function testConfig(stateDir: string): SentinelConfig {
   };
 }
 
-function startLlmProxy(upstreamUrl: string): { port: number; stop: () => void } {
-  const stateDir = mkdtempSync(join(tmpdir(), "llm-proxy-test-state-"));
-  tempDirs.push(stateDir);
-  const state = new StateStore(stateDir, testConfig(stateDir));
+function addRunningHubSandbox(state: StateStore, llmToken: string, sandboxId = "sb-test"): void {
+  const now = new Date().toISOString();
   state.setHubSandbox({
-    sandboxId: "sb-test",
+    sandboxId,
     project: "repro",
     hubProjectId: "hub-project",
     vmProjectId: "vm-project",
@@ -58,17 +57,24 @@ function startLlmProxy(upstreamUrl: string): { port: number; stop: () => void } 
     upstreamHeaders: null,
     upstreamToken: "upstream-token",
     watchdogSecret: "watchdog-secret",
-    llmToken: "repro-token",
+    llmToken,
     mcpToken: null,
     klavAgentName: null,
     threadIds: [],
     worktreePaths: [],
     phase: "running",
-    createdAt: new Date().toISOString(),
-    lastActiveAt: new Date().toISOString(),
+    createdAt: now,
+    lastActiveAt: now,
     lastHeartbeatAt: null,
     sleepingSince: null,
   });
+}
+
+function startLlmProxy(upstreamUrl: string): { port: number; stop: () => void } {
+  const stateDir = mkdtempSync(join(tmpdir(), "llm-proxy-test-state-"));
+  tempDirs.push(stateDir);
+  const state = new StateStore(stateDir, testConfig(stateDir));
+  addRunningHubSandbox(state, "repro-token");
   const proxy = new LlmProxy({ host: "boat-llm.boat.example.com", upstreamUrl, upstreamApiKey: "real-upstream-key" }, state);
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -260,5 +266,102 @@ describe("LlmProxy large request-body instrumentation", () => {
     }
     expect(rest).toBe("data: second\n\n");
     expect(lines.filter((line) => line.includes("[llm-proxy] body-transfer failure"))).toHaveLength(0);
+  });
+});
+
+describe("Sentinel extra LLM proxy routing", () => {
+  test("routes primary and extra hosts by Host header using the same sandbox token and distinct upstream keys", async () => {
+    type UpstreamKind = "primary" | "extra";
+    const upstreamRequests: Record<UpstreamKind, Array<{ authorization: string | null; xApiKey: string | null; path: string }>> = {
+      primary: [],
+      extra: [],
+    };
+    const startUpstream = (kind: UpstreamKind) => {
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(req) {
+          await req.arrayBuffer();
+          const url = new URL(req.url);
+          upstreamRequests[kind].push({
+            authorization: req.headers.get("authorization"),
+            xApiKey: req.headers.get("x-api-key"),
+            path: `${url.pathname}${url.search}`,
+          });
+          return Response.json({ upstream: kind });
+        },
+      });
+      cleanups.push(() => server.stop(true));
+      return server;
+    };
+    const primaryUpstream = startUpstream("primary");
+    const extraUpstream = startUpstream("extra");
+
+    const stateDir = mkdtempSync(join(tmpdir(), "llm-extra-proxy-test-state-"));
+    tempDirs.push(stateDir);
+    const cfg = testConfig(stateDir);
+    cfg.llmProxy = {
+      host: "boat-llm.boat.example.com",
+      upstreamUrl: `http://127.0.0.1:${primaryUpstream.port}`,
+      upstreamApiKey: "primary-real-upstream-key",
+    };
+    cfg.extraLlmProxies = [
+      {
+        host: "boat-qwen.boat.example.com",
+        upstreamUrl: `http://127.0.0.1:${extraUpstream.port}`,
+        upstreamApiKey: "qwen-real-upstream-key",
+      },
+    ];
+    const handle = createSentinelServer(cfg, undefined, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+
+    const sharedToken = "t3llm_shared_test_token";
+    addRunningHubSandbox(handle.state, sharedToken, "sb-shared");
+    const hosts = [cfg.llmProxy.host, cfg.extraLlmProxies[0]!.host] as const;
+    const request = (host: string) =>
+      fetch(`http://127.0.0.1:${handle.server.port}/v1/messages?model=qwen4`, {
+        method: "POST",
+        headers: { host, "x-api-key": sharedToken, "content-type": "application/json" },
+        body: JSON.stringify({ messages: [{ role: "user", content: "hello" }] }),
+      });
+
+    const primaryResponse = await request(hosts[0]);
+    expect(primaryResponse.status).toBe(200);
+    expect(await primaryResponse.json()).toEqual({ upstream: "primary" });
+    const extraResponse = await request(hosts[1]);
+    expect(extraResponse.status).toBe(200);
+    expect(await extraResponse.json()).toEqual({ upstream: "extra" });
+
+    expect(upstreamRequests.primary).toEqual([
+      {
+        authorization: "Bearer primary-real-upstream-key",
+        xApiKey: "primary-real-upstream-key",
+        path: "/v1/messages?model=qwen4",
+      },
+    ]);
+    expect(upstreamRequests.extra).toEqual([
+      {
+        authorization: "Bearer qwen-real-upstream-key",
+        xApiKey: "qwen-real-upstream-key",
+        path: "/v1/messages?model=qwen4",
+      },
+    ]);
+
+    handle.state.updateHubSandbox("sb-shared", (sb) => {
+      sb.llmToken = null;
+    });
+    for (const host of hosts) {
+      expect((await request(host)).status).toBe(401);
+    }
+
+    handle.state.updateHubSandbox("sb-shared", (sb) => {
+      sb.llmToken = sharedToken;
+      sb.phase = "sleeping";
+    });
+    for (const host of hosts) {
+      expect((await request(host)).status).toBe(401);
+    }
+    expect(upstreamRequests.primary).toHaveLength(1);
+    expect(upstreamRequests.extra).toHaveLength(1);
   });
 });

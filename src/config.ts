@@ -558,6 +558,8 @@ export interface SentinelConfig {
   };
   klav?: KlavGlobalConfig;
   llmProxy?: LlmProxyConfig;
+  /** Additional zero-trust LLM proxy hostnames sharing each sandbox's ephemeral `llmToken` without changing Claude's primary `ANTHROPIC_BASE_URL`. */
+  extraLlmProxies?: LlmProxyConfig[];
   /** Optional zero-trust per-sandbox upstream MCP proxy (Composio / Klav / any Streamable HTTP MCP). */
   mcpProxy?: McpProxyConfig;
   /** Optional unified single-environment Hub multiplexer (1 T3 Environment -> N parallel Boat VMs, 1 chat = 1 VM). */
@@ -596,6 +598,11 @@ export function expandEnvPlaceholders(raw: string, env: Record<string, string | 
 
 export function effectiveSecretsMode(config: Pick<SentinelConfig, "secretsMode">): SecretsMode {
   return config.secretsMode ?? "standalone";
+}
+
+/** True when either the primary LLM proxy or at least one additional LLM proxy needs per-sandbox ephemeral tokens. */
+export function hasAnyLlmProxy(config: Pick<SentinelConfig, "llmProxy" | "extraLlmProxies">): boolean {
+  return !!config.llmProxy || (config.extraLlmProxies?.length ?? 0) > 0;
 }
 
 /** Public, non-secret summary of where secrets are delegated and which CLI sessions stay local. */
@@ -650,6 +657,11 @@ function validateKlavSecretsModeBoundaries(parsed: Record<string, unknown>, secr
       'Config conflict: secretsMode: "klav" cannot be combined with llmProxy. Remove llmProxy and configure klav.anthropicProfile / klav.openaiProfile (or projects.<name>.klav.anthropicProfile/openaiProfile) instead.',
     );
   }
+  if (hasOwn(parsed, "extraLlmProxies")) {
+    throw new Error(
+      'Config conflict: secretsMode: "klav" cannot be combined with extraLlmProxies. Remove extraLlmProxies and configure klav.anthropicProfile / klav.openaiProfile (or projects.<name>.klav.anthropicProfile/openaiProfile) instead.',
+    );
+  }
   if (hasOwn(parsed, "mcpProxy")) {
     throw new Error(
       'Config conflict: secretsMode: "klav" cannot be combined with mcpProxy. Remove mcpProxy and configure remote MCP servers in Klav; sentinel already merges Klav\'s MCP gateway into T3 inside each VM.',
@@ -665,6 +677,18 @@ function validateKlavSecretsModeBoundaries(parsed: Record<string, unknown>, secr
       );
     }
   }
+}
+
+function parseLlmProxyEntry(raw: unknown, pathPrefix: string): LlmProxyConfig {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Config "${pathPrefix}" must be an object with host, upstreamUrl and upstreamApiKey`);
+  }
+  const entry = raw as Partial<LlmProxyConfig>;
+  return {
+    host: requireString(entry.host, `${pathPrefix}.host`).replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase(),
+    upstreamUrl: requireString(entry.upstreamUrl, `${pathPrefix}.upstreamUrl`).replace(/\/+$/, ""),
+    upstreamApiKey: requireSecret(entry.upstreamApiKey, `${pathPrefix}.upstreamApiKey`),
+  };
 }
 
 export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentinel.yaml"): SentinelConfig {
@@ -798,11 +822,16 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
 
   let llmProxy: LlmProxyConfig | undefined;
   if (parsed.llmProxy) {
-    llmProxy = {
-      host: requireString(parsed.llmProxy.host, "llmProxy.host").replace(/^https?:\/\//, "").replace(/\/+$/, "").toLowerCase(),
-      upstreamUrl: requireString(parsed.llmProxy.upstreamUrl, "llmProxy.upstreamUrl").replace(/\/+$/, ""),
-      upstreamApiKey: requireSecret(parsed.llmProxy.upstreamApiKey, "llmProxy.upstreamApiKey"),
-    };
+    llmProxy = parseLlmProxyEntry(parsed.llmProxy, "llmProxy");
+  }
+
+  const rawExtraLlmProxies = (parsed as Record<string, unknown>).extraLlmProxies;
+  let extraLlmProxies: LlmProxyConfig[] | undefined;
+  if (rawExtraLlmProxies !== undefined) {
+    if (!Array.isArray(rawExtraLlmProxies)) {
+      throw new Error('Config "extraLlmProxies" must be an array of objects with host, upstreamUrl and upstreamApiKey');
+    }
+    extraLlmProxies = rawExtraLlmProxies.map((entry, i) => parseLlmProxyEntry(entry, `extraLlmProxies[${i}]`));
   }
 
   let mcpProxy: McpProxyConfig | undefined;
@@ -891,6 +920,29 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       ...(preview ? { preview } : {}),
       ...(parsed.hub.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(parsed.hub.vmHealth) } : {}),
     };
+  }
+
+  const llmProxyHostOwners = new Map<string, string>();
+  const registerLlmProxyHost = (host: string, path: string) => {
+    const existing = llmProxyHostOwners.get(host);
+    if (existing) {
+      throw new Error(`Config invalid: ${path}.host "${host}" duplicates ${existing}. Each LLM proxy hostname must be unique.`);
+    }
+    llmProxyHostOwners.set(host, path);
+  };
+  if (llmProxy) registerLlmProxyHost(llmProxy.host, "llmProxy");
+  extraLlmProxies?.forEach((proxy, i) => registerLlmProxyHost(proxy.host, `extraLlmProxies[${i}]`));
+  const reservedHosts: Array<[string, string | undefined]> = [
+    ["controlHost", controlHost.toLowerCase()],
+    ["hub.host", hub?.host],
+    ["mcpProxy.host", mcpProxy?.host],
+  ];
+  for (const [owner, rawHost] of reservedHosts) {
+    const host = rawHost?.replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase();
+    const llmOwner = host ? llmProxyHostOwners.get(host) : undefined;
+    if (host && llmOwner) {
+      throw new Error(`Config invalid: ${llmOwner}.host "${host}" collides with ${owner}. Choose a unique hostname for each LLM proxy.`);
+    }
   }
 
   let provider: SandboxProviderConfig | undefined;
@@ -1102,6 +1154,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     boat,
     klav,
     llmProxy,
+    extraLlmProxies,
     mcpProxy,
     hub,
     provider,

@@ -11,6 +11,7 @@ import {
   type SandboxProvider,
 } from "./providers/types.ts";
 import {
+  hasAnyLlmProxy,
   resolveAutoKillRunawayConfig,
   resolveGitIdentity,
   resolveKlavLlmRouting,
@@ -387,7 +388,7 @@ export class LifecycleManager {
         const size = project.size ?? current.size ?? this.config.boat.defaultSize;
         const sandboxName = `${this.config.boat.sandboxPrefix}${slotName}-${Date.now().toString(36)}`;
         const perSandboxWatchdogSecret = randomToken(32);
-        const perSandboxLlmToken = this.config.llmProxy ? `t3llm_${randomToken(24)}` : null;
+        const perSandboxLlmToken = hasAnyLlmProxy(this.config) ? `t3llm_${randomToken(24)}` : null;
         const perSandboxMcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
 
         this.state.updateSlot(slotName, (s) => {

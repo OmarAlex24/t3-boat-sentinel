@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfig } from "./config.ts";
+import { hasAnyLlmProxy, loadConfig } from "./config.ts";
 import { createSentinelServer, klavAgentModeDeprecationWarning, secretsModeStartupLog } from "./index.ts";
 
 const tempDirs: string[] = [];
@@ -136,6 +136,119 @@ ${proxyKlav}mcpProxy:
 `),
       ),
     ).toThrow(/cannot be combined with mcpProxy.*remote MCP servers in Klav/);
+  });
+
+  test("parses and normalizes extraLlmProxies without exposing or altering secrets", () => {
+    const cfg = loadConfig(
+      writeConfig(`llmProxy:
+  host: https://BOAT-LLM.EXAMPLE.COM/
+  upstreamUrl: http://192.0.2.10:8317/
+  upstreamApiKey: primary-upstream-secret
+extraLlmProxies:
+  - host: https://BOAT-QWEN.EXAMPLE.COM/
+    upstreamUrl: http://100.100.0.10:8318/
+    upstreamApiKey: qwen-upstream-secret
+  - host: boat-deepseek.example.com
+    upstreamUrl: http://100.100.0.11:8319
+    upstreamApiKey: deepseek-upstream-secret
+`),
+    );
+
+    expect(cfg.llmProxy).toEqual({
+      host: "boat-llm.example.com",
+      upstreamUrl: "http://192.0.2.10:8317",
+      upstreamApiKey: "primary-upstream-secret",
+    });
+    expect(cfg.extraLlmProxies).toEqual([
+      {
+        host: "boat-qwen.example.com",
+        upstreamUrl: "http://100.100.0.10:8318",
+        upstreamApiKey: "qwen-upstream-secret",
+      },
+      {
+        host: "boat-deepseek.example.com",
+        upstreamUrl: "http://100.100.0.11:8319",
+        upstreamApiKey: "deepseek-upstream-secret",
+      },
+    ]);
+    expect(hasAnyLlmProxy(cfg)).toBe(true);
+    expect(hasAnyLlmProxy({})).toBe(false);
+    expect(hasAnyLlmProxy({ extraLlmProxies: [] })).toBe(false);
+  });
+
+  test("rejects non-array extraLlmProxies", () => {
+    expect(() =>
+      loadConfig(
+        writeConfig(`extraLlmProxies:
+  host: boat-qwen.example.com
+  upstreamUrl: http://100.100.0.10:8318
+  upstreamApiKey: qwen-upstream-secret
+`),
+      ),
+    ).toThrow(/Config "extraLlmProxies" must be an array/);
+  });
+
+  test("rejects duplicate extraLlmProxies hosts and collisions with reserved hostnames", () => {
+    expect(() =>
+      loadConfig(
+        writeConfig(`llmProxy:
+  host: boat-llm.example.com
+  upstreamUrl: http://192.0.2.10:8317
+  upstreamApiKey: primary-upstream-secret
+extraLlmProxies:
+  - host: https://BOAT-LLM.EXAMPLE.COM/
+    upstreamUrl: http://100.100.0.10:8318
+    upstreamApiKey: qwen-upstream-secret
+`),
+      ),
+    ).toThrow(/extraLlmProxies\[0\]\.host "boat-llm\.example\.com" duplicates llmProxy/);
+
+    for (const [name, extra] of [
+      [
+        "controlHost",
+        `extraLlmProxies:
+  - host: ctrl.example.com
+    upstreamUrl: http://100.100.0.10:8318
+    upstreamApiKey: qwen-upstream-secret
+`,
+      ],
+      [
+        "hub.host",
+        `hub:
+  host: boat.example.com
+extraLlmProxies:
+  - host: boat.example.com
+    upstreamUrl: http://100.100.0.10:8318
+    upstreamApiKey: qwen-upstream-secret
+`,
+      ],
+      [
+        "mcpProxy.host",
+        `mcpProxy:
+  host: boat-mcp.example.com
+  servers: {}
+extraLlmProxies:
+  - host: boat-mcp.example.com
+    upstreamUrl: http://100.100.0.10:8318
+    upstreamApiKey: qwen-upstream-secret
+`,
+      ],
+    ] as const) {
+      expect(() => loadConfig(writeConfig(extra))).toThrow(`collides with ${name}`);
+    }
+  });
+
+  test("rejects extraLlmProxies with instructions to use Klav LLM profiles", () => {
+    expect(() =>
+      loadConfig(
+        writeConfig(`secretsMode: klav
+${proxyKlav}extraLlmProxies:
+  - host: boat-qwen.example.com
+    upstreamUrl: http://100.100.0.10:8318
+    upstreamApiKey: qwen-upstream-secret
+`),
+      ),
+    ).toThrow(/cannot be combined with extraLlmProxies.*klav\.anthropicProfile \/ klav\.openaiProfile/);
   });
 
   test("rejects project envFile with instructions to manage env vars in Klav", () => {

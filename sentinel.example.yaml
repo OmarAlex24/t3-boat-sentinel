@@ -255,6 +255,17 @@ boat:
 #   host: boat-llm.example.com
 #   upstreamUrl: http://192.168.1.248:8317
 #   upstreamApiKey: ${LLM_UPSTREAM_API_KEY}
+#
+# Optional: additional zero-trust LLM proxy hostnames. They use the same per-sandbox
+# ephemeral `t3llm_...` token lifecycle as llmProxy, but never change Claude's primary
+# ANTHROPIC_BASE_URL (which stays pointed at llmProxy.host). Useful for exposing another
+# private upstream, such as a local Splash/Qwen4 server reachable only over Tailscale;
+# the real upstream key remains on sentinel and is injected only after the sandbox token
+# is verified for a running VM.
+# extraLlmProxies:
+#   - host: boat-qwen.example.com
+#     upstreamUrl: http://splash.tailnet-name.ts.net:8318
+#     upstreamApiKey: ${QWEN_UPSTREAM_API_KEY}
 
 # Optional: Klav (https://klav.dev) zero-knowledge secrets provider.
 # For the clean Klav-owned boundary, set top-level `secretsMode: klav` and keep `mode: proxy`.
