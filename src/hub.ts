@@ -48,6 +48,9 @@ import {
   HubMcpHandler,
   formatRpcFailure,
   type HubDelegatedFrom,
+  type HubExternalPendingLaunchCompletion,
+  type HubExternalPendingLaunchInput,
+  type HubExternalPendingLaunchUpdate,
   type HubParkRequest,
   type HubSandboxPhase,
 } from "./hub-mcp.ts";
@@ -1401,9 +1404,12 @@ export class HubServer {
         },
         spawnSandboxForThread: (projectKey, threadId, onProgress) =>
           this.spawnSandboxForThread(projectKey, threadId, onProgress),
+        registerPendingLaunch: (input) => this.registerExternalPendingLaunch(input),
+        updatePendingLaunch: (threadId, update) => this.updateExternalPendingLaunch(threadId, update),
+        completePendingLaunch: (threadId, sb, completion) => this.completeExternalPendingLaunch(threadId, sb, completion),
+        failPendingLaunch: (threadId, message, sb) => this.failExternalPendingLaunch(threadId, message, sb),
+        cancelPendingLaunch: (threadId, command) => this.cancelExternalPendingLaunch(threadId, command),
         ensureCapacity: () => this.ensureHubCapacityForLaunch(),
-        bindThreadToSandbox: (threadId, sandboxId) => this.bindThreadToSandbox(threadId, sandboxId),
-        bindWorktreeToSandbox: (worktreePath, sandboxId) => this.bindWorktreeToSandbox(worktreePath, sandboxId),
         notifyProjectAdded: (projectKey) => this.notifyProjectAdded(projectKey),
         startProjectBake: (projectKey) => {
           void this.lifecycle.bake(projectKey).catch((err) => {
@@ -3599,14 +3605,23 @@ export class HubServer {
     this.pruneStagedCopies();
   }
 
-  /** After a Hub restart: failed chats stay in the sidebar, booting ones start their launch again. */
+  /** After a Hub restart: failed chats stay in the sidebar, Hub-driven booting ones start again. */
   private restorePendingLaunches(): void {
     for (const record of Object.values(this.state.getHub()?.pendingLaunches ?? {})) {
       const pending = this.trackPendingLaunch(record);
-      if (record.phase === "booting") {
-        console.log(`[hub] resuming the launch of chat ${record.threadId}, interrupted by a Hub restart`);
-        void this.runPendingLaunch(pending);
+      if (record.phase !== "booting") continue;
+      if (record.driver === "mcp") {
+        const sandboxId = this.threadToSandbox.get(record.threadId);
+        const sb = sandboxId ? this.state.getHubSandbox(sandboxId) : undefined;
+        this.failPendingLaunch(
+          pending,
+          "Sentinel Hub restarted while this chat's VM was starting. Ask its sender to retry the task.",
+          sb ?? null,
+        );
+        continue;
       }
+      console.log(`[hub] resuming the launch of chat ${record.threadId}, interrupted by a Hub restart`);
+      void this.runPendingLaunch(pending);
     }
   }
 
@@ -3734,17 +3749,16 @@ export class HubServer {
       if (exit._tag !== "Success") throw new Error(`The chat's VM could not start it: ${formatRpcFailure(exit.cause)}`);
       if (pending.cancelled) return await this.discardCancelledLaunch(sb, threadId);
 
-      this.bindThreadToSandbox(threadId, sb.sandboxId);
       const value = rewriteProjectIds(exit.value, sb.vmProjectId, sb.hubProjectId) as {
         projection?: { thread?: { worktreePath?: string | null } };
       } | null;
-      if (value?.projection?.thread?.worktreePath) this.bindWorktreeToSandbox(value.projection.thread.worktreePath, sb.sandboxId);
-      this.forgetPendingLaunch(threadId);
+      this.completePendingLaunch(pending, sb, {
+        actualThreadId: threadId,
+        worktreePath: value?.projection?.thread?.worktreePath,
+      });
       console.log(
         `[hub] chat ${threadId} started on ${sb.sandboxId}: forward=${Date.now() - forwardStartedAt}ms, ${Date.now() - startedAt}ms after the client's request`,
       );
-      pending.resolveReady(sb);
-      this.handOffLocalThreadSubs(threadId, sb);
     } catch (err) {
       if (pending.cancelled) {
         if (sb) await this.discardCancelledLaunch(sb, threadId);
@@ -3752,6 +3766,131 @@ export class HubServer {
       }
       this.failPendingLaunch(pending, err instanceof Error ? err.message : String(err), sb);
     }
+  }
+
+  /** The launch exists on the VM: bind it, release waiters, then move open local streams to the VM. */
+  private completePendingLaunch(
+    pending: PendingThreadLaunch,
+    sb: HubSandboxRecord,
+    completion: HubExternalPendingLaunchCompletion,
+  ): void {
+    const threadId = pending.record.threadId;
+    const actualThreadId = completion.actualThreadId?.trim() || threadId;
+    if (actualThreadId !== threadId) {
+      const movingSubs = this.localThreadSubs.get(threadId);
+      if (movingSubs) {
+        this.localThreadSubs.delete(threadId);
+        for (const sub of movingSubs) {
+          if (!sub.payload || typeof sub.payload !== "object") continue;
+          const payload = sub.payload as Record<string, unknown>;
+          if (payload.threadId !== threadId) continue;
+          sub.payload = { ...payload, threadId: actualThreadId };
+          const local = sub.ws.data.localStreams.get(String(sub.reqId));
+          if (local) local.payload = sub.payload;
+        }
+        this.localThreadSubs.set(actualThreadId, [...(this.localThreadSubs.get(actualThreadId) ?? []), ...movingSubs]);
+      }
+
+      this.deleteThreadShell(threadId);
+      this.threadToSandbox.delete(threadId);
+      this.state.updateHubSandbox(sb.sandboxId, (s) => {
+        s.threadIds = s.threadIds.filter((tid) => tid !== threadId);
+      });
+      this.worktreeSetupSnapshots.delete(threadId);
+      const setupSubs = this.worktreeSetupSubs.get(threadId);
+      if (setupSubs) {
+        for (const sub of setupSubs) sendRpcFrame(sub.ws, { _tag: "Chunk", requestId: sub.reqId, values: [null] });
+        this.worktreeSetupSubs.delete(threadId);
+      }
+      this.state.updateHub((h) => {
+        const origins = h.threadLinkOrigins;
+        const origin = origins?.[threadId];
+        if (!origins || !origin) return;
+        delete origins[threadId];
+        origins[actualThreadId] = origin;
+      });
+      this.broadcastShellItem({
+        kind: "thread.removed",
+        sequence: this.state.nextHubSequence(),
+        location: "active",
+        threadId,
+      });
+    }
+    this.bindThreadToSandbox(actualThreadId, sb.sandboxId);
+    if (completion.worktreePath) this.bindWorktreeToSandbox(completion.worktreePath, sb.sandboxId);
+    this.forgetPendingLaunch(threadId);
+    pending.resolveReady(sb);
+    this.handOffLocalThreadSubs(actualThreadId, sb);
+  }
+
+  /**
+   * Registers an MCP-driven launch in the same placeholder path a UI launch uses. The Hub only owns
+   * serving and lifecycle bookkeeping here: `HubMcpHandler.runAsyncLaunch` remains the launch driver.
+   */
+  private registerExternalPendingLaunch(input: HubExternalPendingLaunchInput): void {
+    if (this.pendingThreads.has(input.threadId) || this.threadToSandbox.has(input.threadId)) return;
+    const placeholderInput = placeholderInputFrom("launch", input.payload, input.threadId, input.hubProjectId);
+    if (!placeholderInput) throw new Error(`MCP launch ${input.threadId} does not have enough thread data for its placeholder`);
+    const placeholder = buildPlaceholderThread(placeholderInput);
+    const pending = this.trackPendingLaunch({
+      threadId: input.threadId,
+      projectKey: input.projectKey,
+      hubProjectId: input.hubProjectId,
+      kind: "launch",
+      driver: "mcp",
+      payload: input.payload,
+      shell: placeholder.shell,
+      projection: placeholder.projection,
+      phase: "booting",
+      error: null,
+      createdAt: placeholderInput.now,
+    });
+    this.persistPendingLaunch(pending.record);
+    this.pinStagedAttachments(input.payload);
+    this.broadcastShellItem({
+      kind: "thread.updated",
+      sequence: this.state.nextHubSequence(),
+      location: "active",
+      thread: this.servedShellRow(input.threadId, placeholder.shell),
+    });
+    console.log(`[hub] MCP chat ${input.threadId} registered at once; its VM boot is driven by /mcp (project=${input.projectKey})`);
+  }
+
+  /** Mirrors an MCP launch's boot step into the placeholder open viewers already follow. */
+  private updateExternalPendingLaunch(threadId: string, update: HubExternalPendingLaunchUpdate): void {
+    const pending = this.pendingThreads.get(threadId);
+    const step = update.step.trim();
+    if (!pending || pending.cancelled || pending.record.phase !== "booting" || !step) return;
+    pending.record = {
+      ...pending.record,
+      projection: withStatusNotice(pending.record.projection, threadId, { outcome: "updated", summary: step }),
+    };
+    this.persistPendingLaunch(pending.record);
+    this.pushLocalThreadSnapshot(threadId, pending.record.projection);
+  }
+
+  /** MCP's launch driver created the thread on the VM; only now may waiters and streams move to it. */
+  private completeExternalPendingLaunch(
+    threadId: string,
+    sb: HubSandboxRecord,
+    completion: HubExternalPendingLaunchCompletion = {},
+  ): void {
+    const pending = this.pendingThreads.get(threadId);
+    if (!pending || pending.cancelled) return;
+    this.completePendingLaunch(pending, sb, completion);
+    console.log(`[hub] MCP chat ${threadId} started on ${sb.sandboxId}; handing its open views to the VM`);
+  }
+
+  private failExternalPendingLaunch(threadId: string, message: string, sb: HubSandboxRecord | null): void {
+    const pending = this.pendingThreads.get(threadId);
+    if (!pending || pending.cancelled) return;
+    this.failPendingLaunch(pending, message, sb);
+  }
+
+  private cancelExternalPendingLaunch(threadId: string, command: string): void {
+    const pending = this.pendingThreads.get(threadId);
+    if (!pending) return;
+    this.cancelPendingLaunch(pending, command);
   }
 
   /** Archive or delete while booting: drop the chat now; its VM is destroyed as soon as it exists. */
@@ -3762,7 +3901,14 @@ export class HubServer {
     this.forgetPendingLaunch(threadId);
     this.deleteThreadShell(threadId);
     this.localThreadSubs.delete(threadId);
+    this.worktreeSetupSnapshots.delete(threadId);
+    const setupSubs = this.worktreeSetupSubs.get(threadId);
+    if (setupSubs) {
+      for (const sub of setupSubs) sendRpcFrame(sub.ws, { _tag: "Chunk", requestId: sub.reqId, values: [null] });
+      this.worktreeSetupSubs.delete(threadId);
+    }
     pending.rejectReady(new Error("This chat was closed before its VM finished starting"));
+    if (pending.record.driver === "mcp") this.mcp.cancelPendingLaunchFromHub(threadId, command);
     const sequence = this.state.nextHubSequence();
     this.broadcastShellItem({ kind: "thread.removed", sequence, location: "active", threadId });
     console.log(`[hub] chat ${threadId} closed (${command}) while ${pending.record.phase === "failed" ? "failed" : "booting"}`);
@@ -3913,6 +4059,22 @@ export class HubServer {
     return delegatedFrom ? projectionWithDelegatedFrom(projection, delegatedFrom) : projection;
   }
 
+  private familyWithDelegatedFrom(value: unknown): unknown {
+    const family = value as { threads?: unknown } | null;
+    if (!family || typeof family !== "object" || !Array.isArray(family.threads)) return value;
+    let changed = false;
+    const threads = family.threads.map((row) => {
+      if (!row || typeof row !== "object") return row;
+      const id = (row as { id?: unknown }).id;
+      const delegatedFrom = typeof id === "string" ? this.delegatedFromOf(id) : undefined;
+      if (!delegatedFrom) return row;
+      const next = threadWithDelegatedFrom(row, delegatedFrom);
+      if (next !== row) changed = true;
+      return next;
+    });
+    return changed ? { ...(family as Record<string, unknown>), threads } : value;
+  }
+
   /**
    * Hooks for a chat's thread stream or projection read answered by its VM: a chat delegated over a peer
    * link gets its `delegatedFrom` on the thread record the app opens (its lineage, timeline line and
@@ -3923,6 +4085,13 @@ export class HubServer {
     tag: string,
     threadId: string,
   ): { onExit?: PendingUpstreamCall["onExit"]; onValues?: PendingUpstreamCall["onValues"] } {
+    if (tag === "orchestration.getThreadFamily") {
+      return {
+        onExit: (exit) => {
+          if (exit._tag === "Success") exit.value = this.familyWithDelegatedFrom(exit.value);
+        },
+      };
+    }
     if (tag !== "orchestration.subscribeThread" && tag !== "orchestration.getThreadProjection") return {};
     const delegatedFrom = this.delegatedFromOf(threadId);
     if (!delegatedFrom) return {};

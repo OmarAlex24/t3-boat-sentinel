@@ -73,6 +73,7 @@ export interface HubPendingLaunch {
     linkedSender?: HubDelegatedFrom;
   }>;
   cancelled?: boolean;
+  destroyInitiated?: boolean;
   linkOrigin?: HubThreadLinkOriginRecord;
   delegatedFrom?: HubDelegatedFrom;
   launchedRunId?: string | null;
@@ -110,6 +111,26 @@ export interface HubMcpCaller {
   runtimeMode: RuntimeMode;
   interactionMode: ProviderInteractionMode;
   senderThread?: HubDelegatedFrom;
+}
+
+/** A pending MCP thread launch registered in the Hub before `t3_thread_launch` returns. */
+export interface HubExternalPendingLaunchInput {
+  threadId: string;
+  projectKey: string;
+  hubProjectId: string;
+  /** Hub-project-id `orchestration.launchThread` payload used only to build and persist the placeholder. */
+  payload: Record<string, unknown>;
+}
+
+export interface HubExternalPendingLaunchUpdate {
+  sandboxId?: string | null;
+  phase?: HubSandboxPhase;
+  step: string;
+}
+
+export interface HubExternalPendingLaunchCompletion {
+  actualThreadId?: string;
+  worktreePath?: string | null;
 }
 
 export interface HubMcpBridge {
@@ -151,10 +172,18 @@ export interface HubMcpBridge {
     threadId: string,
     onProgress?: (update: { sandboxId?: string | null; phase?: HubSandboxPhase; step: string }) => void,
   ) => Promise<HubSandboxRecord>;
+  /** Registers the Hub-served placeholder for an MCP launch without starting Hub's own launch driver. */
+  registerPendingLaunch: (input: HubExternalPendingLaunchInput) => void;
+  /** Updates the placeholder's visible boot status and pushes it to open local thread views. */
+  updatePendingLaunch: (threadId: string, update: HubExternalPendingLaunchUpdate) => void;
+  /** Completes the placeholder only after `orchestration.launchThread` succeeded on the VM. */
+  completePendingLaunch: (threadId: string, sb: HubSandboxRecord, completion?: HubExternalPendingLaunchCompletion) => void;
+  /** Fails the placeholder so open viewers receive the boot error instead of waiting forever. */
+  failPendingLaunch: (threadId: string, message: string, sb: HubSandboxRecord | null) => void;
+  /** Removes the placeholder when a booting MCP launch is interrupted, archived or settled. */
+  cancelPendingLaunch: (threadId: string, command: string) => void;
   /** Checks Hub sandbox capacity (and auto-archives oldest unpinned sleeping VMs when `hub.autoArchiveOnLimit` is true). */
   ensureCapacity?: () => Promise<string | null>;
-  bindThreadToSandbox: (threadId: string, sandboxId: string) => void;
-  bindWorktreeToSandbox: (worktreePath: string, sandboxId: string) => void;
   notifyProjectAdded: (projectKey: string) => void;
   startProjectBake: (projectKey: string) => void;
   /** Timeout for `orchestration.dispatchCommand` when sending a message (defaults to `DEFAULT_DISPATCH_TIMEOUT_MS`). */
@@ -564,6 +593,29 @@ export class HubMcpHandler {
       this.notifyThreadChanged(tid);
     }
     this.pruneExpiredState();
+  }
+
+  cancelPendingLaunchFromHub(threadId: string, command: string): void {
+    const pending = this.pendingLaunches.get(threadId);
+    if (!pending) return;
+    pending.cancelled = true;
+    pending.phase = "destroying";
+    pending.step = "Cancelling VM launch...";
+    pending.updatedAt = new Date().toISOString();
+    this.pendingLaunches.delete(threadId);
+    this.destroyedThreads.set(threadId, { destroyedAt: Date.now(), reason: `mcp-launch-cancelled:${command}` });
+    if (pending.sandboxId && this.state.getHubSandbox(pending.sandboxId)) {
+      void this.destroyCancelledLaunchSandbox(pending, pending.sandboxId);
+    }
+    this.notifyThreadChanged(threadId);
+  }
+
+  private async destroyCancelledLaunchSandbox(pending: HubPendingLaunch, sandboxId: string): Promise<void> {
+    if (pending.destroyInitiated) return;
+    pending.destroyInitiated = true;
+    await this.bridge.destroySandbox(sandboxId, "mcp-launch-cancelled").catch((err) => {
+      console.warn(`[hub-mcp] could not destroy cancelled launch sandbox ${sandboxId}:`, err);
+    });
   }
 
   /** Number of currently booting launches not yet promoted into `state.hub.sandboxes`. */
@@ -1477,9 +1529,7 @@ export class HubMcpHandler {
 
     for (const launch of this.pendingLaunches.values()) {
       if (launch.cancelled) continue;
-      if (!byId.has(launch.threadId)) {
-        byId.set(launch.threadId, this.formatPendingThread(launch));
-      }
+      byId.set(launch.threadId, this.formatPendingThread(launch));
     }
 
     let threads = Array.from(byId.values());
@@ -2296,6 +2346,25 @@ export class HubMcpHandler {
       ...(delegatedFrom ? { delegatedFrom } : {}),
     };
 
+    const placeholderPayload: Record<string, unknown> = {
+      commandId: randomUUID(),
+      creationSource: "mcp",
+      threadId,
+      projectId,
+      title,
+      runtimeMode,
+      interactionMode,
+      workspaceStrategy: workspaceStrategy ?? { type: "root" },
+      ...(message ? { initialMessage: { text: message, attachments: [] } } : {}),
+      modelSelection,
+    };
+    this.bridge.registerPendingLaunch({
+      threadId,
+      projectKey,
+      hubProjectId: projectId,
+      payload: placeholderPayload,
+    });
+
     this.pendingLaunches.set(threadId, pending);
     if (scopedRequestKey) {
       this.launchByRequestId.set(scopedRequestKey, threadId);
@@ -2321,17 +2390,19 @@ export class HubMcpHandler {
   }
 
   private async runAsyncLaunch(pending: HubPendingLaunch): Promise<void> {
+    let sb: HubSandboxRecord | null = null;
     try {
-      const sb = await this.bridge.spawnSandboxForThread(pending.projectKey, pending.threadId, (update) => {
+      sb = await this.bridge.spawnSandboxForThread(pending.projectKey, pending.threadId, (update) => {
         if (pending.cancelled) return;
         if (update.sandboxId !== undefined) pending.sandboxId = update.sandboxId;
         if (update.phase) pending.phase = update.phase;
         pending.step = update.step;
         pending.updatedAt = new Date().toISOString();
+        this.bridge.updatePendingLaunch(pending.threadId, update);
       });
 
       if (pending.cancelled) {
-        await this.bridge.destroySandbox(sb.sandboxId, "mcp-launch-cancelled").catch(() => {});
+        await this.destroyCancelledLaunchSandbox(pending, sb.sandboxId);
         return;
       }
 
@@ -2339,6 +2410,11 @@ export class HubMcpHandler {
       pending.phase = "starting_t3";
       pending.step = `Launching thread inside VM ${sb.sandboxId}...`;
       pending.updatedAt = new Date().toISOString();
+      this.bridge.updatePendingLaunch(pending.threadId, {
+        sandboxId: sb.sandboxId,
+        phase: "starting_t3",
+        step: pending.step,
+      });
 
       const strategy = pending.workspaceStrategy ?? { type: "root" };
       const launchPayload: Record<string, unknown> = {
@@ -2354,6 +2430,11 @@ export class HubMcpHandler {
         modelSelection: pending.modelSelection,
       };
 
+      if (pending.cancelled) {
+        await this.destroyCancelledLaunchSandbox(pending, sb.sandboxId);
+        return;
+      }
+
       let exit = await this.bridge.callVmUnary(sb.sandboxId, "orchestration.launchThread", launchPayload, 120_000);
       if (exit._tag === "Failure" && strategy.type === "worktree" && !strategy.baseRef) {
         exit = await this.bridge.callVmUnary(
@@ -2367,18 +2448,24 @@ export class HubMcpHandler {
       if (exit._tag === "Failure") {
         throw new Error(`orchestration.launchThread failed: ${formatRpcFailure(exit.cause)}`);
       }
+      if (pending.cancelled) {
+        await this.destroyCancelledLaunchSandbox(pending, sb.sandboxId);
+        return;
+      }
 
       const val = (exit.value ?? {}) as Record<string, unknown>;
       const actualTid = typeof val.threadId === "string" ? val.threadId : pending.threadId;
-      this.bridge.bindThreadToSandbox(actualTid, sb.sandboxId);
       const projObj = val.projection as
         | { thread?: { worktreePath?: string | null }; runs?: Array<{ id?: unknown }> }
         | undefined;
-      if (projObj?.thread?.worktreePath) {
-        this.bridge.bindWorktreeToSandbox(projObj.thread.worktreePath, sb.sandboxId);
-      }
       const firstRunId = typeof projObj?.runs?.[0]?.id === "string" ? projObj.runs[0].id : null;
       pending.launchedRunId = firstRunId;
+
+      // The Hub's `pending.ready` gate ends only here: the VM accepted `orchestration.launchThread`.
+      this.bridge.completePendingLaunch(pending.threadId, sb, {
+        actualThreadId: actualTid,
+        worktreePath: projObj?.thread?.worktreePath,
+      });
 
       pending.phase = "running";
       pending.step = "Running";
@@ -2405,12 +2492,17 @@ export class HubMcpHandler {
       }
       this.notifyThreadChanged(actualTid);
     } catch (err) {
+      if (pending.cancelled) {
+        if (sb) await this.destroyCancelledLaunchSandbox(pending, sb.sandboxId);
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`[hub-mcp] async launch failed for thread=${pending.threadId}:`, msg);
       pending.phase = "error";
       pending.step = "VM boot failed";
       pending.error = msg;
       pending.updatedAt = new Date().toISOString();
+      this.bridge.failPendingLaunch(pending.threadId, msg, sb);
       this.notifyThreadChanged(pending.threadId);
     }
   }
@@ -2907,6 +2999,7 @@ export class HubMcpHandler {
       pending.cancelled = true;
       pending.phase = "destroying";
       this.pendingLaunches.delete(threadId);
+      this.bridge.cancelPendingLaunch(threadId, stop ? "MCP t3_thread_interrupt stop" : "MCP t3_thread_interrupt");
       this.destroyedThreads.set(threadId, { destroyedAt: Date.now(), reason: "mcp-interrupt" });
       if (pending.sandboxId) {
         await this.bridge.destroySandbox(pending.sandboxId, "mcp-interrupt").catch(() => {});
@@ -3033,6 +3126,7 @@ export class HubMcpHandler {
       pending.cancelled = true;
       pending.phase = "destroying";
       this.pendingLaunches.delete(threadId);
+      this.bridge.cancelPendingLaunch(threadId, `MCP t3_thread_organize ${action}`);
       this.destroyedThreads.set(threadId, { destroyedAt: Date.now(), reason: `mcp-${action}` });
       if (pending.sandboxId) {
         log.sandboxId = pending.sandboxId;
