@@ -310,7 +310,6 @@ const MCP_TOOLS = [
         destinationPath: { type: "string" },
         protocol: { type: "string" },
       },
-      required: ["destinationPath"],
     },
   },
   {
@@ -1302,10 +1301,10 @@ export class HubMcpHandler {
     const base = fromHub && typeof fromHub === "object" ? fromHub : {};
     const rawScripts = Array.isArray(base.scripts) ? base.scripts : [];
     const defaultSel =
-      base.defaultModelSelection && typeof base.defaultModelSelection === "object"
-        ? normalizeModelSelection(base.defaultModelSelection)
-        : proj.defaultProvider && proj.defaultModel
-          ? { instanceId: proj.defaultProvider, model: proj.defaultModel }
+      proj.defaultProvider && proj.defaultModel
+        ? { instanceId: proj.defaultProvider, model: proj.defaultModel }
+        : base.defaultModelSelection && typeof base.defaultModelSelection === "object"
+          ? normalizeModelSelection(base.defaultModelSelection)
           : null;
 
     return {
@@ -1361,25 +1360,100 @@ export class HubMcpHandler {
   }
 
 
+  private normalizedCloneRemote(args: Record<string, unknown>): string {
+    const remoteUrl = typeof args.remoteUrl === "string" ? args.remoteUrl.trim() : "";
+    if (remoteUrl) return remoteUrl;
+    const repository = typeof args.repository === "string" ? args.repository.trim() : "";
+    if (!repository) {
+      throw new HubMcpToolError("invalid_request", "t3_project_clone requires remoteUrl or repository.");
+    }
+    const provider = (typeof args.provider === "string" && args.provider.trim() ? args.provider.trim() : "github").toLowerCase();
+    const protocol = (typeof args.protocol === "string" && args.protocol.trim() ? args.protocol.trim() : "https").toLowerCase();
+    if (protocol !== "https" && protocol !== "ssh") {
+      throw new HubMcpToolError("invalid_request", `Unsupported clone protocol "${protocol}"; use https or ssh.`);
+    }
+    const hosts: Record<string, string> = {
+      github: "github.com",
+      gitlab: "gitlab.com",
+      bitbucket: "bitbucket.org",
+      codeberg: "codeberg.org",
+    };
+    const host = hosts[provider];
+    if (!host) {
+      throw new HubMcpToolError(
+        "invalid_request",
+        `Cannot construct a clone URL for provider "${provider}" from repository alone; pass remoteUrl explicitly.`,
+      );
+    }
+    if (!/^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/.test(repository)) {
+      throw new HubMcpToolError("invalid_request", `Invalid repository "${repository}"; use owner/repo or pass remoteUrl explicitly.`);
+    }
+    const path = repository.replace(/\.git$/i, "");
+    return protocol === "ssh" ? `git@${host}:${path}.git` : `https://${host}/${path}.git`;
+  }
+
+  private normalizedExistingWorkdir(workdir: string): string {
+    try {
+      return normalizeProjectWorkdir(workdir);
+    } catch {
+      return workdir.replace(/\/+$/, "");
+    }
+  }
+
+  private sameCanonicalIdentity(a: RepositoryIdentity | null, b: RepositoryIdentity | null): boolean {
+    return a !== null && b !== null && a.canonicalKey === b.canonicalKey;
+  }
+
   private toolProjectClone(args: Record<string, unknown>, caller: HubMcpCaller): Record<string, unknown> {
     this.assertCanWrite(caller);
     this.assertNotFencedLink(caller, "change projects or environment settings");
-    const remoteUrl = typeof args.remoteUrl === "string" ? args.remoteUrl.trim() : "";
-    const repository = typeof args.repository === "string" ? args.repository.trim() : "";
-    const repoInput = remoteUrl || repository;
-    if (!repoInput) {
-      throw new HubMcpToolError("invalid_request", "t3_project_clone requires remoteUrl or repository.");
+    const repoInput = this.normalizedCloneRemote(args);
+    const explicitDestination = typeof args.destinationPath === "string" && args.destinationPath.trim() ? args.destinationPath.trim() : undefined;
+
+    let initial: { name: string; project: ProjectConfig };
+    try {
+      initial = buildAutoProjectConfig({ repo: repoInput, ...(explicitDestination ? { workdir: explicitDestination } : {}) });
+    } catch (error) {
+      throw new HubMcpToolError("invalid_request", error instanceof Error ? error.message : String(error));
     }
-    const destinationPath = requireString(args.destinationPath, "destinationPath");
-    const { name, project } = buildAutoProjectConfig({ repo: repoInput, workdir: destinationPath });
-    const clonedIdentity = this.buildRepositoryIdentity(name, project);
+
+    const allProjects = this.state.getAllProjects(this.config);
+    const clonedIdentity = this.buildRepositoryIdentity(initial.name, initial.project);
     if (clonedIdentity) {
-      for (const [existingKey, existing] of Object.entries(this.state.getAllProjects(this.config))) {
+      for (const [existingKey, existing] of Object.entries(allProjects)) {
         if (existing.registerProject === false) continue;
         const existingIdentity = this.buildRepositoryIdentity(existingKey, existing);
         if (existingIdentity?.canonicalKey === clonedIdentity.canonicalKey) {
           return { cwd: existing.workdir, remoteUrl: existing.repo ?? repoInput, repository: null };
         }
+      }
+    }
+
+    let name = initial.name;
+    let project = initial.project;
+    const entries = Object.entries(allProjects);
+    for (let suffix = 1; suffix <= 100; suffix += 1) {
+      const keyOwner = allProjects[name];
+      const keyIdentity = keyOwner ? this.buildRepositoryIdentity(name, keyOwner) : null;
+      const keyCollision = keyOwner !== undefined && !this.sameCanonicalIdentity(clonedIdentity, keyIdentity);
+      const workdirOwnerEntry = entries.find(([, proj]) => this.normalizedExistingWorkdir(proj.workdir) === project.workdir);
+      const workdirIdentity = workdirOwnerEntry ? this.buildRepositoryIdentity(workdirOwnerEntry[0], workdirOwnerEntry[1]) : null;
+      const workdirCollision = workdirOwnerEntry !== undefined && !this.sameCanonicalIdentity(clonedIdentity, workdirIdentity);
+      if (!keyCollision && !workdirCollision) break;
+      if (explicitDestination && workdirCollision) {
+        throw new HubMcpToolError("invalid_request", `Project folder "${project.workdir}" is already used by another project.`);
+      }
+      if (suffix === 100) throw new HubMcpToolError("invalid_request", `Could not allocate a unique project name for "${initial.name}".`);
+      try {
+        const rebuilt = buildAutoProjectConfig({
+          repo: repoInput,
+          name: `${initial.name}-${suffix + 1}`,
+          ...(explicitDestination ? { workdir: explicitDestination } : {}),
+        });
+        name = rebuilt.name;
+        project = rebuilt.project;
+      } catch (error) {
+        throw new HubMcpToolError("invalid_request", error instanceof Error ? error.message : String(error));
       }
     }
 
@@ -1399,7 +1473,12 @@ export class HubMcpHandler {
       throw new HubMcpToolError("invalid_request", "defaultModelSelection must include instanceId and model.");
     }
     const workspaceRoot = typeof args.workspaceRoot === "string" && args.workspaceRoot.trim() ? args.workspaceRoot.trim() : undefined;
-    const normalizedRoot = workspaceRoot ? normalizeProjectWorkdir(workspaceRoot) : undefined;
+    let normalizedRoot: string | undefined;
+    try {
+      normalizedRoot = workspaceRoot ? normalizeProjectWorkdir(workspaceRoot) : undefined;
+    } catch (error) {
+      throw new HubMcpToolError("invalid_request", error instanceof Error ? error.message : String(error));
+    }
     const slug = title
       .toLowerCase()
       .replace(/[^a-z0-9-]+/g, "-")
@@ -1407,11 +1486,10 @@ export class HubMcpHandler {
     if (!slug || slug === "base") throw new HubMcpToolError("invalid_request", `Invalid project title "${title}".`);
 
     const allProjects = this.state.getAllProjects(this.config);
-    let existingKey: string | null = null;
-    if (normalizedRoot) {
-      existingKey = Object.entries(allProjects).find(([, proj]) => proj.workdir === normalizedRoot)?.[0] ?? null;
-    }
-    if (!existingKey && allProjects[slug]) existingKey = slug;
+    const desiredRoot = normalizedRoot ?? `/home/user/${slug}`;
+    const normalizedWorkdir = (proj: ProjectConfig) => this.normalizedExistingWorkdir(proj.workdir);
+    const existingKey =
+      Object.entries(allProjects).find(([, proj]) => proj.registerProject !== false && normalizedWorkdir(proj) === desiredRoot)?.[0] ?? null;
 
     if (existingKey) {
       const current = this.state.getAllProjects(this.config)[existingKey];
@@ -1432,15 +1510,21 @@ export class HubMcpHandler {
       return this.formatProjectRecord(existingKey, stored);
     }
 
+    let projectKey = slug;
+    if (allProjects[projectKey]) {
+      let suffix = 2;
+      while (allProjects[`${slug}-${suffix}`]) suffix += 1;
+      projectKey = `${slug}-${suffix}`;
+    }
     const project: ProjectConfig = {
       snapshot: this.config.boat.baseSnapshot,
-      workdir: normalizedRoot ?? `/home/user/${slug}`,
+      workdir: desiredRoot,
       ...(modelSelection ? { defaultProvider: modelSelection.instanceId, defaultModel: modelSelection.model } : {}),
     };
-    this.state.addDynamicProject(slug, project);
-    this.bridge.ensureHubProjectId(slug);
-    this.bridge.notifyProjectAdded(slug);
-    return this.formatProjectRecord(slug, project);
+    this.state.addDynamicProject(projectKey, project);
+    this.bridge.ensureHubProjectId(projectKey);
+    this.bridge.notifyProjectAdded(projectKey);
+    return this.formatProjectRecord(projectKey, project);
   }
 
   private sandboxMcpView(sb: HubSandboxRecord): Record<string, unknown> {
