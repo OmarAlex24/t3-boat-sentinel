@@ -147,6 +147,8 @@ interface FakeVmHandle {
   /** Optional interceptor for `message.dispatch`: return `"drop"` to simulate timeout, `{ fail: string }` to reject, or `undefined` to accept normally. */
   onMessageDispatch?: (payload: Record<string, unknown>) => "drop" | { fail: string } | undefined;
   launchThreadIdOverride?: string | null;
+  failStops?: boolean;
+  failShellSubscribeRequests?: Set<number>;
 }
 
 function startFakeVm(name: string): FakeVmHandle {
@@ -157,6 +159,7 @@ function startFakeVm(name: string): FakeVmHandle {
   const shellSubs = new Set<{ ws: Bun.ServerWebSocket<unknown>; reqId: string | number }>();
   const threadSubs = new Set<{ ws: Bun.ServerWebSocket<unknown>; reqId: string | number; threadId: string }>();
   let seq = 1;
+  let shellSubscribeCount = 0;
 
   const projectRow = {
     id: vmProjectId,
@@ -377,6 +380,17 @@ function startFakeVm(name: string): FakeVmHandle {
           });
         }
         if (msg.tag === "orchestration.subscribeShell") {
+          shellSubscribeCount += 1;
+          if (handle.failShellSubscribeRequests?.has(shellSubscribeCount)) {
+            ws.send(
+              JSON.stringify({
+                _tag: "Exit",
+                requestId: reqId,
+                exit: { _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "ShellReadError", message: "shell read failed" } }] },
+              }),
+            );
+            return;
+          }
           shellSubs.add({ ws, reqId });
           ws.send(
             JSON.stringify({
@@ -534,6 +548,16 @@ function startFakeVm(name: string): FakeVmHandle {
             return ok({ sequence: seq });
           }
           if (type === "thread.stop" || type === "run.interrupt") {
+            if (handle.failStops) {
+              ws.send(
+                JSON.stringify({
+                  _tag: "Exit",
+                  requestId: reqId,
+                  exit: { _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "StopRejectedError", message: "stop rejected" } }] },
+                }),
+              );
+              return;
+            }
             const existing = threads.get(tid);
             if (existing) {
               const now = new Date().toISOString();
@@ -846,8 +870,8 @@ async function startLinkedHub(name: string, configure?: (cfg: SentinelConfig) =>
  * A Hub with one chat launched over a peer link with `delegatedFrom`, running on its (fake) VM, whose
  * T3 never stamps `delegatedFrom` on it (as real T3 does with the Hub's `launchThread`), and an app client.
  */
-async function launchDelegatedChat(name: string) {
-  const ctx = await startLinkedHub(name);
+async function launchDelegatedChat(name: string, configure?: (cfg: SentinelConfig) => void) {
+  const ctx = await startLinkedHub(name, configure);
   const projList = await ctx.mcp.callTool("t3_project_list");
   const delegatedFrom = { environmentId: "env-mac-local", threadId: "coord-thread-1", title: "Master Coordinator" };
   const launch = await ctx.mcp.callTool("t3_thread_launch", {
@@ -1821,6 +1845,7 @@ describe("Hub Linked Environment (Native T3 Peer Link)", () => {
     await waitFor(() => handle.state.getHubSandbox("sb-1")?.parkedAt != null);
     const sb = handle.state.getHubSandbox("sb-1")!;
     expect(sb.phase).toBe("sleeping");
+    expect(sb.sleepReason).toBe("Stopped (delegated task stopped; VM parked)");
     expect(boat.sandboxes.get("sb-1")?.state).toBe("stopped");
     expect(vm.dispatches.some((d) => d.type === "thread.stop" && d.threadId === tid)).toBe(true);
 
@@ -1872,6 +1897,61 @@ describe("Hub Linked Environment (Native T3 Peer Link)", () => {
     await Bun.sleep(50);
     expect(delegated.handle.state.getHubSandbox("sb-1")?.phase).toBe("running");
     expect(delegated.handle.state.getHubSandbox("sb-1")?.parkedAt ?? null).toBeNull();
+  }, 10_000);
+
+  test("t3_thread_interrupt stop never parks when the VM rejects stop after its run already ended", async () => {
+    const { handle, vm, mcp, tid } = await launchDelegatedChat("interrupt-stop-rejected");
+    vm.setThreadCompleted(tid, "already done");
+    vm.failStops = true;
+
+    const interrupt = await mcp.callTool("t3_thread_interrupt", { threadId: tid, stop: true });
+    expect(interrupt.result?.isError).toBe(true);
+    expect(interrupt.parsedText.code).toBe("orchestration_error");
+    await Bun.sleep(50);
+    expect(handle.state.getHubSandbox("sb-1")?.phase).toBe("running");
+    expect(handle.state.getHubSandbox("sb-1")?.parkedAt ?? null).toBeNull();
+  }, 10_000);
+
+  test("park requests for stopped chats require fresh rows and a listed non-delegated target", async () => {
+    const { handle, vm, tid } = await launchDelegatedChat("interrupt-park-freshness");
+    const row = vm.threads.get(tid)!;
+    const now = new Date().toISOString();
+    vm.pushShellUpdate({ ...row, status: "completed", activeRunId: null, settled: true, settledAt: now, updatedAt: now });
+    await waitFor(() => handle.state.getHubSandbox("sb-1")?.phase === "running");
+
+    vm.failShellSubscribeRequests = new Set([2, 3]);
+    const withoutFreshRows = await handle.hub!.parkHubSandbox("sb-1", { trigger: "test stopped park", stoppedThreadId: tid });
+    expect(withoutFreshRows).toBe(false);
+    expect(handle.state.getHubSandbox("sb-1")?.phase).toBe("running");
+
+    vm.failShellSubscribeRequests = undefined;
+    const missingTarget = await handle.hub!.parkHubSandbox("sb-1", { trigger: "test stopped park", stoppedThreadId: "missing-thread" });
+    expect(missingTarget).toBe(false);
+    expect(handle.state.getHubSandbox("sb-1")?.phase).toBe("running");
+
+    const current = vm.threads.get(tid)!;
+    vm.pushShellUpdate({ ...current, delegatedFrom: { environmentId: "env-mac-local", threadId: "coord-thread-1" } });
+    const delegatedTarget = await handle.hub!.parkHubSandbox("sb-1", { trigger: "test stopped park", stoppedThreadId: tid });
+    expect(delegatedTarget).toBe(false);
+    expect(handle.state.getHubSandbox("sb-1")?.phase).toBe("running");
+  }, 10_000);
+
+  test("the non-park stop branch re-reads fresh VM rows before sleeping", async () => {
+    const { handle, vm, mcp, tid } = await launchDelegatedChat("interrupt-sleep-fresh", (cfg) => {
+      cfg.boat.deleteWhen = "archived";
+    });
+    vm.failShellSubscribeRequests = new Set([3]);
+
+    const interrupt = await mcp.callTool("t3_thread_interrupt", { threadId: tid, stop: true });
+    expect(interrupt.result?.isError).toBeFalsy();
+    await Bun.sleep(50);
+    expect(handle.state.getHubSandbox("sb-1")?.phase).toBe("running");
+
+    vm.failShellSubscribeRequests = undefined;
+    const retry = await mcp.callTool("t3_thread_interrupt", { threadId: tid, stop: true });
+    expect(retry.result?.isError).toBeFalsy();
+    await waitFor(() => handle.state.getHubSandbox("sb-1")?.phase === "sleeping");
+    expect(handle.state.getHubSandbox("sb-1")?.parkedAt ?? null).toBeNull();
   }, 10_000);
 
   test("t3_project_clone and t3_project_create complete the clone-create-list flow idempotently", async () => {
