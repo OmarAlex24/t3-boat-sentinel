@@ -34,6 +34,7 @@ function makeTempDir(prefix = "t3-peer-link-"): string {
 class MiniBoatClient {
   sandboxes = new Map<string, BoatSandbox>();
   deletedIds = new Set<string>();
+  createdNames: string[] = [];
   upstreamBaseUrl: string | null = null;
   createGate: Promise<void> | null = null;
   createError: Error | null = null;
@@ -44,6 +45,7 @@ class MiniBoatClient {
     if (this.createGate) await this.createGate;
     if (this.createError) throw this.createError;
     const id = `sb-${this.seq++}`;
+    this.createdNames.push(name);
     this.sandboxes.set(id, { id, name, state: "running", stoppedAt: null });
     return id;
   }
@@ -822,9 +824,10 @@ const threadSnapshotIn = (f: Record<string, unknown>, reqId: string) =>
   f.requestId === reqId ? threadStreamValues(f).find((v) => v.kind === "snapshot") : undefined;
 
 /** A Hub linked to a full-access peer, backed by one fake VM image and a controllable fake Boat. */
-async function startLinkedHub(name: string) {
+async function startLinkedHub(name: string, configure?: (cfg: SentinelConfig) => void) {
   const dir = makeTempDir();
   const cfg = makeHubConfig(dir);
+  configure?.(cfg);
   const vm = startFakeVm(name);
   cleanups.push(() => vm.server.stop(true));
   const boat = new MiniBoatClient();
@@ -1811,6 +1814,186 @@ describe("Hub Linked Environment (Native T3 Peer Link)", () => {
     expect(lines.some((line) => line.includes("closed (MCP t3_thread_interrupt stop) while booting"))).toBe(false);
     await waitFor(() => boat.deletedIds.size > 0);
   }, 10_000);
+  test("t3_project_clone and t3_project_create complete the clone-create-list flow idempotently", async () => {
+    const { boat, mcp } = await startLinkedHub("project-tools");
+
+    const clone = await mcp.callTool("t3_project_clone", {
+      repository: "OmarAlex24/zumith",
+      destinationPath: "/home/user/zumith",
+    });
+    expect(clone.result?.isError).toBeFalsy();
+    expect(clone.parsedText).toEqual({
+      cwd: "/home/user/zumith",
+      remoteUrl: "https://github.com/OmarAlex24/zumith.git",
+      repository: null,
+    });
+    await waitFor(() => boat.createdNames.some((name) => name.includes("bake-zumith")));
+
+    const create = await mcp.callTool("t3_project_create", {
+      title: "zumith",
+      workspaceRoot: "/home/user/zumith",
+      defaultModelSelection: { instanceId: "claudeAgent", model: "claude-sonnet-4-6" },
+    });
+    expect(create.result?.isError).toBeFalsy();
+    expect(create.parsedText.id).toBeTruthy();
+    expect(create.parsedText.title).toBe("zumith");
+    expect(create.parsedText.workspaceRoot).toBe("/home/user/zumith");
+    expect(create.parsedText.repositoryIdentity?.canonicalKey).toBe("github.com/omaralex24/zumith");
+    expect(create.parsedText.defaultModelSelection).toEqual({ instanceId: "claudeAgent", model: "claude-sonnet-4-6" });
+    expect(create.parsedText.scripts).toEqual([]);
+    expect(create.parsedText.deletedAt).toBeNull();
+
+    const createAgain = await mcp.callTool("t3_project_create", {
+      title: "zumith",
+      workspaceRoot: "/home/user/zumith",
+      defaultModelSelection: { instanceId: "claudeAgent", model: "claude-sonnet-4-6" },
+    });
+    expect(createAgain.result?.isError).toBeFalsy();
+    expect(createAgain.parsedText.id).toBe(create.parsedText.id);
+
+    const listed = await mcp.callTool("t3_project_list");
+    const rows = (listed.parsedText.projects as Array<Record<string, unknown>>).filter(
+      (project) => (project.repositoryIdentity as { canonicalKey?: string } | undefined)?.canonicalKey === "github.com/omaralex24/zumith",
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].id).toBe(create.parsedText.id);
+
+    const bakeCreates = boat.createdNames.filter((name) => name.includes("bake-zumith")).length;
+    const cloneAgain = await mcp.callTool("t3_project_clone", {
+      remoteUrl: "git@github.com:OmarAlex24/zumith.git",
+      destinationPath: "/home/user/zumith",
+    });
+    expect(cloneAgain.result?.isError).toBeFalsy();
+    expect(cloneAgain.parsedText.cwd).toBe("/home/user/zumith");
+    await Bun.sleep(50);
+    expect(boat.createdNames.filter((name) => name.includes("bake-zumith"))).toHaveLength(bakeCreates);
+
+    const plainCreate = await mcp.callTool("t3_project_create", {
+      title: "plain notes",
+      workspaceRoot: "/home/user/plain-notes",
+    });
+    expect(plainCreate.result?.isError).toBeFalsy();
+    expect(plainCreate.parsedText.repositoryIdentity).toBeNull();
+    if (t3Contracts) {
+      if (t3Contracts.exported("SourceControlCloneRepositoryResult")) {
+        for (const payload of [clone.parsedText, cloneAgain.parsedText]) {
+          const decoded = t3Contracts.decodeWith("SourceControlCloneRepositoryResult", payload);
+          expect(decoded.error ?? "").toBe("");
+        }
+      }
+      if (t3Contracts.exported("Project")) {
+        for (const payload of [create.parsedText, createAgain.parsedText, plainCreate.parsedText]) {
+          const decoded = t3Contracts.decodeWith("Project", payload);
+          expect(decoded.error ?? "").toBe("");
+        }
+      }
+    }
+  });
+
+  test("t3_project_clone disambiguates basename collisions and respects provider, protocol, and validation failures", async () => {
+    const { mcp } = await startLinkedHub("project-collisions");
+
+    const collision = await mcp.callTool("t3_project_clone", { repository: "SomeoneElse/my-app" });
+    expect(collision.result?.isError).toBeFalsy();
+    expect(collision.parsedText).toEqual({
+      cwd: "/home/user/my-app-2",
+      remoteUrl: "https://github.com/SomeoneElse/my-app.git",
+      repository: null,
+    });
+    const list = await mcp.callTool("t3_project_list");
+    const titles = (list.parsedText.projects as Array<Record<string, unknown>>).map((project) => project.title);
+    expect(titles).toContain("my-app");
+    expect(titles).toContain("my-app-2");
+    const remapped = (list.parsedText.projects as Array<Record<string, unknown>>).find((project) => project.title === "my-app-2");
+    expect((remapped?.repositoryIdentity as { canonicalKey?: string } | undefined)?.canonicalKey).toBe("github.com/someoneelse/my-app");
+    const original = (list.parsedText.projects as Array<Record<string, unknown>>).find((project) => project.title === "my-app");
+    expect((original?.repositoryIdentity as { canonicalKey?: string } | undefined)?.canonicalKey).toBe("github.com/omaralex24/my-app");
+
+    const occupiedDestination = await mcp.callTool("t3_project_clone", {
+      repository: "SomeoneElse/other-repo",
+      destinationPath: "/home/user/my-app",
+    });
+    expect(occupiedDestination.result?.isError).toBe(true);
+    expect(occupiedDestination.parsedText.code).toBe("invalid_request");
+
+    const gitlab = await mcp.callTool("t3_project_clone", { provider: "gitlab", repository: "group/gl-repo" });
+    expect(gitlab.result?.isError).toBeFalsy();
+    expect(gitlab.parsedText.remoteUrl).toBe("https://gitlab.com/group/gl-repo.git");
+    const ssh = await mcp.callTool("t3_project_clone", { repository: "Owner/ssh-repo", protocol: "ssh" });
+    expect(ssh.result?.isError).toBeFalsy();
+    expect(ssh.parsedText.remoteUrl).toBe("git@github.com:Owner/ssh-repo.git");
+
+    const unsupported = await mcp.callTool("t3_project_clone", { provider: "azure-devops", repository: "Org/repo" });
+    expect(unsupported.result?.isError).toBe(true);
+    expect(unsupported.parsedText.code).toBe("invalid_request");
+    expect(String(unsupported.parsedText.message)).toContain("remoteUrl");
+    const relative = await mcp.callTool("t3_project_clone", { repository: "Owner/relative-repo", destinationPath: "relative/path" });
+    expect(relative.result?.isError).toBe(true);
+    expect(relative.parsedText.code).toBe("invalid_request");
+  });
+
+  test("t3_project_create only adopts matching registered roots and persists model overrides over YAML and stale shells", async () => {
+    const { handle, mcp } = await startLinkedHub("project-create-adoption", (cfg) => {
+      cfg.projects["my-app"].workdir = "/home/user/configured-my-app";
+      cfg.projects.hidden = {
+        snapshot: "env-hidden",
+        workdir: "/home/user/hidden",
+        registerProject: false,
+      };
+    });
+
+    const hiddenCreate = await mcp.callTool("t3_project_create", {
+      title: "hidden",
+      workspaceRoot: "/home/user/hidden",
+    });
+    expect(hiddenCreate.result?.isError).toBeFalsy();
+    expect(hiddenCreate.parsedText.title).toBe("hidden-2");
+    expect(hiddenCreate.parsedText.workspaceRoot).toBe("/home/user/hidden");
+
+    handle.state.updateHub((hub) => {
+      hub.projectTemplates["my-app"] = {
+        shell: { defaultModelSelection: { instanceId: "claudeAgent", model: "stale-cached-model" } },
+      };
+    });
+    const updated = await mcp.callTool("t3_project_create", {
+      title: "my-app",
+      workspaceRoot: "/home/user/configured-my-app",
+      defaultModelSelection: { instanceId: "codex", model: "gpt-5.4" },
+    });
+    expect(updated.result?.isError).toBeFalsy();
+    expect(updated.parsedText.title).toBe("my-app");
+    expect(updated.parsedText.defaultModelSelection).toMatchObject({ instanceId: "codex", model: "gpt-5.4" });
+    const readBack = await mcp.callTool("t3_project_read", { projectId: updated.parsedText.id });
+    expect(readBack.parsedText.defaultModelSelection).toMatchObject({ instanceId: "codex", model: "gpt-5.4" });
+
+    const distinctRoot = await mcp.callTool("t3_project_create", {
+      title: "my-app",
+      workspaceRoot: "/home/user/requested-my-app",
+    });
+    expect(distinctRoot.result?.isError).toBeFalsy();
+    expect(distinctRoot.parsedText.title).toBe("my-app-2");
+    expect(distinctRoot.parsedText.workspaceRoot).toBe("/home/user/requested-my-app");
+
+    const invalidRoot = await mcp.callTool("t3_project_create", { title: "bad", workspaceRoot: "relative/path" });
+    expect(invalidRoot.result?.isError).toBe(true);
+    expect(invalidRoot.parsedText.code).toBe("invalid_request");
+  });
+
+  test("fenced peer links cannot clone or create projects", async () => {
+    const { base, hubHost, ownerToken } = await startLinkedHub("project-tools-fenced");
+    const restricted = await linkPeerViaOAuth(base, hubHost, ownerToken, "auto", "Restricted Mac");
+    const mcp = makeMcpCaller(base, hubHost, restricted.accessToken);
+
+    for (const [name, args] of [
+      ["t3_project_clone", { repository: "OmarAlex24/klav", destinationPath: "/home/user/klav" }],
+      ["t3_project_create", { title: "klav", workspaceRoot: "/home/user/klav" }],
+    ] as const) {
+      const result = await mcp.callTool(name, args);
+      expect(result.result?.isError).toBe(true);
+      expect(result.parsedText.code).toBe("capability_denied");
+      expect(String(result.parsedText.message)).toContain("linked environment");
+    }
+  });
 
   test("sidebar shell serves delegatedFrom for peer-delegated chats without blocking VM park on settle", async () => {
     const dir = makeTempDir();

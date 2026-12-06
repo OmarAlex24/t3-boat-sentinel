@@ -528,7 +528,7 @@ export class StateStore {
   }
 
   getAllProjects(config: SentinelConfig): Record<string, ProjectConfig> {
-    return { ...(this.data.dynamicProjects ?? {}), ...config.projects };
+    return { ...config.projects, ...(this.data.dynamicProjects ?? {}) };
   }
 
   addDynamicProject(name: string, project: ProjectConfig, hubProjectId?: string): void {
