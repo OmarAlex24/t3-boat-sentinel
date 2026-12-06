@@ -21,6 +21,7 @@ import { clientIpFromRequest, rateLimitedResponse, type AuthRateLimiter } from "
 import {
   buildAutoProjectConfig,
   countsTowardHubLimit,
+  normalizeProjectWorkdir,
   type HubSandboxRecord,
   type HubThreadLinkOriginRecord,
   type StateStore,
@@ -295,6 +296,37 @@ const MCP_TOOLS = [
         projectId: { type: "string" },
       },
       required: ["projectId"],
+    },
+  },
+  {
+    name: "t3_project_clone",
+    description: "Clone/register a repository as a project in the Sentinel Hub environment.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: { type: "string" },
+        repository: { type: "string" },
+        remoteUrl: { type: "string" },
+        destinationPath: { type: "string" },
+        protocol: { type: "string" },
+      },
+      required: ["destinationPath"],
+    },
+  },
+  {
+    name: "t3_project_create",
+    description: "Create or adopt a project in the Sentinel Hub environment after cloning its workspace.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string" },
+        workspaceRoot: { type: "string" },
+        createWorkspaceRootIfMissing: { type: "boolean" },
+        defaultModelSelection: { type: "object" },
+        scripts: { type: "array" },
+        trackedFolders: { type: "array" },
+      },
+      required: ["title"],
     },
   },
   {
@@ -1034,6 +1066,10 @@ export class HubMcpHandler {
         return this.toolProjectList(args);
       case "t3_project_read":
         return this.toolProjectRead(args);
+      case "t3_project_clone":
+        return this.toolProjectClone(args, caller);
+      case "t3_project_create":
+        return this.toolProjectCreate(args, caller);
       case "t3_thread_list":
         return this.toolThreadList(args);
       case "t3_thread_read":
@@ -1322,6 +1358,89 @@ export class HubMcpHandler {
       throw new HubMcpToolError("invalid_request", `Project "${projectId}" was not found.`);
     }
     return this.formatProjectRecord(projectKey, proj);
+  }
+
+
+  private toolProjectClone(args: Record<string, unknown>, caller: HubMcpCaller): Record<string, unknown> {
+    this.assertCanWrite(caller);
+    this.assertNotFencedLink(caller, "change projects or environment settings");
+    const remoteUrl = typeof args.remoteUrl === "string" ? args.remoteUrl.trim() : "";
+    const repository = typeof args.repository === "string" ? args.repository.trim() : "";
+    const repoInput = remoteUrl || repository;
+    if (!repoInput) {
+      throw new HubMcpToolError("invalid_request", "t3_project_clone requires remoteUrl or repository.");
+    }
+    const destinationPath = requireString(args.destinationPath, "destinationPath");
+    const { name, project } = buildAutoProjectConfig({ repo: repoInput, workdir: destinationPath });
+    const clonedIdentity = this.buildRepositoryIdentity(name, project);
+    if (clonedIdentity) {
+      for (const [existingKey, existing] of Object.entries(this.state.getAllProjects(this.config))) {
+        if (existing.registerProject === false) continue;
+        const existingIdentity = this.buildRepositoryIdentity(existingKey, existing);
+        if (existingIdentity?.canonicalKey === clonedIdentity.canonicalKey) {
+          return { cwd: existing.workdir, remoteUrl: existing.repo ?? repoInput, repository: null };
+        }
+      }
+    }
+
+    this.state.addDynamicProject(name, project);
+    this.bridge.ensureHubProjectId(name);
+    this.bridge.notifyProjectAdded(name);
+    this.bridge.startProjectBake(name);
+    return { cwd: project.workdir, remoteUrl: project.repo ?? repoInput, repository: null };
+  }
+
+  private toolProjectCreate(args: Record<string, unknown>, caller: HubMcpCaller): Record<string, unknown> {
+    this.assertCanWrite(caller);
+    this.assertNotFencedLink(caller, "change projects or environment settings");
+    const title = requireString(args.title, "title");
+    const modelSelection = args.defaultModelSelection === null ? null : normalizeModelSelection(args.defaultModelSelection);
+    if (args.defaultModelSelection !== undefined && args.defaultModelSelection !== null && !modelSelection) {
+      throw new HubMcpToolError("invalid_request", "defaultModelSelection must include instanceId and model.");
+    }
+    const workspaceRoot = typeof args.workspaceRoot === "string" && args.workspaceRoot.trim() ? args.workspaceRoot.trim() : undefined;
+    const normalizedRoot = workspaceRoot ? normalizeProjectWorkdir(workspaceRoot) : undefined;
+    const slug = title
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    if (!slug || slug === "base") throw new HubMcpToolError("invalid_request", `Invalid project title "${title}".`);
+
+    const allProjects = this.state.getAllProjects(this.config);
+    let existingKey: string | null = null;
+    if (normalizedRoot) {
+      existingKey = Object.entries(allProjects).find(([, proj]) => proj.workdir === normalizedRoot)?.[0] ?? null;
+    }
+    if (!existingKey && allProjects[slug]) existingKey = slug;
+
+    if (existingKey) {
+      const current = this.state.getAllProjects(this.config)[existingKey];
+      if (args.defaultModelSelection !== undefined) {
+        const next = { ...current };
+        delete next.defaultProvider;
+        delete next.defaultModel;
+        if (modelSelection) {
+          next.defaultProvider = modelSelection.instanceId;
+          next.defaultModel = modelSelection.model;
+        }
+        if (current.defaultProvider !== next.defaultProvider || current.defaultModel !== next.defaultModel) {
+          this.state.addDynamicProject(existingKey, next);
+          this.bridge.notifyProjectAdded(existingKey);
+        }
+      }
+      const stored = this.state.getAllProjects(this.config)[existingKey];
+      return this.formatProjectRecord(existingKey, stored);
+    }
+
+    const project: ProjectConfig = {
+      snapshot: this.config.boat.baseSnapshot,
+      workdir: normalizedRoot ?? `/home/user/${slug}`,
+      ...(modelSelection ? { defaultProvider: modelSelection.instanceId, defaultModel: modelSelection.model } : {}),
+    };
+    this.state.addDynamicProject(slug, project);
+    this.bridge.ensureHubProjectId(slug);
+    this.bridge.notifyProjectAdded(slug);
+    return this.formatProjectRecord(slug, project);
   }
 
   private sandboxMcpView(sb: HubSandboxRecord): Record<string, unknown> {
