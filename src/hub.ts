@@ -1087,6 +1087,7 @@ const SETTLED_PARK_SLEEP_REASON = "Settled (all chats settled; VM parked)";
 const MCP_SETTLED_PARK_SLEEP_REASON = "Settled via MCP (VM parked)";
 
 function parkSleepReason(request: HubParkRequest): string {
+  if (request.stoppedThreadId !== undefined) return "Stopped (delegated task stopped; VM parked)";
   return request.trigger.startsWith("MCP t3_thread_organize") ? MCP_SETTLED_PARK_SLEEP_REASON : SETTLED_PARK_SLEEP_REASON;
 }
 
@@ -5107,15 +5108,22 @@ export class HubServer {
    * must be one of the VM's top-level chats: settling a delegated chat never parks its parent's VM.
    */
   private parkRefusal(sb: HubSandboxRecord, request: HubParkRequest, fresh: Array<Record<string, unknown>> | null): string | null {
-    if (request.settledThreadId !== undefined && !fresh && sb.phase === "running") return "could not read its chats";
+    if ((request.settledThreadId !== undefined || request.stoppedThreadId !== undefined) && !fresh && sb.phase === "running") {
+      return "could not read its chats";
+    }
     const rows =
       fresh ?? sb.threadIds.map((tid) => this.threadShells.get(tid)).filter((row): row is Record<string, unknown> => !!row);
-    const blocker = parkBlocker(rows);
+    const blocker = parkBlocker(rows, { stoppedThreadId: request.stoppedThreadId });
     if (blocker) return `chat ${blocker.threadId} is ${blocker.reason}`;
     if (request.settledThreadId !== undefined) {
       const target = rows.find((row) => row.id === request.settledThreadId);
       if (!target) return `chat ${request.settledThreadId} is not one of its listed chats`;
       if (isChildThreadRow(target)) return `chat ${request.settledThreadId} is a delegated chat`;
+    }
+    if (request.stoppedThreadId !== undefined) {
+      const target = rows.find((row) => row.id === request.stoppedThreadId);
+      if (!target) return `chat ${request.stoppedThreadId} is not one of its listed chats`;
+      if (isChildThreadRow(target)) return `chat ${request.stoppedThreadId} is a delegated chat`;
     }
     return null;
   }

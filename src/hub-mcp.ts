@@ -15,7 +15,7 @@ import {
 } from "./auth.ts";
 import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, effectiveSecretsMode, secretsModeStatus, type ProjectConfig, type SentinelConfig } from "./config.ts";
 import { requestOrigin } from "./hub-mcp-oauth.ts";
-import { isChildThreadRow, vmCloseBlocker } from "./hub-park-guard.ts";
+import { isChildThreadRow, parkBlocker, vmCloseBlocker } from "./hub-park-guard.ts";
 import { repositoryIdentityFor } from "./repository-identity.ts";
 import { clientIpFromRequest, rateLimitedResponse, type AuthRateLimiter } from "./security.ts";
 import {
@@ -100,6 +100,8 @@ export interface HubParkRequest {
   trigger: string;
   /** The chat an MCP `t3_thread_organize` settle settled: it must be one of the VM's top-level chats. */
   settledThreadId?: string;
+  /** Narrow MCP interrupt-stop exception: that peer-delegated chat is closed for this one park decision. */
+  stoppedThreadId?: string;
 }
 
 /** The MCP client that made a request (its paired credential + mode limits), for enforcement and logs. */
@@ -3169,6 +3171,35 @@ export class HubMcpHandler {
     });
   }
 
+  /** Park (or policy-sleep) a running VM after its only peer-delegated chat was stopped, when nothing else lives there. */
+  private async parkStoppedPeerDelegatedSandbox(sb: HubSandboxRecord, threadId: string, caller: HubMcpCaller): Promise<void> {
+    if (!this.getThreadDelegatedFrom(threadId)) return;
+    const rows = await this.bridge.readVmThreads(sb.sandboxId).catch(() => null);
+    if (!rows) return;
+    const blocker = parkBlocker(rows, { stoppedThreadId: threadId });
+    const trigger = `MCP t3_thread_interrupt stop of ${threadId} by "${caller.label}"`;
+    if (blocker) {
+      console.log(`[hub-mcp] not parking ${sb.sandboxId} after stopping ${threadId}: chat ${blocker.threadId} is ${blocker.reason}`);
+      return;
+    }
+    if (this.config.boat.settleAction === "park" && this.config.boat.deleteWhen === "archived-or-settled") {
+      const parked = await this.bridge.parkSandbox(sb.sandboxId, { trigger, stoppedThreadId: threadId }).catch(() => false);
+      if (parked) console.log(`[hub-mcp] stopped peer-delegated chat ${threadId}: sandbox ${sb.sandboxId} parked`);
+    } else {
+      const freshRows = await this.bridge.readVmThreads(sb.sandboxId).catch(() => null);
+      if (!freshRows) return;
+      const closeBlocker = vmCloseBlocker(freshRows, {
+        settledIsClosed: this.config.boat.deleteWhen === "archived-or-settled",
+        stoppedThreadId: threadId,
+      });
+      if (closeBlocker) {
+        console.log(`[hub-mcp] not sleeping ${sb.sandboxId} after stopping ${threadId}: chat ${closeBlocker.threadId} is ${closeBlocker.reason}`);
+        return;
+      }
+      await this.bridge.sleepSandbox(sb.sandboxId, trigger).catch(() => {});
+    }
+  }
+
   private async toolThreadInterrupt(
     args: Record<string, unknown>,
     caller: HubMcpCaller,
@@ -3253,8 +3284,13 @@ export class HubMcpHandler {
           12_000,
         );
       }
-      if (exit._tag === "Failure" && activeRunId) {
+      let stopSucceeded = false;
+      if (exit._tag === "Success") stopSucceeded = true;
+      if (exit._tag !== "Success") {
         throw new HubMcpToolError("orchestration_error", `Unable to stop thread ${threadId}: ${formatRpcFailure(exit.cause)}`);
+      }
+      if (stopSucceeded) {
+        await this.parkStoppedPeerDelegatedSandbox(sb, threadId, caller);
       }
       this.notifyThreadChanged(threadId);
       return remember({

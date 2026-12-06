@@ -24,6 +24,23 @@ describe("parkBlocker (when a VM may be parked)", () => {
     expect(parkBlocker([row("p"), child("c", { settledAt: null }), row("gone", { settledAt: null, archivedAt: at })])).toBeNull();
   });
 
+  test("stoppedThreadId exempts only the stopped chat, never unrelated work or open chats", () => {
+    const stopped = row("stopped", { status: "interrupted", activeRunId: "run-stopping", settledAt: null });
+    expect(parkBlocker([stopped], { stoppedThreadId: "stopped" })).toBeNull();
+    expect(parkBlocker([stopped])).toEqual({ threadId: "stopped", reason: "running" });
+    expect(parkBlocker([stopped, row("other", { status: "running", settledAt: null })], { stoppedThreadId: "stopped" })).toEqual({
+      threadId: "other",
+      reason: "running",
+    });
+    expect(parkBlocker([stopped, row("open", { settledAt: null })], { stoppedThreadId: "stopped" })).toEqual({
+      threadId: "open",
+      reason: "not settled",
+    });
+    expect(
+      parkBlocker([row("stopped", { settledAt: null, pendingBackgroundTasks: [{ taskId: "bash:1" }] })], { stoppedThreadId: "stopped" }),
+    ).toEqual({ threadId: "stopped", reason: "running" });
+  });
+
   test("a running parent blocks, whatever its children are", () => {
     expect(parkBlocker([row("p", { status: "running", activeRunId: "run-22", settledAt: null }), child("c")])).toEqual({
       threadId: "p",

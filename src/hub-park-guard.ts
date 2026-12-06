@@ -101,16 +101,22 @@ export function hasPendingBackgroundWork(row: Record<string, unknown>, ctx?: Pen
  * deleted) remains. With `settledIsClosed`, a settled chat counts as done (`deleteWhen:
  * archived-or-settled`, and every park), as the watchdog counts it.
  */
-export function vmCloseBlocker(rows: Array<Record<string, unknown>>, opts: { settledIsClosed: boolean }, nowMs = Date.now()): ParkBlocker | null {
+export function vmCloseBlocker(
+  rows: Array<Record<string, unknown>>,
+  opts: { settledIsClosed: boolean; stoppedThreadId?: string },
+  nowMs = Date.now(),
+): ParkBlocker | null {
   const threadById = new Map(rows.map((row) => [String(row.id ?? ""), row]));
   for (const row of rows) {
     const ctx = { threadById, nowMs, visited: new Set([String(row.id ?? "")]) };
-    if (hasPendingBackgroundWork(row, ctx) || (isLiveThreadRow(row) && !waitsOnPerson(row))) {
+    const stoppedByTrigger = opts.stoppedThreadId !== undefined && row.id === opts.stoppedThreadId;
+    if (hasPendingBackgroundWork(row, ctx) || (!stoppedByTrigger && isLiveThreadRow(row) && !waitsOnPerson(row))) {
       return { threadId: String(row.id ?? ""), reason: "running" };
     }
   }
   for (const row of rows) {
     if ((row.lineage as { relationshipToParent?: unknown } | undefined)?.relationshipToParent === "subagent") continue;
+    if (opts.stoppedThreadId !== undefined && row.id === opts.stoppedThreadId) continue;
     if (row.archivedAt != null || row.deletedAt != null) continue;
     if (opts.settledIsClosed && isSettledThreadRow(row)) continue;
     return { threadId: String(row.id ?? ""), reason: opts.settledIsClosed ? "not settled" : "open" };
@@ -119,6 +125,12 @@ export function vmCloseBlocker(rows: Array<Record<string, unknown>>, opts: { set
 }
 
 /** Why the VM holding these rows must not be parked (see `vmCloseBlocker`), or null when it may. */
-export function parkBlocker(rows: Array<Record<string, unknown>>, nowMs = Date.now()): ParkBlocker | null {
-  return vmCloseBlocker(rows, { settledIsClosed: true }, nowMs);
+export function parkBlocker(
+  rows: Array<Record<string, unknown>>,
+  opts: { stoppedThreadId?: string } | number = {},
+  nowMs = Date.now(),
+): ParkBlocker | null {
+  const options = typeof opts === "number" ? {} : opts;
+  const at = typeof opts === "number" ? opts : nowMs;
+  return vmCloseBlocker(rows, { settledIsClosed: true, stoppedThreadId: options.stoppedThreadId }, at);
 }
