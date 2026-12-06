@@ -167,8 +167,8 @@ export interface HubSelfUpdateRecord {
 
 /**
  * A chat the Hub already answered while its VM is still booting (or failed to boot). Kept so the
- * chat survives a Hub restart: a booting launch is started again, a failed one stays in the sidebar
- * with its error until the user archives or deletes it.
+ * chat survives a Hub restart: a Hub-driven booting launch is started again, an MCP-driven one is
+ * failed rather than duplicated, and a failed one stays in the sidebar until it is closed.
  */
 export interface HubPendingLaunchRecord {
   threadId: string;
@@ -176,6 +176,12 @@ export interface HubPendingLaunchRecord {
   hubProjectId: string;
   /** `launch`: `orchestration.launchThread`; `create`: an `orchestration.dispatchCommand` `thread.create`. */
   kind: "launch" | "create";
+  /**
+   * Who creates the thread on the VM. `mcp` launches belong to `HubMcpHandler.runAsyncLaunch`, so a
+   * Hub restart must not re-run them through the Hub's own pending-launch path.
+   * Absent in records written before MCP launches used this path: those are Hub-driven launches.
+   */
+  driver?: "hub" | "mcp";
   /** The client's request payload, with Hub project ids. May hold the user's first message. */
   payload: Record<string, unknown>;
   shell: Record<string, unknown>;

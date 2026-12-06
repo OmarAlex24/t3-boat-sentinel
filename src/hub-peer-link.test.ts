@@ -33,6 +33,7 @@ function makeTempDir(prefix = "t3-peer-link-"): string {
 
 class MiniBoatClient {
   sandboxes = new Map<string, BoatSandbox>();
+  deletedIds = new Set<string>();
   upstreamBaseUrl: string | null = null;
   createGate: Promise<void> | null = null;
   createError: Error | null = null;
@@ -75,6 +76,7 @@ class MiniBoatClient {
   }
 
   async delete(id: string): Promise<void> {
+    this.deletedIds.add(id);
     this.sandboxes.delete(id);
   }
 
@@ -813,11 +815,8 @@ const threadStreamValues = (f: Record<string, unknown>) => (f._tag === "Chunk" ?
 const threadSnapshotIn = (f: Record<string, unknown>, reqId: string) =>
   f.requestId === reqId ? threadStreamValues(f).find((v) => v.kind === "snapshot") : undefined;
 
-/**
- * A Hub with one chat launched over a peer link with `delegatedFrom`, running on its (fake) VM, whose
- * T3 never stamps `delegatedFrom` on it (as real T3 does with the Hub's `launchThread`), and an app client.
- */
-async function launchDelegatedChat(name: string) {
+/** A Hub linked to a full-access peer, backed by one fake VM image and a controllable fake Boat. */
+async function startLinkedHub(name: string) {
   const dir = makeTempDir();
   const cfg = makeHubConfig(dir);
   const vm = startFakeVm(name);
@@ -831,9 +830,18 @@ async function launchDelegatedChat(name: string) {
   const ownerToken = await pairOwnerClient(base, cfg);
   const peer = await linkPeerViaOAuth(base, hubHost, ownerToken, "full-access", "Mac Coordinator");
   const mcp = makeMcpCaller(base, hubHost, peer.accessToken);
-  const projList = await mcp.callTool("t3_project_list");
+  return { handle, boat, vm, mcp, base, hubHost, ownerToken, peer };
+}
+
+/**
+ * A Hub with one chat launched over a peer link with `delegatedFrom`, running on its (fake) VM, whose
+ * T3 never stamps `delegatedFrom` on it (as real T3 does with the Hub's `launchThread`), and an app client.
+ */
+async function launchDelegatedChat(name: string) {
+  const ctx = await startLinkedHub(name);
+  const projList = await ctx.mcp.callTool("t3_project_list");
   const delegatedFrom = { environmentId: "env-mac-local", threadId: "coord-thread-1", title: "Master Coordinator" };
-  const launch = await mcp.callTool("t3_thread_launch", {
+  const launch = await ctx.mcp.callTool("t3_thread_launch", {
     projectId: String(projList.parsedText.projects[0].id),
     title: "Phase 1 Worker",
     message: "Implement phase 1",
@@ -842,11 +850,13 @@ async function launchDelegatedChat(name: string) {
   expect(launch.result?.isError).toBeFalsy();
   const tid = String(launch.parsedText.threadId);
   await waitFor(
-    () => vm.projections.has(tid) && handle.state.listHubSandboxes().some((s) => s.threadIds.includes(tid) && s.phase === "running"),
+    () =>
+      ctx.vm.projections.has(tid) &&
+      ctx.handle.state.listHubSandboxes().some((s) => s.threadIds.includes(tid) && s.phase === "running"),
   );
-  expect((vm.projections.get(tid)!.thread as Record<string, unknown>).delegatedFrom).toBeUndefined();
-  const client = await connectHubClient(base, hubHost, ownerToken);
-  return { handle, boat, vm, mcp, client, tid, delegatedFrom };
+  expect((ctx.vm.projections.get(tid)!.thread as Record<string, unknown>).delegatedFrom).toBeUndefined();
+  const client = await connectHubClient(ctx.base, ctx.hubHost, ctx.ownerToken);
+  return { ...ctx, client, tid, delegatedFrom };
 }
 
 describe("Hub Linked Environment (Native T3 Peer Link)", () => {
@@ -1439,6 +1449,192 @@ describe("Hub Linked Environment (Native T3 Peer Link)", () => {
       expect(failures).toEqual([]);
     }
   });
+
+  test("MCP-launched thread serves its booting placeholder and hands an open view to the VM only after launchThread", async () => {
+    const { boat, vm, mcp, base, hubHost, ownerToken } = await startLinkedHub("boot-placeholder");
+    const client = await connectHubClient(base, hubHost, ownerToken);
+    client.request("shell", "orchestration.subscribeShell");
+    await client.waitForFrame(
+      (f) => f._tag === "Chunk" && Array.isArray(f.values) && f.values.some((v) => (v as { kind?: string }).kind === "snapshot"),
+    );
+
+    const projList = await mcp.callTool("t3_project_list");
+    const hubProjectId = String(projList.parsedText.projects[0].id);
+    let releaseBoot!: () => void;
+    boat.createGate = new Promise<void>((r) => {
+      releaseBoot = r;
+    });
+    const delegatedFrom = { environmentId: "env-mac-local", threadId: "coord-thread-1", title: "Master Coordinator" };
+    const launch = await mcp.callTool("t3_thread_launch", {
+      projectId: hubProjectId,
+      title: "Booting Worker",
+      message: "Open me while my VM boots",
+      delegatedFrom,
+    });
+    expect(launch.result?.isError).toBeFalsy();
+    const tid = String(launch.parsedText.threadId);
+
+    const shellUpdate = await client.waitForFrame(
+      (f) =>
+        f._tag === "Chunk" &&
+        Array.isArray(f.values) &&
+        f.values.some(
+          (v) =>
+            (v as { kind?: string; thread?: { id?: string } }).kind === "thread.updated" &&
+            (v as { thread?: { id?: string } }).thread?.id === tid,
+        ),
+    );
+    const shellRow = (shellUpdate.values as Array<{ kind?: string; thread?: Record<string, unknown> }>).find(
+      (v) => v.kind === "thread.updated" && v.thread?.id === tid,
+    )?.thread;
+    expect(shellRow?.status).toBe("preparing");
+    expect(shellRow?.delegatedFrom).toEqual(delegatedFrom);
+
+    client.request("sub", "orchestration.subscribeThread", { threadId: tid });
+    const localSnap = threadSnapshotIn(await client.waitForFrame((f) => threadSnapshotIn(f, "sub") !== undefined), "sub")!;
+    expect(localSnap.snapshotSequence).toBe(0);
+    expect(localSnap.projection?.thread?.delegatedFrom).toEqual(delegatedFrom);
+    expect(localSnap.projection?.runs?.[0]?.status).toBe("preparing");
+    expect(localSnap.projection?.messages?.map((m) => m.text)).toContain("Open me while my VM boots");
+
+    client.request("proj", "orchestration.getThreadProjection", { threadId: tid });
+    const projExit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "proj");
+    const projValue = (projExit.exit as { _tag?: string; value?: { thread?: Record<string, unknown>; runs?: Array<{ status?: string }> } })
+      .value;
+    expect((projExit.exit as { _tag?: string })._tag).toBe("Success");
+    expect(projValue?.thread?.delegatedFrom).toEqual(delegatedFrom);
+    expect(projValue?.runs?.[0]?.status).toBe("preparing");
+
+    client.request("family", "orchestration.getThreadFamily", { threadId: tid });
+    const familyExit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "family");
+    const familyValue = (familyExit.exit as { _tag?: string; value?: { threads?: Array<Record<string, unknown>> } }).value;
+    expect((familyExit.exit as { _tag?: string })._tag).toBe("Success");
+    expect(familyValue?.threads?.some((row) => row.id === tid && row.delegatedFrom !== undefined)).toBe(true);
+
+    client.request("setup", "subscribeWorktreeSetup", { threadId: tid });
+    const setupFrame = await client.waitForFrame(
+      (f) =>
+        f.requestId === "setup" &&
+        f._tag === "Chunk" &&
+        ((f.values ?? []) as Array<Record<string, unknown> | null>).some((value) => value?.threadId === tid),
+    );
+    const setup = ((setupFrame.values ?? []) as Array<Record<string, unknown> | null>).find((value) => value?.threadId === tid);
+    expect(setup?.phase).toBe("running");
+
+    expect(vm.threads.has(tid)).toBe(false);
+    releaseBoot();
+    const vmSnap = threadSnapshotIn(
+      await client.waitForFrame((f) => {
+        const snap = threadSnapshotIn(f, "sub");
+        return snap !== undefined && (snap.snapshotSequence ?? 0) > 0;
+      }),
+      "sub",
+    )!;
+    expect(vmSnap.projection?.thread?.delegatedFrom).toEqual(delegatedFrom);
+    expect(vm.threads.has(tid)).toBe(true);
+  });
+
+  test("a failed MCP launch pushes the boot failure to an open placeholder view", async () => {
+    const { boat, mcp, base, hubHost, ownerToken } = await startLinkedHub("boot-failure");
+    const client = await connectHubClient(base, hubHost, ownerToken);
+    const projList = await mcp.callTool("t3_project_list");
+    const hubProjectId = String(projList.parsedText.projects[0].id);
+    let releaseBoot!: () => void;
+    boat.createGate = new Promise<void>((r) => {
+      releaseBoot = r;
+    });
+    const launch = await mcp.callTool("t3_thread_launch", {
+      projectId: hubProjectId,
+      title: "Doomed Worker",
+      message: "Fail while booting",
+    });
+    expect(launch.result?.isError).toBeFalsy();
+    const tid = String(launch.parsedText.threadId);
+
+    client.request("sub", "orchestration.subscribeThread", { threadId: tid });
+    const initial = threadSnapshotIn(await client.waitForFrame((f) => threadSnapshotIn(f, "sub") !== undefined), "sub")!;
+    expect(initial.projection?.runs?.[0]?.status).toBe("preparing");
+
+    boat.createError = new Error("Boat capacity exhausted");
+    releaseBoot();
+    const failedSnap = threadSnapshotIn(
+      await client.waitForFrame((f) => {
+        const snap = threadSnapshotIn(f, "sub");
+        return snap !== undefined && snap.projection?.runs?.some((run) => run.status === "failed") === true;
+      }),
+      "sub",
+    )!;
+    const notice = (((failedSnap.projection as unknown as { turnItems?: Array<Record<string, unknown>> }).turnItems ?? []).find(
+      (item) => item.type === "notification" && item.outcome === "failed",
+    ) ?? {}) as Record<string, unknown>;
+    expect(String(notice.detail ?? "")).toContain("Boat capacity exhausted");
+
+    client.request("proj", "orchestration.getThreadProjection", { threadId: tid });
+    const projExit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "proj");
+    const projValue = (projExit.exit as { _tag?: string; value?: { runs?: Array<{ status?: string }> } }).value;
+    expect((projExit.exit as { _tag?: string })._tag).toBe("Success");
+    expect(projValue?.runs?.[0]?.status).toBe("failed");
+  });
+
+  test("interrupting a booting MCP launch removes its placeholder and destroys the VM once it exists", async () => {
+    const { handle, boat, mcp, base, hubHost, ownerToken } = await startLinkedHub("boot-cancel");
+    const client = await connectHubClient(base, hubHost, ownerToken);
+    client.request("shell", "orchestration.subscribeShell");
+    await client.waitForFrame(
+      (f) => f._tag === "Chunk" && Array.isArray(f.values) && f.values.some((v) => (v as { kind?: string }).kind === "snapshot"),
+    );
+
+    const projList = await mcp.callTool("t3_project_list");
+    const hubProjectId = String(projList.parsedText.projects[0].id);
+    let releaseBoot!: () => void;
+    boat.createGate = new Promise<void>((r) => {
+      releaseBoot = r;
+    });
+    const launch = await mcp.callTool("t3_thread_launch", {
+      projectId: hubProjectId,
+      title: "Cancelled Worker",
+      message: "Cancel while booting",
+    });
+    expect(launch.result?.isError).toBeFalsy();
+    const tid = String(launch.parsedText.threadId);
+    await client.waitForFrame(
+      (f) =>
+        f._tag === "Chunk" &&
+        Array.isArray(f.values) &&
+        f.values.some(
+          (v) =>
+            (v as { kind?: string; thread?: { id?: string } }).kind === "thread.updated" &&
+            (v as { thread?: { id?: string } }).thread?.id === tid,
+        ),
+    );
+
+    const interrupt = await mcp.callTool("t3_thread_interrupt", { threadId: tid, stop: true });
+    expect(interrupt.result?.isError).toBeFalsy();
+    expect(interrupt.parsedText.status).toBe("interrupt_requested");
+    await client.waitForFrame(
+      (f) =>
+        f._tag === "Chunk" &&
+        Array.isArray(f.values) &&
+        f.values.some(
+          (v) => (v as { kind?: string; threadId?: string }).kind === "thread.removed" && (v as { threadId?: string }).threadId === tid,
+        ),
+    );
+    expect(handle.state.getHub()?.pendingLaunches?.[tid]).toBeUndefined();
+
+    client.request("shell-after-cancel", "orchestration.subscribeShell");
+    const shellFrame = await client.waitForFrame(
+      (f) => f.requestId === "shell-after-cancel" && f._tag === "Chunk" && Array.isArray(f.values),
+    );
+    const snapshot = (shellFrame.values as Array<{ kind?: string; snapshot?: { threads?: Array<Record<string, unknown>> } }>).find(
+      (v) => v.kind === "snapshot",
+    )?.snapshot;
+    expect(snapshot?.threads?.some((row) => row.id === tid)).toBe(false);
+
+    releaseBoot();
+    await waitFor(() => boat.deletedIds.size > 0);
+    expect(boat.sandboxes.size).toBe(0);
+    expect(handle.state.listHubSandboxes()).toHaveLength(0);
+  }, 10_000);
 
   test("sidebar shell serves delegatedFrom for peer-delegated chats without blocking VM park on settle", async () => {
     const dir = makeTempDir();
