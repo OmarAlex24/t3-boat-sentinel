@@ -73,6 +73,7 @@ export interface HubPendingLaunch {
     linkedSender?: HubDelegatedFrom;
   }>;
   cancelled?: boolean;
+  destroyInitiated?: boolean;
   linkOrigin?: HubThreadLinkOriginRecord;
   delegatedFrom?: HubDelegatedFrom;
   launchedRunId?: string | null;
@@ -592,6 +593,29 @@ export class HubMcpHandler {
       this.notifyThreadChanged(tid);
     }
     this.pruneExpiredState();
+  }
+
+  cancelPendingLaunchFromHub(threadId: string, command: string): void {
+    const pending = this.pendingLaunches.get(threadId);
+    if (!pending) return;
+    pending.cancelled = true;
+    pending.phase = "destroying";
+    pending.step = "Cancelling VM launch...";
+    pending.updatedAt = new Date().toISOString();
+    this.pendingLaunches.delete(threadId);
+    this.destroyedThreads.set(threadId, { destroyedAt: Date.now(), reason: `mcp-launch-cancelled:${command}` });
+    if (pending.sandboxId && this.state.getHubSandbox(pending.sandboxId)) {
+      void this.destroyCancelledLaunchSandbox(pending, pending.sandboxId);
+    }
+    this.notifyThreadChanged(threadId);
+  }
+
+  private async destroyCancelledLaunchSandbox(pending: HubPendingLaunch, sandboxId: string): Promise<void> {
+    if (pending.destroyInitiated) return;
+    pending.destroyInitiated = true;
+    await this.bridge.destroySandbox(sandboxId, "mcp-launch-cancelled").catch((err) => {
+      console.warn(`[hub-mcp] could not destroy cancelled launch sandbox ${sandboxId}:`, err);
+    });
   }
 
   /** Number of currently booting launches not yet promoted into `state.hub.sandboxes`. */
@@ -1505,9 +1529,7 @@ export class HubMcpHandler {
 
     for (const launch of this.pendingLaunches.values()) {
       if (launch.cancelled) continue;
-      if (!byId.has(launch.threadId)) {
-        byId.set(launch.threadId, this.formatPendingThread(launch));
-      }
+      byId.set(launch.threadId, this.formatPendingThread(launch));
     }
 
     let threads = Array.from(byId.values());
@@ -2380,7 +2402,7 @@ export class HubMcpHandler {
       });
 
       if (pending.cancelled) {
-        await this.bridge.destroySandbox(sb.sandboxId, "mcp-launch-cancelled").catch(() => {});
+        await this.destroyCancelledLaunchSandbox(pending, sb.sandboxId);
         return;
       }
 
@@ -2408,6 +2430,11 @@ export class HubMcpHandler {
         modelSelection: pending.modelSelection,
       };
 
+      if (pending.cancelled) {
+        await this.destroyCancelledLaunchSandbox(pending, sb.sandboxId);
+        return;
+      }
+
       let exit = await this.bridge.callVmUnary(sb.sandboxId, "orchestration.launchThread", launchPayload, 120_000);
       if (exit._tag === "Failure" && strategy.type === "worktree" && !strategy.baseRef) {
         exit = await this.bridge.callVmUnary(
@@ -2422,7 +2449,7 @@ export class HubMcpHandler {
         throw new Error(`orchestration.launchThread failed: ${formatRpcFailure(exit.cause)}`);
       }
       if (pending.cancelled) {
-        await this.bridge.destroySandbox(sb.sandboxId, "mcp-launch-cancelled").catch(() => {});
+        await this.destroyCancelledLaunchSandbox(pending, sb.sandboxId);
         return;
       }
 
@@ -2465,6 +2492,10 @@ export class HubMcpHandler {
       }
       this.notifyThreadChanged(actualTid);
     } catch (err) {
+      if (pending.cancelled) {
+        if (sb) await this.destroyCancelledLaunchSandbox(pending, sb.sandboxId);
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`[hub-mcp] async launch failed for thread=${pending.threadId}:`, msg);
       pending.phase = "error";
@@ -2968,7 +2999,7 @@ export class HubMcpHandler {
       pending.cancelled = true;
       pending.phase = "destroying";
       this.pendingLaunches.delete(threadId);
-      this.bridge.cancelPendingLaunch(threadId, "MCP t3_thread_interrupt stop");
+      this.bridge.cancelPendingLaunch(threadId, stop ? "MCP t3_thread_interrupt stop" : "MCP t3_thread_interrupt");
       this.destroyedThreads.set(threadId, { destroyedAt: Date.now(), reason: "mcp-interrupt" });
       if (pending.sandboxId) {
         await this.bridge.destroySandbox(pending.sandboxId, "mcp-interrupt").catch(() => {});

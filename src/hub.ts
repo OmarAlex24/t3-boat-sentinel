@@ -3776,6 +3776,46 @@ export class HubServer {
   ): void {
     const threadId = pending.record.threadId;
     const actualThreadId = completion.actualThreadId?.trim() || threadId;
+    if (actualThreadId !== threadId) {
+      const movingSubs = this.localThreadSubs.get(threadId);
+      if (movingSubs) {
+        this.localThreadSubs.delete(threadId);
+        for (const sub of movingSubs) {
+          if (!sub.payload || typeof sub.payload !== "object") continue;
+          const payload = sub.payload as Record<string, unknown>;
+          if (payload.threadId !== threadId) continue;
+          sub.payload = { ...payload, threadId: actualThreadId };
+          const local = sub.ws.data.localStreams.get(String(sub.reqId));
+          if (local) local.payload = sub.payload;
+        }
+        this.localThreadSubs.set(actualThreadId, [...(this.localThreadSubs.get(actualThreadId) ?? []), ...movingSubs]);
+      }
+
+      this.deleteThreadShell(threadId);
+      this.threadToSandbox.delete(threadId);
+      this.state.updateHubSandbox(sb.sandboxId, (s) => {
+        s.threadIds = s.threadIds.filter((tid) => tid !== threadId);
+      });
+      this.worktreeSetupSnapshots.delete(threadId);
+      const setupSubs = this.worktreeSetupSubs.get(threadId);
+      if (setupSubs) {
+        for (const sub of setupSubs) sendRpcFrame(sub.ws, { _tag: "Chunk", requestId: sub.reqId, values: [null] });
+        this.worktreeSetupSubs.delete(threadId);
+      }
+      this.state.updateHub((h) => {
+        const origins = h.threadLinkOrigins;
+        const origin = origins?.[threadId];
+        if (!origins || !origin) return;
+        delete origins[threadId];
+        origins[actualThreadId] = origin;
+      });
+      this.broadcastShellItem({
+        kind: "thread.removed",
+        sequence: this.state.nextHubSequence(),
+        location: "active",
+        threadId,
+      });
+    }
     this.bindThreadToSandbox(actualThreadId, sb.sandboxId);
     if (completion.worktreePath) this.bindWorktreeToSandbox(completion.worktreePath, sb.sandboxId);
     this.forgetPendingLaunch(threadId);
@@ -3868,6 +3908,7 @@ export class HubServer {
       this.worktreeSetupSubs.delete(threadId);
     }
     pending.rejectReady(new Error("This chat was closed before its VM finished starting"));
+    if (pending.record.driver === "mcp") this.mcp.cancelPendingLaunchFromHub(threadId, command);
     const sequence = this.state.nextHubSequence();
     this.broadcastShellItem({ kind: "thread.removed", sequence, location: "active", threadId });
     console.log(`[hub] chat ${threadId} closed (${command}) while ${pending.record.phase === "failed" ? "failed" : "booting"}`);
@@ -4018,6 +4059,22 @@ export class HubServer {
     return delegatedFrom ? projectionWithDelegatedFrom(projection, delegatedFrom) : projection;
   }
 
+  private familyWithDelegatedFrom(value: unknown): unknown {
+    const family = value as { threads?: unknown } | null;
+    if (!family || typeof family !== "object" || !Array.isArray(family.threads)) return value;
+    let changed = false;
+    const threads = family.threads.map((row) => {
+      if (!row || typeof row !== "object") return row;
+      const id = (row as { id?: unknown }).id;
+      const delegatedFrom = typeof id === "string" ? this.delegatedFromOf(id) : undefined;
+      if (!delegatedFrom) return row;
+      const next = threadWithDelegatedFrom(row, delegatedFrom);
+      if (next !== row) changed = true;
+      return next;
+    });
+    return changed ? { ...(family as Record<string, unknown>), threads } : value;
+  }
+
   /**
    * Hooks for a chat's thread stream or projection read answered by its VM: a chat delegated over a peer
    * link gets its `delegatedFrom` on the thread record the app opens (its lineage, timeline line and
@@ -4028,6 +4085,13 @@ export class HubServer {
     tag: string,
     threadId: string,
   ): { onExit?: PendingUpstreamCall["onExit"]; onValues?: PendingUpstreamCall["onValues"] } {
+    if (tag === "orchestration.getThreadFamily") {
+      return {
+        onExit: (exit) => {
+          if (exit._tag === "Success") exit.value = this.familyWithDelegatedFrom(exit.value);
+        },
+      };
+    }
     if (tag !== "orchestration.subscribeThread" && tag !== "orchestration.getThreadProjection") return {};
     const delegatedFrom = this.delegatedFromOf(threadId);
     if (!delegatedFrom) return {};
