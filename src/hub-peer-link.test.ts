@@ -1814,6 +1814,66 @@ describe("Hub Linked Environment (Native T3 Peer Link)", () => {
     expect(lines.some((line) => line.includes("closed (MCP t3_thread_interrupt stop) while booting"))).toBe(false);
     await waitFor(() => boat.deletedIds.size > 0);
   }, 10_000);
+  test("t3_thread_interrupt stop parks a running peer-delegated chat and keeps cached history readable", async () => {
+    const { handle, boat, vm, mcp, client, tid } = await launchDelegatedChat("interrupt-park");
+    const interrupt = await mcp.callTool("t3_thread_interrupt", { threadId: tid, stop: true });
+    expect(interrupt.result?.isError).toBeFalsy();
+    await waitFor(() => handle.state.getHubSandbox("sb-1")?.parkedAt != null);
+    const sb = handle.state.getHubSandbox("sb-1")!;
+    expect(sb.phase).toBe("sleeping");
+    expect(boat.sandboxes.get("sb-1")?.state).toBe("stopped");
+    expect(vm.dispatches.some((d) => d.type === "thread.stop" && d.threadId === tid)).toBe(true);
+
+    client.request("parked-proj", "orchestration.getThreadProjection", { threadId: tid });
+    const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "parked-proj");
+    expect((exit.exit as { _tag?: string })._tag).toBe("Success");
+    expect(handle.state.getHubSandbox("sb-1")?.phase).toBe("sleeping");
+  }, 10_000);
+
+  test("t3_thread_interrupt does not park non-delegated chats, stop:false, or sandboxes with another open chat", async () => {
+    const ctx = await startLinkedHub("interrupt-no-park");
+    const projList = await ctx.mcp.callTool("t3_project_list");
+    const launch = await ctx.mcp.callTool("t3_thread_launch", {
+      projectId: String(projList.parsedText.projects[0].id),
+      title: "Local Worker",
+      message: "Do not park me",
+    });
+    const tid = String(launch.parsedText.threadId);
+    await waitFor(() => ctx.handle.state.getHubSandbox("sb-1")?.phase === "running");
+    const soft = await ctx.mcp.callTool("t3_thread_interrupt", { threadId: tid, stop: false });
+    expect(soft.result?.isError).toBeFalsy();
+    expect(ctx.handle.state.getHubSandbox("sb-1")?.phase).toBe("running");
+
+    const stopped = await ctx.mcp.callTool("t3_thread_interrupt", { threadId: tid, stop: true });
+    expect(stopped.result?.isError).toBeFalsy();
+    await Bun.sleep(30);
+    expect(ctx.handle.state.getHubSandbox("sb-1")?.phase).toBe("running");
+    expect(ctx.handle.state.getHubSandbox("sb-1")?.parkedAt ?? null).toBeNull();
+
+    const delegated = await launchDelegatedChat("interrupt-blocked");
+    const other = {
+      id: "other-open",
+      projectId: delegated.vm.vmProjectId,
+      title: "Other",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      status: "idle",
+      activeRunId: null,
+      activityRunStatus: null,
+      settled: false,
+      settledAt: null,
+      archivedAt: null,
+      deletedAt: null,
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: "other-open" },
+    };
+    delegated.vm.pushShellUpdate(other);
+    const interrupt = await delegated.mcp.callTool("t3_thread_interrupt", { threadId: delegated.tid, stop: true });
+    expect(interrupt.result?.isError).toBeFalsy();
+    await Bun.sleep(50);
+    expect(delegated.handle.state.getHubSandbox("sb-1")?.phase).toBe("running");
+    expect(delegated.handle.state.getHubSandbox("sb-1")?.parkedAt ?? null).toBeNull();
+  }, 10_000);
+
   test("t3_project_clone and t3_project_create complete the clone-create-list flow idempotently", async () => {
     const { boat, mcp } = await startLinkedHub("project-tools");
 

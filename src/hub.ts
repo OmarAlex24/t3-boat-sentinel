@@ -5110,7 +5110,7 @@ export class HubServer {
     if (request.settledThreadId !== undefined && !fresh && sb.phase === "running") return "could not read its chats";
     const rows =
       fresh ?? sb.threadIds.map((tid) => this.threadShells.get(tid)).filter((row): row is Record<string, unknown> => !!row);
-    const blocker = parkBlocker(rows);
+    const blocker = parkBlocker(rows, { stoppedThreadId: request.stoppedThreadId });
     if (blocker) return `chat ${blocker.threadId} is ${blocker.reason}`;
     if (request.settledThreadId !== undefined) {
       const target = rows.find((row) => row.id === request.settledThreadId);
