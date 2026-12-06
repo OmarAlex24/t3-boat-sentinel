@@ -1883,6 +1883,12 @@ describe("Hub Linked Environment (Native T3 Peer Link)", () => {
     expect(snapRow?.delegatedFrom).toEqual(delegatedFrom);
 
     // 3. Complete and settle the delegated chat: its own VM must still park (stored row stays top-level)
+    await waitFor(
+      () =>
+        vm.projections.has(tid) &&
+        handle.state.listHubSandboxes().some((s) => s.threadIds.includes(tid) && s.phase === "running") &&
+        !handle.state.getHub()?.pendingLaunches?.[tid],
+    );
     vm.setThreadCompleted(tid, "Phase 1 complete");
     const settled = await mcp.callTool("t3_thread_organize", { threadId: tid, action: "settle" });
     expect(settled.result?.isError).toBeFalsy();
