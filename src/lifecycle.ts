@@ -11,6 +11,7 @@ import {
   type SandboxProvider,
 } from "./providers/types.ts";
 import {
+  effectiveProjectKlav,
   hasAnyLlmProxy,
   resolveAutoKillRunawayConfig,
   resolveGitIdentity,
@@ -414,9 +415,10 @@ export class LifecycleManager {
           );
           await this.materializeSyncCacheInSandbox(sandboxId);
 
-          if (effectiveProject.klav && this.klav) {
+          const klavProject = effectiveProjectKlav(this.config.klav, effectiveProject);
+          if (klavProject && this.klav) {
             // Runs alongside the file upload; provisioning waits for it before T3 starts
-            klavTask = this.klav.provisionForSandbox(this.boat, sandboxId, effectiveProject.klav).then((prov) => {
+            klavTask = this.klav.provisionForSandbox(this.boat, sandboxId, klavProject).then((prov) => {
               klavAgentName = prov.agentName;
               return prov;
             });
@@ -605,11 +607,12 @@ export class LifecycleManager {
         });
 
         let nextKlavAgent = current.klavAgentName;
-        if (this.config.klav?.mode === "proxy" && project?.klav && this.klav) {
+        const klavProject = this.config.klav?.mode === "proxy" ? effectiveProjectKlav(this.config.klav, project) : null;
+        if (klavProject && this.klav) {
           if (current.klavAgentName) {
             await this.klav.revokeForSandbox(current.klavAgentName).catch(() => {});
           }
-          const prov = await this.klav.provisionForSandbox(this.boat, sandboxId, project.klav);
+          const prov = await this.klav.provisionForSandbox(this.boat, sandboxId, klavProject);
           nextKlavAgent = prov.agentName;
         }
 
@@ -1388,8 +1391,8 @@ export class LifecycleManager {
       null,
       2,
     );
-    const klavRouting =
-      this.config.klav?.mode === "proxy" && project?.klav ? resolveKlavLlmRouting(this.config.klav, project.klav) : null;
+    const klavProject = this.config.klav?.mode === "proxy" ? effectiveProjectKlav(this.config.klav, project) : null;
+    const klavRouting = klavProject ? resolveKlavLlmRouting(this.config.klav, klavProject) : null;
     const llmProxyActive = !!(this.config.llmProxy && llmToken);
     if (llmProxyActive && klavRouting?.anthropicProfile && !this.warnedKlavAnthropicPrecedence) {
       this.warnedKlavAnthropicPrecedence = true;

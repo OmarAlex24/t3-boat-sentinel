@@ -7,7 +7,14 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { SlotAuth, hashToken } from "./auth.ts";
 import type { BoatClient, BoatExecResult, BoatSandbox, ResumeResult } from "./boat.ts";
-import { expandEnvPlaceholders, loadConfig, resolveGitIdentity, type ProjectConfig, type SentinelConfig } from "./config.ts";
+import {
+  expandEnvPlaceholders,
+  loadConfig,
+  resolveGitIdentity,
+  type ProjectConfig,
+  type ProjectKlavConfig,
+  type SentinelConfig,
+} from "./config.ts";
 import { createSentinelServer, type SentinelServerHandle } from "./index.ts";
 import {
   forwarderProbeScript,
@@ -1167,6 +1174,92 @@ describe("LifecycleManager hardening", () => {
     expect(after.environmentId).toBe(stableEnvId);
     expect(after.clients.length).toBe(1);
     expect(boat.savedSnapshots.length).toBe(0);
+  });
+
+  describe("Klav proxy LLM profiles for projects without a klav block", () => {
+    const klavGlobal = { mode: "proxy" as const, defaultTtl: "8h", defaultAllow: [], defaultDeny: [], defaultExpires: "8h" };
+
+    function setup(patch: (cfg: SentinelConfig) => void) {
+      const config = makeTestConfig();
+      patch(config);
+      const boat = new MockBoat();
+      boat.snapshots.add("env-my-app");
+      boat.snapshots.add("env-atlas");
+      boat.vmHome = fakeVmHome();
+      const state = new StateStore(config.stateDir, config);
+      const provisioned: Array<{ sandboxId: string; proj: ProjectKlavConfig }> = [];
+      const revoked: string[] = [];
+      const klav: KlavClient = {
+        async provisionForSandbox(_b, sandboxId, proj) {
+          provisioned.push({ sandboxId, proj });
+          return { agentName: `ksb-${sandboxId}-${provisioned.length}`, project: "llm" };
+        },
+        async revokeForSandbox(handle) {
+          revoked.push(handle);
+        },
+      };
+      const lifecycle = new LifecycleManager(config, state, boat, klav);
+      const claudeSettings = () => {
+        const path = boat.vmPath("~/.claude/settings.json");
+        return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as { env: Record<string, string> }) : null;
+      };
+      return { boat, state, lifecycle, provisioned, revoked, claudeSettings };
+    }
+
+    test("a static project inherits top-level anthropic/openai profiles on spawn and wake", async () => {
+      const { boat, lifecycle, provisioned, revoked, claudeSettings } = setup((c) => {
+        c.secretsMode = "klav";
+        c.klav = { ...klavGlobal, anthropicProfile: "cliproxy", openaiProfile: "openai" };
+      });
+      const res = await lifecycle.spawn("my-app");
+      const sandboxId = res.slot.sandboxId!;
+      expect(provisioned).toEqual([{ sandboxId, proj: {} }]);
+      expect(res.slot.klavAgentName).toBe(`ksb-${sandboxId}-1`);
+      expect(claudeSettings()?.env.ANTHROPIC_BASE_URL).toBe("http://127.0.0.1:8790/cliproxy");
+      expect(claudeSettings()?.env.ANTHROPIC_AUTH_TOKEN).toBe("klav-placeholder");
+
+      await lifecycle.handleWatchdogEvent({ slot: "boat-1", sandboxId, event: "idle" });
+      expect(boat.stopped).toContain(sandboxId);
+      const woken = await lifecycle.wake("boat-1");
+      expect(revoked).toEqual([`ksb-${sandboxId}-1`]);
+      expect(provisioned).toEqual([
+        { sandboxId, proj: {} },
+        { sandboxId, proj: {} },
+      ]);
+      expect(woken.klavAgentName).toBe(`ksb-${sandboxId}-2`);
+    });
+
+    test("a dynamic project inherits top-level profiles under secretsMode klav", async () => {
+      const { state, lifecycle, provisioned, claudeSettings } = setup((c) => {
+        c.secretsMode = "klav";
+        c.klav = { ...klavGlobal, anthropicProfile: "cliproxy", openaiProfile: "openai" };
+      });
+      state.addDynamicProject("atlas", { snapshot: "env-atlas", workdir: "/home/user/atlas" });
+      const res = await lifecycle.spawn("atlas");
+      expect(provisioned).toEqual([{ sandboxId: res.slot.sandboxId!, proj: {} }]);
+      expect(claudeSettings()?.env.ANTHROPIC_BASE_URL).toBe("http://127.0.0.1:8790/cliproxy");
+    });
+
+    test("without top-level LLM profiles a project without a klav block starts no Klav", async () => {
+      const { lifecycle, provisioned, claudeSettings } = setup((c) => {
+        c.klav = klavGlobal;
+      });
+      const res = await lifecycle.spawn("my-app");
+      expect(provisioned).toEqual([]);
+      expect(res.slot.klavAgentName).toBeNull();
+      expect(claudeSettings()).toBeNull();
+    });
+
+    test("a project klav block still overrides the top-level Anthropic profile and adds its own profiles", async () => {
+      const own: ProjectKlavConfig = { profiles: ["github"], anthropicProfile: "anthropic" };
+      const { lifecycle, provisioned, claudeSettings } = setup((c) => {
+        c.klav = { ...klavGlobal, anthropicProfile: "cliproxy", openaiProfile: "openai" };
+        c.projects["my-app"]!.klav = own;
+      });
+      await lifecycle.spawn("my-app");
+      expect(provisioned.map((p) => p.proj)).toEqual([own]);
+      expect(claudeSettings()?.env.ANTHROPIC_BASE_URL).toBe("http://127.0.0.1:8790/anthropic");
+    });
   });
 });
 
@@ -7565,6 +7658,50 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       );
     });
 
+    test("a new chat on a dynamic project without a klav block starts Klav with the top-level LLM profiles", async () => {
+      const provisioned: ProjectKlavConfig[] = [];
+      const klav: KlavClient = {
+        async provisionForSandbox(_b, sandboxId, proj) {
+          provisioned.push(proj);
+          return { agentName: `ksb-${sandboxId}`, project: "llm" };
+        },
+        async revokeForSandbox() {},
+      };
+      const vm = startFakeVmT3Server("dyn-klav");
+      cleanups.push(() => vm.server.stop(true));
+      const vmHome = fakeVmHome();
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-dyn-klav-", {
+        klav,
+        patchConfig: (c) => ({
+          ...c,
+          secretsMode: "klav",
+          klav: {
+            mode: "proxy" as const,
+            defaultTtl: "8h",
+            defaultAllow: [],
+            defaultDeny: [],
+            defaultExpires: "8h",
+            anthropicProfile: "cliproxy",
+            openaiProfile: "openai",
+          },
+          projects: {},
+        }),
+      });
+      boat.vmHome = vmHome;
+      boat.snapshots.add("env-atlas");
+      handle.state.addDynamicProject("atlas", { snapshot: "env-atlas", workdir: join(vmHome, "atlas") });
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-dyn-klav");
+
+      const record = handle.state.listHubSandboxes()[0]!;
+      expect(record.project).toBe("atlas");
+      expect(provisioned).toEqual([{}]);
+      expect(record.klavAgentName).toBe(`ksb-${record.sandboxId}`);
+      const claude = JSON.parse(readFileSync(join(vmHome, ".claude/settings.json"), "utf8"));
+      expect(claude.env.ANTHROPIC_BASE_URL).toBe("http://127.0.0.1:8790/cliproxy");
+      expect(claude.env.ANTHROPIC_AUTH_TOKEN).toBe("klav-placeholder");
+    });
+
     test("Klav sets up while the files upload: the boot takes less than both in a row, and T3 starts after Klav", async () => {
       const DELAY = 400;
       const klav = new SlowKlav(DELAY);
@@ -10709,9 +10846,11 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     class FakeKlav implements KlavClient {
       seq = 0;
       failProvision: string | null = null;
+      provisioned: ProjectKlavConfig[] = [];
       constructor(readonly log: string[]) {}
-      async provisionForSandbox() {
+      async provisionForSandbox(_b: unknown, _sandboxId: string, proj: ProjectKlavConfig) {
         this.log.push("klav:start");
+        this.provisioned.push(proj);
         if (this.failProvision) throw new Error(this.failProvision);
         const agentName = `ksb-new-${++this.seq}`;
         return { agentName, project: "dev" };
@@ -10721,7 +10860,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       }
     }
 
-    async function startKlavHub() {
+    async function startKlavHub(patchConfig: (cfg: SentinelConfig) => SentinelConfig = (c) => c) {
       const vm = startFakeVmT3Server("klav");
       cleanups.push(() => vm.server.stop(true));
       const dir = mkdtempSync(join(tmpdir(), "t3-sentinel-klav-wake-"));
@@ -10732,13 +10871,13 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       boat.sandboxes.set("sb-k", { id: "sb-k", name: "t3s-k", state: "running", stoppedAt: null });
       const klav = new FakeKlav(log);
       const base = makeTestConfig(0);
-      const cfg: SentinelConfig = {
+      const cfg: SentinelConfig = patchConfig({
         ...base,
         stateDir: dir,
         hub: { host: "boat.boat.example.com", label: "Boat", maxSandboxes: 5 },
         klav: { mode: "proxy", proxyPort: 18790, defaultTtl: "8h", defaultAllow: [], defaultDeny: [], defaultExpires: "8h" },
         projects: { "my-app": { ...base.projects["my-app"]!, klav: { profiles: ["dev"] } } },
-      };
+      });
       const handle = createSentinelServer(cfg, boat, { startBackgroundLoops: false, klav });
       cleanups.push(() => handle.stop());
       const hub = handle.hub!;
@@ -10817,6 +10956,41 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(sb.klavAgentName).toBe("ksb-new-1");
       expect(sb.wakeFailure ?? null).toBeNull();
       expect(events.map((e) => e.type)).toEqual(["wake-start", "wake-success"]);
+    });
+
+    test("a dynamic project without a klav block gets a fresh Klav sandbox with the top-level LLM profiles on sleep and wake", async () => {
+      const { hub, handle, klav, log } = await startKlavHub((c) => ({
+        ...c,
+        secretsMode: "klav",
+        klav: { ...c.klav!, anthropicProfile: "cliproxy", openaiProfile: "openai" },
+        projects: {},
+      }));
+      handle.state.addDynamicProject("atlas", { snapshot: "env-atlas", workdir: "/home/user/atlas" });
+      handle.state.updateHubSandbox("sb-k", (s) => {
+        s.project = "atlas";
+      });
+      await hub.sleepHubSandbox("sb-k");
+      expect(log).toEqual(["vm:klav-forward-down", "klav:stop:ksb-old", "pause"]);
+      log.length = 0;
+      await hub.wakeHubSandbox("sb-k");
+      expect(log).toEqual(["resume", "vm:klav-forward-down", "klav:start"]);
+      expect(klav.provisioned).toEqual([{}]);
+      expect(handle.state.getHubSandbox("sb-k")!.klavAgentName).toBe("ksb-new-1");
+    });
+
+    test("a project without a klav block and no top-level LLM profiles wakes without Klav", async () => {
+      const { hub, handle, klav, log } = await startKlavHub((c) => ({
+        ...c,
+        projects: { "my-app": { ...c.projects["my-app"]!, klav: undefined } },
+      }));
+      handle.state.updateHubSandbox("sb-k", (s) => {
+        s.klavAgentName = null;
+      });
+      await hub.sleepHubSandbox("sb-k");
+      log.length = 0;
+      await hub.wakeHubSandbox("sb-k");
+      expect(log).toEqual(["resume"]);
+      expect(klav.provisioned).toEqual([]);
     });
 
     test("wake ends a Klav sandbox left by a pause the Hub did not make", async () => {

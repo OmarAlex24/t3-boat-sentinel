@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
-import { loadConfig, resolveKlavLlmRouting } from "./config.ts";
+import { effectiveProjectKlav, loadConfig, resolveKlavLlmRouting } from "./config.ts";
 import {
   buildKlavSystemdEnvCommand,
   buildKlavT3McpMergeCommand,
@@ -101,6 +101,55 @@ describe("Klav Cloud proxy configuration", () => {
     expect(routing.anthropicProfile).toBe("anthropic");
     expect(routing.openaiProfile).toBe("openai");
     expect(routing.profiles).toEqual(["github", "anthropic", "openai"]);
+  });
+
+  test("projects without a klav block inherit top-level LLM profiles in proxy mode", () => {
+    const global = { mode: "proxy" as const, anthropicProfile: "cliproxy", openaiProfile: "openai" };
+    for (const project of [{}, undefined]) {
+      const klavProject = effectiveProjectKlav(global, project);
+      expect(klavProject).toEqual({});
+      expect(resolveKlavLlmRouting(global, klavProject!)).toEqual({
+        anthropicProfile: "cliproxy",
+        openaiProfile: "openai",
+        profiles: ["cliproxy", "openai"],
+      });
+    }
+    expect(effectiveProjectKlav({ mode: "proxy", openaiProfile: "openai" }, {})).toEqual({});
+  });
+
+  test("secretsMode klav boots with a project that has no klav block and routes it through top-level profiles", () => {
+    const dir = tempDir("t3-klav-config-");
+    try {
+      const yaml = `secretsMode: klav\n${baseKlav}  anthropicProfile: cliproxy\n  openaiProfile: openai\n`;
+      const cfg = loadConfig(writeConfig(dir, yaml));
+      expect(cfg.secretsMode).toBe("klav");
+      expect(cfg.projects.app?.klav).toBeUndefined();
+      const klavProject = effectiveProjectKlav(cfg.klav, cfg.projects.app);
+      expect(resolveKlavLlmRouting(cfg.klav, klavProject!).profiles).toEqual(["cliproxy", "openai"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("projects without a klav block get no Klav when no top-level LLM profile is set or mode is agent", () => {
+    expect(effectiveProjectKlav({ mode: "proxy" }, {})).toBeNull();
+    expect(effectiveProjectKlav({ mode: "proxy" }, undefined)).toBeNull();
+    expect(effectiveProjectKlav(undefined, {})).toBeNull();
+    expect(effectiveProjectKlav({ mode: "agent", anthropicProfile: "cliproxy" }, {})).toBeNull();
+  });
+
+  test("a project klav block is kept as-is and still overrides and merges with top-level profiles", () => {
+    const global = { mode: "proxy" as const, anthropicProfile: "cliproxy", openaiProfile: "openai" };
+    const own = { profiles: ["github"], anthropicProfile: "anthropic", ttl: "2h" };
+    const klavProject = effectiveProjectKlav(global, { klav: own });
+    expect(klavProject).toBe(own);
+    expect(resolveKlavLlmRouting(global, klavProject!)).toEqual({
+      anthropicProfile: "anthropic",
+      openaiProfile: "openai",
+      profiles: ["github", "anthropic", "openai"],
+    });
+    const agentOwn = { project: "Work/app" };
+    expect(effectiveProjectKlav({ mode: "agent" }, { klav: agentOwn })).toBe(agentOwn);
   });
 
   test("dynamic projects accept and validate LLM profile names", () => {
@@ -458,6 +507,28 @@ describe("KlavCliProvider proxy sandbox delivery", () => {
       expect(script).toContain("export OPENAI_BASE_URL='http://127.0.0.1:8790/openai'");
       expect(script).toContain("export OPENAI_API_KEY='klav-placeholder'");
       expect(script).not.toContain("klav-tailnet-up");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a project without its own klav block starts klav sandbox and klav-forward with the top-level LLM profiles", async () => {
+    const dir = tempDir("t3-klav-cli-");
+    try {
+      const { bin, argsFile } = writeFakeKlav(dir);
+      const cfg = { ...globalKlav, bin, anthropicProfile: "cliproxy", openaiProfile: "openai" };
+      const provider = new KlavCliProvider(cfg);
+      const boat = new RecordingTransport() as RecordingTransport & KlavSandboxTransport;
+      const result = await provider.provisionForSandbox(boat, "vm1", effectiveProjectKlav(cfg, undefined)!);
+      expect(result).toEqual({ agentName: "sb-test", project: "cliproxy,openai" });
+
+      const args = readFileSync(argsFile, "utf8").trim().split("\n");
+      expect(args.slice(0, 2)).toEqual(["sandbox", "start"]);
+      expect(args[args.indexOf("--ttl") + 1]).toBe("8h");
+      expect(args.filter((x, i) => args[i - 1] === "--profile")).toEqual(["cliproxy", "openai"]);
+      const script = boat.scripts.join("\n");
+      expect(script).toContain("klav-forward up --daemon");
+      expect(script).toContain("export OPENAI_BASE_URL='http://127.0.0.1:8790/openai'");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
