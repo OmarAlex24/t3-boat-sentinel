@@ -34,6 +34,7 @@ import {
 import {
   DEFAULT_MAX_PARKED_SANDBOXES,
   DEFAULT_PARKED_TTL_HOURS,
+  effectiveProjectKlav,
   effectiveSecretsMode,
   hasAnyLlmProxy,
   resolveAutoKillRunawayConfig,
@@ -6479,12 +6480,13 @@ export class HubServer {
       lap("create");
       await this.lifecycle.materializeSyncCacheInSandbox(sandboxId);
 
-      if (effectiveProject.klav && this.klav) {
+      const klavProject = effectiveProjectKlav(this.config.klav, effectiveProject);
+      if (klavProject && this.klav) {
         emitStage("checkout", `VM ${sandboxId} created — attaching zero-trust Klav proxy...`, 40);
         notifyProgress("booting", `VM ${sandboxId} created — attaching zero-trust Klav proxy...`);
         // Runs alongside the file upload and repo sync; provisioning waits for it before T3 starts
         const klavStartedAt = Date.now();
-        klavTask = this.klav.provisionForSandbox(this.boat, sandboxId, effectiveProject.klav).then((prov) => {
+        klavTask = this.klav.provisionForSandbox(this.boat, sandboxId, klavProject).then((prov) => {
           klavAgentName = prov.agentName;
           parallelMs.klav = Date.now() - klavStartedAt;
           return prov;
@@ -6691,7 +6693,7 @@ export class HubServer {
   /** Klav settings of a project whose VMs get a fresh proxy sandbox on every wake; `null` otherwise. */
   private klavProxyProject(projectName: string): ProjectKlavConfig | null {
     if (this.config.klav?.mode !== "proxy" || !this.klav) return null;
-    return this.state.getAllProjects(this.config)[projectName]?.klav ?? null;
+    return effectiveProjectKlav(this.config.klav, this.state.getAllProjects(this.config)[projectName]);
   }
 
   async wakeHubSandbox(sandboxId: string): Promise<HubSandboxRecord> {

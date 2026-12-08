@@ -1349,6 +1349,20 @@ export interface ResolvedKlavLlmRouting {
   profiles: string[];
 }
 
+/**
+ * Klav settings a project's VMs are provisioned with, or `null` for no Klav. A project without its own
+ * `klav` block (including dynamic Hub projects and projects no longer configured) still gets a proxy
+ * sandbox in proxy mode when top-level `klav.anthropicProfile`/`openaiProfile` give it LLM routing.
+ */
+export function effectiveProjectKlav(
+  globalKlav: Pick<KlavGlobalConfig, "mode" | "anthropicProfile" | "openaiProfile"> | undefined,
+  project: Pick<ProjectConfig, "klav"> | undefined,
+): ProjectKlavConfig | null {
+  if (project?.klav) return project.klav;
+  if (globalKlav?.mode === "proxy" && (globalKlav.anthropicProfile || globalKlav.openaiProfile)) return {};
+  return null;
+}
+
 /** Project Klav routing with top-level LLM profile defaults applied. */
 export function resolveKlavLlmRouting(
   globalKlav: Pick<KlavGlobalConfig, "anthropicProfile" | "openaiProfile"> | undefined,
