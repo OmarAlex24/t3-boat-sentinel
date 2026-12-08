@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfig, type SentinelConfig } from "./config.ts";
+import { DEFAULT_CI_CACHE_HOOK_PATH, loadConfig, type SentinelConfig } from "./config.ts";
 import { LifecycleManager } from "./lifecycle.ts";
 import type { ExecResult, LegacyBoatClient, SandboxInfo } from "./providers/types.ts";
 import { StateStore } from "./state.ts";
@@ -67,6 +67,53 @@ describe("project bashEnv config", () => {
         'Project "app": `bashEnv` must be an absolute path safe for a systemd Environment= line',
       );
     }
+  });
+});
+
+describe("project ciCache config", () => {
+  test("resolves the default hook for ciCache: true", () => {
+    const configured = loadConfig(writeConfig("    ciCache: true\n"));
+    expect(configured.projects.app!.ciCache).toBe(true);
+    expect(configured.projects.app!.bashEnv).toBe(DEFAULT_CI_CACHE_HOOK_PATH);
+  });
+
+  test("resolves a custom hookPath only when the object enables ciCache", () => {
+    const hook = "/opt/ci-cache/hook.sh";
+    const enabled = loadConfig(writeConfig(`    ciCache:\n      enabled: true\n      hookPath: ${JSON.stringify(hook)}\n`));
+    expect(enabled.projects.app!.bashEnv).toBe(hook);
+
+    const missingEnabled = loadConfig(writeConfig(`    ciCache:\n      hookPath: ${JSON.stringify(hook)}\n`));
+    expect(missingEnabled.projects.app!.bashEnv).toBeUndefined();
+    const disabled = loadConfig(writeConfig(`    ciCache:\n      enabled: false\n      hookPath: ${JSON.stringify(hook)}\n`));
+    expect(disabled.projects.app!.bashEnv).toBeUndefined();
+    expect(loadConfig(writeConfig("    ciCache: false\n")).projects.app!.bashEnv).toBeUndefined();
+  });
+
+  test("an explicit bashEnv takes precedence over ciCache", () => {
+    const explicit = "/opt/custom/bash-env.sh";
+    const configured = loadConfig(
+      writeConfig(`    ciCache:\n      enabled: true\n      hookPath: /opt/ci-cache/hook.sh\n    bashEnv: ${JSON.stringify(explicit)}\n`),
+    );
+    expect(configured.projects.app!.bashEnv).toBe(explicit);
+  });
+
+  test("validates hookPath with the bashEnv safety rules", () => {
+    for (const value of ["relative/hook.sh", "", "/has space/hook.sh", "/with$dollar", "/with%specifier", "/with'quote", '/with"quote', "/with\\backslash", "/with=equals"]) {
+      expect(() => loadConfig(writeConfig(`    ciCache:\n      enabled: true\n      hookPath: ${JSON.stringify(value)}\n`))).toThrow(
+        'Project "app": `ciCache.hookPath` must be an absolute path safe for a systemd Environment= line',
+      );
+    }
+  });
+
+  test("rejects non-boolean ciCache values and non-boolean enabled", () => {
+    for (const yaml of ["42", '"yes"', "null", "[true]"]) {
+      expect(() => loadConfig(writeConfig(`    ciCache: ${yaml}\n`))).toThrow(
+        'Project "app": `ciCache` must be true, false, or an object',
+      );
+    }
+    expect(() => loadConfig(writeConfig("    ciCache:\n      enabled: yes\n"))).toThrow(
+      'Project "app": `ciCache.enabled` must be true or false',
+    );
   });
 });
 
@@ -150,7 +197,7 @@ function makeLifecycle(dir: string): { lifecycle: LifecycleManager; boat: Record
   return { lifecycle: new LifecycleManager(config, new StateStore(dir, config), boat), boat };
 }
 
-async function provisionCommand(bashEnv?: string): Promise<string> {
+async function provisionCommand(bashEnv?: string, ciCache?: boolean | { enabled?: boolean; hookPath?: string }): Promise<string> {
   const dir = tempDir("t3-bash-env-provision-");
   const { lifecycle, boat } = makeLifecycle(dir);
   await lifecycle.provisionStandaloneVm({
@@ -163,6 +210,7 @@ async function provisionCommand(bashEnv?: string): Promise<string> {
       snapshot: "env-my-app",
       workdir: "/home/user/my-app",
       ...(bashEnv ? { bashEnv } : {}),
+      ...(ciCache !== undefined ? { ciCache } : {}),
     },
     watchdogSecret: "watchdog-secret",
     llmToken: null,
@@ -180,6 +228,12 @@ describe("project bashEnv provisioning command", () => {
 
   test("adds only T3_BASH_ENV when bashEnv is configured", async () => {
     await expect(provisionCommand("/home/user/.ci-cache/ci-cache-hook.sh")).resolves.toBe(
+      "T3_VERSION='0.1.0' T3_CHANNEL='stable' SLOT_ENV_ID='env' SLOT_LABEL='Boat' MINT_UPSTREAM_TOKEN=0 PROJECT_WORKDIR='/home/user/my-app' PROJECT_TITLE='my-app' T3_BASH_ENV='/home/user/.ci-cache/ci-cache-hook.sh' bash ~/.t3-sentinel/provision-base.sh",
+    );
+  });
+
+  test("resolves T3_BASH_ENV from ciCache even when the object was not loaded from YAML", async () => {
+    await expect(provisionCommand(undefined, true)).resolves.toBe(
       "T3_VERSION='0.1.0' T3_CHANNEL='stable' SLOT_ENV_ID='env' SLOT_LABEL='Boat' MINT_UPSTREAM_TOKEN=0 PROJECT_WORKDIR='/home/user/my-app' PROJECT_TITLE='my-app' T3_BASH_ENV='/home/user/.ci-cache/ci-cache-hook.sh' bash ~/.t3-sentinel/provision-base.sh",
     );
   });
