@@ -1513,6 +1513,7 @@ export class LifecycleManager {
     // kept the folder without its `.git` (a snapshot that lost the bake's early writes, its Bun cache truncated too)
     const lostCheckout = repoSync?.status === "skipped" && repoSync.reason === "not-a-repository" && !!project?.repo;
     if (repoSync?.status === "skipped" && (repoSync.reason === "no-workdir" || lostCheckout) && project) {
+      if (this.config.gatewayPolicy?.catalog?.requireExistingCheckout) throw new Error("Project checkout is unavailable");
       if (project.repo) {
         console.warn(
           `[sync] ${projectName} on ${sandboxId}: ${project.workdir} ${lostCheckout ? "is not a git repository" : "missing"} in snapshot; cloning ${project.repo} as fallback`,

@@ -540,6 +540,7 @@ export class StateStore {
   }
 
   getAllProjects(config: SentinelConfig): Record<string, ProjectConfig> {
+    if (config.gatewayPolicy?.catalog?.configuredOnly) return config.projects;
     return { ...config.projects, ...(this.data.dynamicProjects ?? {}) };
   }
 

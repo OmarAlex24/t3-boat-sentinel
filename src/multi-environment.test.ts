@@ -443,6 +443,32 @@ describe("multi-environment config", () => {
 });
 
 describe("multi-environment Sentinel runtime", () => {
+  test("a configured-only catalog leaves sibling dynamic projects available", async () => {
+    const cfg = multiConfig(tempDir());
+    cfg.environments!.instabox.gatewayPolicy = { catalog: { configuredOnly: true } };
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: {
+        boat: new MiniProvider("standard", "http://127.0.0.1:1"),
+        instabox: new MiniProvider("configured", "http://127.0.0.1:1"),
+      },
+    });
+    cleanups.push(() => handle.stop());
+    const workdir = tempDir();
+    for (const env of handle.environments.values()) env.state.addDynamicProject("user-added", { workdir, snapshot: "user-added" });
+    const projects = async (env: string) => {
+      const request = new Request(`http://localhost/api/status?env=${env}`, {
+        headers: { authorization: `Bearer ${cfg.controlSecret}` },
+      });
+      const response = await handle.control.handle(request);
+      expect(response.status).toBe(200);
+      const status = await response.json() as { projects: { name: string }[] };
+      return status.projects.map(({ name }) => name);
+    };
+    expect(await projects("boat")).toContain("user-added");
+    expect(await projects("instabox")).not.toContain("user-added");
+  });
+
   test("routes HTTP, WebSocket RPC, watchdog, control API, and busy detection by owning environment", async () => {
     const boatVm = startFakeVm("boatvm");
     const instaVm = startFakeVm("instavm");

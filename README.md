@@ -39,6 +39,10 @@ Set `t3.loopbackOnly: true` when the sandbox backend can relay port 3773 to gues
 
 Embedders can receive copied VM shell observations and launch failures with `onHubEvent(event, envId)`. A caller that has its own idle detector can supply `confirmIdle(signal)` to `sleepHubSandbox`. Sentinel evaluates it after caching the threads and before closing the bridge. Return false when the VM is busy or its state cannot be verified. The check is bounded by the park check timeout and applies when that call starts the sleep. Use it with an idle detector that accounts for work already in flight and owns the pause schedule. Watchdog-triggered pauses follow Sentinel's built-in policy. The callback should observe guest state without asking the Hub to perform another sleep or wake.
 
+### Catalog policy
+
+Set `gatewayPolicy.catalog` when constructing Sentinel in code. Set `configuredOnly` to omit saved dynamic projects from the catalog. Set `requireExistingCheckout` to require the provisioned checkout and fail if it is missing. In a multi-environment instance, set the policy on the environment that owns the catalog. Other environments retain their normal catalog and checkout handling.
+
 ## Architecture (Hub Mode — Recommended)
 
 ![t3-boat-sentinel architecture](docs/architecture.svg)

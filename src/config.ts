@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import YAML from "yaml";
+import type { GatewayPolicy } from "./gateway-policy.ts";
 import { PROVIDER_INSTANCE_ID_RE } from "./provider-sessions.ts";
 import type { SyncDirConfig } from "./sync-dirs.ts";
 import { normalizeAutoKillRunawayConfig, type AutoKillRunawayConfig, type ResolvedAutoKillRunawayConfig } from "./watchdog-runaway.ts";
@@ -607,6 +608,7 @@ export interface BoatConfig {
 export type VmHealthConfig = Partial<VmHealthThresholds>;
 
 export interface EnvironmentEntryConfig {
+  gatewayPolicy?: GatewayPolicy;
   /** Mark as default environment (inherits root `stateDir` so existing Boat deployments need zero migration). */
   default?: boolean;
   /** Public hostname for this environment's T3 Hub (e.g. "instabox.example.com"). */
@@ -641,6 +643,7 @@ export interface ResolvedEnvironmentConfig {
 }
 
 export interface SentinelConfig {
+  gatewayPolicy?: GatewayPolicy;
   domain: string;
   controlHost: string;
   listenHost: string;
@@ -1639,6 +1642,9 @@ export function resolveEnvironmentConfigs(config: SentinelConfig): ResolvedEnvir
   if (config.hub?.ingress !== undefined) {
     throw new Error('Config invalid: root "hub.ingress" is not allowed when "environments" is configured; set ingress under each environment that needs it.');
   }
+  if (config.gatewayPolicy) {
+    throw new Error('Config invalid: set gatewayPolicy on the named environment it belongs to.');
+  }
 
   const entries = Object.entries(config.environments);
   const defaultId = entries.find(([, entry]) => entry.default === true)?.[0] ?? entries[0]?.[0] ?? "default";
@@ -1692,6 +1698,7 @@ export function resolveEnvironmentConfigs(config: SentinelConfig): ResolvedEnvir
       provider: entry.provider,
       slots: isDefault ? rootSlots : [],
       projects: namespaceProjectsForEnvironment(rootProjects, id, isDefault, rootBoat.baseSnapshot, boat.baseSnapshot),
+      gatewayPolicy: entry.gatewayPolicy,
     };
     return {
       id,
