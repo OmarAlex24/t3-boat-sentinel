@@ -8542,6 +8542,60 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(purgeScript).not.toContain("cog_HUB-SECRET");
     });
 
+    test("wake cleanup removes the companion marker only when it removes a sentinel-owned dangling symlink", () => {
+      const { store } = storeWith({ settings: devinSettings({ agentId: "devin" }), files: {} });
+      const script = store.remoteWakeCleanupScript(DEVIN_ID);
+      expect(script).toBeTruthy();
+      const sentinelTarget = (tmpfsRoot: string) => join(tmpfsRoot, providerSessionTmpfsAuthId(CREDS_VM), "credentials.toml");
+
+      const runCase = (arrange: (paths: { credPath: string; tmpfsRoot: string }) => void) => {
+        const home = fakeVmHome();
+        const shmDir = mkdtempSync(join(tmpdir(), "t3-sentinel-wake-shm-"));
+        cleanups.push(() => rmSync(shmDir, { recursive: true, force: true }));
+        const tmpfsRoot = join(shmDir, ".t3-sentinel-auth");
+        const credPath = join(home, CREDS_VM);
+        mkdirSync(dirname(credPath), { recursive: true });
+        const flagPath = join(home, FLAG_VM);
+        mkdirSync(dirname(flagPath), { recursive: true });
+        writeFileSync(flagPath, devinFlag);
+        arrange({ credPath, tmpfsRoot });
+
+        const isolatedScript = script!.replaceAll(PROVIDER_SESSION_TMPFS_ROOT, tmpfsRoot);
+        const proc = Bun.spawnSync(["bash", "-c", isolatedScript], { env: { ...process.env, HOME: home } });
+        expect(proc.exitCode).toBe(0);
+        expect(proc.stderr.toString()).toBe("");
+        return { credPath, flagPath };
+      };
+
+      const sentinelDangling = runCase(({ credPath, tmpfsRoot }) => symlinkSync(sentinelTarget(tmpfsRoot), credPath));
+      expect(() => lstatSync(sentinelDangling.credPath)).toThrow();
+      expect(existsSync(sentinelDangling.flagPath)).toBe(false);
+
+      const outsideDangling = runCase(({ credPath, tmpfsRoot }) => {
+        symlinkSync(join(dirname(tmpfsRoot), "outside-credentials.toml"), credPath);
+      });
+      expect(lstatSync(outsideDangling.credPath).isSymbolicLink()).toBe(true);
+      expect(existsSync(outsideDangling.flagPath)).toBe(true);
+
+      const absentCredential = runCase(() => {});
+      expect(existsSync(absentCredential.credPath)).toBe(false);
+      expect(existsSync(absentCredential.flagPath)).toBe(true);
+
+      const liveSymlink = runCase(({ credPath, tmpfsRoot }) => {
+        const target = sentinelTarget(tmpfsRoot);
+        mkdirSync(dirname(target), { recursive: true });
+        writeFileSync(target, devinCreds("cog_LIVE-SYMLINK"), { mode: 0o600 });
+        symlinkSync(target, credPath);
+      });
+      expect(lstatSync(liveSymlink.credPath).isSymbolicLink()).toBe(true);
+      expect(existsSync(liveSymlink.credPath)).toBe(true);
+      expect(existsSync(liveSymlink.flagPath)).toBe(true);
+
+      const realFile = runCase(({ credPath }) => writeFileSync(credPath, devinCreds("cog_REAL-FILE"), { mode: 0o600 }));
+      expect(lstatSync(realFile.credPath).isSymbolicLink()).toBe(false);
+      expect(existsSync(realFile.flagPath)).toBe(true);
+    });
+
     test("Hub: sleep -> forget() -> wake removes dangling credential symlinks and the companion marker", async () => {
       const vm = startFakeVmT3Server("vm-devin-forget-wake", {
         configSnapshot: { providers: devinProviders("authenticated"), settings: {} },
@@ -8565,9 +8619,12 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
 
       const home = fakeVmHome();
       boat.vmHome = home;
+      const shmDir = mkdtempSync(join(tmpdir(), "t3-sentinel-forget-wake-shm-"));
+      cleanups.push(() => rmSync(shmDir, { recursive: true, force: true }));
+      const tmpfsRoot = join(shmDir, ".t3-sentinel-auth");
       const credPath = join(home, CREDS_VM);
       mkdirSync(dirname(credPath), { recursive: true });
-      symlinkSync(`${PROVIDER_SESSION_TMPFS_ROOT}/${providerSessionTmpfsAuthId(CREDS_VM)}/credentials.toml`, credPath);
+      symlinkSync(join(tmpfsRoot, providerSessionTmpfsAuthId(CREDS_VM), "credentials.toml"), credPath);
       const flagPath = join(home, FLAG_VM);
       mkdirSync(dirname(flagPath), { recursive: true });
       writeFileSync(flagPath, devinFlag);
@@ -8578,7 +8635,8 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       boat.execHook = (_id, script) => {
         if (!script.includes("t3s_valid_session")) return undefined;
         cleanupRan = true;
-        const proc = Bun.spawnSync(["bash", "-c", script], { env: { ...process.env, HOME: home } });
+        const isolatedScript = script.replaceAll(PROVIDER_SESSION_TMPFS_ROOT, tmpfsRoot);
+        const proc = Bun.spawnSync(["bash", "-c", isolatedScript], { env: { ...process.env, HOME: home } });
         return Promise.resolve({ exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() });
       };
       await handle.hub!.wakeHubSandbox(sandboxId);
@@ -8587,6 +8645,46 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(() => lstatSync(credPath)).toThrow();
       expect(existsSync(flagPath)).toBe(false);
       expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("running");
+    });
+
+    test("Hub: wake continues when dangling session cleanup fails", async () => {
+      const vm = startFakeVmT3Server("vm-devin-cleanup-fails", {
+        configSnapshot: { providers: devinProviders("authenticated"), settings: {} },
+      });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat, dir } = await startHubWithVm(vm, "t3-sentinel-devin-cleanup-fails-", {
+        persistProviderSessions: [DEVIN_ID],
+        beforeStart: (d) => {
+          mkdirSync(storedDir(d), { recursive: true, mode: 0o700 });
+          writeFileSync(join(storedDir(d), "credentials.toml"), devinCreds("cog_CLEANUP-FAIL"), { mode: 0o600 });
+          writeFileSync(join(storedDir(d), "acp-auth.json"), devinFlag, { mode: 0o600 });
+        },
+      });
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-devin-cleanup-fails");
+      const sandboxId = handle.state.listHubSandboxes()[0]!.sandboxId;
+      await handle.hub!.sleepHubSandbox(sandboxId);
+      expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("sleeping");
+      expect(handle.lifecycle.providerSessions.forget(DEVIN_ID)).toEqual({ removed: true });
+      expect(existsSync(storedDir(dir))).toBe(false);
+
+      const stopsBefore = boat.stopped.filter((id) => id === sandboxId).length;
+      boat.execHook = (_id, script) => {
+        if (!script.includes("t3s_valid_session")) return undefined;
+        return Promise.reject(new Error("cleanup exec timed out"));
+      };
+      const warnings: string[] = [];
+      const warn = console.warn;
+      console.warn = (...args: unknown[]) => void warnings.push(args.map(String).join(" "));
+      try {
+        await handle.hub!.wakeHubSandbox(sandboxId);
+      } finally {
+        console.warn = warn;
+      }
+
+      expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("running");
+      expect(boat.stopped.filter((id) => id === sandboxId)).toHaveLength(stopsBefore);
+      expect(warnings.some((w) => w.includes("[sessions] wake cleanup failed") && w.includes("cleanup exec timed out"))).toBe(true);
     });
 
     test("provision-base.sh installs staged files at the same path under $HOME; the bake wipes and refuses Devin sign-ins", () => {

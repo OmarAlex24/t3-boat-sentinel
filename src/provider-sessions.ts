@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import type { SentinelConfig } from "./config.ts";
+import { redactForLog } from "./hub-wake.ts";
 import { shellQuote } from "./providers/boat-api.ts";
 import type { SandboxProvider } from "./providers/types.ts";
 
@@ -269,31 +270,35 @@ export class ProviderSessionStore {
     const files = resolveFiles(spec, instanceId);
     const credentials = files.filter((file) => !file.spec.companion);
     if (credentials.length === 0) return null;
-    const commands = ["t3s_valid_session=0"];
+    const commands = ["t3s_valid_session=0", "t3s_removed_sentinel_link=0"];
     for (const file of credentials) {
       const path = `$HOME/${file.homePath}`;
       commands.push(
         `if [ -e "${path}" ]; then t3s_valid_session=1; fi`,
-        `if [ -L "${path}" ] && [ ! -e "${path}" ]; then target="$(readlink "${path}" 2>/dev/null || true)"; case "$target" in ${shellQuote(PROVIDER_SESSION_TMPFS_ROOT)}/*) rm -f "${path}" ;; esac; fi`,
+        `if [ -L "${path}" ] && [ ! -e "${path}" ]; then target="$(readlink "${path}" 2>/dev/null || true)"; case "$target" in ${shellQuote(PROVIDER_SESSION_TMPFS_ROOT)}/*) if rm -f "${path}"; then t3s_removed_sentinel_link=1; fi ;; esac; fi`,
       );
     }
     const companions = files.filter((file) => file.spec.companion);
     if (companions.length > 0) {
       const removals = companions.map((file) => `rm -f "$HOME/${file.homePath}"`).join("; ");
-      commands.push(`if [ "$t3s_valid_session" != 1 ]; then ${removals}; fi`);
+      commands.push(`if [ "$t3s_valid_session" != 1 ] && [ "$t3s_removed_sentinel_link" = 1 ]; then ${removals}; fi`);
     }
     return commands.join("; ");
   }
 
   async cleanupDanglingSessionsOnWake(sandboxId: string): Promise<void> {
-    const stored = new Set(this.listStored());
-    const script = this.enabledInstances()
-      .filter((instanceId) => !stored.has(instanceId))
-      .map((instanceId) => this.remoteWakeCleanupScript(instanceId))
-      .filter((script): script is string => script !== null)
-      .join("\n");
-    if (!script) return;
-    await this.boat.execOk(sandboxId, script, 10);
+    try {
+      const stored = new Set(this.listStored());
+      const script = this.enabledInstances()
+        .filter((instanceId) => !stored.has(instanceId))
+        .map((instanceId) => this.remoteWakeCleanupScript(instanceId))
+        .filter((script): script is string => script !== null)
+        .join("\n");
+      if (!script) return;
+      await this.boat.execOk(sandboxId, script, 10);
+    } catch (err) {
+      console.warn(`[sessions] wake cleanup failed for ${sandboxId}; continuing wake: ${redactForLog(err)}`);
+    }
   }
 
   enabledInstances(): string[] {

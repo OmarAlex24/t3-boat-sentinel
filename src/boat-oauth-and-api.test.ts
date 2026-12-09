@@ -727,6 +727,10 @@ hub:
 
       // Rows copied forward from an older install are scrubbed once during startup, before the
       // dashboard can use this database. New writes remain covered by the immediate hook above.
+      // The raw-byte checks below require rollback journaling: WAL can defer zeroing the main db
+      // file until a checkpoint or close.
+      const journalMode = (db.query("PRAGMA journal_mode").get() as { journal_mode?: string }).journal_mode;
+      expect(journalMode).not.toBe("wal");
       db.run("UPDATE account SET accessToken = 'preexisting_access', refreshToken = 'preexisting_refresh', idToken = 'preexisting_id' WHERE providerId = 'boat'");
       const legacyTokens = ["preexisting_access", "preexisting_refresh", "preexisting_id"];
       const beforeRestart = readFileSync(join(dir, "auth.sqlite"));
