@@ -94,6 +94,7 @@ export const DEFAULT_T3_PERMISSIONS = [
   "access:write",
   "relay:read",
   "relay:write",
+  "relay:configure",
 ] as const;
 
 export function randomToken(bytes = 32): string {

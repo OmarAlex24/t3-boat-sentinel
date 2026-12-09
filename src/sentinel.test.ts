@@ -1585,7 +1585,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     const uploads: Array<{ attachmentId: string; payload: Record<string, unknown>; contentType: string | null; bytes: Uint8Array }> = [];
     /** Active threads this VM holds, as rows its shell snapshot lists (like a real VM after a reconnect). */
     const threads = new Map<string, Record<string, unknown>>();
-    let vmSettings = (opts.configSnapshot?.settings ?? null) as Record<string, unknown> | null;
+    let vmSettings = (opts.configSnapshot?.settings ?? (opts.applySettings ? { providerInstances: {} } : null)) as Record<string, unknown> | null;
     const seenMethods: Array<{ tag: string; payload: unknown }> = [];
     /** The `message.dispatch` commands this VM took (each `commandId` once, like T3's receipts). */
     const acceptedMessages: Array<Record<string, unknown>> = [];
@@ -1974,13 +1974,18 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
             );
             return;
           }
+          if (frame.tag === "orchestration.subscribePromptSuggestion" || frame.tag === "subscribeHtmlPreviewTheme") {
+            vcsStreams.set(frame.id, { ws, tag: frame.tag });
+            ws.sendText(JSON.stringify({ _tag: "Chunk", requestId: frame.id, values: [readAnswers.get(frame.tag) ?? {}] }));
+            return;
+          }
           if (readAnswers.has(frame.tag)) {
             const answer = readAnswers.get(frame.tag);
             if (answer === READ_FAILS) {
               ws.sendText(
                 JSON.stringify({ _tag: "Exit", requestId: frame.id, exit: { _tag: "Failure", cause: [{ _tag: "Die", defect: "git broke" }] } }),
               );
-            } else if (frame.tag === "subscribeVcsStatus" || frame.tag === "subscribeVcsBranch") {
+            } else if (frame.tag === "subscribeVcsStatus" || frame.tag === "subscribeVcsBranch" || frame.tag === "workflows.counts" || frame.tag === "workflows.subscribe") {
               vcsStreams.set(frame.id, { ws, tag: frame.tag });
               ws.sendText(JSON.stringify({ _tag: "Chunk", requestId: frame.id, values: [answer] }));
             } else {
@@ -4618,9 +4623,22 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     /** One running chat on a VM that parks settled chats; nothing settled yet. */
     async function chatOnParkingHub(
       prefix: string,
-      opts: { failCommands?: string[]; applyArchive?: boolean; failShellRead?: boolean; archiveAction?: "delete" | "stop" } = {},
+      opts: {
+        failCommands?: string[];
+        applyArchive?: boolean;
+        failShellRead?: boolean;
+        archiveAction?: "delete" | "stop";
+        applySettings?: boolean;
+        configSnapshot?: Record<string, unknown>;
+      } = {},
     ) {
-      const vm = startFakeVmT3Server(prefix, { failCommands: opts.failCommands, applyArchive: opts.applyArchive, failShellRead: opts.failShellRead });
+      const vm = startFakeVmT3Server(prefix, {
+        failCommands: opts.failCommands,
+        applyArchive: opts.applyArchive,
+        failShellRead: opts.failShellRead,
+        applySettings: opts.applySettings,
+        configSnapshot: opts.configSnapshot,
+      });
       cleanups.push(() => vm.server.stop(true));
       const hub = await startHubWithVm(vm, `t3-sentinel-hub-${prefix}-`, {
         patchConfig: (cfg) => {
@@ -4650,7 +4668,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     }
 
     /** Calls a Hub MCP tool with a token paired under `label`, like an MCP client (T3 Code Desktop, zumith...). */
-    async function mcpTool(handle: SentinelServerHandle, cfg: SentinelConfig, label: string, name: string, args: Record<string, unknown>) {
+    async function mcpTool(handle: SentinelServerHandle, cfg: SentinelConfig, label: string, name: string, args: Record<string, unknown>, tokenOverride?: string) {
       const base = `http://127.0.0.1:${handle.server.port}`;
       const tok = (await (
         await fetch(`${base}/api/token`, {
@@ -4661,7 +4679,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       ).json()) as { token: string };
       const res = await fetch(`${base}/mcp`, {
         method: "POST",
-        headers: { host: "boat.boat.example.com", authorization: `Bearer ${tok.token}`, "content-type": "application/json" },
+        headers: { host: "boat.boat.example.com", authorization: `Bearer ${tokenOverride ?? tok.token}`, "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
       });
       const body = (await res.json()) as { result: { isError?: boolean; structuredContent: Record<string, unknown> } };
@@ -4752,6 +4770,387 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       ).toBe(true);
       expect(logged.find((l) => l.includes("t3_thread_organize by"))).toContain("-> VM parked");
     });
+
+    test("T3 0.1.16 MCP parity tools: environment preferences, MCP server secrets, groups, metadata, force stop and worktree status", async () => {
+      const { vm, handle, cfg, client, sandboxId } = await chatOnParkingHub("mcp-016", { applySettings: true });
+
+      const env0 = await mcpTool(handle, cfg, "parity", "t3_environment_read", {});
+      expect(env0.result.isError).toBeUndefined();
+      expect(env0.result.structuredContent).toMatchObject({
+        environmentId: handle.state.ensureHub().environmentId,
+        label: expect.any(String),
+        serverVersion: expect.any(String),
+        preferences: expect.objectContaining({ newWorktreesStartFromOrigin: true, enableProviderUpdateChecks: true }),
+      });
+      expect(String(env0.result.structuredContent.serverVersion)).not.toBe("");
+
+      const pref = await mcpTool(handle, cfg, "parity", "t3_environment_preferences_update", {
+        newWorktreesStartFromOrigin: false,
+        enableProviderUpdateChecks: false,
+        defaultThreadEnvMode: "worktree",
+        backgroundActivity: { profile: "performance" },
+        sourceControlWritingStyle: { mode: "custom", customInstructions: "Write crisp commits", followChangeRequestTemplates: false },
+      });
+      expect(pref.result.isError).toBeUndefined();
+      expect(pref.result.structuredContent).toMatchObject({
+        defaultThreadEnvMode: "worktree",
+        newWorktreesStartFromOrigin: false,
+        enableProviderUpdateChecks: false,
+        backgroundActivity: { profile: "performance" },
+      });
+
+      const put = await mcpTool(handle, cfg, "parity", "t3_mcp_server_update", {
+        name: "docs",
+        server: {
+          enabled: true,
+          command: "docs-server",
+          args: ["--stdio"],
+          env: { API_KEY: { stored: false } },
+        },
+      });
+      // `{stored:false}` is invalid input: only strings or `{stored:true}` preservations are accepted
+      expect(put.result.isError).toBe(true);
+      const put2 = await mcpTool(handle, cfg, "parity", "t3_mcp_server_update", {
+        name: "docs",
+        server: { enabled: true, command: "docs-server", args: ["--stdio"], env: { PUBLIC: "yes" } },
+      });
+      expect(put2.result.isError).toBeUndefined();
+      const readServers = await mcpTool(handle, cfg, "parity", "t3_mcp_servers_read", {});
+      const docs = (readServers.result.structuredContent.servers as Record<string, any>).docs;
+      expect(docs).toMatchObject({ enabled: true, command: "docs-server", args: ["--stdio"], env: { PUBLIC: "yes" } });
+      expect(JSON.stringify(docs)).not.toContain("secret");
+
+      const configure = await mcpTool(handle, cfg, "parity", "t3_thread_configure", { threadId: "thread-p" });
+      expect(configure.result.isError).toBeUndefined();
+      expect(configure.result.structuredContent).toMatchObject({ threadId: "thread-p", modelSelection: expect.any(Object), runtimeMode: expect.any(String) });
+      const setModel = await mcpTool(handle, cfg, "parity", "t3_thread_configure", {
+        threadId: "thread-p",
+        modelSelection: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
+      });
+      expect(setModel.result.isError).toBeUndefined();
+      expect(vm.seenMethods.some((m) => m.tag === "orchestration.dispatchCommand" && (m.payload as any).type === "thread.model-selection.set")).toBe(true);
+
+      const rename = await mcpTool(handle, cfg, "parity", "t3_thread_update", { threadId: "thread-p", action: "rename", title: "Renamed parity" });
+      expect(rename.result.isError).toBeUndefined();
+      expect(rename.result.structuredContent).toMatchObject({ threadId: "thread-p", action: "rename", title: "Renamed parity" });
+      expect(vm.seenMethods.some((m) => (m.payload as any).type === "thread.metadata.update" && (m.payload as any).title === "Renamed parity")).toBe(true);
+
+      const groupOff = await mcpTool(handle, cfg, "parity", "t3_thread_group", { threadId: "thread-p", action: "group", group: { id: "off", name: "Off" } });
+      expect(groupOff.result.isError).toBe(true);
+      expect(String((groupOff.result.structuredContent as any).message ?? "")).toContain("Thread groups is off");
+
+      client.request("enable-groups", "server.updateSettings", { patch: { threadGroupsEnabled: true } });
+      expect(exitOf(await exitFrame(client, "enable-groups"))._tag).toBe("Success");
+
+      const group = await mcpTool(handle, cfg, "parity", "t3_thread_group", {
+        threadId: "thread-p",
+        action: "group",
+        group: { id: "grp", name: "Important" },
+      });
+      expect(group.result.isError).toBeUndefined();
+      const dispatchedGroup = vm.seenMethods.find((m) => (m.payload as any).type === "thread.group.set");
+      expect(dispatchedGroup).toBeTruthy();
+      expect((dispatchedGroup!.payload as any).expectedGroup).toBeNull();
+
+      const force = await mcpTool(handle, cfg, "parity", "t3_thread_force_stop", { threadId: "thread-p", runId: "run-1" });
+      expect(force.result.isError).toBeUndefined();
+      expect(vm.seenMethods.some((m) => m.tag === "orchestration.forceStopThread" && (m.payload as any).runId === "run-1")).toBe(true);
+
+      const worktree = await mcpTool(handle, cfg, "parity", "t3_worktree_status", { threadId: "thread-p" });
+      expect(worktree.result.isError).toBeUndefined();
+      expect(worktree.result.structuredContent).toMatchObject({
+        attached: true,
+        worktreePath: expect.any(String),
+        projectWorkspaceRoot: expect.any(String),
+        defaultStartFromOrigin: false,
+      });
+
+      // Read-only clients can read but every mutating parity tool is refused before touching settings or the VM.
+      const roProbe = await mcpTool(handle, cfg, "readonly-probe", "t3_environment_read", {});
+      expect(roProbe.result.isError).toBeUndefined();
+      handle.state.updateHub((h) => {
+        const c = h.clients.find((x) => x.label === "readonly-probe");
+        if (c) c.access = "read-only";
+      });
+      const ro = await mcpTool(handle, cfg, "readonly-probe", "t3_environment_preferences_update", { enableProviderUpdateChecks: true }, roProbe.token);
+      expect(ro.result.isError).toBe(true);
+      expect(String((ro.result.structuredContent as any).message ?? "")).toContain("full access");
+      const roGroup = await mcpTool(handle, cfg, "readonly-probe", "t3_thread_group", {
+        threadId: "thread-p",
+        action: "ungroup",
+      }, roProbe.token);
+      expect(roGroup.result.isError).toBe(true);
+
+      // Sleeping/parked grouping is recorded by the Hub without waking or failing, and appears in shell/MCP list data.
+      vm.pushThreadRow("thread-p", { status: "idle", activeRunId: null, settledAt: new Date().toISOString() });
+      await client.waitForFrame(shellThreadUpdate("thread-p", (t) => typeof t.settledAt === "string"));
+      await handle.hub!.sleepHubSandbox(sandboxId);
+      const parkedGroup = await mcpTool(handle, cfg, "parity", "t3_thread_group", {
+        threadId: "thread-p",
+        action: "group",
+        group: { id: "parked", name: "Parked group" },
+      });
+      expect(parkedGroup.result.isError).toBeUndefined();
+      const queued = handle.state.getHubSandbox(sandboxId)?.queuedCommands?.filter((c) => c.threadId === "thread-p") ?? [];
+      expect(queued.some((c) => c.payload.type === "thread.group.set" && (c.payload as any).group?.id === "parked")).toBe(true);
+      const listed = await mcpTool(handle, cfg, "parity", "t3_thread_list", { allProjects: true });
+      expect((listed.result.structuredContent.threads as Array<any>).find((t) => t.threadId === "thread-p")?.group).toEqual({ id: "parked", name: "Parked group" });
+      expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("sleeping");
+      client.request("prompt-parked", "orchestration.subscribePromptSuggestion", { threadId: "thread-p" });
+      client.request("theme-parked", "subscribeHtmlPreviewTheme", { threadId: "thread-p", theme: "dark" });
+      await Bun.sleep(120);
+      expect(client.inbox.some((f) => f._tag === "Exit" && (f.requestId === "prompt-parked" || f.requestId === "theme-parked"))).toBe(false);
+    }, 20_000);
+
+    test("0.1.16 Hub-level metadata, quiet prompt streams, per-thread theme routing and keep-open workflows", async () => {
+      const vm1 = startFakeVmT3Server("route-a");
+      const vm2 = startFakeVmT3Server("route-b");
+      cleanups.push(() => vm1.server.stop(true), () => vm2.server.stop(true));
+      const hub = await startHubWithVm(vm1, "t3-sentinel-hub-routes-");
+      const client: HubClient = await connectHubClient(hub.handle, hub.cfg);
+      await launchThreadOnHub(client, "thread-a");
+
+      // Hub-level batch reads: no VM roundtrip, titles and project ids from the Hub shell rows.
+      vm1.seenMethods.length = 0;
+      client.request("titles", "orchestration.getThreadTitles", { threadIds: ["thread-a", "missing"] });
+      const titlesExit = exitOf(await exitFrame(client, "titles"));
+      expect(titlesExit._tag).toBe("Success");
+      expect((titlesExit as any).value).toEqual({ "thread-a": "Providers" });
+      client.request("linkmeta", "orchestration.getThreadLinkMetadata", { threadIds: ["thread-a", "missing"] });
+      const metaExit = exitOf(await exitFrame(client, "linkmeta"));
+      expect(metaExit._tag).toBe("Success");
+      expect((metaExit as any).value).toEqual({ "thread-a": { title: "Providers", projectId: hubProjectIdOf(hub.handle) } });
+      expect(vm1.seenMethods.some((m) => m.tag === "orchestration.getThreadLinkMetadata" || m.tag === "orchestration.getThreadTitles")).toBe(false);
+
+      // Awake chats forward both thread-scoped streams to their own VM.
+      client.request("prompt-live", "orchestration.subscribePromptSuggestion", { threadId: "thread-a" });
+      client.request("theme-live", "subscribeHtmlPreviewTheme", { threadId: "thread-a", theme: "dark" });
+      await until(() => vm1.seenMethods.some((m) => m.tag === "orchestration.subscribePromptSuggestion") && vm1.seenMethods.some((m) => m.tag === "subscribeHtmlPreviewTheme"));
+
+      // workflows subscriptions stay open locally at first and are adopted by the running VM.
+      vm1.seenMethods.length = 0;
+      vm1.readAnswers.set("workflows.counts", { needsYou: 0, active: 0, total: 0 });
+      vm1.readAnswers.set("workflows.subscribe", { type: "snapshot", workflows: [], runs: [] });
+      client.request("wf-counts", "workflows.counts", {});
+      client.request("wf-sub", "workflows.subscribe", {});
+      await until(() => vm1.seenMethods.some((m) => m.tag === "workflows.counts") && vm1.seenMethods.some((m) => m.tag === "workflows.subscribe"));
+      expect(client.inbox.some((f) => f._tag === "Exit" && (f.requestId === "wf-counts" || f.requestId === "wf-sub"))).toBe(false);
+
+      // A second thread's preview theme never goes to thread-a's VM: while its VM is absent it is quiet.
+      client.request("theme-missing", "subscribeHtmlPreviewTheme", { threadId: "thread-q", theme: "light" });
+      client.request("prompt-missing", "orchestration.subscribePromptSuggestion", { threadId: "thread-q" });
+      await Bun.sleep(150);
+      expect(client.inbox.some((f) => f._tag === "Exit" && (f.requestId === "theme-missing" || f.requestId === "prompt-missing"))).toBe(false);
+      expect(vm1.seenMethods.some((m) => (m.payload as any)?.threadId === "thread-q")).toBe(false);
+    }, 15_000);
+
+    test("0.1.16 quiet thread streams opened while asleep are adopted when the wake finishes", async () => {
+      const vm = startFakeVmT3Server("quiet-wake");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-quiet-wake-");
+      const client: HubClient = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-zz");
+      const sandboxId = handle.state.listHubSandboxes()[0].sandboxId;
+      await handle.hub!.sleepHubSandbox(sandboxId);
+      expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("sleeping");
+      client.request("prompt-asleep", "orchestration.subscribePromptSuggestion", { threadId: "thread-zz" });
+      client.request("theme-asleep", "subscribeHtmlPreviewTheme", { threadId: "thread-zz", theme: "dark" });
+      await Bun.sleep(120);
+      expect(client.inbox.some((f) => f._tag === "Exit" && (f.requestId === "prompt-asleep" || f.requestId === "theme-asleep"))).toBe(false);
+
+      const seenBefore = vm.seenMethods.length;
+      client.request("wake-send", "orchestration.dispatchCommand", {
+        type: "thread.turn.start",
+        commandId: "cmd-quiet-wake",
+        threadId: "thread-zz",
+        message: { messageId: "m-quiet-wake", text: "Wake up", attachments: [] },
+      });
+      expect((await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "wake-send", 5_000)).exit).toMatchObject({ _tag: "Success" });
+      expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("running");
+      await until(() => {
+        const after = vm.seenMethods.slice(seenBefore);
+        return (
+          after.some((m) => m.tag === "orchestration.subscribePromptSuggestion" && (m.payload as any)?.threadId === "thread-zz") &&
+          after.some((m) => m.tag === "subscribeHtmlPreviewTheme" && (m.payload as any)?.threadId === "thread-zz")
+        );
+      });
+      expect(client.inbox.some((f) => f._tag === "Exit" && (f.requestId === "prompt-asleep" || f.requestId === "theme-asleep"))).toBe(false);
+    }, 15_000);
+
+    test("0.1.16 quiet thread streams opened while a new chat boots are adopted when launch settles", async () => {
+      const vm = startFakeVmT3Server("quiet-boot");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-hub-quiet-boot-");
+      let releaseCreate!: () => void;
+      boat.createGate = new Promise<void>((r) => (releaseCreate = r));
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        boat.createGate = null;
+        releaseCreate();
+      };
+      cleanups.push(release);
+      const client: HubClient = await connectHubClient(handle, cfg);
+      const hubProjectId = await subscribeHubShell(client);
+
+      client.request("launch-quiet-boot", "orchestration.launchThread", clientLaunchPayload("thread-boot-quiet", hubProjectId));
+      expect((await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "launch-quiet-boot", 2_000)).exit).toMatchObject({ _tag: "Success" });
+      client.request("prompt-boot", "orchestration.subscribePromptSuggestion", { threadId: "thread-boot-quiet" });
+      client.request("theme-boot", "subscribeHtmlPreviewTheme", { threadId: "thread-boot-quiet", theme: "light" });
+      await Bun.sleep(120);
+      expect(client.inbox.some((f) => f._tag === "Exit" && (f.requestId === "prompt-boot" || f.requestId === "theme-boot"))).toBe(false);
+
+      release();
+      await client.waitForFrame(shellThreadUpdate("thread-boot-quiet", (t) => t.status === "running"), 5_000);
+      await until(() =>
+        vm.seenMethods.some((m) => m.tag === "orchestration.subscribePromptSuggestion" && (m.payload as any)?.threadId === "thread-boot-quiet") &&
+        vm.seenMethods.some((m) => m.tag === "subscribeHtmlPreviewTheme" && (m.payload as any)?.threadId === "thread-boot-quiet"),
+      );
+      expect(client.inbox.some((f) => f._tag === "Exit" && (f.requestId === "prompt-boot" || f.requestId === "theme-boot"))).toBe(false);
+    }, 15_000);
+
+    test("0.1.16 quiet thread streams survive sleep locally and re-attach on wake", async () => {
+      const vm = startFakeVmT3Server("quiet-survive");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-quiet-survive-");
+      const client: HubClient = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-quiet-live");
+      const sandboxId = handle.state.listHubSandboxes()[0].sandboxId;
+
+      client.request("prompt-live-quiet", "orchestration.subscribePromptSuggestion", { threadId: "thread-quiet-live" });
+      client.request("theme-live-quiet", "subscribeHtmlPreviewTheme", { threadId: "thread-quiet-live", theme: "dark" });
+      await until(() =>
+        vm.seenMethods.some((m) => m.tag === "orchestration.subscribePromptSuggestion") &&
+        vm.seenMethods.some((m) => m.tag === "subscribeHtmlPreviewTheme"),
+      );
+      vm.seenMethods.length = 0;
+
+      await handle.hub!.sleepHubSandbox(sandboxId);
+      expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("sleeping");
+      await Bun.sleep(150);
+      expect(client.inbox.some((f) => f._tag === "Exit" && (f.requestId === "prompt-live-quiet" || f.requestId === "theme-live-quiet"))).toBe(false);
+
+      await handle.hub!.wakeHubSandbox(sandboxId);
+      await until(() =>
+        vm.seenMethods.some((m) => m.tag === "orchestration.subscribePromptSuggestion" && (m.payload as any)?.threadId === "thread-quiet-live") &&
+        vm.seenMethods.some((m) => m.tag === "subscribeHtmlPreviewTheme" && (m.payload as any)?.threadId === "thread-quiet-live"),
+      );
+      expect(client.inbox.some((f) => f._tag === "Exit" && (f.requestId === "prompt-live-quiet" || f.requestId === "theme-live-quiet"))).toBe(false);
+    }, 15_000);
+
+    test("0.1.16 MCP access and strict validation: approval-required refused, bad input rejected, stored secrets preserved", async () => {
+      const redactedMcpSettings = {
+        providerInstances: {},
+        mcpServers: {
+          docs: {
+            enabled: true,
+            transport: {
+              type: "stdio",
+              command: "docs-server",
+              args: [],
+              env: [{ name: "API_KEY", value: "", sensitive: true, valueRedacted: true }],
+            },
+          },
+        },
+      };
+      const { handle, cfg } = await chatOnParkingHub("mcp-strict", {
+        applySettings: true,
+        configSnapshot: { providers: [], settings: redactedMcpSettings },
+      });
+
+      const approvalProbe = await mcpTool(handle, cfg, "approval-probe", "t3_environment_read", {});
+      handle.state.updateHub((h) => {
+        const c = h.clients.find((x) => x.label === "approval-probe");
+        if (c) c.access = "approval-required";
+      });
+      for (const [name, args] of [
+        ["t3_environment_preferences_update", { enableProviderUpdateChecks: false }],
+        ["t3_mcp_server_update", { name: "docs", server: { command: "docs-server" } }],
+      ] as const) {
+        const refused = await mcpTool(handle, cfg, "approval-probe", name, args, approvalProbe.token);
+        expect(refused.result.isError).toBe(true);
+        expect(String((refused.result.structuredContent as any).message ?? "")).toContain("full access");
+      }
+
+      for (const args of [
+        { bogus: 1 },
+        { defaultThreadEnvMode: "invalid" },
+        { newWorktreesStartFromOrigin: "yes" },
+        { backgroundActivity: { profile: "active" } },
+        { sourceControlWritingStyle: { mode: "other" } },
+      ]) {
+        const bad = await mcpTool(handle, cfg, "strict", "t3_environment_preferences_update", args);
+        expect(bad.result.isError).toBe(true);
+      }
+      for (const server of [
+        { enabled: "yes", command: "docs-server" },
+        { command: "docs-server", mystery: true },
+      ]) {
+        const bad = await mcpTool(handle, cfg, "strict", "t3_mcp_server_update", { name: "docs", server });
+        expect(bad.result.isError).toBe(true);
+      }
+
+      // Seed T3's internal sensitive representation through settings, then {stored:true} preserves it.
+      const strictProbe = await mcpTool(handle, cfg, "strict", "t3_environment_read", {});
+      expect(strictProbe.result.isError).toBeUndefined();
+      const read = await mcpTool(handle, cfg, "strict", "t3_mcp_servers_read", {});
+      const docs = (read.result.structuredContent.servers as Record<string, any>).docs;
+      expect(docs.env.API_KEY).toEqual({ stored: true });
+      const preserved = await mcpTool(handle, cfg, "strict", "t3_mcp_server_update", {
+        name: "docs",
+        server: { command: "docs-server", env: { API_KEY: { stored: true } } },
+      });
+      expect(preserved.result.isError).toBeUndefined();
+      const readAfter = await mcpTool(handle, cfg, "strict", "t3_mcp_servers_read", {});
+      const after = (readAfter.result.structuredContent.servers as Record<string, any>).docs;
+      expect(after.env.API_KEY).toEqual({ stored: true });
+    }, 15_000);
+
+    test("0.1.16 t3_mcp_server_update saves every plain string as non-sensitive, regardless of its name", async () => {
+      const { vm, handle, cfg } = await chatOnParkingHub("mcp-plain-env", { applySettings: true });
+      const updated = await mcpTool(handle, cfg, "plain", "t3_mcp_server_update", {
+        name: "plain",
+        server: {
+          command: "plain-server",
+          env: { MONKEY: "banana", API_KEY: "${OPENAI_KEY}", TOKEN_URL: "https://example.com/token" },
+        },
+      });
+      expect(updated.result.isError).toBeUndefined();
+
+      const internal = ((vm.getSettings()?.mcpServers as Record<string, any> | undefined)?.plain?.transport?.env ?? []) as Array<Record<string, unknown>>;
+      expect(Object.fromEntries(internal.map((v) => [v.name, v.sensitive]))).toEqual({ MONKEY: false, API_KEY: false, TOKEN_URL: false });
+      const read = await mcpTool(handle, cfg, "plain", "t3_mcp_servers_read", {});
+      expect((read.result.structuredContent.servers as Record<string, any>).plain.env).toEqual({
+        MONKEY: "banana",
+        API_KEY: "${OPENAI_KEY}",
+        TOKEN_URL: "https://example.com/token",
+      });
+      expect(JSON.stringify(read.result.structuredContent.servers)).not.toContain('"stored":true');
+    }, 15_000);
+
+    test("0.1.16 t3_mcp_server_update adds and removes servers accurately while every VM is asleep", async () => {
+      const { handle, cfg, client, sandboxId } = await chatOnParkingHub("mcp-zero-vm", { applySettings: true });
+      client.request("seed-full-settings", "server.updateSettings", { patch: { fastWorktreeCheckout: true } });
+      expect((await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "seed-full-settings", 3_000)).exit).toMatchObject({ _tag: "Success" });
+      await handle.hub!.sleepHubSandbox(sandboxId);
+      expect(handle.state.listHubSandboxes().every((sb) => sb.phase !== "running")).toBe(true);
+
+      const added = await mcpTool(handle, cfg, "zero-vm", "t3_mcp_server_update", {
+        name: "zero",
+        server: { command: "zero-server", env: { MONKEY: "banana" } },
+      });
+      expect(added.result.isError).toBeUndefined();
+      expect((added.result.structuredContent.servers as Record<string, any>).zero).toMatchObject({ command: "zero-server", env: { MONKEY: "banana" } });
+      const readAdded = await mcpTool(handle, cfg, "zero-vm", "t3_mcp_servers_read", {});
+      expect((readAdded.result.structuredContent.servers as Record<string, any>).zero).toMatchObject({ command: "zero-server", env: { MONKEY: "banana" } });
+
+      const removed = await mcpTool(handle, cfg, "zero-vm", "t3_mcp_server_update", { name: "zero", server: null });
+      expect(removed.result.isError).toBeUndefined();
+      expect((removed.result.structuredContent.servers as Record<string, any>).zero).toBeUndefined();
+      const readRemoved = await mcpTool(handle, cfg, "zero-vm", "t3_mcp_servers_read", {});
+      expect((readRemoved.result.structuredContent.servers as Record<string, any>).zero).toBeUndefined();
+    }, 15_000);
 
     test("watchdog all-archived does not park a VM whose chat runs (fresh VM state), and parks it once it is settled", async () => {
       const { vm, boat, handle, client, sandboxId } = await chatOnParkingHub("park-watchdog-running");
@@ -12341,6 +12740,43 @@ describe("hub settings overlay", () => {
     overlay = recordSettingsUpdate(overlay, parse({ patch: { cloudSpeechCredentials: { openai: "sk-voice-raw" } } }), settings());
     overlay = recordSettingsUpdate(overlay, parse({ patch: { cloudSpeechCredentials: { openai: "\u2022\u2022\u2022\u2022\u2022\u2022", xai: "x" } } }), settings());
     expect(overlay.patch.cloudSpeechCredentials).toEqual({ openai: "sk-voice-raw", xai: "x" });
+  });
+
+  test("mcpServers merge applies additions and removals without raw sensitive values in the Hub copy", () => {
+    const secretServer = {
+      enabled: true,
+      transport: {
+        type: "stdio",
+        command: "docs-server",
+        args: [],
+        env: [
+          { name: "API_KEY", value: "sk-mcp-raw", sensitive: true },
+          { name: "MONKEY", value: "banana", sensitive: false },
+        ],
+      },
+    };
+    const oauthServer = {
+      enabled: true,
+      transport: {
+        type: "http",
+        url: "https://example.com/mcp",
+        headers: [{ name: "AUTHORIZATION", value: "sk-header-raw", sensitive: true }],
+        oauth: { clientId: "client", clientSecret: { value: "sk-oauth-raw", sensitive: true } },
+      },
+    };
+    const patched = applySettingsUpdate(settings(), parse({ patch: { mcpServers: { docs: secretServer, remote: oauthServer } } }));
+    const servers = patched.mcpServers as Record<string, any>;
+    expect(servers.docs.transport.env).toEqual([
+      { name: "API_KEY", value: "", sensitive: true, valueRedacted: true },
+      { name: "MONKEY", value: "banana", sensitive: false },
+    ]);
+    expect(servers.remote.transport.headers).toEqual([{ name: "AUTHORIZATION", value: "", sensitive: true, valueRedacted: true }]);
+    expect(servers.remote.transport.oauth.clientSecret).toEqual({ value: "", sensitive: true, valueRedacted: true });
+    expect(JSON.stringify(patched.mcpServers)).not.toContain("sk-");
+
+    const removed = applySettingsUpdate(patched, parse({ patch: { mcpServers: { docs: null } } }));
+    expect((removed.mcpServers as Record<string, unknown>).docs).toBeUndefined();
+    expect((removed.mcpServers as Record<string, unknown>).remote).toBeDefined();
   });
 
   test("replaying is idempotent, and secrets and instance config never enter the Hub copy", () => {
