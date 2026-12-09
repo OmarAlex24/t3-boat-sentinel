@@ -384,7 +384,7 @@ Chat VMs are disposable, so providers that need a runtime install or a sign-in m
 
 3. **Restart sentinel and re-bake every snapshot:**
    ```bash
-   sudo systemctl restart t3-sentinel
+   sudo systemctl restart t3-sentinel   # or t3-boat-sentinel on legacy installs
    bun run sentinel bake base
    bun run sentinel bake <project>   # repeat for every project
    ```

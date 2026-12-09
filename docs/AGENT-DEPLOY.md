@@ -91,7 +91,7 @@ security:
 
 ### 5. Bake Golden Snapshots, Pair & Verify
 ```bash
-sudo systemctl restart t3-sentinel
+sudo systemctl restart t3-sentinel   # or t3-boat-sentinel on legacy installs
 bun run sentinel bake base
 bun run sentinel bake <first-project>
 bun run sentinel pair hub    # give the single-use URL to the user for T3 Desktop, run again for T3 Mobile

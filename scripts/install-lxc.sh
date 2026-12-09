@@ -4,18 +4,38 @@ set -euo pipefail
 
 LEGACY_APP_DIR="/opt/t3-boat-sentinel"
 LEGACY_SERVICE_NAME="t3-boat-sentinel"
+LEGACY_UNIT="/etc/systemd/system/${LEGACY_SERVICE_NAME}.service"
 
-# Fresh installs use the new t3-sentinel names. When re-run on a host that already has the
-# legacy checkout or systemd unit, keep using those names so the existing installation is updated in place.
-if [ -z "${APP_DIR:-}" ] && [ -z "${SERVICE_NAME:-}" ] && { [ -d "$LEGACY_APP_DIR" ] || [ -e "/etc/systemd/system/${LEGACY_SERVICE_NAME}.service" ] || [ -L "/etc/systemd/system/${LEGACY_SERVICE_NAME}.service" ]; }; then
-  APP_DIR="$LEGACY_APP_DIR"
-  SERVICE_NAME="$LEGACY_SERVICE_NAME"
-  echo "==> Existing legacy installation detected; preserving $APP_DIR and ${SERVICE_NAME}.service"
-else
-  APP_DIR="${APP_DIR:-/opt/t3-sentinel}"
-  SERVICE_NAME="${SERVICE_NAME:-t3-sentinel}"
+# Fresh installs use the new t3-sentinel names. When re-run on a host that already has a
+# legacy checkout or systemd unit, resolve APP_DIR and SERVICE_NAME independently so explicit
+# APP_DIR overrides never create a duplicate systemd service alongside t3-boat-sentinel.service.
+HAS_LEGACY_UNIT=0
+if [ -e "$LEGACY_UNIT" ] || [ -L "$LEGACY_UNIT" ]; then
+  HAS_LEGACY_UNIT=1
+fi
+
+if [ -z "${SERVICE_NAME:-}" ]; then
+  if [ "$HAS_LEGACY_UNIT" -eq 1 ] || [ -d "$LEGACY_APP_DIR" ]; then
+    SERVICE_NAME="$LEGACY_SERVICE_NAME"
+  else
+    SERVICE_NAME="t3-sentinel"
+  fi
+fi
+
+if [ -z "${APP_DIR:-}" ]; then
+  if [ -d "$LEGACY_APP_DIR" ]; then
+    APP_DIR="$LEGACY_APP_DIR"
+  elif [ "$HAS_LEGACY_UNIT" -eq 1 ] && [ -r "$LEGACY_UNIT" ]; then
+    LEGACY_WORKDIR="$(sed -n 's/^WorkingDirectory=//p' "$LEGACY_UNIT" | head -n 1)"
+    APP_DIR="${LEGACY_WORKDIR:-/opt/t3-sentinel}"
+  else
+    APP_DIR="/opt/t3-sentinel"
+  fi
 fi
 SERVICE_NAME="${SERVICE_NAME%.service}"
+if [ "$SERVICE_NAME" = "$LEGACY_SERVICE_NAME" ] || [ "$APP_DIR" = "$LEGACY_APP_DIR" ]; then
+  echo "==> Existing legacy installation detected; using $APP_DIR and ${SERVICE_NAME}.service"
+fi
 SERVICE_USER="${SERVICE_USER:-$(whoami)}"
 
 echo "==> Installing prerequisites (curl, unzip, ca-certificates)"
