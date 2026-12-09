@@ -167,8 +167,11 @@ sup_running() {
   pid_alive_with "$(cat "$(sup_pidfile "$1")" 2>/dev/null || true)" "$1-supervisor.sh"
 }
 
-# write_supervisor <name> <log file> <command...>: a restart loop that sources the klav env (like the
-# systemd drop-in) before each start. Restart = kill the child; the loop starts a fresh one.
+# write_supervisor <name> <log file> <command...>: a restart loop that exports BASH_ENV
+# (or explicitly unsets it) and sources the klav env (like the systemd drop-in) before each start.
+# Restart = kill the child; the loop starts a fresh one. write_supervisor_changed tells the caller
+# when the generated script changed, so a running supervisor can be restarted too: the parent shell
+# is where BASH_ENV enters the child's environment.
 write_supervisor() {
   local name="$1" log="$2"
   shift 2
@@ -182,6 +185,11 @@ write_supervisor() {
     printf 'log=%q\n' "$log"
     printf 'lock=%q\n' "$sentinel_dir/$name-supervisor.lock"
     printf 'cmd=(%s)\n' "$(printf '%q ' "$@")"
+    if [ -n "${T3_BASH_ENV:-}" ]; then
+      printf 'export BASH_ENV=%q\n' "$T3_BASH_ENV"
+    else
+      echo 'unset BASH_ENV'
+    fi
     cat <<'SUP'
 exec 9>"$lock"
 flock -n 9 || exit 0
@@ -202,8 +210,14 @@ while true; do
 done
 SUP
   } >"$script.tmp"
-  chmod 700 "$script.tmp"
-  mv -f "$script.tmp" "$script"
+  if [ -f "$script" ] && cmp -s "$script.tmp" "$script"; then
+    rm -f "$script.tmp"
+    write_supervisor_changed=0
+  else
+    chmod 700 "$script.tmp"
+    mv -f "$script.tmp" "$script"
+    write_supervisor_changed=1
+  fi
 }
 
 sup_start() {
@@ -239,7 +253,14 @@ sup_restart() {
 sup_stop() {
   local name="$1" pid
   pid="$(cat "$(sup_pidfile "$name")" 2>/dev/null || true)"
-  if pid_alive_with "$pid" "$name-supervisor.sh"; then kill "$pid" 2>/dev/null || true; fi
+  if pid_alive_with "$pid" "$name-supervisor.sh"; then
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 50); do
+      pid_alive_with "$pid" "$name-supervisor.sh" || break
+      sleep 0.1
+    done
+    if pid_alive_with "$pid" "$name-supervisor.sh"; then kill -9 "$pid" 2>/dev/null || true; fi
+  fi
   sup_kill_child "$name"
   rm -f "$(sup_pidfile "$name")" "$(sup_childfile "$name")"
 }
@@ -251,9 +272,11 @@ sup_child_alive() {
 }
 
 # --- T3 service (systemd unit or supervisor loop) ---
+t3_supervisor_script_changed=0
 t3_service_install() {
   if [ "$supervisor_mode" = "1" ]; then
     write_supervisor t3 "$userdata_dir/logs/boot-service.log" "$t3" serve
+    t3_supervisor_script_changed=$write_supervisor_changed
   else
     "$t3" service install --allow-downgrade >/dev/null
   fi
@@ -270,7 +293,12 @@ t3_service_is_active() {
 }
 t3_service_restart() {
   if [ "$supervisor_mode" = "1" ]; then
-    sup_restart t3
+    if [ "$t3_supervisor_script_changed" = "1" ] && sup_running t3; then
+      sup_stop t3
+      sup_start t3
+    else
+      sup_restart t3
+    fi
   else
     # Clear start-limit-hit (StartLimitBurst=5) left by boot attempts that ran before logs/ existed
     systemctl --user reset-failed t3code.service 2>/dev/null || true
@@ -766,11 +794,16 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       "$userdata_dir/browser-profiles" "$userdata_dir/preview-downloads" \
       "$sentinel_dir/watchdog.json" "$sentinel_dir/boot-secrets.json" "$sentinel_dir/t3-settings.json" "$sentinel_dir/mcp-servers.json" "$sentinel_dir/saw-thread" "$sentinel_dir/browser-setup.log" "$sentinel_dir/preview.env" \
       "$HOME/.klav-forward" "$units/t3code.service.d/klav-env.conf" "$units/t3code.service.d/preview-env.conf" "$units/t3code.service.d/bash-env.conf" \
+      "$HOME/.ci-cache.env" "$HOME/.ci-cache.env.lock" "$HOME/.ci-cache.env.hook-backoff" "$HOME/.ci-cache/hook.log" \
       "$sentinel_dir/provider-sessions" \
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/antigravity-oauth-token \
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/acp_token.json \
       "$HOME/.local/share/devin/credentials.toml" \
       "$HOME"/.t3/caches/acp-auth-*.json
+    for supervisor_script in "$sentinel_dir"/*-supervisor.sh; do
+      [ -f "$supervisor_script" ] || continue
+      sed -i 's/^export BASH_ENV=.*/unset BASH_ENV/' "$supervisor_script"
+    done
     ( T3_BASH_ENV=''; bash_env_bashrc_sync )
   }
   wipe_and_verify_clean() {
@@ -795,9 +828,11 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       find "$userdata_dir/providers/antigravity" "$sentinel_dir" \( -name antigravity-oauth-token -o -name acp_token.json -o -name credentials.toml \) -print
       find "$HOME/.local/share/devin" -maxdepth 1 -name credentials.toml -print
       find "$HOME/.t3/caches" -maxdepth 1 -name 'acp-auth-*.json' -print
+      find "$HOME" -maxdepth 1 \( -name .ci-cache.env -o -name .ci-cache.env.lock -o -name .ci-cache.env.hook-backoff \) -print
+      find "$HOME/.ci-cache" -maxdepth 1 -name hook.log -print
     } 2>/dev/null || true)"
     if [ -n "$leaked" ]; then
-      echo "[bake] provider credential files survived the wipe; refusing to snapshot:" >&2
+      echo "[bake] provider credential or ci-cache session files survived the wipe; refusing to snapshot:" >&2
       echo "$leaked" >&2
       exit 1
     fi
@@ -1105,6 +1140,9 @@ elif [ -f "$bash_env_dropin" ]; then
   rm -f "$bash_env_dropin"
   [ "$supervisor_mode" = "1" ] || restart_t3=1
 fi
+if [ "$supervisor_mode" = "1" ] && [ "${t3_supervisor_script_changed:-0}" = "1" ]; then
+  restart_t3=1
+fi
 bash_env_bashrc_sync
 
 if [ -n "${T3_PREVIEW_ALLOWED_HOSTS:-}" ]; then
@@ -1179,7 +1217,7 @@ if [ -f "$sentinel_dir/boot-secrets.json" ] && [ -f "$sentinel_dir/watchdog.mjs"
 
   if [ "$supervisor_mode" = "1" ]; then
     # shellcheck disable=SC2016 # $HOME expands in the watchdog's own login shell
-    write_supervisor watchdog "$sentinel_dir/watchdog.log" bash -lc 'exec node --no-warnings "$HOME/.t3-sentinel/watchdog.mjs"'
+    T3_BASH_ENV='' write_supervisor watchdog "$sentinel_dir/watchdog.log" bash -lc 'exec node --no-warnings "$HOME/.t3-sentinel/watchdog.mjs"'
     if sup_running watchdog; then sup_kill_child watchdog; else sup_start watchdog; fi
   else
   cat >"$units/t3-sentinel-watchdog.service" <<'UNIT'

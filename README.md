@@ -204,11 +204,43 @@ projects:
     bashEnv: /home/user/.ci-cache/ci-cache-hook.sh
 ```
 
-Sentinel writes a systemd user drop-in for `t3code.service` with `Environment=BASH_ENV=<path>`, so the `t3 serve` process and every `bash -c` child inherit it. It also maintains a small managed block at the top of `~/.bashrc`: bash treats a first-level non-interactive shell whose stdin is a socket as if rshd/sshd had launched it, reads `~/.bashrc`, and does not read `BASH_ENV` (Claude Code launches bash this way), so the block sources `$BASH_ENV` only when the shell is non-interactive. The path must be absolute and safe for a systemd `Environment=` line: no whitespace or control characters, quotes, backslashes, `=`, `$`, or `%`. The target file does not have to exist when the VM is provisioned — bash treats a missing `BASH_ENV` file as empty — so a Boat environment may hydrate it independently. Bakes remove the drop-in and the `.bashrc` block before saving a snapshot, and omitting `bashEnv` removes both the next time that VM is provisioned.
+Sentinel writes a systemd user drop-in for `t3code.service` with `Environment=BASH_ENV=<path>` on systemd images; on supervisor-only images it exports the same variable from the generated `t3` supervisor before `t3 serve` starts. Either way, the `t3 serve` process and every `bash -c` child inherit it. It also maintains a small managed block at the top of `~/.bashrc`: bash treats a first-level non-interactive shell whose stdin is a socket as if rshd/sshd had launched it, reads `~/.bashrc`, and does not read `BASH_ENV` (Claude Code launches bash this way), so the block sources `$BASH_ENV` only when the shell is non-interactive. The path must be absolute and safe for a systemd `Environment=` line: no whitespace or control characters, quotes, backslashes, `=`, `$`, or `%`. The target file does not have to exist when the VM is provisioned — bash treats a missing `BASH_ENV` file as empty — so a Boat environment may hydrate it independently. Bakes remove the drop-in, the `.bashrc` block, and any supervisor `BASH_ENV` before saving a snapshot, and omitting `bashEnv` removes all three the next time that VM is provisioned.
 
 The `bashEnv` file must be idempotent: in a shell where bash already loaded `BASH_ENV`, an agent that runs `source ~/.bashrc` by hand makes the managed block source it a second time. The ci-cache hook is idempotent through its `CI_CACHE_HOOK_LOADED` marker.
 
-> Want a shared build cache between your chat VMs and CI? [OmarAlex24/ci-cache](https://github.com/OmarAlex24/ci-cache) (Apache-2.0) is a Cloudflare Worker on R2 that serves a Turbo remote cache and an sccache backend per branch. Put its sandbox key and client in a named Boat environment (its `skill/ci-cache/scripts/connect-sandbox.sh` does it), set `boatEnvironment` on the project, and point `bashEnv` at `/home/user/.ci-cache/ci-cache-hook.sh` as above.
+### Shared CI build caches with ci-cache
+
+[OmarAlex24/ci-cache](https://github.com/OmarAlex24/ci-cache) (Apache-2.0) is a Cloudflare Worker on R2 whose branch-tier sessions can feed four kinds of build reuse: the **Turbo** remote cache, Rust compile objects through **sccache**, the Go build/test cache through **`GOCACHEPROG`**, and **Portable Archives** for portable build outputs. A sandbox key always writes only the branch tier: it cannot write CI's protected `main/` tier.
+
+For Boat VMs, put the ci-cache client scripts and the two secret variables (`CI_CACHE_URL` and `CI_CACHE_SANDBOX_KEY`) in a named Boat environment. ci-cache's `skill/ci-cache/scripts/connect-sandbox.sh` wires that environment without printing the key. Then opt the project into the hook with `ciCache` (or an explicit `bashEnv`):
+
+```yaml
+projects:
+  my-app:
+    boatEnvironment: my-app
+    ciCache: true
+```
+
+`ciCache: true` resolves `bashEnv` to `/home/user/.ci-cache/ci-cache-hook.sh` when `bashEnv` is not set. The object form only enables the integration with `enabled: true`; an explicit `bashEnv` always wins:
+
+```yaml
+projects:
+  my-app:
+    boatEnvironment: my-app
+    ciCache:
+      enabled: true
+      hookPath: /home/user/.ci-cache/ci-cache-hook.sh
+```
+
+On a brand-new disposable chat VM, the current `ci-cache-hook.sh` initializes the branch session itself on the first non-interactive build shell when the Boat environment has supplied the client and secrets. The agent does **not** need to run `bash ~/.ci-cache/ci-cache-env.sh && source ~/.ci-cache.env` manually before that first build. Later shells reuse the serialized renewal path: `CI_CACHE_HOOK_LOADED` prevents recursive work, `~/.ci-cache.env.lock` serializes renewal, a failure backs off through `~/.ci-cache.env.hook-backoff`, and redacted diagnostics stay in the 0600 `~/.ci-cache/hook.log` instead of polluting the command output. The hook remains a silent no-op when the ci-cache client or secrets are absent.
+
+For Go, `GOCACHEPROG` requires Go 1.24 or newer. Prefer installing such a toolchain in the image or project bake; if the repository relies on toolchain switching, do not set `GOTOOLCHAIN=local` or otherwise disable the default `GOTOOLCHAIN=auto` behavior. Sentinel does not need to rewrite `GOTOOLCHAIN`.
+
+Secret and snapshot hygiene matters as much as the hook:
+
+- Never paste or print an `sk_...` sandbox key in a chat, terminal log, PR, snapshot, or `sentinel.yaml`. Put it in Boat with the ci-cache connector/stdin flow; if one is ever printed, rotate it.
+- `boatEnvironment` is read only when a brand-new chat VM is created. Bakes do not use it, so Boat environment secrets are not frozen into golden snapshots.
+- `~/.ci-cache.env` contains the short-lived session token (never the sandbox key). Before saving a bake, Sentinel removes `~/.ci-cache.env`, `~/.ci-cache.env.lock`, `~/.ci-cache.env.hook-backoff`, and `~/.ci-cache/hook.log`, and refuses the snapshot if those session artifacts survive. The ci-cache client scripts under `~/.ci-cache/` may remain; stale sessions and tokens may not.
 
 ---
 

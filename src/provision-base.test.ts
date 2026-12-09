@@ -169,6 +169,14 @@ describe("provision-base.sh BAKE_FAST=1", () => {
     mkdirSync(join(home, ".config", "systemd", "user", "t3code.service.d"), { recursive: true });
     writeFileSync(bashEnvDropin, "[Service]\nEnvironment=BASH_ENV=/home/user/.ci-cache/ci-cache-hook.sh\n");
     writeFileSync(join(home, ".bashrc"), "# t3-sentinel-bash-env START\nstale\n# t3-sentinel-bash-env END\n# user bashrc\n");
+    writeFileSync(join(home, ".ci-cache.env"), "export TURBO_TOKEN=session\n");
+    writeFileSync(join(home, ".ci-cache.env.lock"), "");
+    writeFileSync(join(home, ".ci-cache.env.hook-backoff"), "123\n");
+    mkdirSync(join(home, ".ci-cache"), { recursive: true });
+    writeFileSync(join(home, ".ci-cache", "hook.log"), "redacted diagnostics\n");
+    writeFileSync(join(home, ".ci-cache", "ci-cache-hook.sh"), "# hook\n");
+    const supervisorScript = join(home, ".t3-sentinel", "t3-supervisor.sh");
+    writeFileSync(supervisorScript, "#!/usr/bin/env bash\nexport BASH_ENV=/home/user/.ci-cache/ci-cache-hook.sh\n");
 
     // Run the full script in supervisor mode: if BAKE_FAST were bypassed, `t3 service install` or `wait_for_t3` would fail
     const proc = Bun.spawnSync(["bash", join(import.meta.dir, "..", "scripts", "provision-base.sh")], {
@@ -192,6 +200,105 @@ describe("provision-base.sh BAKE_FAST=1", () => {
     expect(existsSync(join(syncCacheDir, "materialize.sh"))).toBe(true);
     expect(existsSync(bashEnvDropin)).toBe(false);
     expect(readFileSync(join(home, ".bashrc"), "utf8")).toBe("# user bashrc\n");
+    expect(existsSync(join(home, ".ci-cache.env"))).toBe(false);
+    expect(existsSync(join(home, ".ci-cache.env.lock"))).toBe(false);
+    expect(existsSync(join(home, ".ci-cache.env.hook-backoff"))).toBe(false);
+    expect(existsSync(join(home, ".ci-cache", "hook.log"))).toBe(false);
+    expect(readFileSync(join(home, ".ci-cache", "ci-cache-hook.sh"), "utf8")).toBe("# hook\n");
+    const cleanedSupervisor = readFileSync(supervisorScript, "utf8");
+    expect(cleanedSupervisor).not.toContain("export BASH_ENV=");
+    expect(cleanedSupervisor).toContain("unset BASH_ENV");
+  });
+});
+
+describe("provision-base.sh supervisor BASH_ENV", () => {
+  const supervisorHelpers = SCRIPT.slice(SCRIPT.indexOf("# --- Supervisor mode helpers"), SCRIPT.indexOf("restart_t3=0"));
+  const hook = "/home/user/.ci-cache/ci-cache-hook.sh";
+
+  function writeSupervisor(home: string, env: Record<string, string>) {
+    return run(home, `supervisor_mode=1\n${supervisorHelpers}\nwrite_supervisor t3 "$userdata_dir/logs/boot-service.log" "$t3" serve`, env);
+  }
+
+  function fakeT3Serve(home: string) {
+    const t3 = join(home, ".local", "bin", "t3");
+    writeFileSync(
+      t3,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "serve" ]; then',
+        '  printf "%s\\n" "$$" >"$HOME/child.pid"',
+        '  env | grep "^BASH_ENV=" >"$HOME/child.env" || true',
+        "  exec sleep 30",
+        "fi",
+        "exit 0",
+        "",
+      ].join("\n"),
+    );
+    chmodSync(t3, 0o755);
+  }
+
+  test("embeds export BASH_ENV when configured and an explicit unset when absent", () => {
+    const home = fakeHome();
+    const configured = writeSupervisor(home, { T3_BASH_ENV: hook });
+    expect(configured.exitCode).toBe(0);
+    expect(readFileSync(join(home, ".t3-sentinel", "t3-supervisor.sh"), "utf8")).toContain(`export BASH_ENV=${hook}\n`);
+
+    const absent = writeSupervisor(home, { T3_BASH_ENV: "", BASH_ENV: "/missing-hook.sh" });
+    expect(absent.exitCode).toBe(0);
+    const script = readFileSync(join(home, ".t3-sentinel", "t3-supervisor.sh"), "utf8");
+    expect(script).not.toContain("export BASH_ENV=");
+    expect(script).toContain("unset BASH_ENV\n");
+  });
+
+  test("a supervisor child inherits the configured BASH_ENV and no stale one when absent", () => {
+    const home = fakeHome();
+    fakeT3Serve(home);
+    const body = `supervisor_mode=1
+${supervisorHelpers}
+trap 'sup_stop t3 2>/dev/null || true' EXIT
+t3_service_install
+sup_start t3
+for _ in $(seq 1 50); do [ -f "$HOME/child.env" ] && break; sleep 0.1; done
+sup_stop t3
+cat "$HOME/child.env" 2>/dev/null || true
+`;
+    const configured = run(home, body, { T3_BASH_ENV: hook });
+    expect(configured.exitCode).toBe(0);
+    expect(configured.stdout.trim()).toBe(`BASH_ENV=${hook}`);
+
+    rmSync(join(home, "child.env"), { force: true });
+    const absent = run(home, body, { T3_BASH_ENV: "", BASH_ENV: "/missing-hook.sh" });
+    expect(absent.exitCode).toBe(0);
+    expect(absent.stdout).toBe("");
+  });
+
+  test("changing the generated script restarts the supervisor parent, not only its child", () => {
+    const home = fakeHome();
+    fakeT3Serve(home);
+    const body = `supervisor_mode=1
+${supervisorHelpers}
+trap 'sup_stop t3 2>/dev/null || true' EXIT
+t3_service_install
+sup_start t3
+for _ in $(seq 1 50); do [ -s "$HOME/child.pid" ] && break; sleep 0.1; done
+T3_BASH_ENV=''
+t3_service_install
+oldpid=$(cat "$HOME/child.pid")
+t3_service_restart
+restarted=0
+for _ in $(seq 1 50); do
+  newpid=$(cat "$HOME/child.pid" 2>/dev/null || true)
+  if [ -n "$newpid" ] && [ "$newpid" != "$oldpid" ]; then restarted=1; break; fi
+  sleep 0.1
+done
+sup_stop t3
+printf 'child-restarted=%s\\n' "$restarted"
+printf 'bash-env-lines=%s\\n' "$(wc -l < "$HOME/child.env")"
+`;
+    const r = run(home, body, { T3_BASH_ENV: hook });
+    expect(r.exitCode).toBe(0);
+    expect(r.stderr).toBe("");
+    expect(r.stdout.trim().split("\n")).toEqual(["child-restarted=1", "bash-env-lines=0"]);
   });
 });
 
@@ -204,9 +311,9 @@ describe("provision-base.sh BASH_ENV drop-in", () => {
   const hook = "/home/user/.ci-cache/ci-cache-hook.sh";
   const dropinText = `[Service]\nEnvironment=BASH_ENV=${hook}\n`;
 
-  function runBashEnv(home: string, env: Record<string, string> = {}, supervisorMode = "0") {
+  function runBashEnv(home: string, env: Record<string, string> = {}, supervisorMode = "0", shellPrelude = "") {
     return run(home, `${bashrcHelpers}
-supervisor_mode=${supervisorMode}\nrestart_t3=0\n${bashEnvStep}\necho "restart=$restart_t3"`, { T3_BASH_ENV: "", ...env });
+supervisor_mode=${supervisorMode}\nrestart_t3=0\n${shellPrelude}\n${bashEnvStep}\necho "restart=$restart_t3"`, { T3_BASH_ENV: "", ...env });
   }
 
   function bashWithSocketInput(home: string, bashEnv: string, interactive: boolean) {
@@ -283,6 +390,13 @@ print(json.dumps({"stdout": proc.stdout.decode(), "stderr": proc.stderr.decode()
     expect(r.stdout.trim()).toBe("restart=0");
     expect(readFileSync(join(home, ".bashrc"), "utf8")).toContain("# t3-sentinel-bash-env START");
     expect(existsSync(join(home, ".config", "systemd", "user", "t3code.service.d", "bash-env.conf"))).toBe(false);
+  });
+
+  test("a changed supervisor script marks T3 for restart in the provisioning flow", () => {
+    const home = fakeHome();
+    const r = runBashEnv(home, { T3_BASH_ENV: hook }, "1", "t3_supervisor_script_changed=1");
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout.trim()).toBe("restart=1");
   });
 
   test("does not duplicate or rewrite an unchanged managed bootstrap", () => {

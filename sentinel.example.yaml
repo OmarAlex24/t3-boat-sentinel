@@ -338,9 +338,23 @@ projects:
     # for this project start from. Bakes and resumed VMs never use it.
     # The environment must already exist in Boat (`boat env list`).
     # boatEnvironment: my-app
+    # Optional OmarAlex24/ci-cache integration. Put the ci-cache client plus CI_CACHE_URL and
+    # CI_CACHE_SANDBOX_KEY in the named Boat environment above (its connect-sandbox.sh does this
+    # without printing the sk_ key), then opt in here. `ciCache: true` resolves bashEnv to
+    # /home/user/.ci-cache/ci-cache-hook.sh; the hook auto-initializes the branch session on the
+    # first build shell of a brand-new disposable VM (no manual ci-cache-env.sh run needed) and
+    # can share Turbo, Rust sccache, Go GOCACHEPROG (Go >= 1.24; keep GOTOOLCHAIN=auto available),
+    # and Portable Archives with PR CI. Bakes never read the Boat environment and wipe ci-cache
+    # session artifacts before snapshots.
+    # ciCache: true
+    # Object form (enabled must be true; bashEnv below takes precedence if both are set):
+    # ciCache:
+    #   enabled: true
+    #   hookPath: /home/user/.ci-cache/ci-cache-hook.sh
     # Optional absolute path inside the VM sourced by every non-interactive bash agents start
-    # (sentinel sets BASH_ENV on t3code.service). The file need not exist at provision time;
-    # a named Boat environment can hydrate it. For ci-cache, use:
+    # (sentinel sets BASH_ENV on t3code.service or its supervisor). The file need not exist at
+    # provision time; a named Boat environment can hydrate it. For a custom ci-cache hook path or
+    # another idempotent shell hook, use:
     # bashEnv: /home/user/.ci-cache/ci-cache-hook.sh
     # Optional per-repo auto-upsize override. An object replaces boat.autoUpsize for this repo;
     # use `autoUpsize: false` to keep this repo on its original size even when the global default is set.

@@ -269,6 +269,27 @@ export interface KlavGlobalConfig {
   defaultExpires: string;
 }
 
+/** Default hook installed by OmarAlex24/ci-cache's sandbox installer and Boat environment connector. */
+export const DEFAULT_CI_CACHE_HOOK_PATH = "/home/user/.ci-cache/ci-cache-hook.sh";
+
+export interface CiCacheConfig {
+  /** Must be true to enable the integration; false (or an object without it) leaves bashEnv untouched. */
+  enabled?: boolean;
+  /** Absolute hook path inside the VM (same safety rules as `bashEnv`). */
+  hookPath?: string;
+}
+
+/** Effective BASH_ENV path of a project: explicit `bashEnv` wins; otherwise enabled ciCache supplies its hook. */
+export function resolveProjectBashEnv(project: Pick<ProjectConfig, "bashEnv" | "ciCache"> | undefined): string | undefined {
+  if (!project) return undefined;
+  if (project.bashEnv !== undefined) return project.bashEnv;
+  if (project.ciCache === true) return DEFAULT_CI_CACHE_HOOK_PATH;
+  if (project.ciCache && typeof project.ciCache === "object" && !Array.isArray(project.ciCache) && project.ciCache.enabled === true) {
+    return project.ciCache.hookPath ?? DEFAULT_CI_CACHE_HOOK_PATH;
+  }
+  return undefined;
+}
+
 export interface ProjectConfig {
   snapshot: string;
   size?: string;
@@ -276,6 +297,8 @@ export interface ProjectConfig {
   boatEnvironment?: string;
   /** Absolute path inside the VM sourced by every non-interactive bash through `BASH_ENV`; the file may be supplied later by the Boat environment. */
   bashEnv?: string;
+  /** Opt-in OmarAlex24/ci-cache shell integration; resolves `bashEnv` when enabled and no explicit `bashEnv` is set. */
+  ciCache?: boolean | CiCacheConfig;
   repo?: string;
   workdir: string;
   registerProject?: boolean;
@@ -613,6 +636,14 @@ const SLOT_NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 const BOAT_ENVIRONMENT_NAME_RE = /^[A-Za-z0-9._-]+$/;
 const BASH_ENV_UNSAFE_RE = /[\s\x00-\x1f\x7f-\x9f"'\\$%=]/;
 const ENV_PLACEHOLDER_RE = /\$\{([A-Z0-9_]+)\}/g;
+
+function validateBashEnvPath(value: unknown, label: string): asserts value is string {
+  if (typeof value !== "string" || !value.startsWith("/") || BASH_ENV_UNSAFE_RE.test(value)) {
+    throw new Error(
+      `${label} must be an absolute path safe for a systemd Environment= line (no whitespace or control characters, quotes, backslashes, "=", "$" or "%")`,
+    );
+  }
+}
 
 export function expandEnvPlaceholders(raw: string, env: Record<string, string | undefined> = process.env): string {
   return raw.replace(ENV_PLACEHOLDER_RE, (full, name: string) => {
@@ -1222,11 +1253,24 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       }
     }
     if (proj.bashEnv !== undefined) {
-      if (typeof proj.bashEnv !== "string" || !proj.bashEnv.startsWith("/") || BASH_ENV_UNSAFE_RE.test(proj.bashEnv)) {
-        throw new Error(
-          `Project "${key}": \`bashEnv\` must be an absolute path safe for a systemd Environment= line (no whitespace or control characters, quotes, backslashes, "=", "$" or "%")`,
-        );
+      validateBashEnvPath(proj.bashEnv, `Project "${key}": \`bashEnv\``);
+    }
+    if (proj.ciCache !== undefined) {
+      if (typeof proj.ciCache !== "boolean" && (!proj.ciCache || typeof proj.ciCache !== "object" || Array.isArray(proj.ciCache))) {
+        throw new Error(`Project "${key}": \`ciCache\` must be true, false, or an object with enabled and/or hookPath`);
       }
+      if (typeof proj.ciCache === "object" && proj.ciCache !== null && !Array.isArray(proj.ciCache)) {
+        if (proj.ciCache.enabled !== undefined && typeof proj.ciCache.enabled !== "boolean") {
+          throw new Error(`Project "${key}": \`ciCache.enabled\` must be true or false`);
+        }
+        if (proj.ciCache.hookPath !== undefined) {
+          validateBashEnvPath(proj.ciCache.hookPath, `Project "${key}": \`ciCache.hookPath\``);
+        }
+      }
+    }
+    const resolvedBashEnv = resolveProjectBashEnv(proj);
+    if (proj.bashEnv === undefined && resolvedBashEnv !== undefined) {
+      proj.bashEnv = resolvedBashEnv;
     }
     validateAutoUpsizeConfig(proj.autoUpsize, `projects.${key}.autoUpsize`);
     validateAutoKillRunawayConfig(proj.autoKillRunaway, `projects.${key}.autoKillRunaway`);
