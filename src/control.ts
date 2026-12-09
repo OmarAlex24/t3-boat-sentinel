@@ -22,6 +22,30 @@ import type { SelfUpdater } from "./self-update.ts";
 
 export type ControlEnvironment = EnvironmentRuntime;
 
+
+const ENV_BODY_EXACT_ENDPOINTS = new Set([
+  "/api/spawn",
+  "/api/bake",
+  "/api/wake",
+  "/api/sleep",
+  "/api/reset",
+  "/api/pair",
+  "/api/token",
+  "/api/projects",
+  "/api/revoke",
+  "/api/forget-session",
+  "/api/boat/oauth/start",
+  "/api/boat/oauth/org",
+  "/api/boat/oauth/disconnect",
+]);
+
+function acceptsEnvironmentBody(method: string, path: string): boolean {
+  if (method === "POST" && ENV_BODY_EXACT_ENDPOINTS.has(path)) return true;
+  if (method === "POST" && /^\/api\/hub\/sandboxes\/[^/]+\/resize$/.test(path)) return true;
+  if (method === "DELETE" && /^\/api\/projects\/[^/]+$/.test(path)) return true;
+  return false;
+}
+
 /**
  * Control plane served on `https://ctrl.<domain>`:
  * - `/internal/watchdog`: authenticated with per-sandbox `watchdogSecret` (never shared across VMs!)
@@ -554,16 +578,16 @@ export class ControlPlane {
           bake?: boolean;
         };
         const { name, project } = buildAutoProjectConfig(body);
-        state.addDynamicProject(name, project);
+        const storedProject = state.addDynamicProject(name, project);
         hub?.notifyProjectAdded(name);
         if (body.bake !== false) {
           const job = this.jobs.start("bake", () => lifecycle.bake(name), undefined, env.id);
           return Response.json(
-            { ok: true, name, project, jobId: job.id, status: job.status },
+            { ok: true, name, project: storedProject, jobId: job.id, status: job.status },
             { status: 202 },
           );
         }
-        return Response.json({ ok: true, name, project });
+        return Response.json({ ok: true, name, project: storedProject });
       }
 
       const deleteProjMatch = /^\/api\/projects\/([^/]+)$/.exec(path);
@@ -646,27 +670,45 @@ export class ControlPlane {
 
   private async selectEnvironment(req: Request, url: URL): Promise<{ env: ControlEnvironment } | { response: Response }> {
     let requested = url.searchParams.get("env")?.trim() || null;
-    // Body targeting is endpoint-specific. In particular, self-update and Boat OAuth routes are never
-    // consumed/cloned here merely to look for an environment field.
-    const ENV_BODY_ENDPOINTS = new Set([
-      "/api/spawn",
-      "/api/bake",
-      "/api/wake",
-      "/api/sleep",
-      "/api/reset",
-      "/api/pair",
-      "/api/token",
-      "/api/projects",
-      "/api/revoke",
-      "/api/forget-session",
-    ]);
-    if (!requested && req.method !== "GET" && req.method !== "HEAD" && ENV_BODY_ENDPOINTS.has(url.pathname)) {
+    let bodyEnv: string | null = null;
+    let hasBodyEnv = false;
+    let invalidBodyEnv = false;
+    if (req.method !== "GET" && req.method !== "HEAD") {
       try {
-        const body = (await req.clone().json()) as { env?: unknown };
-        if (typeof body?.env === "string" && body.env.trim()) requested = body.env.trim();
+        const body = (await req.clone().json()) as { env?: unknown } | null;
+        if (body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "env")) {
+          hasBodyEnv = true;
+          if (typeof body.env === "string" && body.env.trim()) bodyEnv = body.env.trim();
+          else invalidBodyEnv = true;
+        }
       } catch {
         // Endpoint-specific JSON parsing reports malformed bodies as before.
       }
+    }
+    if (hasBodyEnv) {
+      if (!acceptsEnvironmentBody(req.method, url.pathname)) {
+        return {
+          response: Response.json(
+            { error: `Endpoint ${url.pathname} does not accept an environment target; remove "env" from the request body` },
+            { status: 400 },
+          ),
+        };
+      }
+      if (invalidBodyEnv || !bodyEnv) {
+        return { response: Response.json({ error: 'Body field "env" must be a non-empty environment id string' }, { status: 400 }) };
+      }
+      if (!this.environments.has(bodyEnv)) {
+        return { response: Response.json({ error: `Unknown environment: ${bodyEnv}` }, { status: 400 }) };
+      }
+      if (requested && requested !== bodyEnv) {
+        return {
+          response: Response.json(
+            { error: `Conflicting environment targets: query "${requested}" vs body "${bodyEnv}"` },
+            { status: 400 },
+          ),
+        };
+      }
+      requested ??= bodyEnv;
     }
     const id = requested || this.defaultEnvironmentId;
     const env = this.environments.get(id);
@@ -677,7 +719,7 @@ export class ControlPlane {
   }
 
   private boatOAuthFor(env: ControlEnvironment): BoatOAuthManager | undefined {
-    return this.boatOAuthByEnv?.get(env.id) ?? (env.isDefault ? this.boatOAuth : undefined);
+    return this.boatOAuthByEnv?.get(env.id);
   }
 
   private environmentSummary(): Array<{

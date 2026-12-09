@@ -26,7 +26,7 @@ import { runStdioMcp } from "./mcp.ts";
 import { UpstreamMcpProxy } from "./mcp-proxy.ts";
 import { SlotProxy, type WsData } from "./proxy.ts";
 import { AuthRateLimiter, applySecurityHeaders } from "./security.ts";
-import { SelfUpdater } from "./self-update.ts";
+import { SelfUpdater, type CmdRunner } from "./self-update.ts";
 import type { WebSocketUpgradeServer } from "./ws-upgrade.ts";
 import { StateStore } from "./state.ts";
 
@@ -87,6 +87,8 @@ export function createSentinelServer(
     boatOAuth?: BoatOAuthManager;
     dashboardAuth?: DashboardAuth;
     selfUpdater?: SelfUpdater;
+    selfUpdateRunCmd?: CmdRunner;
+    selfUpdateRepoDir?: string;
     agentConfigSync?: AgentConfigSync;
     providers?: Record<string, SandboxProvider | LegacyBoatClient>;
   } = {},
@@ -170,6 +172,8 @@ export function createSentinelServer(
   const selfUpdater =
     opts.selfUpdater ??
     new SelfUpdater(config.selfUpdate, {
+      ...(opts.selfUpdateRepoDir ? { repoDir: opts.selfUpdateRepoDir } : {}),
+      ...(opts.selfUpdateRunCmd ? { runCmd: opts.selfUpdateRunCmd } : {}),
       isBusy: busyAcrossEnvironments,
       onRestart: () => {
         stopFn();
@@ -407,6 +411,9 @@ export function parseControlCliArgs(command: string, argv: string[]): { args: st
     }
     if (arg.startsWith("--")) throw new Error(`Unknown flag "${arg}" for command "${command}"`);
     args.push(arg);
+  }
+  if (env && (command === "serve" || command === "self-update")) {
+    throw new Error(`--env is not supported for command "${command}" because it operates on the whole Sentinel process`);
   }
   return { args, ...(env ? { env } : {}), force };
 }

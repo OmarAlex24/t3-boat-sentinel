@@ -9020,12 +9020,12 @@ export class HubServer {
       }
 
       const isNew = !this.state.getAllProjects(this.config)[name];
-      this.state.addDynamicProject(name, project, projectId);
+      const storedProject = this.state.addDynamicProject(name, project, projectId);
       if (isNew && !this.state.getBake(name)) this.projectsRegisteredByClone.add(projectId);
       this.notifyProjectAdded(name);
-      this.startBackgroundProjectBake(projectId, name, project.repo ?? repoInput, project.workdir);
+      this.startBackgroundProjectBake(projectId, name, storedProject.repo ?? repoInput, storedProject.workdir);
 
-      console.log(`[hub] auto-registered repo "${name}" (${project.repo}) via T3 projectClone.start -> baking ${project.snapshot}`);
+      console.log(`[hub] auto-registered repo "${name}" (${storedProject.repo}) via T3 projectClone.start -> baking ${storedProject.snapshot}`);
       sendRpcExitSuccess(ws, reqId, {
         projectId,
         cwd: project.workdir,
@@ -9131,7 +9131,7 @@ export class HubServer {
       phase: "running",
       stage: "connecting",
       percent: 0,
-      detail: `Preparing Boat snapshot env-${projectKey}`.slice(0, PROJECT_CLONE_DETAIL_MAX),
+      detail: `Preparing Boat snapshot ${this.state.getAllProjects(this.config)[projectKey]?.snapshot ?? projectKey}`.slice(0, PROJECT_CLONE_DETAIL_MAX),
       error: null,
       endedAt: null,
     });

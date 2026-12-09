@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -1401,6 +1402,54 @@ function providerFamily(provider: SandboxProviderConfig | undefined): string {
   return provider.type;
 }
 
+function shortHexHash(input: string, length: number): string {
+  return createHash("sha256").update(input).digest("hex").slice(0, length);
+}
+
+/**
+ * Longest logical snapshot name accepted by every snapshot-capable provider currently implemented.
+ * InstaBox appends an atomic `--<version>` suffix inside its 128-character API limit, leaving 113.
+ */
+export const PROJECT_SNAPSHOT_MAX_LENGTH = 113;
+const PROJECT_SNAPSHOT_ENV_HASH_LENGTH = 4;
+const PROJECT_SNAPSHOT_CONTENT_HASH_LENGTH = 8;
+
+function snapshotSlug(input: string, fallback: string): string {
+  return (
+    input
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-+|-+$/g, "") || fallback
+  );
+}
+
+/**
+ * Environment-owning prefix for a non-default environment's project snapshots.
+ * The fixed-width decimal length makes the environment portion unambiguous even when one
+ * environment id is a hyphenated prefix of another (`staging` vs `staging-eu`). The prefix
+ * deliberately starts with `senv-`, never `env-`, so it cannot collide with legacy default-env names.
+ */
+export function projectSnapshotNamespacePrefix(envId: string): string {
+  const length = String(envId.length).padStart(2, "0");
+  return `senv-${length}-${envId}-${shortHexHash(`env:${envId}`, PROJECT_SNAPSHOT_ENV_HASH_LENGTH)}-`;
+}
+
+/**
+ * Resolve a project snapshot owned by a non-default environment. The content hash preserves
+ * uniqueness when a long configured snapshot slug has to be truncated to provider limits.
+ */
+export function namespacedProjectSnapshotName(envId: string, projectName: string, configuredSnapshot: string): string {
+  const prefix = projectSnapshotNamespacePrefix(envId);
+  if (configuredSnapshot.startsWith(prefix)) return configuredSnapshot;
+  const base = configuredSnapshot === `env-${projectName}` ? projectName : configuredSnapshot;
+  const contentHash = shortHexHash(`project-snapshot:${configuredSnapshot}`, PROJECT_SNAPSHOT_CONTENT_HASH_LENGTH);
+  const slug = snapshotSlug(base, "project");
+  const budget = Math.max(8, PROJECT_SNAPSHOT_MAX_LENGTH - prefix.length - contentHash.length - 1);
+  const trimmed = slug.slice(0, budget).replace(/-+$/g, "") || "project";
+  return `${prefix}${contentHash}-${trimmed}`;
+}
+
 function namespaceProjectsForEnvironment(
   projects: Record<string, ProjectConfig>,
   envId: string,
@@ -1410,9 +1459,13 @@ function namespaceProjectsForEnvironment(
   return Object.fromEntries(
     Object.entries(projects).map(([name, project]) => [
       name,
-      project.snapshot === `env-${name}` ? { ...project, snapshot: `env-${envId}-${name}` } : project,
+      { ...project, snapshot: namespacedProjectSnapshotName(envId, name, project.snapshot) },
     ]),
   );
+}
+
+function projectSnapshotNames(env: ResolvedEnvironmentConfig): Map<string, string> {
+  return new Map(Object.entries(env.config.projects).map(([name, project]) => [project.snapshot, name]));
 }
 
 function validateEnvironmentAccountIsolation(resolved: ResolvedEnvironmentConfig[]): void {
@@ -1436,7 +1489,7 @@ function validateEnvironmentAccountIsolation(resolved: ResolvedEnvironmentConfig
         }
         if (ap.startsWith(bp) || bp.startsWith(ap)) {
           throw new Error(
-            `Config invalid: environments "${a.id}" (sandboxPrefix "${ap}") and "${b.id}" (sandboxPrefix "${bp}") share the ${family} provider account family with overlapping sandbox prefixes. Choose non-overlapping prefixes (for example "t3-${a.id}-" and "t3-${b.id}-") so one environment's orphan reaper can never delete the other's sandboxes.`,
+            `Config invalid: environments "${a.id}" (sandboxPrefix "${ap}") and "${b.id}" (sandboxPrefix "${bp}") share the ${family} provider account family with overlapping sandbox prefixes. Choose non-overlapping prefixes (for example "t3a-" and "t3b-") so one environment's orphan reaper can never delete the other's sandboxes.`,
           );
         }
         if (a.config.boat.baseSnapshot === b.config.boat.baseSnapshot) {
@@ -1444,8 +1497,72 @@ function validateEnvironmentAccountIsolation(resolved: ResolvedEnvironmentConfig
             `Config invalid: environments "${a.id}" and "${b.id}" share the ${family} provider account family but both use baseSnapshot "${a.config.boat.baseSnapshot}". Give each environment a distinct baseSnapshot (for example "base-t3-${a.id}" and "base-t3-${b.id}").`,
           );
         }
+
+        const aProjects = projectSnapshotNames(a);
+        const bProjects = projectSnapshotNames(b);
+        for (const [snapshot, projectName] of aProjects) {
+          if (bProjects.has(snapshot)) {
+            throw new Error(
+              `Config invalid: environments "${a.id}" and "${b.id}" share the ${family} provider account family but projects "${projectName}" and "${bProjects.get(snapshot)}" both resolve to snapshot "${snapshot}".`,
+            );
+          }
+          if (snapshot === b.config.boat.baseSnapshot) {
+            throw new Error(
+              `Config invalid: project "${projectName}" in environment "${a.id}" resolves to snapshot "${snapshot}", which is environment "${b.id}"'s baseSnapshot on the shared ${family} provider account family.`,
+            );
+          }
+        }
+        for (const [snapshot, projectName] of bProjects) {
+          if (snapshot === a.config.boat.baseSnapshot) {
+            throw new Error(
+              `Config invalid: project "${projectName}" in environment "${b.id}" resolves to snapshot "${snapshot}", which is environment "${a.id}"'s baseSnapshot on the shared ${family} provider account family.`,
+            );
+          }
+        }
       }
     }
+  }
+}
+
+function disambiguateAutoSandboxPrefixes(
+  resolved: ResolvedEnvironmentConfig[],
+  entries: Array<readonly [string, EnvironmentEntryConfig]>,
+): void {
+  const explicitDefaultId = entries.find(([, entry]) => entry.default === true)?.[0] ?? entries[0]?.[0];
+  const autoPrefix = new Map(
+    entries
+      .filter(([id, entry]) => id !== explicitDefaultId && entry.boat?.sandboxPrefix === undefined)
+      .map(([id]) => [id, resolved.find((env) => env.id === id)!]),
+  );
+  if (autoPrefix.size === 0) return;
+
+  const byFamily = new Map<string, ResolvedEnvironmentConfig[]>();
+  for (const env of resolved) {
+    const family = providerFamily(env.config.provider);
+    const list = byFamily.get(family) ?? [];
+    list.push(env);
+    byFamily.set(family, list);
+  }
+  const needsHash = new Set<string>();
+  for (const envs of byFamily.values()) {
+    for (let i = 0; i < envs.length; i++) {
+      for (let j = i + 1; j < envs.length; j++) {
+        const a = envs[i];
+        const b = envs[j];
+        const ap = a.config.boat.sandboxPrefix;
+        const bp = b.config.boat.sandboxPrefix;
+        if (!ap || !bp || !(ap.startsWith(bp) || bp.startsWith(ap))) continue;
+        const aAuto = autoPrefix.has(a.id);
+        const bAuto = autoPrefix.has(b.id);
+        if (aAuto) needsHash.add(a.id);
+        if (bAuto) needsHash.add(b.id);
+      }
+    }
+  }
+  for (const id of needsHash) {
+    const env = autoPrefix.get(id);
+    if (!env) continue;
+    env.config.boat.sandboxPrefix = `t3-${id}-${shortHexHash(`sandbox-prefix:${id}`, 4)}-`;
   }
 }
 
@@ -1524,6 +1641,7 @@ export function resolveEnvironmentConfigs(config: SentinelConfig): ResolvedEnvir
       config: envConfig,
     } satisfies ResolvedEnvironmentConfig;
   });
+  disambiguateAutoSandboxPrefixes(resolved, entries);
   validateEnvironmentAccountIsolation(resolved);
   return resolved;
 }

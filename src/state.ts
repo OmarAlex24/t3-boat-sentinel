@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AuthMcpClientAccess, ClientCredentialRecord } from "./auth.ts";
-import { parseGitIdentityConfig, validateKlavProfileName, type ProjectConfig, type ResolvedAutoKillRunawayConfig, type SentinelConfig } from "./config.ts";
+import { namespacedProjectSnapshotName, parseGitIdentityConfig, validateKlavProfileName, type ProjectConfig, type ResolvedAutoKillRunawayConfig, type SentinelConfig } from "./config.ts";
 import type { HubQueuedCommand } from "./hub-asleep-commands.ts";
 import { normalizeSettingsOverlay, type HubSettingsOverlay } from "./hub-settings.ts";
 import type { SyncedFilesManifest } from "./sync-dirs.ts";
@@ -387,13 +387,16 @@ export class StateStore {
       };
     }
 
+    const dynamicProjects = Object.fromEntries(
+      Object.entries(existing.dynamicProjects ?? {}).map(([name, project]) => [name, this.resolveDynamicProjectSnapshot(name, project)]),
+    );
     return {
       version: 2,
       templateDescriptor: existing.templateDescriptor ?? null,
       templateAuthSession: existing.templateAuthSession ?? null,
       slots,
       ...(hub ? { hub } : {}),
-      dynamicProjects: existing.dynamicProjects ?? {},
+      dynamicProjects,
       pendingDeletes: Array.isArray(existing.pendingDeletes) ? existing.pendingDeletes : [],
       bakes: existing.bakes ?? {},
     };
@@ -537,15 +540,21 @@ export class StateStore {
     return { ...config.projects, ...(this.data.dynamicProjects ?? {}) };
   }
 
-  addDynamicProject(name: string, project: ProjectConfig, hubProjectId?: string): void {
+  private resolveDynamicProjectSnapshot(name: string, project: ProjectConfig): ProjectConfig {
+    const envId = this.opts.projectSnapshotNamespace;
+    if (!envId) return project;
+    return { ...project, snapshot: namespacedProjectSnapshotName(envId, name, project.snapshot) };
+  }
+
+  addDynamicProject(name: string, project: ProjectConfig, hubProjectId?: string): ProjectConfig {
     this.data.dynamicProjects ??= {};
-    const ns = this.opts.projectSnapshotNamespace;
-    const stored = ns && project.snapshot === `env-${name}` ? { ...project, snapshot: `env-${ns}-${name}` } : project;
+    const stored = this.resolveDynamicProjectSnapshot(name, project);
     this.data.dynamicProjects[name] = stored;
     if (this.data.hub) {
       this.data.hub.projectIds[name] = hubProjectId ?? this.data.hub.projectIds[name] ?? randomUUID();
     }
     this.save();
+    return stored;
   }
 
   removeDynamicProject(name: string): string | null {
