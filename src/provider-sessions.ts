@@ -3,8 +3,10 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  fsyncSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -14,6 +16,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import type { SentinelConfig } from "./config.ts";
+import { shellQuote } from "./providers/boat-api.ts";
 import type { SandboxProvider } from "./providers/types.ts";
 
 /**
@@ -138,10 +141,6 @@ function providerSessionTmpfsPath(file: Pick<ResolvedFile, "homePath" | "spec">)
   return `${PROVIDER_SESSION_TMPFS_ROOT}/${providerSessionTmpfsAuthId(file.homePath)}/${file.spec.name}`;
 }
 
-function shellQuote(s: string): string {
-  return `'${s.replace(/'/g, `'\''`)}'`;
-}
-
 /** The spec's files with their VM paths; entries with an unsafe name or path are dropped. */
 function resolveFiles(spec: DriverCredentialSpec, instanceId: string): ResolvedFile[] {
   return spec.files
@@ -255,7 +254,10 @@ export class ProviderSessionStore {
       // HOME_PATH_RE excludes quotes, backticks and `$`, so this double-quoted expansion is safe.
       commands.push(`rm -f "$HOME/${file.homePath}"`);
       if (!file.spec.companion) {
-        commands.push(`rm -rf ${shellQuote(`${PROVIDER_SESSION_TMPFS_ROOT}/${providerSessionTmpfsAuthId(file.homePath)}`)}`);
+        const tmpfsDir = shellQuote(`${PROVIDER_SESSION_TMPFS_ROOT}/${providerSessionTmpfsAuthId(file.homePath)}`);
+        commands.push(
+          `if [ -d ${tmpfsDir} ]; then find ${tmpfsDir} -type f -exec shred -u -- {} + 2>/dev/null || true; fi; rm -rf ${tmpfsDir}`,
+        );
       }
     }
     return commands.length > 0 ? commands.join("; ") : null;
@@ -460,7 +462,17 @@ export class ProviderSessionStore {
       '    mkdir -p "$dir" "$(dirname "$src")"',
       `    chmod 700 ${shellQuote(PROVIDER_SESSION_TMPFS_ROOT)} "$dir"`,
       '    tmp="$dst.tmp.$$"',
-      '    cp "$src" "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$dst" && rm -f "$src" && ln -s "$dst" "$src"',
+      '    linktmp="$src.t3s-link.$$"',
+      '    rc=1',
+      '    if cp "$src" "$tmp" 2>/dev/null; then',
+      '      chmod 600 "$tmp" 2>/dev/null && mv -f "$tmp" "$dst" 2>/dev/null && ln -s "$dst" "$linktmp" 2>/dev/null && mv -T "$linktmp" "$src" 2>/dev/null',
+      '      rc=$?',
+      '    fi',
+      '    if [ "$rc" != 0 ]; then',
+      '      rm -f "$linktmp" 2>/dev/null || true',
+      '      shred -u "$tmp" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true',
+      '      exit "$rc"',
+      '    fi',
       '  fi',
       'fi',
     ].join("\n");
@@ -490,7 +502,7 @@ export class ProviderSessionStore {
    * files exist and their sizes; the bytes come over `download` (file transfer), never through
    * command output. Never throws; failures are logged as constant strings.
    */
-  async capture(sandboxId: string, instanceId: string, timeoutSecs = 30): Promise<void> {
+  async capture(sandboxId: string, instanceId: string, timeoutSecs = 30, opts: { relink?: boolean } = {}): Promise<void> {
     const spec = this.specFor(instanceId);
     if (!spec || this.suppressed.has(this.statusKey(sandboxId, instanceId)) || !this.canDownload()) return;
     const gen = this.generation.get(instanceId) ?? 0;
@@ -543,15 +555,30 @@ export class ProviderSessionStore {
       found.set(name, content);
     }
     // A sign-out (or forget) happened while reading: drop this copy
-    if ((this.generation.get(instanceId) ?? 0) !== gen || this.suppressed.has(this.statusKey(sandboxId, instanceId))) return;
+    const stillCurrent = () =>
+      (this.generation.get(instanceId) ?? 0) === gen && !this.suppressed.has(this.statusKey(sandboxId, instanceId));
+    if (!stillCurrent()) return;
 
+    // Store every downloaded file synchronously before the first relink exec. A forget during one of
+    // those remote relinks must never leave a half-written instance (credential without its companion).
+    const captured: Array<{ fileSpec: CredentialFileSpec; resolved: ResolvedFile; content: Buffer }> = [];
     for (const fileSpec of spec.files) {
       const content = found.get(fileSpec.name);
-      if (content) {
-        this.store(instanceId, fileSpec, content, sandboxId);
-        const resolved = files.find((f) => f.spec.name === fileSpec.name);
-        if (resolved) await this.relinkTmpfsCredential(sandboxId, resolved);
-      }
+      if (!content) continue;
+      const resolved = files.find((f) => f.spec.name === fileSpec.name);
+      if (!resolved) continue;
+      captured.push({ fileSpec, resolved, content });
+    }
+    for (const file of captured) {
+      if (!stillCurrent()) return;
+      this.store(instanceId, file.fileSpec, file.content, sandboxId);
+    }
+
+    if (opts.relink === false) return;
+    for (const file of captured) {
+      // `forget` can race a remote relink: never start another one for a generation already signed out.
+      if (!stillCurrent()) return;
+      await this.relinkTmpfsCredential(sandboxId, file.resolved);
     }
   }
 
@@ -575,7 +602,7 @@ export class ProviderSessionStore {
     } catch {
       return null;
     } finally {
-      if (tmp) rmSync(tmp, { force: true });
+      if (tmp) wipeFileAndUnlink(tmp);
     }
   }
 
@@ -633,10 +660,18 @@ export class ProviderSessionStore {
       }
     }
     const timeoutSecs = Math.max(1, Math.ceil(this.teardownTimeoutMs / 1000));
-    const work = Promise.allSettled(ids.map((id) => this.track(this.capture(sandboxId, id, timeoutSecs))));
+    const work = Promise.allSettled(ids.map((id) => this.track(this.capture(sandboxId, id, timeoutSecs, { relink: false }))));
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([work, new Promise<void>((r) => (timer = setTimeout(r, this.teardownTimeoutMs)))]);
     if (timer) clearTimeout(timer);
+  }
+
+  /**
+   * Best-effort pull before a VM is paused. Pause wipes `/dev/shm` on resume, so this refreshes the
+   * host copy that the wake can stage back into tmpfs. Like teardown pulls, it never rewrites links.
+   */
+  async captureBeforeSleep(sandboxId: string): Promise<void> {
+    await this.pullBeforeDestroy(sandboxId);
   }
 
   /** Drops all tracking for a VM that is gone. */
@@ -671,7 +706,7 @@ export class ProviderSessionStore {
     }
     const dir = this.instanceDir(instanceId);
     const removed = existsSync(dir);
-    rmSync(dir, { recursive: true, force: true });
+    removeTreeWipingFiles(dir);
     try {
       mkdirSync(this.baseDir, { recursive: true, mode: 0o700 });
       chmodSync(this.baseDir, 0o700);
@@ -706,6 +741,52 @@ function parseListing(stdout: string, names: string[]): string[] {
     out.push(name);
   }
   return out;
+}
+
+/** Overwrites a local secret file with zeroes before unlinking it (best effort; never throws). */
+function wipeFileAndUnlink(path: string): void {
+  try {
+    const size = statSync(path).size;
+    if (size > 0) {
+      const fd = openSync(path, "r+");
+      try {
+        const chunk = Buffer.alloc(Math.min(size, 64 * 1024));
+        let offset = 0;
+        while (offset < size) {
+          const n = Math.min(chunk.length, size - offset);
+          writeSync(fd, chunk, 0, n, offset);
+          offset += n;
+        }
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    }
+  } catch {
+    // Removal below is still required; the file may already be gone or read-only.
+  }
+  try {
+    unlinkSync(path);
+  } catch {
+    // ignore
+  }
+}
+
+/** Deletes a local credentials tree after overwriting every regular file in it. */
+function removeTreeWipingFiles(path: string): void {
+  try {
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      const child = join(path, entry.name);
+      if (entry.isDirectory()) {
+        removeTreeWipingFiles(child);
+      } else if (entry.isFile()) {
+        wipeFileAndUnlink(child);
+      }
+    }
+  } catch {
+    // Best effort: the recursive removal below still applies to anything left.
+  }
+  rmSync(path, { recursive: true, force: true });
 }
 
 function writeAtomic0600(baseDir: string, dir: string, target: string, content: Buffer): void {

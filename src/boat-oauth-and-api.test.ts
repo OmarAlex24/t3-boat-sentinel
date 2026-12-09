@@ -724,6 +724,20 @@ hub:
         .get() as { accessToken: string | null; refreshToken: string | null; idToken: string | null };
       expect(after).toEqual({ accessToken: null, refreshToken: null, idToken: null });
       expect(existsSync(join(dir, "boat-oauth.json"))).toBe(false);
+
+      // Rows copied forward from an older install are scrubbed once during startup, before the
+      // dashboard can use this database. New writes remain covered by the immediate hook above.
+      db.run("UPDATE account SET accessToken = 'preexisting_access', refreshToken = 'preexisting_refresh', idToken = 'preexisting_id' WHERE providerId = 'boat'");
+      handle.stop();
+      const restarted = createSentinelServer(loadConfig(yamlPath), undefined, { startBackgroundLoops: false });
+      cleanups.push(() => restarted.stop());
+      const restartedBase = `http://127.0.0.1:${restarted.server.port}`;
+      await fetch(`${restartedBase}/api/dashboard-auth`, { headers: hostHdr });
+      const scrubbed = db
+        .query("SELECT accessToken, refreshToken, idToken FROM account WHERE providerId = 'boat'")
+        .get() as { accessToken: string | null; refreshToken: string | null; idToken: string | null };
+      expect(scrubbed).toEqual({ accessToken: null, refreshToken: null, idToken: null });
+      restarted.stop();
     } finally {
       db.close();
     }

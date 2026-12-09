@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, resolveProviderPortVisibility } from "../config.ts";
@@ -298,6 +298,7 @@ class FakeInstaBox {
 
     if (sub === "files/content" && call.method === "GET") {
       const p = u.searchParams.get("path") ?? "";
+      if (p.startsWith("/dev/shm/")) return error(400, "invalid_path", "path outside the machine home");
       const bytes = this.files.get(`${machine.id}:${p}`);
       if (!bytes) return error(404, "not_found", "file not found");
       return new Response(bytes as unknown as BodyInit, { status: 200, headers: { "content-type": "application/octet-stream" } });
@@ -596,6 +597,36 @@ describe("InstaBoxProvider", () => {
     expect(Buffer.from(readFileSync(out)).equals(bytes)).toBe(true);
     const download = fake.calls.find((c) => c.path === "/machines/m_files/files/content")!;
     expect(download.query.get("path")).toBe("/data/home/data/in.bin");
+  });
+
+  test("download falls back through a shredded in-home staging copy when files/content rejects /dev/shm", async () => {
+    const { fake, provider } = setup();
+    fake.seedMachine("m_files");
+    const secret = randomBytes(193);
+    fake.files.set("m_files:/dev/shm/.t3-sentinel-auth/hash/credentials.toml", secret);
+    fake.execHandler = (cmd) => {
+      const dst = cmd.match(/dst='([^']+)'/)?.[1];
+      if (dst) {
+        fake.files.set(`m_files:${dst}`, secret);
+        return { exitCode: 0 };
+      }
+      return { exitCode: 0 };
+    };
+    const dir = mkdtempSync(join(tmpdir(), "instabox-shm-download-"));
+    dirs.push(dir);
+    const out = join(dir, "credentials.toml");
+
+    await provider.download("m_files", "/dev/shm/.t3-sentinel-auth/hash/credentials.toml", out, 10);
+    expect(Buffer.from(readFileSync(out)).equals(secret)).toBe(true);
+    expect(statSync(out).mode & 0o777).toBe(0o600);
+    const reads = fake.calls.filter((c) => c.path === "/machines/m_files/files/content");
+    expect(reads).toHaveLength(2);
+    expect(reads[0]!.query.get("path")).toBe("/dev/shm/.t3-sentinel-auth/hash/credentials.toml");
+    expect(reads[1]!.query.get("path")).toMatch(/^\/data\/home\/\.t3s-download-/);
+    const execs = fake.calls.filter((c) => c.path === "/machines/m_files/exec").map((c) => String(c.body?.cmd));
+    expect(execs.some((cmd) => cmd.includes("cp ") && cmd.includes(".t3s-download-"))).toBe(true);
+    expect(execs.some((cmd) => cmd.includes("shred -u") && cmd.includes(".t3s-download-"))).toBe(true);
+    expect(execs.join("\n")).not.toContain(secret.toString("base64"));
   });
 
   test("create aligns /home/user with /data/home and normalizes machine names", async () => {

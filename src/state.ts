@@ -286,7 +286,11 @@ export class StateStore {
     private readonly opts: { projectSnapshotNamespace?: string; rootBaseSnapshot?: string } = {},
   ) {
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-    chmodSync(stateDir, 0o700);
+    try {
+      chmodSync(stateDir, 0o700);
+    } catch {
+      // ignore on filesystems that do not support POSIX mode changes
+    }
     this.filePath = join(stateDir, "state.json");
     this.envBaseSnapshot = config.boat.baseSnapshot;
     this.data = this.load(config);

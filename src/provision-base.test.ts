@@ -880,10 +880,12 @@ describe("provision-base.sh upstream token delivery", () => {
 
   function runTokenStep(fallback: "0" | "1") {
     const home = fakeHome();
+    const shm = mkdtempSync(join(tmpdir(), "t3-provision-shm-"));
+    cleanups.push(() => rmSync(shm, { recursive: true, force: true }));
     writeFileSync(
       join(home, ".local", "bin", "t3"),
       `#!/bin/sh
-if [ "$1" = "auth" ]; then printf '%s\\n' '${token}'; exit 0; fi
+if [ "$1" = "auth" ]; then printf '%s\n' '${token}'; exit 0; fi
 if [ "$1" = "--version" ]; then echo "t3 v0.1.15"; exit 0; fi
 exit 2
 `,
@@ -902,28 +904,22 @@ esac
     );
     chmodSync(join(bin, "curl"), 0o755);
     const file = join(home, "token-snippet.sh");
-    writeFileSync(file, `${preamble}mkdir -p "$sentinel_dir"\nsupervisor_mode=0\n${tokenStep}\n`);
-    // A private tmpfs mounted over /dev/shm keeps this regression test away from the host's real file.
-    const wrapper = `mount -t tmpfs tmpfs /dev/shm
-bash "$1"
-rc=$?
-f=/dev/shm/.t3s-upstream-token.json
-if [ -f "$f" ]; then
-  printf 'tokenfile-mode=%s\\n' "$(stat -c %a "$f")"
-  node -e 'const x=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log("tokenfile-json="+(x.upstreamToken === process.argv[2]))' "$f" '${token}'
-fi
-exit "$rc"
-`;
-    const proc = Bun.spawnSync(["unshare", "-rm", "sh", "-c", wrapper, "sh", file], {
+    writeFileSync(file, `${preamble}mkdir -p "$sentinel_dir"
+supervisor_mode=0
+${tokenStep}
+`);
+    // No mount namespace needed: the script's test override keeps every token file inside this temp dir.
+    const proc = Bun.spawnSync(["bash", file], {
       env: {
         ...process.env,
         HOME: home,
         PATH: `${bin}:/usr/bin:/bin`,
         MINT_UPSTREAM_TOKEN: "1",
         UPSTREAM_TOKEN_STDOUT_FALLBACK: fallback,
+        T3_SENTINEL_SHM_DIR: shm,
       },
     });
-    return { exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
+    return { shm, exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
   }
 
   test("writes the token only to a 0600 file and prints only its path by default", () => {
@@ -932,11 +928,14 @@ exit "$rc"
     expect(r.stderr).toBe("");
     const lines = r.stdout.trim().split("\n");
     const marker = JSON.parse(lines[0]!) as { upstreamToken?: string; upstreamTokenFile?: string };
-    expect(marker.upstreamTokenFile).toBe("/dev/shm/.t3s-upstream-token.json");
+    expect(marker.upstreamTokenFile?.startsWith(`${r.shm}/.t3s-upstream-token.`)).toBe(true);
+    expect(marker.upstreamTokenFile?.endsWith(".json")).toBe(true);
+    expect(marker.upstreamTokenFile).not.toBe(`${r.shm}/.t3s-upstream-token.json`);
     expect(marker.upstreamToken).toBeUndefined();
     expect(r.stdout).not.toContain(token);
-    expect(lines).toContain("tokenfile-mode=600");
-    expect(lines).toContain("tokenfile-json=true");
+    const tokenFile = marker.upstreamTokenFile!;
+    expect(statSync(tokenFile).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(tokenFile, "utf8"))).toEqual({ upstreamToken: token });
   });
 
   test("UPSTREAM_TOKEN_STDOUT_FALLBACK=1 keeps the explicit legacy stdout path for providers without download", () => {

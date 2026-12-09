@@ -1116,13 +1116,51 @@ export class InstaBoxProvider implements SandboxProvider {
   }
 
   async download(id: string, remotePath: string, localPath: string, timeoutSecs = 60, opts?: { signal?: AbortSignal }): Promise<void> {
-    const bytes = await this.requestBytes("GET", `/machines/${encodeURIComponent(id)}/files/content`, {
-      query: { path: this.resolveRemotePath(remotePath) },
-      timeoutMs: Math.max(30_000, timeoutSecs * 1000),
-      signal: opts?.signal,
-    });
+    const resolved = this.resolveRemotePath(remotePath);
+    let bytes: Uint8Array;
+    try {
+      bytes = await this.requestBytes("GET", `/machines/${encodeURIComponent(id)}/files/content`, {
+        query: { path: resolved },
+        timeoutMs: Math.max(30_000, timeoutSecs * 1000),
+        signal: opts?.signal,
+      });
+    } catch (err) {
+      // Some InstaBox file backends only serve the guest home (or do not follow symlinks leaving it,
+      // exactly the shape of tmpfs-backed credentials). Copy through a short-lived 0600 file inside
+      // the home, download that, then shred it. Command output carries no file bytes.
+      if (!(err instanceof InstaBoxHttpError) || ![400, 403, 404].includes(err.status)) throw err;
+      bytes = await this.downloadThroughHomeStaging(id, resolved, timeoutSecs, opts);
+    }
     mkdirSync(dirname(localPath), { recursive: true });
     writeFileSync(localPath, bytes, { mode: 0o600 });
+  }
+
+  private async downloadThroughHomeStaging(
+    id: string,
+    resolvedRemotePath: string,
+    timeoutSecs: number,
+    opts?: { signal?: AbortSignal },
+  ): Promise<Uint8Array> {
+    const staged = `${SANDBOX_HOME}/.t3s-download-${randomUUID()}`;
+    const copyScript = [
+      "umask 077",
+      `src=${shellQuote(resolvedRemotePath)}`,
+      `dst=${shellQuote(staged)}`,
+      'cp "$src" "$dst" 2>/dev/null',
+      'chmod 600 "$dst" 2>/dev/null',
+    ].join("\n");
+    const cleanupScript = `{ shred -u ${shellQuote(staged)} 2>/dev/null || rm -f ${shellQuote(staged)} 2>/dev/null || true; }`;
+    try {
+      const copied = await this.exec(id, copyScript, Math.min(60, Math.max(5, timeoutSecs)), opts);
+      if (copied.exitCode !== 0) throw new Error("copy to home staging failed");
+      return await this.requestBytes("GET", `/machines/${encodeURIComponent(id)}/files/content`, {
+        query: { path: staged },
+        timeoutMs: Math.max(30_000, timeoutSecs * 1000),
+        signal: opts?.signal,
+      });
+    } finally {
+      await this.exec(id, cleanupScript, 30).catch(() => {});
+    }
   }
 }
 

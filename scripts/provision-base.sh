@@ -44,7 +44,9 @@ T3_PREINSTALL_BROWSER="${T3_PREINSTALL_BROWSER:-0}"
 
 t3="$HOME/.local/bin/t3"
 sentinel_dir="$HOME/.t3-sentinel"
-tmpfs_auth_root="/dev/shm/.t3-sentinel-auth"
+# Tests and minimal containers can isolate the tmpfs location; production VMs use /dev/shm.
+shm_dir="${T3_SENTINEL_SHM_DIR:-/dev/shm}"
+tmpfs_auth_root="$shm_dir/.t3-sentinel-auth"
 userdata_dir="$HOME/.t3/userdata"
 units="$HOME/.config/systemd/user"
 # t3code.service appends stdout to userdata/logs/boot-service.log; systemd fails (209/STDOUT) if the dir is missing
@@ -1189,6 +1191,13 @@ if [ -f "$sentinel_dir/mcp-servers.json" ]; then
   ' "$sentinel_dir/mcp-servers.json"
 fi
 
+# Staged session and bundle copies are temporary on-disk secrets: overwrite/remove their files
+# before dropping the directory instead of leaving recoverable bytes in free blocks.
+shred_tree_files() {
+  [ -d "$1" ] || return 0
+  find "$1" -type f -exec shred -u -- {} + 2>/dev/null || true
+}
+
 # Install provider sign-ins staged by sentinel (fresh VMs only), then drop the staging copies
 staged_sessions="$sentinel_dir/provider-sessions"
 if [ -d "$staged_sessions" ]; then
@@ -1205,7 +1214,7 @@ if [ -d "$staged_sessions" ]; then
       */antigravity-oauth-token|*/acp_token.json|.local/share/devin/credentials.toml) secret=1 ;;
     esac
     use_tmpfs=0
-    if [ "$secret" = 1 ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
+    if [ "$secret" = 1 ] && [ -d "$shm_dir" ] && [ -w "$shm_dir" ]; then
       use_tmpfs=1
     fi
     if [ "$use_tmpfs" = 1 ]; then
@@ -1229,6 +1238,7 @@ if [ -d "$staged_sessions" ]; then
       restart_t3=1
     fi
   done < <(find "$staged_sessions" -type f -print0)
+  shred_tree_files "$staged_sessions"
   rm -rf "$staged_sessions"
 fi
 
@@ -1380,12 +1390,11 @@ ver="$("$t3" --version 2>/dev/null || echo unknown)"
 # with a file transfer copy this 0600 file out and delete it; providers without one opt into the
 # legacy stdout fallback explicitly so their behavior stays unchanged.
 if [ -n "$upstream_token" ] && [ "${UPSTREAM_TOKEN_STDOUT_FALLBACK:-0}" != "1" ]; then
-  if [ -d /dev/shm ] && [ -w /dev/shm ]; then
-    upstream_token_file="/dev/shm/.t3s-upstream-token.json"
+  if [ -d "$shm_dir" ] && [ -w "$shm_dir" ]; then
+    upstream_token_file="$(mktemp "$shm_dir/.t3s-upstream-token.XXXXXX.json")"
   else
-    upstream_token_file="/tmp/.t3s-upstream-token.json"
+    upstream_token_file="$(mktemp "/tmp/.t3s-upstream-token.XXXXXX.json")"
   fi
-  rm -f "$upstream_token_file"
   TOK="$upstream_token" TOKEN_FILE="$upstream_token_file" node -e '
     const fs = require("fs");
     fs.writeFileSync(process.env.TOKEN_FILE, JSON.stringify({ upstreamToken: process.env.TOK }), { mode: 0o600 });

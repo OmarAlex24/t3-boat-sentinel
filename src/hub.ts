@@ -7085,7 +7085,17 @@ export class HubServer {
       const resolvedAutoKillRunaway = resolveAutoKillRunawayConfig(this.config, project) ?? false;
       const previousAutoKillRunaway = sb.autoKillRunaway ?? DEFAULT_AUTO_KILL_RUNAWAY;
       const autoKillRunawayChanged = JSON.stringify(previousAutoKillRunaway) !== JSON.stringify(resolvedAutoKillRunaway);
-      const needsVmProvision = !!(llmToken || mcpToken || resolvedAutoUpsize || autoKillRunawayChanged);
+      // Sleep wipes the VM's tmpfs credential targets. Whenever the host has stored sessions, wake
+      // needs a provisioning pass even if no token or watchdog setting changed, so their symlinks
+      // resolve again before T3 serves provider status.
+      const needsProviderSessionRestore = this.lifecycle.providerSessions.listStored().length > 0;
+      const needsVmProvision = !!(
+        llmToken ||
+        mcpToken ||
+        resolvedAutoUpsize ||
+        autoKillRunawayChanged ||
+        needsProviderSessionRestore
+      );
       if (needsVmProvision) {
         step = "provision-vm";
         // syncDirs were refreshed before Klav/runtime settings; this pass only re-injects ephemeral boot state.
@@ -7104,7 +7114,9 @@ export class HubServer {
           autoKillRunaway: resolvedAutoKillRunaway,
           installDevinAuthOpener: true,
           skipSyncDirs: true,
+          injectProviderSessions: true,
         });
+        this.lifecycle.providerSessions.markInjected(sandboxId, wakeProvisioned.injectedProviderSessions ?? []);
         if (wakeProvisioned.t3Version) {
           this.state.updateHubSandbox(sandboxId, (current) => {
             current.t3Version = wakeProvisioned.t3Version;
@@ -7356,6 +7368,12 @@ export class HubServer {
       this.parkCacheMisses.delete(sandboxId);
       console.log(`[hub] parking settled sandbox ${sandboxId} (${sb.project}) — trigger: ${park.trigger}`);
     }
+    // Pausing freezes the VM but its `/dev/shm` is gone on the next boot: refresh the host copy now
+    // so wake can stage the same sign-ins back into tmpfs. Bounded inside the session store.
+    await this.lifecycle.providerSessions.captureBeforeSleep(sandboxId).catch((err) => {
+      console.warn(`[sessions] pre-sleep credential capture failed for ${sandboxId}: ${redactForLog(err)}`);
+    });
+
     this.bridges.get(sandboxId)?.stop();
     this.bridges.delete(sandboxId);
     // A paused VM sends no close: end its media sockets here; the preview reconnects once it wakes

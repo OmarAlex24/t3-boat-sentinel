@@ -326,6 +326,9 @@ export class LifecycleManager {
       }
     });
     this.locks.set(slotName, tracked);
+    // The lock chain intentionally retains failures for sequencing only; callers receive `next`.
+    // Without this noop handler the internal `finally` derivative is an unhandled rejection.
+    void tracked.catch(() => {});
     return next;
   }
 
@@ -701,20 +704,24 @@ export class LifecycleManager {
 
       console.log(`[lifecycle] pausing ${slotName} (sandbox=${slot.sandboxId})`);
       const sandboxId = slot.sandboxId;
+      // Pause first: if Boat refuses it, the slot must remain running with its forwarder and Klav
+      // sandbox intact. Once paused the forwarder is frozen with the VM; wake reprovisions it.
+      await this.boat.pause(sandboxId);
       const project = slot.project ? this.state.getAllProjects(this.config)[slot.project] : undefined;
       const klavProject = this.config.klav?.mode === "proxy" ? effectiveProjectKlav(this.config.klav, project) : null;
       if (klavProject && this.klav) {
-        // Match Hub sleep: stop the in-VM forwarder before pausing, then revoke its issuer-side
-        // sandbox. If revocation fails the name stays in state so the next wake retries it.
+        // Best-effort only: a paused VM normally cannot answer the forwarder's control socket, but
+        // providers whose pause is asynchronous may still honor it. The issuer-side revoke is the
+        // security boundary; on failure the name stays in state so the next wake retries it.
         await releaseVmForwarder(this.boat, sandboxId).catch((err) => {
-          console.warn(`[lifecycle] klav-forward release before sleep failed for ${sandboxId}:`, err);
+          console.warn(`[lifecycle] klav-forward release after pause failed for ${sandboxId}:`, err);
         });
         const klavAgentName = slot.klavAgentName;
         if (klavAgentName) {
           const revoked = await this.klav.revokeForSandbox(klavAgentName).then(
             () => true,
             (err) => {
-              console.warn(`[lifecycle] Klav revoke before sleep failed for ${sandboxId}:`, err);
+              console.warn(`[lifecycle] Klav revoke after pause failed for ${sandboxId}:`, err);
               return false;
             },
           );
@@ -725,7 +732,6 @@ export class LifecycleManager {
           }
         }
       }
-      await this.boat.pause(sandboxId);
       return this.state.updateSlot(slotName, (s) => {
         s.phase = "sleeping";
         s.sleepingSince = new Date().toISOString();
@@ -2082,7 +2088,8 @@ export class LifecycleManager {
    */
   private async downloadUpstreamToken(sandboxId: string, remotePath: string): Promise<string> {
     if (!this.boat.download) throw new Error(`Provider ${this.boat.name} cannot copy the upstream token file out of ${sandboxId}`);
-    if (remotePath !== "/dev/shm/.t3s-upstream-token.json" && remotePath !== "/tmp/.t3s-upstream-token.json") {
+    const expectedTokenFile = /^\/(?:dev\/shm|tmp)\/\.t3s-upstream-token(?:\.json|\.[A-Za-z0-9]+\.json)$/;
+    if (!expectedTokenFile.test(remotePath)) {
       throw new Error(`provision-base.sh reported an unexpected upstream token path for ${sandboxId}`);
     }
     const localDir = mkdtempSync(join(tmpdir(), "t3-sentinel-upstream-token-"));

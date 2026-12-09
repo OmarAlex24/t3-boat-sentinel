@@ -87,7 +87,8 @@ export function buildProvisionBundle(
     "set -eu",
     `mkdir -p ${remotePath(BUNDLE_DIR)} && chmod 700 ${remotePath(BUNDLE_DIR)}`,
     `t3s_x="$(mktemp -d ${remotePath(`${BUNDLE_DIR}/bundle-${id}.XXXXXX`)})"`,
-    `trap 'rm -rf "$t3s_x" ${remotePath(remoteArchive)}' EXIT`,
+    't3s_secure_remove() { if [ -d "$1" ]; then find "$1" -type f -exec shred -u -- {} + 2>/dev/null || true; elif [ -f "$1" ]; then shred -u "$1" 2>/dev/null || true; fi; rm -rf "$1"; }',
+    `trap 't3s_secure_remove "$t3s_x"; t3s_secure_remove ${remotePath(remoteArchive)}' EXIT`,
     `tar -xf ${remotePath(remoteArchive)} -C "$t3s_x"`,
     PLACE_FN,
   ];
@@ -100,7 +101,7 @@ export function buildProvisionBundle(
     const cleanup = groups[group]!.cleanupDir;
     lines.push(
       `if ! { ${members.map(placeLine).join(" && ")}; }; then`,
-      ...(cleanup ? [`  rm -rf ${remotePath(cleanup)}`] : []),
+      ...(cleanup ? [`  t3s_secure_remove ${remotePath(cleanup)}`] : []),
       `  echo ${FAILED_MARKER} ${shellQuote(group)}`,
       "fi",
     );
@@ -113,10 +114,11 @@ export function buildProvisionBundle(
 export function placeDeferredScript(deferred: ProvisionBundle["deferred"]): string {
   return [
     "set -eu",
+    't3s_secure_remove() { if [ -d "$1" ]; then find "$1" -type f -exec shred -u -- {} + 2>/dev/null || true; elif [ -f "$1" ]; then shred -u "$1" 2>/dev/null || true; fi; rm -rf "$1"; }',
     PLACE_FN,
     ...deferred.map(
       (d) =>
-        `t3s_place ${remotePath(d.staged)} ${remotePath(d.dest)} ${d.mode} ${d.forceMode ?? "''"} && rm -f ${remotePath(d.staged)}`,
+        `t3s_place ${remotePath(d.staged)} ${remotePath(d.dest)} ${d.mode} ${d.forceMode ?? "''"} && t3s_secure_remove ${remotePath(d.staged)}`,
     ),
   ].join("\n");
 }

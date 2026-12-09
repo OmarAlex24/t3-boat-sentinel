@@ -29,6 +29,10 @@ export interface DashboardAuthStatus {
 
 type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
+const BOAT_TOKEN_SCRUB_COLUMNS =
+  "accessToken = NULL, refreshToken = NULL, idToken = NULL, accessTokenExpiresAt = NULL, refreshTokenExpiresAt = NULL";
+const boatTokenScrubSql = (where: string) => `UPDATE account SET ${BOAT_TOKEN_SCRUB_COLUMNS} ${where}`;
+
 interface BetterAuthInstance {
   handler: (request: Request) => Promise<Response>;
   options: Parameters<typeof getMigrations>[0];
@@ -136,10 +140,7 @@ export class DashboardAuth {
         scopes,
       });
       // Canonical storage is boat-oauth.json; immediately remove the duplicate SQLite copies.
-      this.db.run(
-        "UPDATE account SET accessToken = NULL, refreshToken = NULL, idToken = NULL, accessTokenExpiresAt = NULL, refreshTokenExpiresAt = NULL WHERE id = ?",
-        [String(account.id)],
-      );
+      this.db.run(boatTokenScrubSql("WHERE id = ?"), [String(account.id)]);
     };
 
     const plugins = boatProviderCfg
@@ -248,6 +249,10 @@ export class DashboardAuth {
         if (mig.toBeCreated.length > 0 || mig.toBeAdded.length > 0) {
           await mig.runMigrations();
         }
+        // Installations hardened after Boat sign-in was introduced can still carry duplicate
+        // bearer tokens in old account rows. Scrub them once at startup; new writes are scrubbed
+        // by the account hooks immediately after canonical import.
+        this.clearBoatAccountTokens();
       })().catch((err) => {
         this.readyPromise = null;
         throw err;
@@ -316,11 +321,7 @@ export class DashboardAuth {
    * are cookie/session-table based and do not read them.
    */
   clearBoatAccountTokens(): void {
-    this.db.run(
-      `UPDATE account
-       SET accessToken = NULL, refreshToken = NULL, idToken = NULL, accessTokenExpiresAt = NULL, refreshTokenExpiresAt = NULL
-       WHERE providerId = 'boat'`,
-    );
+    this.db.run(boatTokenScrubSql("WHERE providerId = 'boat'"));
   }
 
   close(): void {

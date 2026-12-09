@@ -45,7 +45,7 @@ import {
 import { handleMcpRequest } from "./mcp.ts";
 import { CelestoProvider, SandboxSdkProvider, createSandboxProvider, type ExternalSdkProviderLike } from "./providers/index.ts";
 import { asSandboxProvider, type CreateSandboxOptions, type ProviderCapability, type SandboxProvider } from "./providers/types.ts";
-import { ProviderSessionStore, providerSessionTmpfsAuthId } from "./provider-sessions.ts";
+import { PROVIDER_SESSION_TMPFS_ROOT, ProviderSessionStore, providerSessionTmpfsAuthId } from "./provider-sessions.ts";
 import { ProviderSetupRouter, ProviderStatusBook } from "./hub-providers.ts";
 import { StateStore, buildAutoProjectConfig, normalizeProjectWorkdir } from "./state.ts";
 import { BAKE_STEPS, bakeProgress, formatElapsed, type BakeStep } from "./bake-progress.ts";
@@ -1602,6 +1602,56 @@ describe("End-to-end HTTP & WebSocket proxy + ControlPlane + Job API", () => {
       body: JSON.stringify({ slot: "boat-1", sandboxId: handle.state.getSlot("boat-1")!.sandboxId, event: "heartbeat" }),
     });
     expect(goodWd.status).toBe(200);
+  });
+
+  test("sleep pause failure keeps the running slot, its forwarder path, and its Klav sandbox intact", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "t3-sentinel-pause-fail-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const boat = new MockBoat();
+    boat.sandboxes.set("sb-pause-fails", { id: "sb-pause-fails", name: "t3s-x", state: "running", stoppedAt: null });
+    boat.stop = async () => {
+      throw new Error("boat pause HTTP 503");
+    };
+    const calls: string[] = [];
+    const klav: KlavClient = {
+      async provisionForSandbox() {
+        calls.push("provision");
+        return { agentName: "ksb-new", project: "dev" };
+      },
+      async revokeForSandbox(name) {
+        calls.push(`revoke:${name}`);
+      },
+    };
+    const baseCfg = makeTestConfig(0);
+    const cfg: SentinelConfig = {
+      ...baseCfg,
+      stateDir: dir,
+      klav: { mode: "proxy", proxyPort: 18790, defaultTtl: "8h", defaultAllow: [], defaultDeny: [], defaultExpires: "8h" },
+      projects: { "my-app": { ...baseCfg.projects["my-app"]!, klav: { profiles: ["dev"] } } },
+    };
+    const handle = createSentinelServer(cfg, boat, { startBackgroundLoops: false, klav });
+    cleanups.push(() => handle.stop());
+    handle.state.updateSlot("boat-1", (slot) => {
+      slot.sandboxId = "sb-pause-fails";
+      slot.phase = "running";
+      slot.project = "my-app";
+      slot.klavAgentName = "ksb-live";
+    });
+    const execsBefore = boat.execScripts.length;
+
+    let pauseError: unknown;
+    try {
+      await handle.lifecycle.sleep("boat-1");
+    } catch (err) {
+      pauseError = err;
+    }
+    expect(String(pauseError)).toContain("boat pause HTTP 503");
+    const slot = handle.state.getSlot("boat-1")!;
+    expect(slot.phase).toBe("running");
+    expect(slot.sandboxId).toBe("sb-pause-fails");
+    expect(slot.klavAgentName).toBe("ksb-live");
+    expect(calls).toEqual([]);
+    expect(boat.execScripts.slice(execsBefore).some((script) => script.includes("t3s:klav-forward"))).toBe(false);
   });
 
   test("LlmProxy swaps per-sandbox ephemeral token -> real upstream key only while running, and rejects sleeping/deleted VMs with 401", async () => {
@@ -8209,6 +8259,13 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const execs: Array<{ script: string; stdout: string; stderr: string }> = [];
       const downloads: string[] = [];
       const exec = async (_id: string, script: string) => {
+        // Relink scripts target the VM's real tmpfs root. Record them without letting a test touch
+        // this host's /dev/shm; capture listing scripts still run against the fixture home.
+        if (script.includes(PROVIDER_SESSION_TMPFS_ROOT)) {
+          const res = { exitCode: 0, stdout: "", stderr: "" };
+          execs.push({ script, ...res });
+          return res;
+        }
         const p = Bun.spawnSync(["bash", "-c", script], { env: { ...process.env, HOME: home } });
         const res = { exitCode: p.exitCode, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
         execs.push({ script, ...res });
@@ -8261,6 +8318,8 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(vm.execs[0].script).not.toMatch(/\b(base64|cat|head|tail|xxd|od|dd|less|more|strings|openssl)\b/);
       // The second exec only moves the secret into the VM's tmpfs and recreates its symlink.
       expect(vm.execs[1].script).toContain("/dev/shm/.t3-sentinel-auth");
+      expect(vm.execs[1].script).toContain('mv -T "$linktmp" "$src"');
+      expect(vm.execs[1].script).not.toContain('rm -f "$src"');
       expect(vm.execs[1].script).not.toMatch(/\b(base64|cat|head|tail|xxd|od|dd|less|more|strings|openssl)\b/);
       for (const e of vm.execs) expect(`${e.script}\n${e.stdout}\n${e.stderr}`).not.toContain("SECRET");
 
@@ -8336,6 +8395,31 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       }
     });
 
+    test("stores every captured file before the first relink, and teardown pulls never relink", async () => {
+      const { dir, vm, store } = storeWith({
+        settings: devinSettings({ agentId: "devin", distribution: "auto" }),
+        files: { [CREDS_VM]: devinCreds("cog_ATOMIC-SECRET"), [FLAG_VM]: devinFlag },
+      });
+      const baseExec = vm.exec;
+      let relinkChecked = false;
+      (store as unknown as { boat: { exec: typeof baseExec } }).boat.exec = async (id, script) => {
+        if (script.includes(PROVIDER_SESSION_TMPFS_ROOT) && script.includes("mv -T")) {
+          relinkChecked = true;
+          expect(readFileSync(join(storedDir(dir), "credentials.toml"), "utf8")).toBe(devinCreds("cog_ATOMIC-SECRET"));
+          expect(readFileSync(join(storedDir(dir), "acp-auth.json"), "utf8")).toBe(devinFlag);
+        }
+        return baseExec(id, script);
+      };
+      await store.capture("vm-1", DEVIN_ID);
+      expect(relinkChecked).toBe(true);
+
+      const beforeTeardown = vm.execs.length;
+      store.markInjected("vm-gone", [DEVIN_ID]);
+      await store.pullBeforeDestroy("vm-gone");
+      const teardownScripts = vm.execs.slice(beforeTeardown).map((e) => e.script);
+      expect(teardownScripts.some((script) => script.includes("mv -T"))).toBe(false);
+    });
+
     test("captureAfterSignIn captures immediately and cancels the status-update debounce", async () => {
       const { dir, store } = storeWith({
         settings: devinSettings({ agentId: "devin", distribution: "auto" }),
@@ -8385,6 +8469,25 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(existsSync(join(storedDir(dir), "acp-auth.json"))).toBe(true);
       expect(readFileSync(join(dir, "state.json"), "utf8")).not.toContain("SECRET");
 
+      // Sleep refreshes the host copy before pause; wake re-stages it even when no token/watchdog
+      // setting changed. `/dev/shm` was wiped by the pause, so this provisioning pass is mandatory.
+      writeFileSync(join(fixture.home, CREDS_VM), devinCreds("cog_HUB-REFRESHED"));
+      const sandboxId = handle.state.listHubSandboxes()[0]!.sandboxId;
+      expect(handle.lifecycle.providerSessions.lastStatusOf(sandboxId, DEVIN_ID)).toBe("authenticated");
+      await handle.hub!.sleepHubSandbox(sandboxId);
+      expect(readFileSync(join(storedDir(dir), "credentials.toml"), "utf8")).toBe(devinCreds("cog_HUB-REFRESHED"));
+
+      boat.vmHome = fakeVmHome();
+      boat.uploads.length = 0;
+      const wakeExecsBefore = boat.execScripts.length;
+      await handle.hub!.wakeHubSandbox(sandboxId);
+      await handle.lifecycle.providerSessions.settle();
+      expect(boat.uploads).toHaveLength(1);
+      expect(readFileSync(boat.vmPath(`~/.t3-sentinel/provider-sessions/${CREDS_VM}`), "utf8")).toBe(devinCreds("cog_HUB-REFRESHED"));
+      const wakeExecs = boat.execScripts.slice(wakeExecsBefore);
+      expect(wakeExecs.findIndex((sc) => sc.includes("t3s_place()"))).toBeLessThan(wakeExecs.findIndex((sc) => sc.includes(RUN_PROVISION)));
+      expect(existsSync(join(storedDir(dir), "credentials.toml"))).toBe(true);
+
       // A fresh VM gets both files staged before provision-base.sh runs
       boat.vmHome = fakeVmHome();
       boat.uploads.length = 0;
@@ -8403,7 +8506,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       });
       expect(res.injectedProviderSessions).toEqual([DEVIN_ID]);
       expect(boat.uploads).toHaveLength(1);
-      expect(readFileSync(boat.vmPath(`~/.t3-sentinel/provider-sessions/${CREDS_VM}`), "utf8")).toBe(devinCreds("cog_HUB-SECRET"));
+      expect(readFileSync(boat.vmPath(`~/.t3-sentinel/provider-sessions/${CREDS_VM}`), "utf8")).toBe(devinCreds("cog_HUB-REFRESHED"));
       expect(existsSync(boat.vmPath(`~/.t3-sentinel/provider-sessions/${FLAG_VM}`))).toBe(true);
       const newExecs = boat.execScripts.slice(execsBefore);
       expect(newExecs.findIndex((sc) => sc.includes("t3s_place()"))).toBeLessThan(newExecs.findIndex((sc) => sc.includes(RUN_PROVISION)));
@@ -8446,23 +8549,21 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const legacyRel = `providers/antigravity/${"b".repeat(64)}/antigravity-acp/antigravity-oauth-token`;
       stage(legacyRel, "ya29.LEGACY");
 
-      const tmpfsRoot = "/dev/shm/.t3-sentinel-auth";
+      const shmDir = mkdtempSync(join(tmpdir(), "t3-sentinel-test-shm-"));
+      cleanups.push(() => rmSync(shmDir, { recursive: true, force: true }));
+      const tmpfsRoot = join(shmDir, ".t3-sentinel-auth");
+      const shmPreamble = script.slice(script.indexOf("shm_dir="), script.indexOf("userdata_dir=")).trimEnd();
       const tmpfsId = (stagedRel: string) => createHash("sha256").update(stagedRel).digest("hex");
       const secretInstalls = [
         { stagedRel: CREDS_VM, homeRel: CREDS_VM, authRel: CREDS_VM, content: devinCreds("cog_INSTALL") },
         { stagedRel: agRel, homeRel: agRel, authRel: agRel, content: "ya29.INSTALL" },
         { stagedRel: legacyRel, homeRel: `.t3/userdata/${legacyRel}`, authRel: `.t3/userdata/${legacyRel}`, content: "ya29.LEGACY" },
       ];
-      for (const item of secretInstalls) rmSync(join(tmpfsRoot, tmpfsId(item.authRel)), { recursive: true, force: true });
-      cleanups.push(() => {
-        for (const item of secretInstalls) rmSync(join(tmpfsRoot, tmpfsId(item.authRel)), { recursive: true, force: true });
-      });
-
-      const install = script.slice(script.indexOf('staged_sessions="$sentinel_dir/provider-sessions"'));
+      const install = script.slice(script.indexOf("shred_tree_files() {"));
       const loop = install.slice(0, install.indexOf("\nfi\n") + 4);
       const run = Bun.spawnSync(
-        ["bash", "-c", `set -euo pipefail; sentinel_dir="$HOME/.t3-sentinel"; tmpfs_auth_root="${tmpfsRoot}"; userdata_dir="$HOME/.t3/userdata"; restart_t3=0\n${loop}\necho "restart=$restart_t3"`],
-        { env: { ...process.env, HOME: home } },
+        ["bash", "-c", `set -euo pipefail; sentinel_dir="$HOME/.t3-sentinel"; ${shmPreamble}; userdata_dir="$HOME/.t3/userdata"; restart_t3=0\n${loop}\necho "restart=$restart_t3"`],
+        { env: { ...process.env, HOME: home, T3_SENTINEL_SHM_DIR: shmDir } },
       );
       expect(run.stderr.toString()).toBe("");
       expect(run.stdout.toString().trim()).toBe("restart=1");
@@ -8492,8 +8593,8 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       mkdirSync(join(home, ".t3/userdata/providers/antigravity/x/antigravity-acp/cache"), { recursive: true });
       writeFileSync(join(home, ".t3/userdata/providers/antigravity/x/antigravity-acp/cache/acp-auth-state.json"), "{}");
       const check = () =>
-        Bun.spawnSync(["bash", "-c", `sentinel_dir="$HOME/.t3-sentinel"; tmpfs_auth_root="/dev/shm/.t3-sentinel-auth"; userdata_dir="$HOME/.t3/userdata"\n${leak}\nprintf '%s' "$leaked"`], {
-          env: { ...process.env, HOME: home },
+        Bun.spawnSync(["bash", "-c", `sentinel_dir="$HOME/.t3-sentinel"; ${shmPreamble}; userdata_dir="$HOME/.t3/userdata"\n${leak}\nprintf '%s' "$leaked"`], {
+          env: { ...process.env, HOME: home, T3_SENTINEL_SHM_DIR: shmDir },
         })
           .stdout.toString()
           .split("\n")
