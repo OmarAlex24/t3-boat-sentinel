@@ -5015,6 +5015,16 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(queued.some((c) => c.payload.type === "thread.group.set" && (c.payload as any).group?.id === "parked")).toBe(true);
       const listed = await mcpTool(handle, cfg, "parity", "t3_thread_list", { allProjects: true });
       expect((listed.result.structuredContent.threads as Array<any>).find((t) => t.threadId === "thread-p")?.group).toEqual({ id: "parked", name: "Parked group" });
+      // Ungrouping omits `group` (T3 0.1.16 OrchestratorMcpThreadListItem declares `group: optional(ThreadGroup)`, not NullOr).
+      const ungrouped = await mcpTool(handle, cfg, "parity", "t3_thread_group", {
+        threadId: "thread-p",
+        action: "ungroup",
+      });
+      expect(ungrouped.result.isError).toBeUndefined();
+      const listedUngrouped = await mcpTool(handle, cfg, "parity", "t3_thread_list", { allProjects: true });
+      const threadAfterUngroup = (listedUngrouped.result.structuredContent.threads as Array<any>).find((t) => t.threadId === "thread-p");
+      expect(threadAfterUngroup).toBeDefined();
+      expect("group" in threadAfterUngroup).toBe(false);
       expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("sleeping");
       client.request("prompt-parked", "orchestration.subscribePromptSuggestion", { threadId: "thread-p" });
       client.request("theme-parked", "subscribeHtmlPreviewTheme", { threadId: "thread-p", theme: "dark" });
