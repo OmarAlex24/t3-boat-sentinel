@@ -138,6 +138,7 @@ export function createSentinelServer(
     });
     const lifecycle = new LifecycleManager(entry.config, state, provider, klav, {
       isExternalSandboxOwner: (sandbox) => externalSandboxOwner(entry.id, sandbox),
+      credentialsDir: join(config.stateDir, "credentials"),
     });
     const proxy = new SlotProxy(entry.config, state, lifecycle, rateLimiter);
     const hub = entry.config.hub

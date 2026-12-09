@@ -211,6 +211,144 @@ describe("provision-base.sh BAKE_FAST=1", () => {
   });
 });
 
+describe("provision-base.sh BAKE_CLEAN serverConfig capture", () => {
+  function bakeHome(mode: "ok" | "rpc-failure", port: number): string {
+    const home = fakeHome({ updateOk: true });
+    const token = "bake-smoke-token-secret";
+    writeFileSync(
+      join(home, "mock-t3-server.mjs"),
+      `let bearer = "";
+const mode = ${JSON.stringify(mode)};
+const descriptor = {
+  environmentId: "bake-env",
+  label: "Bake",
+  platform: { os: "linux", arch: "x64" },
+  serverVersion: "0.1.16",
+  orchestrationProtocolVersion: 2,
+  capabilities: { repositoryIdentity: true },
+};
+Bun.serve({
+  port: ${port},
+  hostname: "127.0.0.1",
+  fetch(req, server) {
+    const url = new URL(req.url);
+    if (url.pathname === "/ws" && server.upgrade(req)) return undefined;
+    if (url.pathname === "/.well-known/t3/environment") return Response.json(descriptor);
+    if (url.pathname === "/api/auth/session") return Response.json({ authenticated: true });
+    if (url.pathname === "/api/auth/websocket-ticket/rpc" && req.method === "POST") {
+      bearer = req.headers.get("authorization") || "";
+      return Response.json({ ticket: "ticket" });
+    }
+    return new Response("not found", { status: 404 });
+  },
+  websocket: {
+    message(ws, raw) {
+      for (const frame of Array.isArray(JSON.parse(String(raw))) ? JSON.parse(String(raw)) : [JSON.parse(String(raw))]) {
+        if (frame._tag === "Ping") {
+          ws.send(JSON.stringify({ _tag: "Pong" }));
+          continue;
+        }
+        if (frame._tag !== "Request" || frame.tag !== "server.getConfig") continue;
+        const value = {
+          environment: descriptor,
+          auth: { bakeOnly: true },
+          cwd: "/home/user",
+          providers: [{ instanceId: "antigravity", driver: "antigravity", enabled: true, installed: true }],
+          settings: {
+            providerInstances: { antigravity: { driver: "antigravity", enabled: true } },
+            projectSettingsOverrides: { bakeProject: { defaultAutoPull: true } },
+            projectScriptOverrides: { bakeProject: [] },
+            projectAutoPullOverrides: { bakeProject: true },
+            projectAgentBrowserAccessOverrides: { bakeProject: true },
+            leakedSmokeToken: bearer.replace("Bearer ", ""),
+          },
+        };
+        const exit = mode === "ok"
+          ? { _tag: "Success", value }
+          : { _tag: "Failure", cause: [{ _tag: "Die", defect: "mock server.getConfig failure" }] };
+        ws.send(JSON.stringify({ _tag: "Exit", requestId: frame.id, exit }));
+      }
+    },
+  },
+});
+`,
+    );
+    const t3 = join(home, ".local", "bin", "t3");
+    writeFileSync(
+      t3,
+      [
+        "#!/bin/sh",
+        'case "$1" in',
+        '  --version) echo "t3 v0.1.16"; exit 0 ;;',
+        `  auth) echo "${token}"; exit 0 ;;`,
+        '  serve) exec "$TEST_BUN" "$HOME/mock-t3-server.mjs" ;;',
+        "esac",
+        "exit 0",
+        "",
+      ].join("\n"),
+    );
+    chmodSync(t3, 0o755);
+    return home;
+  }
+
+  function runBake(home: string, port: number) {
+    const scriptCopy = join(home, "provision-base-test.sh");
+    writeFileSync(scriptCopy, SCRIPT.replaceAll("3773", String(port)));
+    return Bun.spawnSync(["bash", scriptCopy], {
+      env: {
+        ...process.env,
+        HOME: home,
+        TEST_BUN: process.execPath,
+        T3_SENTINEL_SUPERVISOR: "1",
+        BAKE_CLEAN: "1",
+        T3_VERSION: "0.1.16",
+        T3_CHANNEL: "stable",
+      },
+    });
+  }
+
+  function freePort(): number {
+    const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("ok") });
+    const port = probe.port!;
+    probe.stop(true);
+    return port;
+  }
+
+  test("captures server.getConfig, strips bake-only and auth fields, and never leaks the smoke token", () => {
+    const port = freePort();
+    const home = bakeHome("ok", port);
+    const proc = runBake(home, port);
+    expect(proc.stderr.toString()).toContain("captured server.getConfig template");
+    expect(proc.exitCode).toBe(0);
+    const lastLine = proc.stdout.toString().trim().split("\n").at(-1) ?? "";
+    const out = JSON.parse(lastLine) as { serverConfig?: Record<string, unknown> };
+    expect(out.serverConfig).toBeTruthy();
+    expect(out.serverConfig?.environment).toBeUndefined();
+    expect(out.serverConfig?.auth).toBeUndefined();
+    expect(out.serverConfig?.cwd).toBe("/home/user");
+    const settings = out.serverConfig?.settings as Record<string, unknown>;
+    expect(settings.providerInstances).toEqual({ antigravity: { driver: "antigravity", enabled: true } });
+    expect(settings.projectSettingsOverrides).toBeUndefined();
+    expect(settings.projectScriptOverrides).toBeUndefined();
+    expect(settings.projectAutoPullOverrides).toBeUndefined();
+    expect(settings.projectAgentBrowserAccessOverrides).toBeUndefined();
+    expect(lastLine).not.toContain("bake-smoke-token-secret");
+    expect(existsSync(join(home, ".t3-sentinel", "bake-server-config.json"))).toBe(false);
+  }, 20_000);
+
+  test("degrades gracefully when server.getConfig fails", () => {
+    const port = freePort();
+    const home = bakeHome("rpc-failure", port);
+    const proc = runBake(home, port);
+    expect(proc.exitCode).toBe(0);
+    expect(proc.stderr.toString()).toContain("server.getConfig capture unavailable");
+    const lastLine = proc.stdout.toString().trim().split("\n").at(-1) ?? "";
+    const out = JSON.parse(lastLine) as { serverConfig?: unknown; cleaned?: boolean };
+    expect(out.cleaned).toBe(true);
+    expect(out.serverConfig).toBeUndefined();
+  }, 20_000);
+});
+
 describe("provision-base.sh supervisor BASH_ENV", () => {
   const supervisorHelpers = SCRIPT.slice(SCRIPT.indexOf("# --- Supervisor mode helpers"), SCRIPT.indexOf("restart_t3=0"));
   const hook = "/home/user/.ci-cache/ci-cache-hook.sh";

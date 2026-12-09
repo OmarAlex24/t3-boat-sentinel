@@ -24,6 +24,7 @@ import {
   type ResolvedAutoUpsizeConfig,
   type SentinelConfig,
 } from "./config.ts";
+import { applySettingsOverlay, isFullServerSettings } from "./hub-settings.ts";
 import { parseRunawayKilledDetail } from "./hub-vm-health.ts";
 import { KLAV_FORWARD_PORT, type KlavClient } from "./klav.ts";
 import { ProviderSessionStore, STAGED_SESSIONS_DIR, type StagedCredential } from "./provider-sessions.ts";
@@ -192,11 +193,12 @@ export class LifecycleManager {
       t3Releases?: T3ReleaseResolver;
       /** Multi-environment guard: true for a sandbox owned by (or named for) another environment in this process. */
       isExternalSandboxOwner?: (sandbox: { id: string; name?: string }) => boolean;
+      credentialsDir?: string;
     } = {},
   ) {
     this.isExternalSandboxOwner = opts.isExternalSandboxOwner;
     this.boat = asSandboxProvider(provider);
-    this.providerSessions = new ProviderSessionStore(config, this.boat);
+    this.providerSessions = new ProviderSessionStore(config, this.boat, { credentialsDir: opts.credentialsDir });
     this.t3Releases = opts.t3Releases ?? new T3ReleaseResolver();
   }
 
@@ -223,6 +225,7 @@ export class LifecycleManager {
   onHubSandboxGone?: (sandboxId: string) => Promise<void>;
   /** Called when the reaper finds a Hub sandbox stopped outside the Hub (its watchdog's backstop). */
   onHubSandboxStopped?: (sandboxId: string) => void;
+  onServerConfigSeeded?: () => void;
 
   /** Returns true while a snapshot bake or VM spawn is actively running (used to defer automatic self-updates). */
   hasActiveWork(): string | null {
@@ -828,6 +831,52 @@ export class LifecycleManager {
     }
   }
 
+  private seedBakedServerConfig(serverConfig: Record<string, unknown>): boolean {
+    const settings = serverConfig.settings;
+    const usable =
+      isFullServerSettings(settings) ||
+      (Array.isArray(serverConfig.providers) && serverConfig.providers.length > 0) ||
+      (settings !== null && typeof settings === "object" && !Array.isArray(settings) && Object.keys(settings).length > 0);
+    if (!usable || (!this.config.hub && !this.state.getHub())) return false;
+
+    let changed = false;
+    this.state.updateHub((h) => {
+      const existing = h.serverConfig && typeof h.serverConfig === "object" && !Array.isArray(h.serverConfig) ? h.serverConfig : null;
+      const existingSettings = existing?.settings;
+      let next: Record<string, unknown>;
+      if (isFullServerSettings(existingSettings)) {
+        const { settings: _harvestedSettings, ...harvestedRest } = serverConfig;
+        next = {
+          ...harvestedRest,
+          settings: h.settingsOverlay ? applySettingsOverlay(existingSettings, h.settingsOverlay) : existingSettings,
+        };
+      } else {
+        const harvestedSettings = serverConfig.settings;
+        let seededSettings = harvestedSettings;
+        if (isFullServerSettings(seededSettings)) {
+          if (h.settingsOverlay) seededSettings = applySettingsOverlay(seededSettings, h.settingsOverlay);
+        } else if (
+          existingSettings !== null &&
+          typeof existingSettings === "object" &&
+          !Array.isArray(existingSettings) &&
+          harvestedSettings !== null &&
+          typeof harvestedSettings === "object" &&
+          !Array.isArray(harvestedSettings)
+        ) {
+          seededSettings = { ...existingSettings, ...harvestedSettings };
+        } else if (existingSettings !== null && typeof existingSettings === "object" && !Array.isArray(existingSettings)) {
+          seededSettings = existingSettings;
+        }
+        next = { ...serverConfig, ...(seededSettings !== undefined ? { settings: seededSettings } : {}) };
+      }
+      if (JSON.stringify(existing) !== JSON.stringify(next)) {
+        h.serverConfig = next;
+        changed = true;
+      }
+    });
+    return changed;
+  }
+
   /**
    * Build or cleanly refresh an immutable golden snapshot (`"base"` or a configured project name).
    * - Always builds `env-*` from `base-t3` so base tooling & T3 updates always propagate cleanly.
@@ -1091,12 +1140,16 @@ export class LifecycleManager {
         projectShell?: Record<string, unknown>;
         vcsRefs?: unknown;
         defaultBranch?: string;
+        serverConfig?: Record<string, unknown>;
       }>(out);
 
       // Only base bakes (or the very first bake before any template exists) refresh the global
       // descriptor/auth templates so a background project bake never clobbers base's serverVersion.
       if ((isBase || !this.state.getTemplates().descriptor) && (parsed.descriptor || parsed.authSession)) {
         this.state.setTemplates(parsed.descriptor ?? null, parsed.authSession ?? null);
+      }
+      if (parsed.serverConfig && this.seedBakedServerConfig(parsed.serverConfig)) {
+        this.onServerConfigSeeded?.();
       }
       // The project as the bake VM's T3 reported it: the Hub's no-VM answers start from these
       if (!isBase && this.state.getHub() && (parsed.projectShell || parsed.vcsRefs || parsed.defaultBranch)) {
