@@ -2213,6 +2213,7 @@ export class HubMcpHandler {
         ? lineage.relationshipToParent
         : null;
     const delegatedFrom = this.getThreadDelegatedFrom(threadId, shell);
+    const group = validThreadGroup(shell.group);
     const latestRunId = typeof shell.latestRunId === "string" && shell.latestRunId ? shell.latestRunId : null;
     const itemCount =
       typeof shell.visibleItemCount === "number" && shell.visibleItemCount >= 0
@@ -2246,7 +2247,7 @@ export class HubMcpHandler {
       pinned: shell.pinnedAt != null,
       blockedOnThreadWait: shell.blockedOnThreadWait === true,
       pendingBackgroundTasks: Array.isArray(shell.pendingBackgroundTasks) ? shell.pendingBackgroundTasks : [],
-      group: shell.group ?? null,
+      ...(group ? { group } : {}),
       parentThreadId,
       relationshipToParent,
       ...(delegatedFrom ? { delegatedFrom } : {}),
@@ -2301,7 +2302,6 @@ export class HubMcpHandler {
       pinned: false,
       blockedOnThreadWait: false,
       pendingBackgroundTasks: [],
-      group: null,
       createdAt: launch.createdAt,
       updatedAt: launch.updatedAt,
       sandbox: {
@@ -2914,6 +2914,7 @@ export class HubMcpHandler {
     const settledAt = settled && typeof rawThread.settledAt === "string" ? rawThread.settledAt : null;
     const snoozedUntil = typeof rawThread.snoozedUntil === "string" ? rawThread.snoozedUntil : null;
     const snoozed = snoozedUntil !== null && Date.parse(snoozedUntil) > Date.now();
+    const group = validThreadGroup(rawThread.group);
     const rawTitleRegen = rawThread.titleRegeneration as { requestId?: unknown; startedAt?: unknown } | null | undefined;
     const titleRegeneration =
       rawTitleRegen && typeof rawTitleRegen.requestId === "string" && typeof rawTitleRegen.startedAt === "string"
@@ -2954,6 +2955,7 @@ export class HubMcpHandler {
         snoozed,
         snoozedUntil: snoozed ? snoozedUntil : null,
         pinned: rawThread.pinnedAt != null,
+        ...(group ? { group } : {}),
         blockedOnThreadWait: rawThread.blockedOnThreadWait === true,
         pendingBackgroundTasks: Array.isArray(rawThread.pendingBackgroundTasks) ? rawThread.pendingBackgroundTasks : [],
         createdAt: threadCreatedAt,
@@ -4525,6 +4527,16 @@ function validCreationSource(
 
 function validTurnItemStatus(val: unknown, fallback: string): string {
   return typeof val === "string" && VALID_TURN_ITEM_STATUSES.has(val) ? val : fallback;
+}
+
+function validThreadGroup(val: unknown): { id: string; name: string } | null {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return null;
+  const g = val as { id?: unknown; name?: unknown };
+  const id = typeof g.id === "string" ? g.id.trim() : "";
+  const name = typeof g.name === "string" ? g.name.trim() : "";
+  if (!id || id.length > 64 || !/^[a-zA-Z0-9_-]+$/.test(id)) return null;
+  if (!name || name.length > 80 || /\p{Cc}/u.test(name)) return null;
+  return { id, name };
 }
 
 function textPageEnd(text: string, offset: number, maxChars: number): number {
