@@ -1540,6 +1540,14 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       refreshProviders?: unknown[];
       /** Apply `server.updateSettings` to `configSnapshot.settings` and answer with the result, like T3. */
       applySettings?: boolean;
+      /** Drop these patch keys before applying settings, like an older T3 schema stripping unknown fields. */
+      stripSettingsKeys?: string[];
+      /** Fail a settings patch containing any of these keys, like a validation error on one key. */
+      rejectSettingsKeys?: string[];
+      /** Like rejectSettingsKeys, but each key is consumed by its first rejection (for retry tests). */
+      rejectSettingsKeysOnce?: string[];
+      /** Providers returned by `server.updateProvider`. */
+      updateProviderProviders?: unknown[];
       /** Fail `orchestration.launchThread` with this message. */
       rejectLaunch?: string;
       /** With `rejectLaunch`: report the thread on the shell stream just after the failure. */
@@ -1774,8 +1782,22 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
               ws.sendText(JSON.stringify({ _tag: "Exit", requestId: frame.id, exit: { _tag: "Failure", cause: [{ _tag: "Die", defect: parsed.message }] } }));
               return;
             }
+            const rejectOnce = opts.rejectSettingsKeysOnce?.find((key) => parsed.value.patch[key] !== undefined);
+            if (rejectOnce !== undefined) opts.rejectSettingsKeysOnce!.splice(opts.rejectSettingsKeysOnce!.indexOf(rejectOnce), 1);
+            if (rejectOnce !== undefined || opts.rejectSettingsKeys?.some((key) => parsed.value.patch[key] !== undefined)) {
+              ws.sendText(
+                JSON.stringify({
+                  _tag: "Exit",
+                  requestId: frame.id,
+                  exit: { _tag: "Failure", cause: [{ _tag: "Die", defect: "settings validation failed" }] },
+                }),
+              );
+              return;
+            }
+            const patch = { ...parsed.value.patch };
+            for (const key of opts.stripSettingsKeys ?? []) delete patch[key];
             // Like T3: the patch, then the instance mutation replacing the whole instance
-            vmSettings = applySettingsUpdate(vmSettings, { patch: parsed.value.patch });
+            vmSettings = applySettingsUpdate(vmSettings, { patch });
             const m = parsed.value.providerInstanceMutation;
             if (m) {
               const instances = { ...(vmSettings.providerInstances as Record<string, unknown>) };
@@ -1784,6 +1806,16 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
               vmSettings = { ...vmSettings, providerInstances: instances };
             }
             ws.sendText(JSON.stringify({ _tag: "Exit", requestId: frame.id, exit: { _tag: "Success", value: vmSettings } }));
+            return;
+          }
+          if (frame.tag === "server.updateProvider") {
+            ws.sendText(
+              JSON.stringify({
+                _tag: "Exit",
+                requestId: frame.id,
+                exit: { _tag: "Success", value: { providers: opts.updateProviderProviders ?? [] } },
+              }),
+            );
             return;
           }
           if (frame.tag === "server.refreshProviders" && opts.refreshProviders) {
@@ -5582,6 +5614,196 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       ).toBe(true);
       expect(boat.deleted).toEqual([]);
       expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("running");
+    });
+  });
+
+  describe("T3 0.1.16 settings resilience", () => {
+    const until016 = async (cond: () => boolean, timeoutMs = 5_000) => {
+      const start = Date.now();
+      while (!cond()) {
+        if (Date.now() - start > timeoutMs) throw new Error("condition not met in time");
+        await Bun.sleep(20);
+      }
+    };
+    const updateSettingsValue = async (
+      client: Awaited<ReturnType<typeof connectHubClient>>,
+      id: string,
+      patch: Record<string, unknown>,
+    ) => {
+      client.request(id, "server.updateSettings", { patch });
+      const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === id);
+      return exit.exit as { _tag: string; value?: Record<string, unknown>; cause?: unknown };
+    };
+    const replayNow = async (handle: SentinelServerHandle, sandboxId: string) => {
+      const hub = handle.hub as unknown as {
+        replaySettingsOverlay: (id: string) => void;
+        settingsReplayDone: (id: string) => Promise<void>;
+      };
+      hub.replaySettingsOverlay(sandboxId);
+      await hub.settingsReplayDone(sandboxId);
+    };
+
+    test("an older VM stripping threadGroupsEnabled does not erase it from the answer, state, or later replay", async () => {
+      const vm = startFakeVmT3Server("vm-old-settings", {
+        configSnapshot: { providers: [], settings: { theme: "dark", providerInstances: {} }, keybindings: [] },
+        applySettings: true,
+        stripSettingsKeys: ["threadGroupsEnabled"],
+      });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-016-strip-");
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-settings-strip");
+      const sandboxId = handle.state.listHubSandboxes()[0].sandboxId;
+
+      const exit = await updateSettingsValue(client, "settings-strip", { threadGroupsEnabled: true, workflowsEnabled: true });
+      expect(exit._tag).toBe("Success");
+      expect(exit.value?.threadGroupsEnabled).toBe(true);
+      expect((vm.getSettings() as Record<string, unknown>).threadGroupsEnabled).toBeUndefined();
+      expect(handle.state.getHub()?.settingsOverlay?.patch.threadGroupsEnabled).toBe(true);
+      expect((handle.state.getHub()?.serverConfig?.settings as Record<string, unknown>).threadGroupsEnabled).toBe(true);
+
+      await replayNow(handle, sandboxId);
+      expect((handle.state.getHub()?.serverConfig?.settings as Record<string, unknown>).threadGroupsEnabled).toBe(true);
+      expect((vm.getSettings() as Record<string, unknown>).threadGroupsEnabled).toBeUndefined();
+    });
+
+    test("a failed combined overlay replay falls back per key so valid keys still reach the VM", async () => {
+      const vmOpts = {
+        configSnapshot: { providers: [], settings: { providerInstances: {} }, keybindings: [] },
+        applySettings: true,
+        rejectSettingsKeys: [] as string[],
+      };
+      const vm = startFakeVmT3Server("vm-replay-fallback", vmOpts);
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-016-replay-");
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-replay-fallback");
+      const sandboxId = handle.state.listHubSandboxes()[0].sandboxId;
+
+      const exit = await updateSettingsValue(client, "settings-replay", { validReplayKey: true, badReplayKey: true });
+      expect(exit._tag).toBe("Success");
+      vmOpts.rejectSettingsKeys.push("badReplayKey");
+      // A fresh reconnecting VM would not have either key yet; the bad one must stay absent.
+      delete (vm.getSettings() as Record<string, unknown>).validReplayKey;
+      delete (vm.getSettings() as Record<string, unknown>).badReplayKey;
+      await replayNow(handle, sandboxId);
+
+      expect((vm.getSettings() as Record<string, unknown>).validReplayKey).toBe(true);
+      expect((vm.getSettings() as Record<string, unknown>).badReplayKey).toBeUndefined();
+      // Combined patch + successful single-key retry + failing single-key retry
+      expect(vm.seenMethods.filter((m) => m.tag === "server.updateSettings").length).toBeGreaterThanOrEqual(4);
+    });
+
+    async function twoSettingsVms(prefix: string, optsA: Parameters<typeof startFakeVmT3Server>[1], optsB: Parameters<typeof startFakeVmT3Server>[1]) {
+      const vmA = startFakeVmT3Server(`${prefix}-a`, optsA);
+      const vmB = startFakeVmT3Server(`${prefix}-b`, optsB);
+      cleanups.push(() => vmA.server.stop(true));
+      cleanups.push(() => vmB.server.stop(true));
+      const hub = await startHubWithVm(vmA, `t3-sentinel-hub-${prefix}-`);
+      hub.boat.hostPublic = async (id: string) => (id === "sb-2" ? vmB.url : vmA.url);
+      const client = await connectHubClient(hub.handle, hub.cfg);
+      await launchThreadOnHub(client, "thread-a-016");
+      const hubProjectId = hub.handle.state.getHub()!.projectIds["my-app"];
+      client.request("launch-b-016", "orchestration.launchThread", clientLaunchPayload("thread-b-016", hubProjectId));
+      const launchB = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "launch-b-016");
+      expect((launchB.exit as { _tag: string })._tag).toBe("Success");
+      await client.waitForFrame(shellThreadUpdate("thread-b-016", (t) => t.status === "running"));
+      await until016(() => hub.handle.state.getHubSandbox("sb-2")?.phase === "running");
+      return { vmA, vmB, client, ...hub };
+    }
+
+    test("a failed secondary VM update is retried through overlay resync", async () => {
+      const rejectOnce = ["secondaryResyncKey"];
+      const baseOpts = { configSnapshot: { providers: [], settings: { providerInstances: {} }, keybindings: [] }, applySettings: true };
+      const { vmB, client, handle } = await twoSettingsVms(
+        "016-secondary",
+        baseOpts,
+        { ...baseOpts, rejectSettingsKeysOnce: rejectOnce },
+      );
+
+      const exit = await updateSettingsValue(client, "settings-secondary", { secondaryResyncKey: true });
+      expect(exit._tag).toBe("Success");
+      await until016(() => (vmB.getSettings() as Record<string, unknown>).secondaryResyncKey === true);
+      expect(rejectOnce).toEqual([]);
+      expect(handle.state.getHub()?.settingsOverlay?.patch.secondaryResyncKey).toBe(true);
+    });
+
+    test("the newest running VM is the primary settings writer", async () => {
+      const baseOpts = { configSnapshot: { providers: [], settings: { providerInstances: {} }, keybindings: [] }, applySettings: true };
+      const { vmB, client, handle } = await twoSettingsVms(
+        "016-primary",
+        baseOpts,
+        { ...baseOpts, rejectSettingsKeys: ["newestPrimaryKey"] },
+      );
+      handle.state.updateHubSandbox("sb-1", (s) => {
+        s.t3Version = "0.1.13";
+      });
+      handle.state.updateHubSandbox("sb-2", (s) => {
+        s.t3Version = "0.1.16";
+      });
+
+      const exit = await updateSettingsValue(client, "settings-primary", { newestPrimaryKey: true });
+      expect(exit._tag).toBe("Failure");
+      expect(vmB.seenMethods.some((m) => m.tag === "server.updateSettings" && (m.payload as { patch?: object }).patch && "newestPrimaryKey" in (m.payload as { patch: object }).patch)).toBe(true);
+    });
+  });
+
+  describe("server.updateProvider", () => {
+    const updatedProviders = [
+      { instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, installed: true },
+      { instanceId: "antigravity", driver: "antigravity", enabled: true, installed: true },
+    ];
+
+    test("with no running VM returns a typed ServerProviderUpdateError", async () => {
+      const vm = startFakeVmT3Server("vm-update-provider-idle");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-update-provider-idle-");
+      const client = await connectHubClient(handle, cfg);
+      client.request("update-provider", "server.updateProvider", { provider: "claude" });
+      const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "update-provider");
+      const failure = exit.exit as { _tag: string; cause?: Array<{ _tag: string; error?: Record<string, unknown> }> };
+      expect(failure._tag).toBe("Failure");
+      expect(failure.cause?.[0]).toEqual({
+        _tag: "Fail",
+        error: {
+          _tag: "ServerProviderUpdateError",
+          provider: "claude",
+          reason: "No active Boat sandbox is running; start a thread first.",
+        },
+      });
+      expect(vm.seenMethods.filter((m) => m.tag === "server.updateProvider")).toEqual([]);
+    });
+
+    test("with running VMs answers from the primary, fans out to secondary VMs, and updates cached statuses", async () => {
+      const vmA = startFakeVmT3Server("vm-upprov-a", {
+        configSnapshot: { providers: [{ instanceId: "antigravity", enabled: true, installed: false }], settings: { providerInstances: {} }, keybindings: [] },
+        updateProviderProviders: updatedProviders,
+      });
+      const vmB = startFakeVmT3Server("vm-upprov-b", {
+        configSnapshot: { providers: [], settings: { providerInstances: {} }, keybindings: [] },
+        updateProviderProviders: updatedProviders,
+      });
+      cleanups.push(() => vmA.server.stop(true));
+      cleanups.push(() => vmB.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vmA, "t3-sentinel-hub-update-provider-");
+      boat.hostPublic = async (id: string) => (id === "sb-2" ? vmB.url : vmA.url);
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-upprov-a");
+      const hubProjectId = handle.state.getHub()!.projectIds["my-app"];
+      client.request("launch-upprov-b", "orchestration.launchThread", clientLaunchPayload("thread-upprov-b", hubProjectId));
+      await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "launch-upprov-b");
+      await new Promise((r) => setTimeout(r, 50));
+
+      client.request("update-provider", "server.updateProvider", { provider: "claude", updated: true });
+      const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "update-provider");
+      const success = exit.exit as { _tag: string; value?: { providers?: unknown[] } };
+      expect(success._tag).toBe("Success");
+      expect(success.value?.providers).toEqual(updatedProviders);
+      expect(providerById(handle.state.getHub()?.serverConfig?.providers, "antigravity")?.installed).toBe(true);
+      await new Promise((r) => setTimeout(r, 100));
+      expect(vmA.seenMethods.filter((m) => m.tag === "server.updateProvider")).toHaveLength(1);
+      expect(vmB.seenMethods.filter((m) => m.tag === "server.updateProvider")).toHaveLength(1);
+      expect(vmB.seenMethods.find((m) => m.tag === "server.updateProvider")?.payload).toEqual({ provider: "claude", updated: true });
     });
   });
 

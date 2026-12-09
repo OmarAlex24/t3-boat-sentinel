@@ -222,6 +222,7 @@ interface SelfUpdateRun {
   done: Promise<SelfUpdateOutcome>;
 }
 import { ensureT3Project } from "./t3rpc.ts";
+import { compareT3Versions, normalizeT3Version, sameT3Version } from "./t3-release.ts";
 
 export interface HubWsData {
   kind: "hub";
@@ -1305,6 +1306,8 @@ export class HubServer {
   private readonly settingsReplays = new Map<string, Promise<void>>();
   /** A VM's settings after its replay on the current connection; newer than its boot snapshot. */
   private readonly replayedSettings = new Map<string, Record<string, unknown>>();
+  /** VMs whose overlay resync after a failed secondary update is already queued. */
+  private readonly settingsResyncs = new Set<string>();
 
   private readonly boat: SandboxProvider;
   private readonly mcp: HubMcpHandler;
@@ -3142,6 +3145,10 @@ export class HubServer {
       }
       const cfg = this.buildHubServerConfig();
       sendRpcExitSuccess(ws, reqId, { providers: cfg.providers ?? [] });
+      return;
+    }
+    if (tag === "server.updateProvider") {
+      await this.handleUpdateProvider(ws, reqId, payload);
       return;
     }
     if (tag === "server.updateSettings") {
@@ -6583,6 +6590,7 @@ export class HubServer {
         mcpToken,
         klavAgentName,
         autoKillRunaway,
+        t3Version: provisioned.t3Version ?? null,
         ...(provisioned.syncManifest ? { syncManifest: provisioned.syncManifest } : {}),
         threadIds: [threadId],
         worktreePaths: [],
@@ -6853,7 +6861,7 @@ export class HubServer {
       if (needsVmProvision) {
         step = "provision-vm";
         // syncDirs were refreshed before Klav/runtime settings; this pass only re-injects ephemeral boot state.
-        await this.lifecycle.provisionStandaloneVm({
+        const wakeProvisioned = await this.lifecycle.provisionStandaloneVm({
           sandboxId,
           watchdogSlotKey: `hub:${sandboxId}`,
           environmentId: this.state.ensureHub().environmentId,
@@ -6869,6 +6877,11 @@ export class HubServer {
           installDevinAuthOpener: true,
           skipSyncDirs: true,
         });
+        if (wakeProvisioned.t3Version) {
+          this.state.updateHubSandbox(sandboxId, (current) => {
+            current.t3Version = wakeProvisioned.t3Version;
+          });
+        }
       }
 
       step = "expose-port";
@@ -7862,6 +7875,42 @@ export class HubServer {
   }
 
   /**
+   * `server.updateProvider` is environment-wide in the Hub: the newest running VM answers the client,
+   * while every other open VM receives the same provider update for its own runtime.
+   */
+  private async handleUpdateProvider(ws: ServerWebSocket<HubWsData>, reqId: string | number, payload: unknown): Promise<void> {
+    const input = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+    const bridges = this.openRunningBridges();
+    if (bridges.length === 0) {
+      sendRpcExitFail(ws, reqId, {
+        _tag: "ServerProviderUpdateError",
+        provider: typeof input.provider === "string" ? input.provider : "unknown",
+        reason: "No active Boat sandbox is running; start a thread first.",
+      });
+      return;
+    }
+    const calls = bridges.map((bridge) => ({ bridge, exit: bridge.callUnary("server.updateProvider", payload, 150_000) }));
+    for (const { bridge, exit } of calls.slice(1)) {
+      void exit.then((res) => {
+        if (res._tag !== "Success") console.warn(`[hub] provider update not applied on ${bridge.sandbox.sandboxId}`);
+      });
+    }
+    const primary = calls[0];
+    const res = await primary.exit;
+    if (res._tag !== "Success") {
+      sendRpcFrame(ws, { _tag: "Exit", requestId: reqId, exit: { _tag: "Failure", cause: res.cause } });
+      return;
+    }
+    let value = res.value;
+    if (value && typeof value === "object" && Array.isArray((value as { providers?: unknown }).providers)) {
+      const merged = this.mergeVmProviders(primary.bridge.sandbox.sandboxId, (value as { providers: unknown[] }).providers);
+      if (merged !== (value as { providers: unknown[] }).providers) value = { ...(value as Record<string, unknown>), providers: merged };
+      this.applyProviderStatuses(merged);
+    }
+    sendRpcExitSuccess(ws, reqId, value);
+  }
+
+  /**
    * Forwards `server.refreshProviders` to a live VM and caches its answer. Returns null with no
    * open VM bridge or when the forward fails, so the caller replies from the Hub cache.
    */
@@ -7939,6 +7988,16 @@ export class HubServer {
     templates: { serverConfig?: Record<string, unknown>; lifecycleEvents?: unknown[]; vcsRefs?: unknown },
   ): void {
     let changed = false;
+    const reportedVersion =
+      templates.serverConfig?.environment && typeof templates.serverConfig.environment === "object"
+        ? (templates.serverConfig.environment as { serverVersion?: unknown }).serverVersion
+        : undefined;
+    if (typeof reportedVersion === "string" && reportedVersion && reportedVersion !== normalizeT3Version(sandbox.t3Version)) {
+      this.state.updateHubSandbox(sandbox.sandboxId, (sb) => {
+        sb.t3Version = reportedVersion;
+      });
+      sandbox = { ...sandbox, t3Version: reportedVersion };
+    }
     // The harvested list is this VM's report: merged like any other, so it does not erase another VM's
     let serverConfig = templates.serverConfig;
     if (serverConfig && Array.isArray(serverConfig.providers)) {
@@ -8052,7 +8111,9 @@ export class HubServer {
     }));
     for (const { bridge, exit } of calls.slice(1)) {
       void exit.then((res) => {
-        if (res._tag !== "Success") console.warn(`[hub] settings update ${summary} not applied on ${bridge.sandbox.sandboxId}`);
+        if (res._tag === "Success") return;
+        console.warn(`[hub] settings update ${summary} not applied on ${bridge.sandbox.sandboxId}; resyncing its overlay`);
+        this.resyncSettingsOnSandbox(bridge.sandbox.sandboxId);
       });
     }
 
@@ -8083,8 +8144,14 @@ export class HubServer {
     }
 
     const before = isFullServerSettings(current) ? current : {};
+    const nextOverlay = recordSettingsUpdate(this.state.getHub()?.settingsOverlay, input, before);
+    if (!applyLocally && isFullServerSettings(settings)) {
+      // Older VMs decode-and-strip settings they do not know while still reporting Success. The Hub owns
+      // the accepted patch, so its copy and answer keep it; a typed VM failure above still wins outright.
+      settings = applySettingsOverlay(settings, nextOverlay);
+    }
     this.state.updateHub((h) => {
-      h.settingsOverlay = recordSettingsUpdate(h.settingsOverlay, input, before);
+      h.settingsOverlay = nextOverlay;
       if (h.serverConfig && typeof h.serverConfig === "object") {
         h.serverConfig = { ...h.serverConfig, settings };
       }
@@ -8114,12 +8181,38 @@ export class HubServer {
     }
   }
 
+  private sandboxT3Version(sb: HubSandboxRecord): string | null {
+    if (typeof sb.t3Version === "string" && sb.t3Version) return sb.t3Version;
+    // Records written before versions were tracked can use the bake only when the VM was created from it.
+    const bake = this.state.getBake(sb.project) ?? (sb.snapshot === this.config.boat.baseSnapshot ? this.state.getBake("base") : undefined);
+    if (bake && bake.snapshot === sb.snapshot && bake.bakedAt <= sb.createdAt) return bake.t3Version;
+    return null;
+  }
+
+  /** Open running bridges, with the newest/target T3 first: it is the authoritative settings writer. */
   private openRunningBridges(): HubVmBridge[] {
+    const target = normalizeT3Version(this.config.t3.version);
     return this.state
       .listHubSandboxes()
       .filter((s) => s.phase === "running" && !this.destroyingSandboxes.has(s.sandboxId))
       .map((s) => this.bridges.get(s.sandboxId))
-      .filter((b): b is HubVmBridge => !!b?.isOpen());
+      .filter((b): b is HubVmBridge => !!b?.isOpen())
+      .sort((a, b) => {
+        const av = this.sandboxT3Version(a.sandbox);
+        const bv = this.sandboxT3Version(b.sandbox);
+        const aTarget = target !== null && target !== "latest" && sameT3Version(av, target);
+        const bTarget = target !== null && target !== "latest" && sameT3Version(bv, target);
+        if (aTarget !== bTarget) return aTarget ? -1 : 1;
+        return compareT3Versions(bv, av);
+      });
+  }
+
+  /** Retrying a failed secondary once through the normal overlay replay resynchronizes what it missed. */
+  private resyncSettingsOnSandbox(sandboxId: string): void {
+    if (this.settingsResyncs.has(sandboxId)) return;
+    this.settingsResyncs.add(sandboxId);
+    this.replaySettingsOverlay(sandboxId);
+    void (this.settingsReplays.get(sandboxId) ?? Promise.resolve()).finally(() => this.settingsResyncs.delete(sandboxId));
   }
 
   /**
@@ -8128,31 +8221,41 @@ export class HubServer {
    */
   private replaySettingsOverlay(sandboxId: string): void {
     this.replayedSettings.delete(sandboxId);
-    const calls: SettingsUpdateInput[] = overlayReplayCalls(this.state.getHub()?.settingsOverlay);
-    if (calls.length === 0) {
-      this.settingsReplays.delete(sandboxId);
-      return;
-    }
+    // Do not decide from the overlay before queueing: a secondary VM can report its failure while
+    // the primary's accepted update is still being recorded. Reading it inside the queue retries that update.
     const run = this.settingsQueue.then(async () => {
       const bridge = this.bridges.get(sandboxId);
       if (!bridge?.isOpen()) return;
       // Re-read under the queue: an update may have landed since the bridge opened
-      const latest = overlayReplayCalls(this.state.getHub()?.settingsOverlay);
-      const exits = latest.map((call) =>
+      const overlay = this.state.getHub()?.settingsOverlay;
+      const latest = overlayReplayCalls(overlay);
+      if (latest.length === 0) return;
+      const results: Array<{ _tag: string; value?: unknown }> = [];
+      const send = (call: SettingsUpdateInput) =>
         bridge.callUnary(
           "server.updateSettings",
           rewriteProjectIdsAndKeys(call, bridge.sandbox.hubProjectId, bridge.sandbox.vmProjectId),
           15_000,
-        ),
-      );
-      const results = await Promise.all(exits);
+        );
+      for (const call of latest) {
+        const first = await send(call);
+        results.push(first);
+        const keys = Object.keys(call.patch).filter((key) => call.patch[key] !== undefined);
+        // One schema-invalid key must not veto every sibling in the composed overlay patch.
+        if (first._tag === "Success" || keys.length <= 1 || call.providerInstanceMutation) continue;
+        console.warn(`[hub] settings replay on ${sandboxId}: combined patch failed; retrying ${keys.length} key(s) individually`);
+        for (const key of keys) {
+          results.push(await send({ patch: { [key]: call.patch[key] } }));
+        }
+      }
       const failed = results.filter((r) => r._tag !== "Success").length;
       if (failed > 0) console.warn(`[hub] settings replay on ${sandboxId}: ${failed} of ${results.length} call(s) failed`);
       else console.log(`[hub] settings replay on ${sandboxId}: ${results.length} call(s) applied`);
       // The last reply holds every replayed change as the VM's T3 applied it (redacted by T3)
       const last = results.filter((r) => r._tag === "Success").at(-1);
       if (last?._tag !== "Success" || !isFullServerSettings(last.value) || this.bridges.get(sandboxId) !== bridge) return;
-      const settings = rewriteProjectIdsAndKeys(last.value, bridge.sandbox.vmProjectId, bridge.sandbox.hubProjectId) as Record<string, unknown>;
+      const vmSettings = rewriteProjectIdsAndKeys(last.value, bridge.sandbox.vmProjectId, bridge.sandbox.hubProjectId) as Record<string, unknown>;
+      const settings = applySettingsOverlay(vmSettings, overlay);
       this.replayedSettings.set(sandboxId, settings);
       // A harvest that lands later uses this too, instead of the VM's pre-replay snapshot
       this.state.updateHub((h) => {
@@ -8429,7 +8532,13 @@ export class HubServer {
 
     console.log(`[hub] T3 UI requested server update -> ${targetVersion} (${channel}); baking base snapshot`);
     setStage("downloading");
-    await this.lifecycle.bake("base", { t3Version: targetVersion, t3Channel: channel });
+    const baseBake = await this.lifecycle.bake("base", { t3Version: targetVersion, t3Channel: channel });
+    // Persist the freshly probed descriptor itself, not just the target version string: capabilities are
+    // version-specific and an older boot must never be allowed to replace them (the bake is the target).
+    if (baseBake.descriptor && sameT3Version(typeof baseBake.descriptor.serverVersion === "string" ? baseBake.descriptor.serverVersion : null, targetVersion)) {
+      const templates = this.state.getTemplates();
+      this.state.setTemplates(baseBake.descriptor, baseBake.authSession ?? templates.authSession);
+    }
     const bakes: Record<string, string> = {};
     const baseBakedAt = this.state.getBake("base")?.bakedAt;
     if (baseBakedAt) bakes.base = baseBakedAt;

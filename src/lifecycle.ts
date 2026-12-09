@@ -51,7 +51,7 @@ import {
   type SyncedFilesManifest,
 } from "./sync-dirs.ts";
 import type { SlotRecord, StateStore } from "./state.ts";
-import { T3ReleaseResolver } from "./t3-release.ts";
+import { T3ReleaseResolver, compareT3Versions, sameT3Version } from "./t3-release.ts";
 import { ensureT3Project, launchT3Thread, type LaunchThreadOptions } from "./t3rpc.ts";
 import { templateVcsRefs } from "./vcs-refs.ts";
 import { BAKE_STEPS, formatElapsed, type BakeStep } from "./bake-progress.ts";
@@ -841,7 +841,7 @@ export class LifecycleManager {
        */
       signal?: AbortSignal;
     },
-  ): Promise<{ snapshot: string; t3Version: string }> {
+  ): Promise<{ snapshot: string; t3Version: string; descriptor?: Record<string, unknown>; authSession?: Record<string, unknown> }> {
     if (!hasCapability(this.boat, "snapshots") || !this.boat.saveSnapshot || !this.boat.listSnapshots) {
       throw new Error(`Provider "${this.boat.name}" does not support named snapshots (bake is unavailable).`);
     }
@@ -1122,7 +1122,7 @@ export class LifecycleManager {
         ...(bakedSyncManifest ? { syncManifest: bakedSyncManifest } : {}),
       });
       console.log(`[bake] snapshot "${snapshotName}" ready (${t3Version})`);
-      return { snapshot: snapshotName, t3Version };
+      return { snapshot: snapshotName, t3Version, descriptor: parsed.descriptor, authSession: parsed.authSession };
     } finally {
       endStep(signal?.aborted && !saving ? "cancelled" : "failed");
       this.inFlightBakes.delete(tempId);
@@ -1349,6 +1349,7 @@ export class LifecycleManager {
     descriptor?: Record<string, unknown>;
     authSession?: Record<string, unknown>;
     upstreamToken?: string;
+    t3Version?: string;
     /** Instance IDs whose stored sign-in was staged into this VM. */
     injectedProviderSessions?: string[];
     /** Outcome of `syncRepoToRemote`, when it ran. */
@@ -1562,10 +1563,18 @@ export class LifecycleManager {
       descriptor?: Record<string, unknown>;
       authSession?: Record<string, unknown>;
       upstreamToken?: string;
+      t3Version?: string;
     }>(out);
 
     const templates = this.state.getTemplates();
-    const refreshTemplates = this.config.t3.version === "latest" || parsed.descriptor?.serverVersion === this.config.t3.version;
+    const parsedServerVersion = typeof parsed.descriptor?.serverVersion === "string" ? parsed.descriptor.serverVersion : null;
+    const templateServerVersion = typeof templates.descriptor?.serverVersion === "string" ? templates.descriptor.serverVersion : null;
+    // `latest` accepts a newer boot, never an older one; a pinned config accepts only its exact target.
+    const refreshTemplates =
+      parsedServerVersion !== null &&
+      (this.config.t3.version === "latest"
+        ? !templateServerVersion || compareT3Versions(parsedServerVersion, templateServerVersion) >= 0
+        : sameT3Version(parsedServerVersion, this.config.t3.version));
     const descriptor = !templates.descriptor || refreshTemplates ? (parsed.descriptor ?? null) : null;
     const authSession = !templates.authSession || refreshTemplates ? (parsed.authSession ?? null) : null;
     if (descriptor || authSession) {

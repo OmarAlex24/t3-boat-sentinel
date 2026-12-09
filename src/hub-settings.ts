@@ -2,7 +2,7 @@
  * `server.updateSettings` for the Hub: T3 Code's settings patch semantics, and the persistent
  * overlay of the user's settings changes that the Hub replays on every VM.
  *
- * Ported from T3 Code 0.1.13 (`applyServerSettingsPatch` and `applyProviderInstanceMutation` in
+ * Ported from T3 Code 0.1.16 (`applyServerSettingsPatch` and `applyProviderInstanceMutation` in
  * the server bundle). The wire contract is
  * `server.updateSettings { patch: ServerSettingsPatch, providerInstanceMutation?: ProviderInstanceMutation }`,
  * which succeeds with the full `ServerSettings` and fails with `ServerSettingsError`.
@@ -44,7 +44,7 @@ export const SECRET_REDACTED = "\u2022\u2022\u2022\u2022\u2022\u2022";
 /** Where a VM keeps its settings; reported in `ServerSettingsError.settingsPath`. */
 export const VM_SETTINGS_PATH = "/home/user/.t3/userdata/settings.json";
 
-/** Top-level keys whose values can hold secrets: never applied to the Hub's own copy. */
+/** Top-level keys whose values can hold secrets. Except for redacted MCP servers, they are never applied to the Hub's own copy. */
 const SECRET_BEARING_KEYS = new Set([
   "cloudSpeechCredentials",
   "secretProviders",
@@ -54,9 +54,10 @@ const SECRET_BEARING_KEYS = new Set([
   "deviceHosts",
   "easDeviceHosts",
   "simlockDeviceHosts",
+  "mcpServers",
 ]);
 /** Maps of entries by id where `null` deletes an entry (`mergeSettingsEntries`). */
-const ENTRY_KEYS = new Set(["usageLimitSources", "textGenerators", "secretProviders", "usagePriceOverrides", "usageModelAliases"]);
+const ENTRY_KEYS = new Set(["usageLimitSources", "textGenerators", "secretProviders", "usagePriceOverrides", "usageModelAliases", "mcpServers"]);
 /** Keys a patch replaces whole instead of deep-merging. */
 const REPLACE_KEYS = new Set([
   "defaultModelSelection",
@@ -64,6 +65,9 @@ const REPLACE_KEYS = new Set([
   "speechPostProcessingModelSelection",
   "defaultProjectScripts",
   "migrateModelPreferences",
+  "sourceControlWriterModelSelection",
+  "reviewGuideModelSelection",
+  "disabledSkills",
 ]);
 /** Pre-`projectSettingsOverrides` per-project maps; T3 translates them, they are not merged. */
 const LEGACY_PROJECT_KEYS = new Set(["projectAgentBrowserAccessOverrides", "projectAutoPullOverrides", "projectScriptOverrides"]);
@@ -93,6 +97,84 @@ function mergeEntries(current: unknown, patch: Obj): Obj {
     else next[id] = entry;
   }
   return next;
+}
+
+/**
+ * T3's redacted form of a configured URL: userinfo becomes `REDACTED:REDACTED`, and every query
+ * value becomes `REDACTED` (its keys stay visible). Invalid URLs stay unchanged.
+ */
+function redactConfiguredUrl(raw: unknown): unknown {
+  if (typeof raw !== "string" || raw === "") return raw;
+  let out = raw.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]+@/gi, "$1REDACTED:REDACTED@");
+  const q = out.indexOf("?");
+  if (q === -1) return out;
+  const hash = out.indexOf("#");
+  if (hash !== -1 && hash < q) return out;
+  const end = hash === -1 ? out.length : hash;
+  const query = out
+    .slice(q + 1, end)
+    .split("&")
+    .map((part) => {
+      const eq = part.indexOf("=");
+      return eq === -1 ? part : `${part.slice(0, eq + 1)}REDACTED`;
+    })
+    .join("&");
+  return `${out.slice(0, q + 1)}${query}${out.slice(end)}`;
+}
+
+function redactObservabilityForHub(value: unknown): unknown {
+  if (!isObject(value)) return value;
+  const out: Obj = { ...value };
+  for (const key of ["otlpTracesUrl", "otlpMetricsUrl", "otlpLogsUrl"]) {
+    if (typeof out[key] === "string") out[key] = redactConfiguredUrl(out[key]);
+  }
+  return out;
+}
+
+/** Restores a raw observability URL when the client echoed the redacted form of the stored one. */
+function carryRedactedObservabilityUrls(next: unknown, prev: unknown): unknown {
+  if (!isObject(next) || !isObject(prev)) return next;
+  const out: Obj = { ...next };
+  for (const key of ["otlpTracesUrl", "otlpMetricsUrl", "otlpLogsUrl"]) {
+    const before = prev[key];
+    if (typeof before !== "string" || typeof out[key] !== "string") continue;
+    if (out[key] !== before && out[key] === redactConfiguredUrl(before)) out[key] = before;
+  }
+  return out;
+}
+
+/** The client-visible form of one MCP variable: a sensitive value is blanked and marked redacted. */
+function redactMcpVariableForHub(variable: unknown): unknown {
+  if (!isObject(variable)) return variable;
+  const { valueRedacted: _valueRedacted, storedAs: _storedAs, ...rest } = variable;
+  if (variable.sensitive !== true) return rest;
+  const value = typeof variable.value === "string" ? variable.value : "";
+  return {
+    ...rest,
+    value: "",
+    ...(value.length > 0 || variable.valueRedacted === true ? { valueRedacted: true } : {}),
+  };
+}
+
+function redactMcpServerForHub(server: unknown): unknown {
+  if (!isObject(server)) return server;
+  const transport = isObject(server.transport) ? server.transport : null;
+  if (!transport) return server;
+  const outTransport: Obj = { ...transport };
+  if (Array.isArray(transport.env)) outTransport.env = transport.env.map(redactMcpVariableForHub);
+  if (Array.isArray(transport.headers)) outTransport.headers = transport.headers.map(redactMcpVariableForHub);
+  if (isObject(transport.oauth) && isObject(transport.oauth.clientSecret)) {
+    outTransport.oauth = { ...transport.oauth, clientSecret: redactMcpVariableForHub({ name: "clientSecret", ...transport.oauth.clientSecret }) };
+    const secret = (outTransport.oauth as Obj).clientSecret;
+    if (isObject(secret)) delete secret.name;
+  }
+  return { ...server, transport: outTransport };
+}
+
+/** `mcpServers` entries replace whole; secrets inside the Hub copy are redacted like T3 redacts them. */
+function mergeMcpServersForHub(current: unknown, patch: unknown): Obj {
+  const merged = mergeEntries(current, isObject(patch) ? patch : {});
+  return Object.fromEntries(Object.entries(merged).map(([name, server]) => [name, redactMcpServerForHub(server)]));
 }
 
 const favoriteKey = (entry: unknown) => {
@@ -144,12 +226,42 @@ function hubSafeInstance(instance: Obj, previous: unknown): Obj {
   };
 }
 
+/** T3 0.1.16's translation of the pre-`projectSettingsOverrides` per-project patch maps. */
+function translateLegacyProjectOverridePatch(current: Obj, patch: Obj): Obj {
+  const {
+    projectAgentBrowserAccessOverrides: browser,
+    projectAutoPullOverrides: autoPull,
+    projectScriptOverrides: scripts,
+    ...rest
+  } = patch;
+  if (browser === undefined && autoPull === undefined && scripts === undefined) return patch;
+  const existing = isObject(current.projectSettingsOverrides) ? current.projectSettingsOverrides : {};
+  const explicit = new Set(Object.keys(isObject(rest.projectSettingsOverrides) ? rest.projectSettingsOverrides : {}));
+  const entries = new Map<string, unknown>(Object.entries(isObject(rest.projectSettingsOverrides) ? rest.projectSettingsOverrides : {}));
+  const applyKey = (overrides: unknown, key: string) => {
+    if (!isObject(overrides)) return;
+    for (const [projectId, value] of Object.entries(overrides)) {
+      if (explicit.has(projectId)) continue;
+      const base = entries.get(projectId) ?? existing[projectId];
+      const entry: Obj = { ...(isObject(base) ? base : {}) };
+      if (value === null) delete entry[key];
+      else entry[key] = value;
+      entries.set(projectId, Object.keys(entry).length === 0 ? null : entry);
+    }
+  };
+  applyKey(browser, "enableAgentBrowserAccess");
+  applyKey(autoPull, "defaultAutoPull");
+  applyKey(scripts, "defaultProjectScripts");
+  return { ...rest, projectSettingsOverrides: Object.fromEntries(entries) };
+}
+
 /**
  * Applies a `ServerSettingsPatch` like T3's `applyServerSettingsPatch`, to the Hub's own copy.
  * Secret-bearing keys are skipped, and the derived background-activity, idle-compaction and legacy
  * per-project fields are not recomputed: a VM's reply replaces this copy whenever one answers.
  */
 export function applyServerSettingsPatch(current: Obj, patch: Obj): Obj {
+  const translatedPatch = translateLegacyProjectOverridePatch(current, patch);
   const {
     setModelFavorites,
     setModelsHidden,
@@ -161,9 +273,10 @@ export function applyServerSettingsPatch(current: Obj, patch: Obj): Obj {
     backgroundActivity,
     providerInstances,
     projectSettingsOverrides,
+    observability,
     textGenerationModelSelection,
     ...rest
-  } = patch;
+  } = translatedPatch;
   const migrate = isObject(migrateModelPreferences) ? migrateModelPreferences : {};
 
   const initialFavorites = favoritesPatch ?? current.favorites ?? migrate.favorites ?? null;
@@ -175,12 +288,14 @@ export function applyServerSettingsPatch(current: Obj, patch: Obj): Obj {
 
   const merged: Obj = {};
   for (const [key, value] of Object.entries(rest)) {
-    if (value === undefined || SECRET_BEARING_KEYS.has(key) || LEGACY_PROJECT_KEYS.has(key)) continue;
+    if (value === undefined || LEGACY_PROJECT_KEYS.has(key)) continue;
+    if (SECRET_BEARING_KEYS.has(key) && key !== "mcpServers") continue;
     merged[key] = value;
   }
   const next = deepMerge(current, Object.fromEntries(Object.entries(merged).filter(([k]) => !REPLACE_KEYS.has(k) && !ENTRY_KEYS.has(k)))) as Obj;
   for (const [key, value] of Object.entries(merged)) {
     if (REPLACE_KEYS.has(key)) next[key] = value;
+    else if (key === "mcpServers" && isObject(value)) next[key] = mergeMcpServersForHub(current[key], value);
     else if (ENTRY_KEYS.has(key) && isObject(value)) next[key] = mergeEntries(current[key], value);
   }
   delete next.migrateModelPreferences;
@@ -215,6 +330,9 @@ export function applyServerSettingsPatch(current: Obj, patch: Obj): Obj {
       ...(backgroundActivity.overrides !== undefined ? { overrides: backgroundActivity.overrides } : {}),
     };
   }
+  if (observability !== undefined) {
+    next.observability = deepMerge(isObject(current.observability) ? current.observability : {}, redactObservabilityForHub(observability));
+  }
   if (isObject(providerInstances)) {
     const prev = isObject(current.providerInstances) ? current.providerInstances : {};
     next.providerInstances = Object.fromEntries(
@@ -243,9 +361,12 @@ export function applyServerSettingsPatch(current: Obj, patch: Obj): Obj {
         continue;
       }
       const prev = isObject(stored[projectId]) ? (stored[projectId] as Obj) : {};
-      // Per-project provider instances can hold secrets: keep the stored ones
-      const { providerInstances: _pi, ...fields } = isObject(entry) ? entry : {};
-      out[projectId] = { ...fields, ...("providerInstances" in prev ? { providerInstances: prev.providerInstances } : {}) };
+      const fields = isObject(entry) ? { ...entry } : {};
+      if (isObject(fields.mcpServers)) {
+        fields.mcpServers = Object.fromEntries(Object.entries(fields.mcpServers).map(([name, server]) => [name, redactMcpServerForHub(server)]));
+      }
+      // Project entries merge key by key; per-project providerInstances are replaced only when present.
+      out[projectId] = { ...prev, ...fields };
     }
     next.projectSettingsOverrides = Object.fromEntries(Object.entries(out).filter(([, e]) => isObject(e) && Object.keys(e).length > 0));
   }
@@ -276,7 +397,21 @@ export function applyProviderInstanceMutation(settings: Obj, mutation: ProviderI
   const providerInstances: Obj = { ...(isObject(settings.providerInstances) ? settings.providerInstances : {}) };
   if (mutation.operation === "remove") delete providerInstances[mutation.instanceId];
   else providerInstances[mutation.instanceId] = hubSafeInstance(mutation.instance, providerInstances[mutation.instanceId]);
-  return { ...settings, providerInstances };
+  const next: Obj = { ...settings, providerInstances };
+  // T3 also detaches a removed instance from every per-project override.
+  if (mutation.operation === "remove" && isObject(settings.projectSettingsOverrides)) {
+    next.projectSettingsOverrides = Object.fromEntries(
+      Object.entries(settings.projectSettingsOverrides).map(([projectId, override]) => {
+        if (!isObject(override) || !isObject(override.providerInstances) || !(mutation.instanceId in override.providerInstances)) {
+          return [projectId, override];
+        }
+        const instances = { ...override.providerInstances };
+        delete instances[mutation.instanceId];
+        return [projectId, { ...override, providerInstances: instances }];
+      }),
+    );
+  }
+  return next;
 }
 
 /** Applies one update to the Hub's copy of the settings. */
@@ -381,6 +516,87 @@ export function carryRedactedSecrets(next: unknown, prev: unknown): unknown {
   return next;
 }
 
+
+/** The raw variables of one MCP transport, tagged with the secret slot they belong to. */
+function mcpTransportVariables(server: unknown): Array<{ kind: "env" | "header" | "oauth"; variable: Obj }> {
+  if (!isObject(server) || !isObject(server.transport)) return [];
+  const transport = server.transport;
+  if (transport.type === "stdio") {
+    return (Array.isArray(transport.env) ? transport.env : []).filter(isObject).map((variable) => ({ kind: "env" as const, variable }));
+  }
+  const headers = (Array.isArray(transport.headers) ? transport.headers : []).filter(isObject).map((variable) => ({ kind: "header" as const, variable }));
+  const oauth = isObject(transport.oauth) && isObject(transport.oauth.clientSecret) ? transport.oauth.clientSecret : null;
+  return oauth ? [...headers, { kind: "oauth" as const, variable: { name: "clientSecret", ...oauth } }] : headers;
+}
+
+function findMcpSecretSource(
+  previousServers: unknown,
+  serverName: string,
+  kind: "env" | "header" | "oauth",
+  variable: Obj,
+  storedAs: unknown,
+): Obj | undefined {
+  if (!isObject(previousServers)) return undefined;
+  const redirect = isObject(storedAs) ? storedAs : {};
+  const sourceServerName = typeof redirect.server === "string" ? redirect.server : serverName;
+  const sourceVariableName = typeof redirect.variable === "string" ? redirect.variable : variable.name;
+  const sourceServer = previousServers[sourceServerName];
+  return mcpTransportVariables(sourceServer).find(
+    (site) => site.kind === kind && site.variable.name === sourceVariableName && site.variable.sensitive === true,
+  )?.variable;
+}
+
+/**
+ * Canonicalizes sensitive MCP variables for the overlay using T3's secret-echo rules: a nonempty
+ * value is the new secret; an empty `valueRedacted` value carries the previous secret (following
+ * `storedAs` renames/copies); and an echo with no known source means an empty secret.
+ */
+function carryMcpVariableSecrets(variable: Obj, previousServers: unknown, serverName: string, kind: "env" | "header" | "oauth"): Obj {
+  const { valueRedacted, storedAs, ...rest } = variable;
+  if (rest.sensitive !== true) return rest;
+  const value = typeof rest.value === "string" ? rest.value : "";
+  if (value.length > 0 || valueRedacted !== true) return { ...rest, value };
+  const source = findMcpSecretSource(previousServers, serverName, kind, rest, storedAs);
+  const sourceValue = typeof source?.value === "string" ? source.value : "";
+  return sourceValue.length > 0 && source?.valueRedacted !== true ? { ...rest, value: sourceValue } : { ...rest, value: "" };
+}
+
+function carryMcpServerSecrets(server: unknown, previousServers: unknown, serverName: string): unknown {
+  if (!isObject(server) || !isObject(server.transport)) return server;
+  const transport = server.transport;
+  const out: Obj = { ...transport };
+  const carryList = (list: unknown, kind: "env" | "header") =>
+    (Array.isArray(list) ? list : []).map((variable) =>
+      isObject(variable) ? carryMcpVariableSecrets(variable, previousServers, serverName, kind) : variable,
+    );
+  if (transport.type === "stdio") out.env = carryList(transport.env, "env");
+  else {
+    out.headers = carryList(transport.headers, "header");
+    if (isObject(transport.oauth) && isObject(transport.oauth.clientSecret)) {
+      const carried = carryMcpVariableSecrets(
+        { name: "clientSecret", ...transport.oauth.clientSecret },
+        previousServers,
+        serverName,
+        "oauth",
+      );
+      const { name: _name, ...clientSecret } = carried;
+      out.oauth = { ...transport.oauth, clientSecret };
+    }
+  }
+  return { ...server, transport: out };
+}
+
+/** Applies T3's MCP secret echo/carry rules to one entry patch before it is compacted into the overlay. */
+function carryMcpServersSecrets(patch: unknown, previous: unknown): unknown {
+  if (!isObject(patch)) return patch;
+  return Object.fromEntries(
+    Object.entries(patch).map(([name, server]) => [
+      name,
+      isObject(server) ? carryMcpServerSecrets(server, previous, name) : server,
+    ]),
+  );
+}
+
 const previousInstance = (op: InstanceOp | undefined) => (op?.operation === "upsert" ? op.instance : undefined);
 
 /** Composes a keyed delta list (`setModelFavorites`, `setModelsHidden`): the later change per model wins. */
@@ -409,7 +625,8 @@ export function recordSettingsUpdate(
   const modelOrders = { ...base.modelOrders };
   const instances = { ...base.providerInstances };
 
-  for (const [key, raw] of Object.entries(input.patch)) {
+  const patch = translateLegacyProjectOverridePatch(current, input.patch);
+  for (const [key, raw] of Object.entries(patch)) {
     if (raw === undefined) continue;
     const value = carryRedactedSecrets(raw, acc[key]);
     switch (key) {
@@ -454,16 +671,33 @@ export function recordSettingsUpdate(
         acc.sourceControlHosts = out;
         break;
       }
+      case "mcpServers": {
+        const out: Obj = { ...(isObject(acc.mcpServers) ? acc.mcpServers : {}) };
+        const carried = isObject(raw) ? carryMcpServersSecrets(raw, acc.mcpServers) : raw;
+        for (const [name, entry] of Object.entries(isObject(carried) ? carried : {})) out[name] = entry;
+        acc.mcpServers = out;
+        break;
+      }
       case "projectSettingsOverrides": {
         const out: Obj = { ...(isObject(acc.projectSettingsOverrides) ? acc.projectSettingsOverrides : {}) };
-        for (const [projectId, entry] of Object.entries(isObject(value) ? value : {})) {
-          const prev = out[projectId];
-          out[projectId] =
-            isObject(entry) && !("providerInstances" in entry) && isObject(prev) && "providerInstances" in prev
-              ? { ...entry, providerInstances: prev.providerInstances }
-              : entry;
+        for (const [projectId, entry] of Object.entries(isObject(raw) ? raw : {})) {
+          if (entry === null) {
+            out[projectId] = null;
+            continue;
+          }
+          const prev = isObject(out[projectId]) ? (out[projectId] as Obj) : {};
+          const fields = isObject(entry) ? { ...entry } : entry;
+          if (isObject(fields) && isObject(fields.mcpServers)) {
+            fields.mcpServers = carryMcpServersSecrets(fields.mcpServers, isObject(prev.mcpServers) ? prev.mcpServers : {});
+          }
+          out[projectId] = isObject(fields) ? { ...prev, ...fields } : fields;
         }
         acc.projectSettingsOverrides = out;
+        break;
+      }
+      case "observability": {
+        const prev = isObject(acc.observability) ? acc.observability : {};
+        acc.observability = deepMerge(prev, carryRedactedObservabilityUrls(value, prev));
         break;
       }
       case "textGenerationModelSelection": {
@@ -502,13 +736,13 @@ export function recordSettingsUpdate(
         }
     }
   }
-  if (Array.isArray(input.patch.setModelFavorites)) {
-    acc.setModelFavorites = composeDeltas(acc.setModelFavorites, input.patch.setModelFavorites);
+  if (Array.isArray(patch.setModelFavorites)) {
+    acc.setModelFavorites = composeDeltas(acc.setModelFavorites, patch.setModelFavorites);
   }
-  if (Array.isArray(input.patch.setModelsHidden)) {
-    acc.setModelsHidden = composeDeltas(acc.setModelsHidden, input.patch.setModelsHidden);
+  if (Array.isArray(patch.setModelsHidden)) {
+    acc.setModelsHidden = composeDeltas(acc.setModelsHidden, patch.setModelsHidden);
   }
-  const order = input.patch.setProviderModelOrder;
+  const order = patch.setProviderModelOrder;
   if (isObject(order) && typeof order.provider === "string" && Array.isArray(order.modelOrder)) {
     modelOrders[order.provider] = order.modelOrder as string[];
   }
