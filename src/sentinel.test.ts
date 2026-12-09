@@ -28,7 +28,7 @@ import { HubWakeCooldownError, redactForLog, wakeBackoffMs } from "./hub-wake.ts
 import { BakeCancelledError, LifecycleManager, defaultPreviewAllowedHosts, gitIdentityScript, isRedundantAutoGitFetchBootCmd } from "./lifecycle.ts";
 import { formatRpcFailure } from "./hub-mcp.ts";
 import { buildPlaceholderThread, failPlaceholderThread, placeholderInputFrom } from "./hub-placeholder.ts";
-import { chatThreadIdOf, threadGoneError } from "./hub.ts";
+import { chatThreadIdOf, threadGoneError, type HubEvent } from "./hub.ts";
 import { defaultBranchOfRefs, fallbackVcsRefs, templateVcsRefs } from "./vcs-refs.ts";
 import { normalizeGitRemoteUrl, repositoryIdentityFor } from "./repository-identity.ts";
 import { REPO_SYNC_MARKER, buildRepoSyncScript, parseRepoSyncOutput } from "./repo-sync.ts";
@@ -1523,6 +1523,66 @@ describe("MCP server handlers", () => {
 });
 
 describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", () => {
+  test("an embedded Hub only routes declared authorities and derives OAuth metadata from the match", async () => {
+    const config = makeTestConfig();
+    const direct = "http://direct.example.test:8444";
+    const publicOrigin = "https://hub.example.test:8443";
+    config.hub = { host: "hub.example.test", label: "Hub", maxSandboxes: 2 };
+    const handle = createSentinelServer(config, new MockBoat(), {
+      startBackgroundLoops: false,
+      hubIngress: { origins: [publicOrigin, direct], pairingOrigin: direct, forwardWatchdog: true },
+    });
+    cleanups.push(() => handle.stop());
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const path = "/.well-known/t3/environment";
+    for (const host of ["hub.example.test", "hub.example.test.:8443", "hub.example.test:8444", "localhost", "127.0.0.1"]) {
+      expect((await fetch(base + path, { headers: { host } })).status).toBe(404);
+    }
+    expect((await fetch(base + path)).status).toBe(404);
+    for (const origin of [publicOrigin, direct]) {
+      const headers = { host: new URL(origin).host, "x-forwarded-host": "untrusted.example.test", "x-forwarded-proto": "https" };
+      expect(await (await fetch(base + path, { headers })).json()).toMatchObject({
+        environmentId: handle.state.getHub()!.environmentId,
+      });
+      expect(await (await fetch(base + "/.well-known/oauth-protected-resource/mcp", { headers })).json()).toMatchObject({
+        resource: origin + "/mcp",
+      });
+      const challenge = await fetch(base + "/mcp", { method: "POST", headers });
+      expect(challenge.status).toBe(401);
+      expect(challenge.headers.get("www-authenticate")).toContain(origin + "/.well-known/oauth-protected-resource/mcp");
+      expect((await fetch(base + "/internal/watchdog", { method: "POST", headers })).status).toBe(401);
+    }
+    const pair = { method: "POST", headers: { authorization: `Bearer ${config.controlSecret}`, "content-type": "application/json" }, body: '{"slot":"hub"}' };
+    expect((await fetch(base + "/api/pair", { ...pair, headers: { ...pair.headers, host: new URL(direct).host } })).status).toBe(404);
+    const localPair = await handle.control.handle(new Request(base + "/api/pair", pair));
+    expect(localPair.status).toBe(200);
+    expect(new URL((await localPair.json()).url).origin).toBe(direct);
+  });
+
+  test("bounded paired sessions expire existing sockets and bound outstanding tickets", async () => {
+    const config = makeTestConfig();
+    config.hub = { host: "hub.example.test", label: "Hub", maxSandboxes: 2, clientTokenTtlSecs: 60 };
+    const handle = createSentinelServer(config, new MockBoat(), { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const now = Date.now;
+    const start = now();
+    try {
+      Date.now = () => start;
+      const client = await connectHubClient(handle, config);
+      const headers = { host: config.hub.host, authorization: `Bearer ${client.bearer}` };
+      const path = client.base + "/api/auth/websocket-ticket/media";
+      const ticket = await (await fetch(path, { method: "POST", headers })).json();
+      expect(Date.parse(ticket.expiresAt)).toBe(start + 60_000);
+      const close = new Promise<number>((resolve) => client.ws.addEventListener("close", (e) => resolve(e.code), { once: true }));
+      Date.now = () => start + 60_000;
+      client.request("past-expiry", "orchestration.subscribeShell");
+      expect(await close).toBe(4001);
+      expect((await fetch(client.base + `/api/device-hub/ws?wsTicket=${ticket.ticket}`, { headers: { host: config.hub.host } })).status).toBe(401);
+    } finally {
+      Date.now = now;
+    }
+  });
+
   const cleanups: Array<() => void> = [];
   afterEach(() => {
     while (cleanups.length) cleanups.pop()!();
@@ -2266,6 +2326,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       patchConfig?: (cfg: SentinelConfig) => SentinelConfig;
       maxSandboxes?: number;
       klav?: KlavClient;
+      onHubEvent?: (event: HubEvent) => void | Promise<void>;
     } = {},
   ) {
     const dir = mkdtempSync(join(tmpdir(), dirPrefix));
@@ -2283,7 +2344,9 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     };
     const cfg = opts.patchConfig ? opts.patchConfig(unpatched) : unpatched;
     opts.beforeStart?.(dir);
-    const handle = createSentinelServer(cfg, boat, { startBackgroundLoops: false, ...(opts.klav ? { klav: opts.klav } : {}) });
+    const handle = createSentinelServer(cfg, boat, {
+      startBackgroundLoops: false, klav: opts.klav, onHubEvent: opts.onHubEvent,
+    });
     handle.lifecycle.providerSessions.debounceMs = 10;
     handle.hub!.selfUpdateClientCycleDelayMs = 0;
     cleanups.push(() => handle.stop());
@@ -2362,6 +2425,25 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       fetch(`${client.base}/api/orchestration/threads/${threadId}/bounded`, {
         headers: { host: cfg.hub!.host, authorization: `Bearer ${client.bearer}` },
       });
+
+    test("a throwing shell observer leaves the authoritative thread update intact", async () => {
+      const vm = startFakeVmT3Server("vm-observer");
+      cleanups.push(() => vm.server.stop(true));
+      const received: string[] = [];
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-observer-", {
+        onHubEvent(event) {
+          if (event.type !== "thread-updated") return;
+          received.push(String(event.thread.id));
+          event.thread.id = "wrong-thread";
+          throw new Error("observer failed");
+        },
+      });
+      const client = await connectHubClient(handle, cfg);
+      const projectId = await subscribeHubShell(client);
+      client.request("launch", "orchestration.launchThread", clientLaunchPayload("observed", projectId));
+      await client.waitForFrame(shellThreadUpdate("observed", (t) => t.status === "running"));
+      expect(received).toContain("observed");
+    });
 
     test("replies to launchThread at once with a placeholder chat, before the VM exists", async () => {
       const vm = startFakeVmT3Server("vm-instant");
@@ -5515,6 +5597,22 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(listed.find((t) => t.id === "thread-p")).toMatchObject({ status: "waiting", activeRunId: "run-ask", activityRunStatus: "waiting" });
     });
 
+    test("an idle check that does not return vetoes pause without leaving a stuck sleep", async () => {
+      const { boat, handle, sandboxId } = await chatOnParkingHub("guarded-idle");
+      const hub = handle.hub!;
+      hub.parkCheckTimeoutMs = 20;
+      let abortSignal: AbortSignal | undefined;
+      await hub.sleepHubSandbox(sandboxId, { confirmIdle: (signal) => {
+        abortSignal = signal;
+        return new Promise(() => {});
+      } });
+      expect(abortSignal?.aborted).toBe(true);
+      expect(boat.stopped).toEqual([]);
+      expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("running");
+      await hub.sleepHubSandbox(sandboxId, { confirmIdle: async () => true });
+      expect(boat.stopped).toEqual([sandboxId]);
+    });
+
     test("idle sleep is not held back by the park check", async () => {
       const { vm, boat, handle, sandboxId } = await chatOnParkingHub("park-idle-unaffected");
       vm.pushThreadRow("thread-p", { status: "idle", activeRunId: null, settledAt: null });
@@ -5561,11 +5659,17 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
      */
     async function sleepingVmWithTwoChats(
       prefix: string,
-      opts: { parked?: boolean; vm?: Parameters<typeof startFakeVmT3Server>[1]; boat?: Partial<SentinelConfig["boat"]> } = {},
+      opts: {
+        parked?: boolean;
+        vm?: Parameters<typeof startFakeVmT3Server>[1];
+        boat?: Partial<SentinelConfig["boat"]>;
+        onHubEvent?: (event: HubEvent) => void;
+      } = {},
     ) {
       const vm = startFakeVmT3Server(prefix, opts.vm ?? {});
       cleanups.push(() => vm.server.stop(true));
       const hub = await startHubWithVm(vm, `t3-sentinel-hub-${prefix}-`, {
+        onHubEvent: opts.onHubEvent,
         patchConfig: (cfg) => ({
           ...cfg,
           boat: {
@@ -5600,7 +5704,14 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     };
 
     test("archiving one chat of a parked VM (production 2026-11-29) is recorded without a wake; the VM gets it on its next wake", async () => {
-      const { vm, client, boat, handle, sandboxId, dir } = await sleepingVmWithTwoChats("asleep-archive-parked", { parked: true, vm: { applyArchive: true } });
+      const observedSnapshots: unknown[] = [];
+      const { vm, client, boat, handle, sandboxId, dir } = await sleepingVmWithTwoChats("asleep-archive-parked", {
+        parked: true,
+        vm: { applyArchive: true },
+        onHubEvent: (event) => {
+          if (event.type === "thread-snapshot") observedSnapshots.push(event.thread.id);
+        },
+      });
       const logged = captureLogs();
       const seenBefore = dispatchedOnVm(vm).length;
 
@@ -5642,7 +5753,9 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
 
       // A wake (the user continues the other chat) delivers it first; the VM's still-unarchived row at
       // the wake never puts the chat back in the sidebar
+      observedSnapshots.length = 0;
       await handle.hub!.wakeHubSandbox(sandboxId);
+      expect(observedSnapshots).toEqual(["thread-b"]);
       const sent = dispatchedOnVm(vm).slice(seenBefore);
       expect(sent[0]).toMatchObject({ type: "thread.archive", threadId: "thread-a", commandId: "cmd-arch" });
       expect(handle.state.getHubSandbox(sandboxId)!.queuedCommands).toBeUndefined();

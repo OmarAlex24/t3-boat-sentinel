@@ -178,6 +178,7 @@ export class LifecycleManager {
 
   private readonly boat: SandboxProvider;
   private readonly isExternalSandboxOwner?: (sandbox: { id: string; name?: string }) => boolean;
+  private readonly watchdogCallbackOrigin?: string;
   /** Provider sign-ins synced across chat VMs (`t3.persistProviderSessions`). */
   readonly providerSessions: ProviderSessionStore;
   /** Exact T3 versions for providers without snapshots (`t3.version: latest`). */
@@ -192,9 +193,11 @@ export class LifecycleManager {
       t3Releases?: T3ReleaseResolver;
       /** Multi-environment guard: true for a sandbox owned by (or named for) another environment in this process. */
       isExternalSandboxOwner?: (sandbox: { id: string; name?: string }) => boolean;
+      watchdogCallbackOrigin?: string;
     } = {},
   ) {
     this.isExternalSandboxOwner = opts.isExternalSandboxOwner;
+    this.watchdogCallbackOrigin = opts.watchdogCallbackOrigin;
     this.boat = asSandboxProvider(provider);
     this.providerSessions = new ProviderSessionStore(config, this.boat);
     this.t3Releases = opts.t3Releases ?? new T3ReleaseResolver();
@@ -629,7 +632,8 @@ export class LifecycleManager {
           nextKlavAgent = prov.agentName;
         }
 
-        if (this.config.t3.autoUpdateOnWake || !current.upstreamToken) {
+        const mintToken = !current.upstreamToken || this.config.t3.upstreamSessionTtlSecs !== undefined;
+        if (this.config.t3.autoUpdateOnWake || mintToken) {
           const wdSecret = current.watchdogSecret ?? randomToken(32);
           await this.provisionRunningVm(
             slotName,
@@ -637,7 +641,7 @@ export class LifecycleManager {
             project,
             wdSecret,
             current.llmToken,
-            !current.upstreamToken,
+            mintToken,
             false,
             false,
             undefined,
@@ -1390,11 +1394,12 @@ export class LifecycleManager {
       }
     }
     const staged = opts.injectProviderSessions && canStageSessions ? this.providerSessions.stagedCredentials() : [];
+    const callbackOrigin = (watchdogSlotKey.startsWith("hub:") ? this.watchdogCallbackOrigin : undefined) ?? `https://${this.config.controlHost}`;
     const bootSecrets = JSON.stringify(
       {
         slot: watchdogSlotKey,
         sandboxId,
-        callbackUrl: `https://${this.config.controlHost}/internal/watchdog`,
+        callbackUrl: `${callbackOrigin}/internal/watchdog`,
         watchdogSecret,
         sleepAfterSecs: this.config.boat.sleepAfterSecs,
         archiveGraceSecs: this.config.boat.archiveGraceSecs,
@@ -1545,6 +1550,11 @@ export class LifecycleManager {
       `SLOT_LABEL=${shellQuote(label)}`,
       `MINT_UPSTREAM_TOKEN=${mintToken ? "1" : "0"}`,
     ];
+    if (this.config.t3.loopbackOnly) envVars.push("T3_LOOPBACK_ONLY=1");
+    const upstreamSessionTtlSecs = this.config.t3.upstreamSessionTtlSecs;
+    if (mintToken && upstreamSessionTtlSecs !== undefined) {
+      envVars.push(`T3_UPSTREAM_SESSION_TTL=${shellQuote(`${upstreamSessionTtlSecs}s`)}`);
+    }
     if (supportsSnapshots && resolvedT3Version === "latest" && !this.config.t3.autoUpdateOnWake) {
       envVars.push(`T3_SKIP_LATEST_UPDATE=1`);
     }
@@ -1948,6 +1958,9 @@ export class LifecycleManager {
       autoKillRunaway: resolveAutoKillRunawayConfig(this.config, project) ?? false,
       ...(skipSyncDirs ? { skipSyncDirs } : {}),
     });
+    if (mintToken && this.config.t3.upstreamSessionTtlSecs !== undefined && !parsed.upstreamToken) {
+      throw new Error("Provision returned no upstream session token");
+    }
 
     this.state.updateSlot(slotName, (s) => {
       if (parsed.upstreamToken) s.upstreamToken = parsed.upstreamToken;
@@ -2092,7 +2105,12 @@ function lastJsonLine<T>(stdout: string): T {
   const lines = stdout.split(/\r?\n/);
   for (let i = lines.length - 1; i >= 0; i--) {
     const trimmed = lines[i].trimStart();
-    if (trimmed.startsWith("{")) return JSON.parse(trimmed) as T;
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      return JSON.parse(trimmed) as T;
+    } catch {
+      throw new Error("Provision returned invalid metadata");
+    }
   }
   return {} as T;
 }

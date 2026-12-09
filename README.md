@@ -29,6 +29,16 @@
 
 ---
 
+## Embedding Sentinel behind a relay
+
+Use `hub.ingress` for one Hub or `environments.<id>.ingress` for each Hub behind a reverse proxy or private relay. The programmatic `hubIngress` option is also available for a dedicated single-Hub listener. Set `origins` to the canonical HTTP(S) origins clients use and `pairingOrigin` to the entry used in pairing links. The proxy must preserve the original Host header, including any non-default port. The relay should overwrite client IP forwarding headers for Sentinel's per-client rate limits. Discovery and MCP OAuth use the matched origin. To serve the returned `control` handler on a separate private listener, set `serveControl: false` when embedding. The dedicated `hubIngress` option also keeps control off the Hub listener. If guests need to report to the Hub listener, `forwardWatchdog: true` uses that Hub's pairing origin for its authenticated watchdog callback. A dedicated Hub listener is incompatible with the wildcard desktop port gateway.
+
+Set `t3.loopbackOnly: true` when the sandbox backend can relay port 3773 to guest loopback. `t3.upstreamSessionTtlSecs` limits the guest session issued by Sentinel and refreshes it on wake. Use a TTL longer than the longest continuous guest run.
+
+`hub.clientTokenTtlSecs` bounds new paired client sessions and requires existing clients with non-expiring credentials to pair again. `hub.mcpTokenTtlSecs` sets the lifetime of MCP machine credentials minted through the control API and defaults to the paired client TTL when that is set. MCP OAuth and peer-link credentials use their own lifetimes. By default, paired client and machine credentials retain their existing lifetimes. With named environments, put Hub TTL overrides directly inside each environment entry and guest TTL overrides in its `t3` block.
+
+Embedders can receive copied VM shell observations and launch failures with `onHubEvent(event, envId)`. A caller that has its own idle detector can supply `confirmIdle(signal)` to `sleepHubSandbox`. Sentinel evaluates it after caching the threads and before closing the bridge. Return false when the VM is busy or its state cannot be verified. The check is bounded by the park check timeout and applies when that call starts the sleep. Use it with an idle detector that accounts for work already in flight and owns the pause schedule. Watchdog-triggered pauses follow Sentinel's built-in policy. The callback should observe guest state without asking the Hub to perform another sleep or wake.
+
 ## Architecture (Hub Mode — Recommended)
 
 ![t3-boat-sentinel architecture](docs/architecture.svg)

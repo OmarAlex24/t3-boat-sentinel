@@ -367,7 +367,8 @@ export class StateStore {
         environmentId: prevHub?.environmentId ?? randomUUID(),
         label: config.hub?.label ?? prevHub?.label ?? "Boat",
         sequence: typeof prevHub?.sequence === "number" ? prevHub.sequence : 1,
-        clients: Array.isArray(prevHub?.clients) ? prevHub.clients : [],
+        clients: (Array.isArray(prevHub?.clients) ? prevHub.clients : []).filter((client) =>
+          !config.hub?.clientTokenTtlSecs || Number.isFinite(Date.parse(client.expiresAt ?? ""))),
         projectIds,
         sandboxes,
         serverConfig: prevHub?.serverConfig ?? null,

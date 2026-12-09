@@ -22,6 +22,37 @@ import type { SelfUpdater } from "./self-update.ts";
 
 export type ControlEnvironment = EnvironmentRuntime;
 
+type WatchdogRequest = WatchdogEventPayload & { envId?: unknown };
+
+async function readIngressWatchdog(req: Request): Promise<WatchdogRequest | Response> {
+  const maxBytes = 16 * 1024;
+  const tooLarge = () => Response.json({ error: "watchdog_body_too_large" }, { status: 413 });
+  const invalid = () => Response.json({ error: "invalid_watchdog_body" }, { status: 400 });
+  if (Number(req.headers.get("content-length")) > maxBytes) return tooLarge();
+  if (!req.body) return invalid();
+  const reader = req.body.getReader();
+  const bytes = new Uint8Array(maxBytes);
+  let length = 0;
+  try {
+    for (let part = await reader.read(); !part.done; part = await reader.read()) {
+      if (length + part.value.byteLength > maxBytes) {
+        await reader.cancel();
+        return tooLarge();
+      }
+      bytes.set(part.value, length);
+      length += part.value.byteLength;
+    }
+    const payload = JSON.parse(new TextDecoder().decode(bytes.subarray(0, length))) as Partial<WatchdogRequest> | null;
+    if (typeof payload?.slot !== "string" || typeof payload.sandboxId !== "string" || typeof payload.event !== "string") {
+      return invalid();
+    }
+    return payload as WatchdogRequest;
+  } catch {
+    return invalid();
+  } finally {
+    reader.releaseLock();
+  }
+}
 
 const ENV_BODY_EXACT_ENDPOINTS = new Set([
   "/api/spawn",
@@ -139,7 +170,7 @@ export class ControlPlane {
     }
   }
 
-  async handle(req: Request): Promise<Response> {
+  async handle(req: Request, watchdogEnvironmentId?: string): Promise<Response> {
     const url = new URL(req.url);
     const path = url.pathname;
     const ip = clientIpFromRequest(req);
@@ -154,48 +185,54 @@ export class ControlPlane {
 
     // Per-sandbox watchdog callback (validates against THAT slot or hub sandbox's unique secret!)
     if (req.method === "POST" && path === "/internal/watchdog") {
+      const watchdogClient = watchdogEnvironmentId ? `${watchdogEnvironmentId}:${ip}` : ip;
       if (this.rateLimiter) {
-        const limit = this.rateLimiter.check("watchdog", ip, 20, 5 * 60_000);
+        const limit = this.rateLimiter.check("watchdog", watchdogClient, 20, 5 * 60_000);
         if (!limit.allowed) return rateLimitedResponse(limit.retryAfterSecs);
       }
       const token = extractBearer(req.headers);
       if (!token) {
-        this.rateLimiter?.recordFailure("watchdog", ip, 5 * 60_000);
+        this.rateLimiter?.recordFailure("watchdog", watchdogClient, 5 * 60_000);
         return applySecurityHeaders(Response.json({ error: "unauthorized" }, { status: 401 }));
       }
 
-      const payload = (await req.json()) as WatchdogEventPayload & { envId?: unknown };
+      const payload = watchdogEnvironmentId ? await readIngressWatchdog(req) : await req.json() as WatchdogRequest;
+      if (payload instanceof Response) return applySecurityHeaders(payload);
       const explicitEnvId = typeof payload.envId === "string" && payload.envId.trim() ? payload.envId.trim() : null;
       if (explicitEnvId && !this.environments.has(explicitEnvId)) {
         return applySecurityHeaders(Response.json({ error: `Unknown environment: ${explicitEnvId}` }, { status: 400 }));
       }
-      const candidates = explicitEnvId ? [this.environments.get(explicitEnvId)!] : Array.from(this.environments.values());
+      if (watchdogEnvironmentId && ((explicitEnvId && explicitEnvId !== watchdogEnvironmentId) || !payload.slot?.startsWith("hub:"))) {
+        return applySecurityHeaders(Response.json({ error: "unauthorized" }, { status: 401 }));
+      }
+      const target = watchdogEnvironmentId ?? explicitEnvId;
+      const candidates = target ? [this.environments.get(target)].filter((env) => env !== undefined) : Array.from(this.environments.values());
 
       if (payload.slot?.startsWith("hub:")) {
         for (const env of candidates) {
           const sb = env.state.getHubSandbox(payload.sandboxId);
           if (!env.hub || !sb || !sb.watchdogSecret || !safeEqual(token, sb.watchdogSecret)) continue;
-          this.rateLimiter?.recordSuccess("watchdog", ip);
+          this.rateLimiter?.recordSuccess("watchdog", watchdogClient);
           const ack = env.hub.watchdogEventAck(payload);
           void env.hub.handleWatchdogEvent(payload).catch((err) => {
             console.error("[control] hub watchdog event failed:", err);
           });
           return applySecurityHeaders(Response.json({ accepted: true, ...ack }));
         }
-        this.rateLimiter?.recordFailure("watchdog", ip, 5 * 60_000);
+        this.rateLimiter?.recordFailure("watchdog", watchdogClient, 5 * 60_000);
         return applySecurityHeaders(Response.json({ error: "unauthorized" }, { status: 401 }));
       }
 
       for (const env of candidates) {
         const slot = env.state.getSlot(payload.slot);
         if (!slot || !slot.watchdogSecret || slot.sandboxId !== payload.sandboxId || !safeEqual(token, slot.watchdogSecret)) continue;
-        this.rateLimiter?.recordSuccess("watchdog", ip);
+        this.rateLimiter?.recordSuccess("watchdog", watchdogClient);
         void env.lifecycle.handleWatchdogEvent(payload).catch((err) => {
           console.error("[control] watchdog event failed:", err);
         });
         return applySecurityHeaders(Response.json({ accepted: true }));
       }
-      this.rateLimiter?.recordFailure("watchdog", ip, 5 * 60_000);
+      this.rateLimiter?.recordFailure("watchdog", watchdogClient, 5 * 60_000);
       return applySecurityHeaders(Response.json({ error: "unauthorized" }, { status: 401 }));
     }
 
@@ -327,9 +364,9 @@ export class ControlPlane {
         const baseBake = state.getBake("base");
         const hubState = state.getHub();
         const hubInfo =
-          config.hub && hubState
+          config.hub && hub && hubState
             ? {
-                url: `https://${config.hub.host}`,
+                url: hub.publicOrigin,
                 label: hubState.label,
                 environmentId: hubState.environmentId,
                 maxSandboxes: config.hub.maxSandboxes,
@@ -526,7 +563,7 @@ export class ControlPlane {
         return Response.json({
           ok: true,
           slot: "hub",
-          mcpUrl: `https://${config.hub.host}/mcp`,
+          mcpUrl: `${hub.publicOrigin}/mcp`,
           ...minted,
         });
       }

@@ -275,7 +275,11 @@ sup_child_alive() {
 t3_supervisor_script_changed=0
 t3_service_install() {
   if [ "$supervisor_mode" = "1" ]; then
-    write_supervisor t3 "$userdata_dir/logs/boot-service.log" "$t3" serve
+    if [ "${T3_LOOPBACK_ONLY:-0}" = "1" ]; then
+      write_supervisor t3 "$userdata_dir/logs/boot-service.log" env T3CODE_HOST=127.0.0.1 "$t3" serve
+    else
+      write_supervisor t3 "$userdata_dir/logs/boot-service.log" "$t3" serve
+    fi
     t3_supervisor_script_changed=$write_supervisor_changed
   else
     "$t3" service install --allow-downgrade >/dev/null
@@ -1113,6 +1117,20 @@ fi
 if [ "$supervisor_mode" = "1" ] || [ "$t3_binary_changed" = "1" ] || [ ! -f "$units/t3code.service" ]; then
   t3_service_install
 fi
+if [ "$supervisor_mode" != "1" ]; then
+  loopback_dropin="$units/t3code.service.d/sentinel-loopback.conf"
+  if [ "${T3_LOOPBACK_ONLY:-0}" = "1" ]; then
+    loopback_unit=$'[Service]\nEnvironment=T3CODE_HOST=127.0.0.1'
+    if [ "$(cat "$loopback_dropin" 2>/dev/null || true)" != "$loopback_unit" ]; then
+      mkdir -p "$units/t3code.service.d"
+      printf '%s\n' "$loopback_unit" >"$loopback_dropin"
+      restart_t3=1
+    fi
+  elif [ -f "$loopback_dropin" ]; then
+    rm -f "$loopback_dropin"
+    restart_t3=1
+  fi
+fi
 if [ -f "$HOME/.klav-forward/env.systemd" ]; then
   # Supervisor loops source this file themselves before each start
   if [ "$supervisor_mode" != "1" ]; then
@@ -1243,13 +1261,13 @@ fi
 
 upstream_token=""
 if [ "$MINT_UPSTREAM_TOKEN" = "1" ]; then
-  upstream_token="$("$t3" auth session issue --token-only --ttl 3650d --label t3-sentinel)"
+  upstream_token="$("$t3" auth session issue --token-only --ttl "${T3_UPSTREAM_SESSION_TTL:-3650d}" --label t3-sentinel)"
 fi
 
 descriptor="$(curl -sf http://127.0.0.1:3773/.well-known/t3/environment)"
 auth_session="{}"
 if [ -n "$upstream_token" ]; then
-  auth_session="$(curl -sf -H "Authorization: Bearer $upstream_token" http://127.0.0.1:3773/api/auth/session || echo '{}')"
+  auth_session="$(printf 'Authorization: Bearer %s\n' "$upstream_token" | curl -sf -H @- http://127.0.0.1:3773/api/auth/session || echo '{}')"
 fi
 ver="$("$t3" --version 2>/dev/null || echo unknown)"
 

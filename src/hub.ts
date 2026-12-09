@@ -240,6 +240,12 @@ export interface HubWsData {
 }
 
 /** Data of any socket the Hub upgrades: its RPC socket, media socket, or native preview tunnel socket. */
+export type HubEvent =
+  | { type: "thread-snapshot"; projectKey: string; sandboxId: string; thread: Record<string, unknown> }
+  | { type: "thread-updated"; projectKey: string; sandboxId: string; thread: Record<string, unknown>; archived: boolean }
+  | { type: "thread-removed"; projectKey: string; sandboxId: string; threadId: string; source: "snapshot" | "stream" }
+  | { type: "launch-failed"; projectKey: string; threadId: string };
+
 export type HubSocketData = HubWsData | HubMediaWsData | HubTunnelWsData;
 export type { HubMediaWsData } from "./hub-media.ts";
 export type { HubTunnelWsData } from "./hub-tunnel.ts";
@@ -1322,6 +1328,8 @@ export class HubServer {
   private readonly mcp: HubMcpHandler;
   private readonly mcpOAuth: HubMcpOAuthHandler;
   private authAccessRevision = 0;
+  private readonly guardedSleeps = new Set<string>();
+  private readonly clientSockets = new Map<ServerWebSocket<HubSocketData>, ReturnType<typeof setTimeout> | undefined>();
 
   constructor(
     private readonly config: SentinelConfig,
@@ -1330,7 +1338,12 @@ export class HubServer {
     private readonly lifecycle: LifecycleManager,
     private readonly klav?: KlavClient,
     private readonly rateLimiter?: AuthRateLimiter,
-    opts: { previewSlugSalt?: string; envId?: string } = {},
+    private readonly options: {
+      previewSlugSalt?: string;
+      envId?: string;
+      pairingOrigin?: string;
+      onHubEvent?: (event: HubEvent) => void | Promise<void>;
+    } = {},
   ) {
     this.boat = asSandboxProvider(provider);
     this.devinAuthCallbacks = new DevinAuthCallbackBook((instanceId) => this.lifecycle.providerSessions.isDevinAcpInstance(instanceId));
@@ -1361,8 +1374,8 @@ export class HubServer {
         bootstrapHost: this.config.hub?.host,
         edgeWorkerHost: previewCfg.edgeWorkerHost,
         edgeWorkerSecret: previewCfg.edgeWorkerSecret,
-        slugSalt: opts.previewSlugSalt,
-        envId: opts.envId,
+        slugSalt: options.previewSlugSalt,
+        envId: options.envId,
       });
     }
     this.shellStore = new HubShellStore(config.stateDir, (threadId) => this.keepsStoredShell(threadId));
@@ -1632,6 +1645,8 @@ export class HubServer {
   }
 
   stop(): void {
+    for (const timer of this.clientSockets.values()) clearTimeout(timer);
+    this.clientSockets.clear();
     this.cancelSelfUpdateProjectBakes();
     if (this.selfUpdateClientCycleTimer) clearTimeout(this.selfUpdateClientCycleTimer);
     this.selfUpdateClientCycleTimer = null;
@@ -2169,16 +2184,19 @@ export class HubServer {
   createPairingLink(): { url: string; code: string; expiresAt: string } {
     if (!this.config.hub) throw new Error("Hub is not configured in sentinel.yaml");
     const { code, expiresAt } = this.auth.newPairingCode();
-    const url = `https://${this.config.hub.host}/pair#token=${encodeURIComponent(code)}`;
+    const url = `${this.publicOrigin}/pair#token=${encodeURIComponent(code)}`;
     return { url, code, expiresAt };
   }
 
   /** Mint a long-lived machine Bearer token for headless MCP clients (e.g. Zumith). Stored hashed only. */
-  mintClientToken(label = "machine"): { clientId: string; token: string; label: string; pairedAt: string } {
+  mintClientToken(label = "machine"): { clientId: string; token: string; label: string; pairedAt: string; expiresAt?: string } {
     if (!this.config.hub) throw new Error("Hub is not configured in sentinel.yaml");
     const token = randomToken(32);
     const clientId = randomUUID();
-    const pairedAt = new Date().toISOString();
+    const now = Date.now();
+    const pairedAt = new Date(now).toISOString();
+    const ttl = this.config.hub.mcpTokenTtlSecs ?? this.config.hub.clientTokenTtlSecs;
+    const expiresAt = ttl === undefined ? undefined : new Date(now + ttl * 1000).toISOString();
     const cleanLabel = label.trim() || "machine";
     this.state.updateHub((h) => {
       h.clients.push({
@@ -2187,10 +2205,15 @@ export class HubServer {
         label: cleanLabel,
         pairedAt,
         lastSyncedSandboxId: null,
+        ...(expiresAt ? { expiresAt, mcpOnly: true } : {}),
       });
     });
     console.log(`[hub] minted machine Bearer token for "${cleanLabel}" (clientId=${clientId})`);
-    return { clientId, token, label: cleanLabel, pairedAt };
+    return { clientId, token, label: cleanLabel, pairedAt, ...(expiresAt ? { expiresAt } : {}) };
+  }
+
+  get publicOrigin(): string {
+    return this.options.pairingOrigin ?? `https://${this.config.hub!.host}`;
   }
 
   getAuth(): SlotAuth {
@@ -2243,7 +2266,7 @@ export class HubServer {
   private buildAuthAccessSnapshot(currentClientId: string): Record<string, unknown> {
     const hub = this.state.getHub();
     const connectedIds = new Set(Array.from(this.clients, (c) => c.data.clientId));
-    const session = this.buildAuthSession();
+    const session = this.buildAuthSession(hub?.clients.find((client) => client.id === currentClientId)?.expiresAt);
     const legacySet = new Set<string>(DEFAULT_T3_SCOPES);
     const filterLegacy = (perms: readonly string[]): string[] => perms.filter((s) => legacySet.has(s));
     const pairingLinks = this.auth.listPairingLinks().map((entry) => {
@@ -2300,8 +2323,8 @@ export class HubServer {
     }
   }
 
-  private buildAuthSession(): Record<string, unknown> {
-    const expiresAt = new Date(Date.now() + CLIENT_TOKEN_TTL_SECS * 1000).toISOString();
+  private buildAuthSession(expiresAt = new Date(Date.now() +
+    (this.config.hub?.clientTokenTtlSecs ?? CLIENT_TOKEN_TTL_SECS) * 1000).toISOString()): Record<string, unknown> {
     const base = this.state.getTemplates().authSession ?? {
       authenticated: true,
       auth: {
@@ -2484,7 +2507,7 @@ export class HubServer {
     };
   }
 
-  async handleHttp(req: Request, server: WebSocketUpgradeServer<HubSocketData>): Promise<Response | undefined> {
+  async handleHttp(req: Request, server: WebSocketUpgradeServer<HubSocketData>, origin?: string): Promise<Response | undefined> {
     if (req.method === "OPTIONS") {
       return withCors(new Response(null, { status: 204 }));
     }
@@ -2507,9 +2530,9 @@ export class HubServer {
       );
     }
     if (path === "/mcp" || path === "/mcp/") {
-      return this.mcp.handleHttp(req);
+      return this.mcp.handleHttp(req, origin);
     }
-    const mcpOAuthResponse = await this.mcpOAuth.handleHttp(req, url);
+    const mcpOAuthResponse = await this.mcpOAuth.handleHttp(req, url, origin);
     if (mcpOAuthResponse) {
       return withCors(mcpOAuthResponse);
     }
@@ -2536,6 +2559,8 @@ export class HubServer {
       this.rateLimiter?.recordSuccess("hub-pair", ip);
       const token = randomToken(32);
       const label = form.get("client_label")?.trim() || form.get("client_device_type")?.trim() || "T3 client";
+      const ttl = this.config.hub?.clientTokenTtlSecs;
+      const expiresAt = ttl === undefined ? undefined : new Date(Date.now() + ttl * 1000).toISOString();
       this.state.updateHub((h) => {
         h.clients.push({
           id: randomUUID(),
@@ -2543,6 +2568,7 @@ export class HubServer {
           label,
           pairedAt: new Date().toISOString(),
           lastSyncedSandboxId: null,
+          ...(expiresAt ? { expiresAt } : {}),
         });
       });
       this.broadcastAuthAccessSnapshot();
@@ -2554,7 +2580,7 @@ export class HubServer {
           access_token: token,
           issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
           token_type: "Bearer",
-          expires_in: CLIENT_TOKEN_TTL_SECS,
+          expires_in: ttl ?? CLIENT_TOKEN_TTL_SECS,
           scope: scopes,
         }),
       );
@@ -2566,7 +2592,7 @@ export class HubServer {
       if (!client) {
         return withCors(Response.json({ error: "unauthorized" }, { status: 401 }));
       }
-      return withCors(Response.json({ ...this.buildAuthSession(), sessionId: client.id }));
+      return withCors(Response.json({ ...this.buildAuthSession(client.expiresAt), sessionId: client.id }));
     }
 
     // 3b. Mint a pairing code (interactive or peer-link) for T3 Desktop Settings / LinkRequestCard
@@ -2686,7 +2712,7 @@ export class HubServer {
         revoked = h.clients.length < before;
       });
       if (revoked) {
-        for (const ws of this.clients) {
+        for (const ws of this.clientSockets.keys()) {
           if (ws.data.clientId === targetId) ws.close(4001, "Session revoked");
         }
         this.broadcastAuthAccessSnapshot();
@@ -2705,7 +2731,7 @@ export class HubServer {
         revokedCount = before - h.clients.length;
       });
       if (revokedCount > 0) {
-        for (const ws of this.clients) {
+        for (const ws of this.clientSockets.keys()) {
           if (ws.data.clientId !== client.id) ws.close(4001, "Session revoked");
         }
         this.broadcastAuthAccessSnapshot();
@@ -2719,7 +2745,7 @@ export class HubServer {
       const client = authenticateClient(hub.clients, req.headers);
       if (!client) return withCors(Response.json({ error: "unauthorized" }, { status: 401 }));
       const use = (ticketMatch[1] ?? "rpc") as TicketUse;
-      return withCors(Response.json(this.auth.issueTicket(use, client.id)));
+      return withCors(Response.json(this.auth.issueTicket(use, client.id, client.expiresAt ? Date.parse(client.expiresAt) : Infinity)));
     }
 
     // 5. Traces no-op
@@ -2781,7 +2807,7 @@ export class HubServer {
       // `<img>`, downloads and WebSockets can't set headers: the app sends a `media` wsTicket instead
       const wsTicket = url.searchParams.get("wsTicket");
       const clientId =
-        (wsTicket ? this.auth.checkTicket(wsTicket, "media") : null) ?? authenticateClient(hub.clients, req.headers)?.id ?? null;
+        (wsTicket ? this.checkClientTicket(wsTicket, "media") : null) ?? authenticateClient(hub.clients, req.headers)?.id ?? null;
       if (!clientId) {
         return withCors(Response.json({ error: "unauthorized" }, { status: 401 }));
       }
@@ -2799,7 +2825,7 @@ export class HubServer {
     if (path === PREVIEW_TUNNEL_PATH) {
       const wsTicket = url.searchParams.get("wsTicket");
       const clientId =
-        (wsTicket ? (this.auth.checkTicket(wsTicket, "media") ?? this.auth.checkTicket(wsTicket, "rpc")) : null) ??
+        (wsTicket ? (this.checkClientTicket(wsTicket, "media") ?? this.checkClientTicket(wsTicket, "rpc")) : null) ??
         authenticateClient(hub.clients, req.headers)?.id ??
         null;
       if (!clientId) {
@@ -2812,7 +2838,7 @@ export class HubServer {
     // 10. WebSocket upgrade
     if (isUpgrade) {
       const wsTicket = url.searchParams.get("wsTicket");
-      const ticketClientId = wsTicket ? this.auth.checkTicket(wsTicket, "rpc") : null;
+      const ticketClientId = wsTicket ? this.checkClientTicket(wsTicket, "rpc") : null;
       const bearerClient = ticketClientId ? null : authenticateClient(hub.clients, req.headers);
       const clientId = ticketClientId ?? bearerClient?.id ?? null;
       if (!clientId) {
@@ -2852,6 +2878,39 @@ export class HubServer {
       return this.proxyHttpToSandbox(fallback, req, url, false);
     }
     return withCors(Response.json({ error: "not_found" }, { status: 404 }));
+  }
+
+  private clientSocketExpiry(clientId: string): number {
+    const client = this.state.getHub()?.clients.find((entry) => entry.id === clientId);
+    if (!client || client.mcpOnly || client.peerLink) return NaN;
+    return client.expiresAt ? Date.parse(client.expiresAt) : Infinity;
+  }
+
+  private checkClientTicket(ticket: string, use: TicketUse): string | null {
+    const id = this.auth.checkTicket(ticket, use);
+    return id && this.clientSocketExpiry(id) > Date.now() ? id : null;
+  }
+
+  clientSocketAuthorized(ws: ServerWebSocket<HubSocketData>): boolean {
+    if (this.clientSocketExpiry(ws.data.clientId) > Date.now()) return true;
+    ws.close(4001, "Session expired or revoked");
+    return false;
+  }
+
+  trackClientSocket(ws: ServerWebSocket<HubSocketData>): boolean {
+    if (!this.clientSocketAuthorized(ws)) return false;
+    const expiry = this.clientSocketExpiry(ws.data.clientId);
+    const timer = Number.isFinite(expiry) ? setTimeout(() => {
+      if (this.clientSockets.has(ws)) this.trackClientSocket(ws);
+    }, Math.min(Math.max(0, expiry - Date.now()), 2_147_483_647)) : undefined;
+    timer?.unref?.();
+    this.clientSockets.set(ws, timer);
+    return true;
+  }
+
+  untrackClientSocket(ws: ServerWebSocket<HubSocketData>): void {
+    clearTimeout(this.clientSockets.get(ws));
+    this.clientSockets.delete(ws);
   }
 
   onWsOpen(ws: ServerWebSocket<HubWsData>): void {
@@ -4080,6 +4139,7 @@ export class HubServer {
     });
     this.pushLocalThreadSnapshot(threadId, failed.projection);
     pending.rejectReady(new Error(message));
+    this.emitHubEvent({ type: "launch-failed", projectKey: pending.record.projectKey, threadId });
 
     // Unbind first: destroying a VM removes the threads bound to it, and this chat must stay
     this.threadToSandbox.delete(threadId);
@@ -7060,7 +7120,9 @@ export class HubServer {
       const resolvedAutoKillRunaway = resolveAutoKillRunawayConfig(this.config, project) ?? false;
       const previousAutoKillRunaway = sb.autoKillRunaway ?? DEFAULT_AUTO_KILL_RUNAWAY;
       const autoKillRunawayChanged = JSON.stringify(previousAutoKillRunaway) !== JSON.stringify(resolvedAutoKillRunaway);
-      const needsVmProvision = !!(llmToken || mcpToken || resolvedAutoUpsize || autoKillRunawayChanged);
+      const renewUpstreamSession = this.config.t3.upstreamSessionTtlSecs !== undefined;
+      const needsVmProvision = !!(renewUpstreamSession || llmToken || mcpToken || resolvedAutoUpsize || autoKillRunawayChanged);
+      let renewedToken: string | undefined;
       if (needsVmProvision) {
         step = "provision-vm";
         // syncDirs were refreshed before Klav/runtime settings; this pass only re-injects ephemeral boot state.
@@ -7074,12 +7136,16 @@ export class HubServer {
           watchdogSecret: sb.watchdogSecret,
           llmToken,
           mcpToken,
-          mintToken: false,
+          mintToken: renewUpstreamSession,
           autoUpsize: !sb.upsizedAt && resolvedAutoUpsize && resolvedAutoUpsize.to !== sb.size ? resolvedAutoUpsize : null,
           autoKillRunaway: resolvedAutoKillRunaway,
           installDevinAuthOpener: true,
           skipSyncDirs: true,
         });
+        if (renewUpstreamSession) {
+          if (!wakeProvisioned.upstreamToken) throw new Error("Guest session renewal returned no token");
+          renewedToken = wakeProvisioned.upstreamToken;
+        }
         if (wakeProvisioned.t3Version) {
           this.state.updateHubSandbox(sandboxId, (current) => {
             current.t3Version = wakeProvisioned.t3Version;
@@ -7095,6 +7161,7 @@ export class HubServer {
       const updated = this.state.updateHubSandbox(sandboxId, (s) => {
         s.upstreamUrl = endpoint.url;
         s.upstreamHeaders = endpoint.headers ?? null;
+        if (renewedToken) s.upstreamToken = renewedToken;
         s.llmToken = llmToken;
         s.mcpToken = mcpToken;
         s.klavAgentName = nextKlavAgent;
@@ -7253,7 +7320,11 @@ export class HubServer {
     }
   }
 
-  async sleepHubSandbox(sandboxId: string, opts: { park?: HubParkRequest; reason?: string } = {}): Promise<void> {
+  async sleepHubSandbox(sandboxId: string, opts: {
+    park?: HubParkRequest;
+    reason?: string;
+    confirmIdle?: (signal: AbortSignal) => Promise<boolean>;
+  } = {}): Promise<void> {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb) return;
     if (sb.phase === "sleeping" && sb.wakeFailure?.vmPaused === false) {
@@ -7267,8 +7338,9 @@ export class HubServer {
     if (this.inFlightWakes.has(sandboxId)) return;
     const existing = this.inFlightSleeps.get(sandboxId);
     if (existing) return existing;
-    const promise = this.doSleepHubSandbox(sandboxId, opts.park ?? null, opts.reason).finally(() => {
+    const promise = this.doSleepHubSandbox(sandboxId, opts.park ?? null, opts.reason, opts.confirmIdle).finally(() => {
       this.inFlightSleeps.delete(sandboxId);
+      this.guardedSleeps.delete(sandboxId);
       const after = this.state.getHubSandbox(sandboxId);
       if (after?.phase === "running") {
         // It did not go to sleep (a park put off, a pause that failed): the VM still answers
@@ -7280,11 +7352,12 @@ export class HubServer {
     return promise;
   }
 
-  private async doSleepHubSandbox(sandboxId: string, park: HubParkRequest | null, reason?: string): Promise<void> {
+  private async doSleepHubSandbox(
+    sandboxId: string, park: HubParkRequest | null, reason?: string, confirmIdle?: (signal: AbortSignal) => Promise<boolean>,
+  ): Promise<void> {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb || sb.phase !== "running" || !this.boat.pause) return;
     const resolvedReason = reason ?? (park ? parkSleepReason(park) : IDLE_SLEEP_REASON);
-    if (!park) console.log(`[hub] pausing idle sandbox ${sandboxId} (${sb.project})`);
     if (park) {
       // Checked before caching every chat's history (a refused park should cost little)...
       const early = this.parkRefusal(sb, park, await this.readVmThreadRows(sandboxId));
@@ -7313,6 +7386,12 @@ export class HubServer {
       this.parkCacheMisses.delete(sandboxId);
       console.log(`[hub] parking settled sandbox ${sandboxId} (${sb.project}) — trigger: ${park.trigger}`);
     }
+    if (confirmIdle) {
+      this.guardedSleeps.add(sandboxId);
+      if (sb.threadIds.some((tid) => !this.readProjectionCache(tid)) || !await this.confirmIdle(confirmIdle)) return;
+      if (this.state.getHubSandbox(sandboxId) !== sb || sb.phase !== "running" || this.destroyingSandboxes.has(sandboxId)) return;
+    }
+    if (!park) console.log(`[hub] pausing idle sandbox ${sandboxId} (${sb.project})`);
     this.bridges.get(sandboxId)?.stop();
     this.bridges.delete(sandboxId);
     // A paused VM sends no close: end its media sockets here; the preview reconnects once it wakes
@@ -7356,6 +7435,26 @@ export class HubServer {
     });
     this.announceStoppedRuns(sandboxId);
     for (const tid of sb.threadIds) this.mcp.notifyThreadChanged(tid);
+  }
+
+  private async confirmIdle(check: (signal: AbortSignal) => Promise<boolean>): Promise<boolean> {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => {
+            resolve(false);
+            controller.abort();
+          }, this.parkCheckTimeoutMs);
+        }),
+        check(controller.signal),
+      ]);
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** `pull: false` skips the teardown read of provider sign-ins (a VM that cannot be reached). */
@@ -7879,6 +7978,13 @@ export class HubServer {
   }
 
   private async ensureBridgeOpen(sb: HubSandboxRecord, timeoutMs = 20_000): Promise<HubVmBridge> {
+    const id = sb.sandboxId;
+    if (this.guardedSleeps.has(id)) {
+      await this.inFlightSleeps.get(id)?.catch(() => {});
+      const current = this.state.getHubSandbox(id);
+      if (!current || this.destroyingSandboxes.has(id)) throw new Error("Sandbox no longer available");
+      sb = current.phase === "sleeping" ? await this.wakeHubSandbox(id) : current;
+    }
     let bridge = this.bridges.get(sb.sandboxId);
     if (!bridge) {
       this.attachBridge(sb);
@@ -7886,6 +7992,16 @@ export class HubServer {
     }
     await bridge.waitUntilOpen(timeoutMs);
     return bridge;
+  }
+
+  private emitHubEvent(event: HubEvent): void {
+    if (!this.options.onHubEvent) return;
+    const failed = () => console.warn(`[hub] observer failed for ${event.type}`);
+    try {
+      void Promise.resolve(this.options.onHubEvent(structuredClone(event))).catch(failed);
+    } catch {
+      failed();
+    }
   }
 
   private handleVmShellItems(sandboxId: string, items: unknown[]): void {
@@ -7919,11 +8035,15 @@ export class HubServer {
           const tid = String(rewritten.id ?? "");
           if (!tid) continue;
           listed.add(tid);
+          const owner = this.threadToSandbox.get(tid);
           if (this.skipVmShellItem(tid)) continue;
           // Commands recorded while the VM slept and not delivered yet: the Hub's recorded state wins
           const overlaid = this.withQueuedCommands(sandboxId, tid, rewritten);
           if (!overlaid) continue;
           rewritten = overlaid;
+          if ((!owner || owner === sandboxId) && t.projectId === sb.vmProjectId) {
+            this.emitHubEvent({ type: "thread-snapshot", sandboxId, projectKey: sb.project, thread: rewritten });
+          }
           const previous = this.threadShells.get(tid);
           this.bindThreadToSandbox(tid, sandboxId);
           this.setThreadShell(tid, rewritten);
@@ -7947,17 +8067,26 @@ export class HubServer {
         const complete = !("olderSettled" in (item.snapshot as Record<string, unknown>));
         for (const tid of complete ? (this.state.getHubSandbox(sandboxId)?.threadIds ?? []) : []) {
           if (listed.has(tid) || this.pendingThreads.has(tid) || !this.threadShells.has(tid)) continue;
+          if (this.threadToSandbox.get(tid) === sandboxId) {
+            this.emitHubEvent({ type: "thread-removed", sandboxId, projectKey: sb.project, threadId: tid, source: "snapshot" });
+          }
           this.deleteThreadShell(tid);
           this.broadcastShellItem({ kind: "thread.removed", sequence: this.state.nextHubSequence(), location: "active", threadId: tid });
         }
       } else if (item.kind === "thread.updated" && item.thread && typeof item.thread === "object") {
         let rewritten = rewriteProjectIds(item.thread, sb.vmProjectId, sb.hubProjectId) as Record<string, unknown>;
         const tid = String(rewritten.id ?? "");
-        if (!tid || this.skipVmShellItem(tid)) continue;
+        if (!tid) continue;
+        const row = item.thread as Record<string, unknown>;
+        const owner = this.threadToSandbox.get(tid);
+        if (this.skipVmShellItem(tid)) continue;
         if (item.location !== "archive") {
           const overlaid = this.withQueuedCommands(sandboxId, tid, rewritten);
           if (!overlaid) continue;
           rewritten = overlaid;
+        }
+        if ((!owner || owner === sandboxId) && row.projectId === sb.vmProjectId) {
+          this.emitHubEvent({ type: "thread-updated", sandboxId, projectKey: sb.project, thread: rewritten, archived: item.location === "archive" });
         }
         this.bindThreadToSandbox(tid, sandboxId);
         // An archived thread leaves the active list (the merged snapshot's `threads`)
@@ -7973,6 +8102,9 @@ export class HubServer {
           thread: this.servedShellRow(tid, rewritten),
         });
       } else if (item.kind === "thread.removed" && typeof item.threadId === "string") {
+        if (this.threadToSandbox.get(item.threadId) === sandboxId) {
+          this.emitHubEvent({ type: "thread-removed", sandboxId, projectKey: sb.project, threadId: item.threadId, source: "stream" });
+        }
         if (item.location !== "archive") this.deleteThreadShell(item.threadId);
         this.broadcastShellItem({
           kind: "thread.removed",

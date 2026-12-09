@@ -271,13 +271,13 @@ export class SlotAuth {
     return false;
   }
 
-  issueTicket(use: TicketUse, clientId: string): { ticket: string; expiresAt: string } {
+  issueTicket(use: TicketUse, clientId: string, sessionExpiry = Infinity): { ticket: string; expiresAt: string } {
     const now = Date.now();
     for (const [k, v] of this.tickets) {
       if (v.expiresAt <= now) this.tickets.delete(k);
     }
     const ticket = randomToken(32);
-    const expiresAt = now + TICKET_TTL_MS;
+    const expiresAt = Math.min(now + TICKET_TTL_MS, sessionExpiry);
     this.tickets.set(ticket, { use, clientId, expiresAt });
     return { ticket, expiresAt: new Date(expiresAt).toISOString() };
   }

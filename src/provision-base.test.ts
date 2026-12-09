@@ -219,7 +219,7 @@ describe("provision-base.sh supervisor BASH_ENV", () => {
     return run(home, `supervisor_mode=1\n${supervisorHelpers}\nwrite_supervisor t3 "$userdata_dir/logs/boot-service.log" "$t3" serve`, env);
   }
 
-  function fakeT3Serve(home: string) {
+  function fakeT3Serve(home: string, capturedEnvironment = "BASH_ENV") {
     const t3 = join(home, ".local", "bin", "t3");
     writeFileSync(
       t3,
@@ -227,7 +227,7 @@ describe("provision-base.sh supervisor BASH_ENV", () => {
         "#!/bin/sh",
         'if [ "$1" = "serve" ]; then',
         '  printf "%s\\n" "$$" >"$HOME/child.pid"',
-        '  env | grep "^BASH_ENV=" >"$HOME/child.env" || true',
+        `  env | grep "^${capturedEnvironment}=" >"$HOME/child.env" || true`,
         "  exec sleep 30",
         "fi",
         "exit 0",
@@ -272,6 +272,28 @@ cat "$HOME/child.env" 2>/dev/null || true
     expect(absent.stdout).toBe("");
   });
 
+  test("a supervisor child binds to loopback only while configured", () => {
+    const home = fakeHome();
+    fakeT3Serve(home, "T3CODE_HOST");
+    const body = `supervisor_mode=1
+${supervisorHelpers}
+unset T3CODE_HOST
+trap 'sup_stop t3 2>/dev/null || true' EXIT
+t3_service_install
+sup_start t3
+for _ in $(seq 1 50); do [ -f "$HOME/child.env" ] && break; sleep 0.1; done
+cat "$HOME/child.env"
+`;
+    const enabled = run(home, body, { T3_LOOPBACK_ONLY: "1" });
+    expect(enabled.exitCode).toBe(0);
+    expect(enabled.stdout.trim()).toBe("T3CODE_HOST=127.0.0.1");
+
+    rmSync(join(home, "child.env"));
+    const disabled = run(home, body, { T3_LOOPBACK_ONLY: "" });
+    expect(disabled.exitCode).toBe(0);
+    expect(disabled.stdout).toBe("");
+  });
+
   test("changing the generated script restarts the supervisor parent, not only its child", () => {
     const home = fakeHome();
     fakeT3Serve(home);
@@ -299,6 +321,95 @@ printf 'bash-env-lines=%s\\n' "$(wc -l < "$HOME/child.env")"
     expect(r.exitCode).toBe(0);
     expect(r.stderr).toBe("");
     expect(r.stdout.trim().split("\n")).toEqual(["child-restarted=1", "bash-env-lines=0"]);
+  });
+});
+
+describe("provision-base.sh guest options", () => {
+  test("systemd applies and removes its loopback setting and only restarts when it changes", () => {
+    const home = fakeHome();
+    const unitDir = join(home, ".config", "systemd", "user");
+    const dropinDir = join(unitDir, "t3code.service.d");
+    mkdirSync(dropinDir, { recursive: true });
+    writeFileSync(join(unitDir, "t3code.service"), "");
+    const operatorDropin = join(dropinDir, "operator.conf");
+    writeFileSync(operatorDropin, "[Service]\nEnvironment=OPERATOR_SETTING=1\n");
+    const loopbackDropin = join(dropinDir, "sentinel-loopback.conf");
+    const serviceSetup = SCRIPT.slice(
+      SCRIPT.indexOf('if [ "$supervisor_mode" = "1" ] || [ "$t3_binary_changed" = "1" ]'),
+      SCRIPT.indexOf('if [ -f "$HOME/.klav-forward/env.systemd" ]; then\n  # Supervisor'),
+    );
+    const body = `supervisor_mode=0\nt3_binary_changed=0\nrestart_t3=0\n${serviceSetup}\necho "$restart_t3"`;
+    const enabled = run(home, body, { T3_LOOPBACK_ONLY: "1" });
+    expect(enabled.exitCode).toBe(0);
+    expect(enabled.stdout.trim()).toBe("1");
+    expect(readFileSync(loopbackDropin, "utf8")).toBe("[Service]\nEnvironment=T3CODE_HOST=127.0.0.1\n");
+    const unchanged = run(home, body, { T3_LOOPBACK_ONLY: "1" });
+    expect(unchanged.exitCode).toBe(0);
+    expect(unchanged.stdout.trim()).toBe("0");
+
+    const disabled = run(home, body, { T3_LOOPBACK_ONLY: "" });
+    expect(disabled.exitCode).toBe(0);
+    expect(disabled.stdout.trim()).toBe("1");
+    expect(existsSync(loopbackDropin)).toBe(false);
+    expect(readFileSync(operatorDropin, "utf8")).toBe("[Service]\nEnvironment=OPERATOR_SETTING=1\n");
+  });
+
+  test.each([
+    ["604800s", "1", "604800s"],
+    ["", "1", "3650d"],
+    ["604800s", "0", ""],
+  ])("separates the %j upstream lifetime from the watchdog lifetime when minting is %j", (ttl, mint, expectedTtl) => {
+    const home = fakeHome();
+    const t3 = join(home, ".local", "bin", "t3");
+    writeFileSync(t3, `#!/bin/bash
+set -eu
+case "$1" in
+  --version) echo 't3 v0.1.14' ;;
+  auth)
+    printf '%s\\n' "$@" >>"$HOME/auth-args"
+    case "$8" in
+      t3-sentinel-watchdog) echo 'fixture-watchdog';;
+      t3-sentinel) echo 'fixture-session';;
+      *) exit 2;;
+    esac
+    ;;
+  *) exit 2;;
+esac
+`);
+    const sentinelDir = join(home, ".t3-sentinel");
+    mkdirSync(sentinelDir);
+    writeFileSync(join(sentinelDir, "boot-secrets.json"), "{}");
+    writeFileSync(join(sentinelDir, "watchdog.mjs"), "");
+    const sessions = SCRIPT.slice(SCRIPT.indexOf('if [ -f "$sentinel_dir/boot-secrets.json" ]'));
+    const r = run(home, `supervisor_mode=1
+write_supervisor() { :; }
+sup_running() { return 0; }
+sup_kill_child() { :; }
+curl() {
+  case "\${!#}" in
+    http://127.0.0.1:3773/.well-known/t3/environment) printf '{"environmentId":"fixture"}' ;;
+    http://127.0.0.1:3773/api/auth/session)
+      [ "$#" = 4 ] && [ "$1" = -sf ] && [ "$2" = -H ] && [ "$3" = @- ] || return 2
+      IFS= read -r header
+      [ "$header" = 'Authorization: Bearer fixture-session' ] || return 2
+      printf '{"authenticated":true}'
+      ;;
+    *) return 2 ;;
+  esac
+}
+${sessions}`, { T3_UPSTREAM_SESSION_TTL: ttl, MINT_UPSTREAM_TOKEN: mint });
+    expect(r.exitCode).toBe(0);
+    expect(readFileSync(join(home, "auth-args"), "utf8").trim().split("\n")).toEqual([
+      "auth", "session", "issue", "--token-only", "--ttl", "3650d", "--label", "t3-sentinel-watchdog", "--scope", "orchestration:read",
+      ...(expectedTtl ? ["auth", "session", "issue", "--token-only", "--ttl", expectedTtl, "--label", "t3-sentinel"] : []),
+    ]);
+    expect(JSON.parse(r.stdout)).toEqual({
+      environmentId: "fixture",
+      descriptor: { environmentId: "fixture" },
+      authSession: expectedTtl ? { authenticated: true } : {},
+      t3Version: "t3 v0.1.14",
+      ...(expectedTtl ? { upstreamToken: "fixture-session" } : {}),
+    });
   });
 });
 
