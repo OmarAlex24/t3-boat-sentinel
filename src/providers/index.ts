@@ -4,12 +4,20 @@ import type { SentinelConfig } from "../config.ts";
 import { BoatApiProvider } from "./boat-api.ts";
 import { BoatProvider } from "./boat.ts";
 import { CelestoProvider } from "./celesto.ts";
+import { InstaBoxProvider } from "./instabox.ts";
 import { SandboxSdkProvider } from "./sandbox-sdk.ts";
 import type { SandboxProvider } from "./types.ts";
 
 export { BoatApiProvider, type BoatApiProviderOptions } from "./boat-api.ts";
 export { BoatProvider } from "./boat.ts";
 export { CELESTO_MISSING_KEY_MESSAGE, CelestoProvider, type CelestoProviderOptions } from "./celesto.ts";
+export {
+  INSTABOX_MISSING_KEY_MESSAGE,
+  InstaBoxProvider,
+  type InstaBoxProviderOptions,
+  type InstaBoxSizeMapEntry,
+  type InstaBoxSizeSpec,
+} from "./instabox.ts";
 export { SandboxSdkProvider, type ExternalSdkProviderLike, type SandboxSdkProviderConfig } from "./sandbox-sdk.ts";
 export {
   asSandboxProvider,
@@ -81,6 +89,16 @@ export function createSandboxProvider(
       templateId: prov.templateId,
       user: prov.user,
       sizeMap: prov.sizeMap,
+    });
+  }
+  if (prov.type === "instabox") {
+    return new InstaBoxProvider({
+      apiKey: prov.apiKey,
+      baseUrl: prov.baseUrl,
+      templateId: prov.templateId,
+      portAccess: prov.portAccess,
+      sizeMap: prov.sizeMap,
+      idleSuspendMinutes: prov.idleSuspendMinutes,
     });
   }
   throw new Error(`Unsupported sandbox provider type: "${String((prov as { type?: unknown }).type)}"`);

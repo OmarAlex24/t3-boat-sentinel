@@ -414,6 +414,22 @@ export type SandboxProviderConfig =
       user?: string;
       /** Extra Sentinel size name -> Celesto `size_id` mappings (defaults: default->standard, medium/large->large). */
       sizeMap?: Record<string, string>;
+    }
+  | {
+      /** InstaBox (instabox.sh) machines over the REST API, with suspend/resume and snapshots. */
+      type: "instabox";
+      /** Resolved API key (`provider.apiKey`, else env `INSTABOX_API_KEY`); empty when neither is set. */
+      apiKey: string;
+      /** API host (default `https://api.instabox.sh`; a trailing `/v1` is accepted). */
+      baseUrl?: string;
+      /** Machine template (default "agent-browser"). */
+      templateId?: string;
+      /** Default access for exposed preview ports (default "private"). */
+      portAccess?: "private" | "public";
+      /** Extra Sentinel size mappings, either aliases or explicit InstaBox `{ vcpus, memMiB }` specs. */
+      sizeMap?: Record<string, string | { vcpus: number; memMiB: number }>;
+      /** Idle auto-suspend in whole minutes: 5-30, or 0 where the InstaBox plan allows always-on. */
+      idleSuspendMinutes?: number;
     };
 
 export interface CloudflareAccessConfig {
@@ -981,6 +997,55 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
         ...(typeof raw.templateId === "string" && raw.templateId.trim() ? { templateId: raw.templateId.trim() } : {}),
         ...(typeof raw.user === "string" && raw.user.trim() ? { user: raw.user.trim() } : {}),
         ...(sizeMap ? { sizeMap } : {}),
+      };
+    } else if (parsed.provider.type === "instabox") {
+      const raw = parsed.provider as Record<string, unknown>;
+      const configured = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
+      // An unset `${VAR}` placeholder stays literal after expansion: treat it as missing.
+      // May stay empty: CLI commands that only call the daemon need no key. `serve` and the first
+      // InstaBox API call fail clearly without one.
+      const apiKey = configured && !/^\$\{[A-Z0-9_]+\}$/.test(configured) ? configured : (process.env.INSTABOX_API_KEY ?? "").trim();
+      const sizeMap: Record<string, string | { vcpus: number; memMiB: number }> = {};
+      if (raw.sizeMap !== undefined) {
+        if (!raw.sizeMap || typeof raw.sizeMap !== "object" || Array.isArray(raw.sizeMap)) {
+          throw new Error("Config invalid: provider.sizeMap must be an object for the instabox provider");
+        }
+        for (const [size, entry] of Object.entries(raw.sizeMap as Record<string, unknown>)) {
+          if (typeof entry === "string" && entry.trim()) {
+            sizeMap[size] = entry.trim();
+          } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+            const spec = entry as Record<string, unknown>;
+            const vcpus = Number(spec.vcpus);
+            const memMiB = Number(spec.memMiB);
+            if (!Number.isInteger(vcpus) || vcpus < 1 || !Number.isInteger(memMiB) || memMiB < 1) {
+              throw new Error(`Config invalid: provider.sizeMap.${size} must contain positive integer vcpus and memMiB`);
+            }
+            sizeMap[size] = { vcpus, memMiB };
+          } else {
+            throw new Error(`Config invalid: provider.sizeMap.${size} must be a size alias or { vcpus, memMiB }`);
+          }
+        }
+      }
+      const portAccess = raw.portAccess === undefined ? undefined : raw.portAccess;
+      if (portAccess !== undefined && portAccess !== "private" && portAccess !== "public") {
+        throw new Error('Config invalid: provider.portAccess must be "private" or "public" for the instabox provider');
+      }
+      let idleSuspendMinutes: number | undefined;
+      if (raw.idleSuspendMinutes !== undefined) {
+        const n = Number(raw.idleSuspendMinutes);
+        if (!Number.isInteger(n) || (n !== 0 && (n < 5 || n > 30))) {
+          throw new Error("Config invalid: provider.idleSuspendMinutes must be 0 or a whole number from 5 through 30");
+        }
+        idleSuspendMinutes = n;
+      }
+      provider = {
+        type: "instabox",
+        apiKey,
+        ...(typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? { baseUrl: raw.baseUrl.trim() } : {}),
+        ...(typeof raw.templateId === "string" && raw.templateId.trim() ? { templateId: raw.templateId.trim() } : {}),
+        ...(portAccess ? { portAccess } : {}),
+        ...(Object.keys(sizeMap).length > 0 ? { sizeMap } : {}),
+        ...(idleSuspendMinutes !== undefined ? { idleSuspendMinutes } : {}),
       };
     } else if (parsed.provider.type === "boat-api") {
       const raw = parsed.provider as Record<string, unknown>;

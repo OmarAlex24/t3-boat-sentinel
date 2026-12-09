@@ -101,6 +101,22 @@ hub:
 #   user: ohm
 #   sizeMap: { medium: standard }  # optional; default -> standard, medium/large -> large
 
+#
+# Or run Hub chats on InstaBox (instabox.sh) machines. Supports snapshots and memory-preserving
+# suspend/resume; private preview ports are token-gated by InstaBox and proxied by Sentinel.
+# InstaBox sizes are explicit vCPU/memory specs. Snapshot restores that are size-locked ignore the
+# configured size automatically (InstaBox requires the source machine size there).
+# provider:
+#   type: instabox
+#   apiKey: ${INSTABOX_API_KEY}  # optional; falls back to the INSTABOX_API_KEY environment variable
+#   # baseUrl: https://api.instabox.sh
+#   # templateId: agent-browser
+#   # portAccess: private            # "private" (default) or "public"
+#   # idleSuspendMinutes: 30         # 5-30, or 0 for always-on where the plan permits
+#   # sizeMap:
+#   #   huge: { vcpus: 16, memMiB: 32768 }
+#   #   medium: "4cpu-8gb"           # aliases to built-in Boat-size mappings also work
+
 # Optional: Origin-side link security hardening (in addition to Cloudflare Zero Trust edge policies).
 # Verifies `Cf-Access-Jwt-Assertion` (RS256 JWKS) on `controlHost` (exempts `/internal/watchdog`, `/health`, and loopback CLI).
 # Built-in Better Auth + SQLite dashboard login (`<stateDir>/auth.sqlite`) is enabled by default with a
