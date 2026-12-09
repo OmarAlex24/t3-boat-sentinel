@@ -251,7 +251,8 @@ boat:
   # worktree, files and chat history). The in-VM watchdog reports sustained memory+CPU pressure,
   # sustained high CPU/I/O load, or an OOM kill; sentinel stops the VM, resumes the same sandbox
   # on `to`, and can send a continuation message to interrupted running chats. At most one
-  # automatic upsize per sandbox.
+  # automatic upsize per wake. Automatic upsizes are tried at their original size again on the
+  # next wake after a sleep; manual Control API resizes persist across sleep and wake.
   # autoUpsize:
   #   to: xlarge              # target Boat machine size (required)
   #   minAvailableMemPct: 15  # trigger below this % of MemAvailable/MemTotal (default 15)

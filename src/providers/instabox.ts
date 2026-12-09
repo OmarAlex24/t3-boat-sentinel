@@ -163,6 +163,7 @@ interface CachedPrivatePort {
 export class InstaBoxProvider implements SandboxProvider {
   readonly name = "instabox";
   readonly capabilities: ReadonlySet<ProviderCapability> = new Set(["pause", "snapshots", "private-preview"]);
+  readonly appliesSizeOnResume = true;
 
   private readonly baseUrl: string;
   private readonly templateId: string;

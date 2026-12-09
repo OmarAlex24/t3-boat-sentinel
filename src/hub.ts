@@ -21,6 +21,7 @@ import {
   asSandboxProvider,
   hasCapability,
   isLiveSandboxState,
+  ResumeRejectedError,
   type LegacyBoatClient,
   type ResumeResult,
   type SandboxProvider,
@@ -6977,6 +6978,14 @@ export class HubServer {
     }
   }
 
+  /** The original size to restore on wake, when this record is an automatic upsize and the provider sizes on resume. */
+  private autoUpsizeRevertSize(sb: HubSandboxRecord, project: ProjectConfig | undefined): string | null {
+    if (!this.boat.appliesSizeOnResume || this.upsizeProgress.has(sb.sandboxId) || !sb.upsizedFrom) return null;
+    if (sb.upsizedBy) return sb.upsizedBy === "auto" ? sb.upsizedFrom : null;
+    const upsize = resolveAutoUpsizeConfig(this.config, project);
+    return upsize?.to === sb.size ? sb.upsizedFrom : null;
+  }
+
   /** `resume`, retried once after the VM finishes stopping when Boat refused it with `sandbox_stopping`. */
   private async resumeAfterStop(sandboxId: string, size: string): Promise<ResumeResult> {
     const resume = this.boat.resume!.bind(this.boat);
@@ -7005,11 +7014,28 @@ export class HubServer {
     this.clearAsleepDelete(sandboxId);
     this.emitWake({ type: "wake-start", sandboxId, threadIds: [...sb.threadIds] });
     console.log(`[hub] waking sleeping sandbox ${sandboxId} (${sb.project})`);
+    const project = this.state.getAllProjects(this.config)[sb.project];
     let step = "resume";
     let resumed = false;
     let newKlavSandbox: string | null = null;
     try {
-      const res = await this.resumeAfterStop(sandboxId, sb.size);
+      const revertToSize = this.autoUpsizeRevertSize(sb, project);
+      let resumeSize = sb.size;
+      let res: ResumeResult;
+      if (revertToSize) {
+        try {
+          res = await this.resumeAfterStop(sandboxId, revertToSize);
+          resumeSize = revertToSize;
+        } catch (err) {
+          if (!(err instanceof ResumeRejectedError)) throw err;
+          console.warn(
+            `[hub] sandbox ${sandboxId} could not resume at its original size ${revertToSize}; keeping auto-upsize ${sb.size}: ${redactForLog(err)}`,
+          );
+          res = await this.resumeAfterStop(sandboxId, sb.size);
+        }
+      } else {
+        res = await this.resumeAfterStop(sandboxId, sb.size);
+      }
       if (res === "data_expired" && sb.parkedAt) {
         // Boat dropped the parked VM early: the chat stays, read only
         const threadIds = [...sb.threadIds];
@@ -7027,6 +7053,14 @@ export class HubServer {
         this.emitWake({ type: "wake-failure", sandboxId, threadIds, step, reason, retryAfter: null, attempts: 1 });
         throw new HubWakeFailedError(reason);
       }
+      if (resumeSize !== sb.size) {
+        this.state.updateHubSandbox(sandboxId, (s) => {
+          s.size = resumeSize;
+          s.upsizedFrom = null;
+          s.upsizedAt = null;
+          s.upsizedBy = null;
+        });
+      }
       resumed = true;
 
       await this.lifecycle.materializeSyncCacheInSandbox(sandboxId);
@@ -7037,7 +7071,6 @@ export class HubServer {
       });
       let nextSyncManifest = this.state.getHubSandbox(sandboxId)?.syncManifest ?? sb.syncManifest;
 
-      const project = this.state.getAllProjects(this.config)[sb.project];
       const klavProject = this.klavProxyProject(sb.project);
       let nextKlavAgent = sb.klavAgentName;
       if (klavProject && this.klav) {
@@ -7073,6 +7106,7 @@ export class HubServer {
       const previousAutoKillRunaway = sb.autoKillRunaway ?? DEFAULT_AUTO_KILL_RUNAWAY;
       const autoKillRunawayChanged = JSON.stringify(previousAutoKillRunaway) !== JSON.stringify(resolvedAutoKillRunaway);
       const needsVmProvision = !!(llmToken || mcpToken || resolvedAutoUpsize || autoKillRunawayChanged);
+      const current = this.state.getHubSandbox(sandboxId) ?? sb;
       if (needsVmProvision) {
         step = "provision-vm";
         // syncDirs were refreshed before Klav/runtime settings; this pass only re-injects ephemeral boot state.
@@ -7087,7 +7121,7 @@ export class HubServer {
           llmToken,
           mcpToken,
           mintToken: false,
-          autoUpsize: !sb.upsizedAt && resolvedAutoUpsize && resolvedAutoUpsize.to !== sb.size ? resolvedAutoUpsize : null,
+          autoUpsize: !current.upsizedAt && resolvedAutoUpsize && resolvedAutoUpsize.to !== current.size ? resolvedAutoUpsize : null,
           autoKillRunaway: resolvedAutoKillRunaway,
           installDevinAuthOpener: true,
           skipSyncDirs: true,
@@ -7578,6 +7612,7 @@ export class HubServer {
       const previousSize = slept.size;
       const previousUpsizedFrom = slept.upsizedFrom ?? null;
       const previousUpsizedAt = slept.upsizedAt ?? null;
+      const previousUpsizedBy = slept.upsizedBy ?? null;
       const scaleReason = `Scaling VM from ${previousSize} to ${targetSize} (${opts.trigger})`;
       const progress = this.upsizeProgress.get(sandboxId);
       if (progress && progress.fromSize !== previousSize) {
@@ -7594,6 +7629,7 @@ export class HubServer {
         s.size = targetSize;
         s.upsizedFrom = previousSize;
         s.upsizedAt = upsizedAt;
+        s.upsizedBy = opts.trigger === "control-api" ? "manual" : "auto";
       });
 
       let woken: HubSandboxRecord;
@@ -7610,6 +7646,7 @@ export class HubServer {
             s.size = previousSize;
             s.upsizedFrom = previousUpsizedFrom;
             s.upsizedAt = previousUpsizedAt;
+            s.upsizedBy = previousUpsizedBy;
           }
         });
         throw err;
