@@ -16,6 +16,7 @@ import {
   resolveAutoKillRunawayConfig,
   resolveGitIdentity,
   resolveKlavLlmRouting,
+  resolveProviderPortVisibility,
   type GitIdentityConfig,
   type ProjectConfig,
   type ResolvedAutoKillRunawayConfig,
@@ -439,7 +440,7 @@ export class LifecycleManager {
           );
 
           const endpoint = await this.boat.exposePort(sandboxId, 3773, {
-            visibility: this.config.boat.hostVisibility,
+            visibility: resolveProviderPortVisibility(this.config),
           });
           const now = new Date().toISOString();
 
@@ -634,7 +635,7 @@ export class LifecycleManager {
         }
 
         const endpoint = await this.boat.exposePort(sandboxId, 3773, {
-          visibility: this.config.boat.hostVisibility,
+          visibility: resolveProviderPortVisibility(this.config),
         });
         const now = new Date().toISOString();
         const updated = this.state.updateSlot(slotName, (s) => {
@@ -2012,6 +2013,7 @@ export function defaultPreviewAllowedHosts(config: SentinelConfig): string | nul
   const provider = config.provider;
   if (!provider || provider.type === "boat" || provider.type === "boat-api") return ".on.boat.dev";
   if (provider.type === "celesto") return ".celesto.ai";
+  if (provider.type === "instabox") return ".instabox.tech";
   if (provider.type === "sandbox-sdk") {
     const known: Record<string, string> = {
       e2b: ".e2b.app",
