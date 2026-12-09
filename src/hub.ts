@@ -8100,15 +8100,22 @@ export class HubServer {
     const summary = describeSettingsUpdate(input);
     const forwarded = forwardableSettingsUpdate(input);
     const bridges = this.openRunningBridges();
-    // Sent to every VM before awaiting any, so each VM sees updates in the order the Hub received them
-    const calls = bridges.map((b) => ({
+    const sendTo = (b: (typeof bridges)[number]) => ({
       bridge: b,
       exit: b.callUnary(
         "server.updateSettings",
         rewriteProjectIdsAndKeys(forwarded, b.sandbox.hubProjectId, b.sandbox.vmProjectId),
         15_000,
       ),
-    }));
+    });
+    const primary = bridges[0] ? sendTo(bridges[0]) : undefined;
+    // Await the primary before fanout: if its T3 rejects the update, secondaries must never apply it.
+    const primaryResult = primary ? await primary.exit : undefined;
+    const primaryRejected = primaryResult !== undefined && primaryResult._tag === "Failure" && !isHubTransportFailure(primaryResult.cause);
+    const calls = [
+      ...(primary ? [primary] : []),
+      ...(primaryRejected ? [] : bridges.slice(1).map(sendTo)),
+    ];
     for (const { bridge, exit } of calls.slice(1)) {
       void exit.then((res) => {
         if (res._tag === "Success") return;
@@ -8118,18 +8125,17 @@ export class HubServer {
     }
 
     let settings: Record<string, unknown> | null = null;
-    const primary = calls[0];
     if (primary) {
-      const res = await primary.exit;
+      const res = primaryResult!;
       if (res._tag === "Success" && isFullServerSettings(res.value)) {
         settings = rewriteProjectIdsAndKeys(res.value, primary.bridge.sandbox.vmProjectId, primary.bridge.sandbox.hubProjectId) as Record<
           string,
           unknown
         >;
-      } else if (res._tag === "Failure" && !isHubTransportFailure(res.cause)) {
+      } else if (primaryRejected) {
         // The VM's T3 rejected it: pass its error through unchanged and record nothing
         console.warn(`[hub] settings update ${summary} rejected by ${primary.bridge.sandbox.sandboxId}`);
-        sendRpcFrame(ws, { _tag: "Exit", requestId: reqId, exit: { _tag: "Failure", cause: res.cause } });
+        sendRpcFrame(ws, { _tag: "Exit", requestId: reqId, exit: { _tag: "Failure", cause: (res as { cause: unknown }).cause } });
         return;
       }
     }
@@ -8146,9 +8152,33 @@ export class HubServer {
     const before = isFullServerSettings(current) ? current : {};
     const nextOverlay = recordSettingsUpdate(this.state.getHub()?.settingsOverlay, input, before);
     if (!applyLocally && isFullServerSettings(settings)) {
-      // Older VMs decode-and-strip settings they do not know while still reporting Success. The Hub owns
-      // the accepted patch, so its copy and answer keep it; a typed VM failure above still wins outright.
-      settings = applySettingsOverlay(settings, nextOverlay);
+      // Never re-apply unrelated accumulated overlay entries over a primary VM's authoritative reply:
+      // that would resurrect stale values after a newer VM normalized this update. Re-apply only this
+      // update, and only when the primary is older than the Hub target or demonstrably dropped a key.
+      const targetVersion = normalizeT3Version(this.config.t3.version);
+      const primaryVersion = primary ? this.sandboxT3Version(primary.bridge.sandbox) : null;
+      const primaryIsAuthoritative =
+        primaryVersion !== null &&
+        (targetVersion === null || targetVersion === "latest" || compareT3Versions(primaryVersion, targetVersion) >= 0);
+      if (!primaryIsAuthoritative) {
+        settings = applySettingsUpdate(settings, input);
+      } else {
+        const missingPatch = Object.fromEntries(
+          Object.entries(input.patch).filter(([key, value]) => value !== undefined && !Object.hasOwn(settings as Record<string, unknown>, key)),
+        );
+        const instances = isFullServerSettings(settings) && typeof settings.providerInstances === "object" && settings.providerInstances !== null
+          ? (settings.providerInstances as Record<string, unknown>)
+          : {};
+        const mutationMissing =
+          mutation !== undefined &&
+          (mutation.operation === "remove" ? Object.hasOwn(instances, mutation.instanceId) : !Object.hasOwn(instances, mutation.instanceId));
+        if (Object.keys(missingPatch).length > 0 || mutationMissing) {
+          settings = applySettingsUpdate(settings, {
+            patch: missingPatch,
+            ...(mutationMissing ? { providerInstanceMutation: mutation } : {}),
+          });
+        }
+      }
     }
     this.state.updateHub((h) => {
       h.settingsOverlay = nextOverlay;
@@ -8241,12 +8271,18 @@ export class HubServer {
         const first = await send(call);
         results.push(first);
         const keys = Object.keys(call.patch).filter((key) => call.patch[key] !== undefined);
+        // A disconnected or timing-out VM cannot answer per-key retries either. Stop here instead of
+        // serially burning `(1 + keys) * timeout` on the global settings queue.
+        if (first._tag === "Failure" && isHubTransportFailure(first.cause)) break;
         // One schema-invalid key must not veto every sibling in the composed overlay patch.
         if (first._tag === "Success" || keys.length <= 1 || call.providerInstanceMutation) continue;
         console.warn(`[hub] settings replay on ${sandboxId}: combined patch failed; retrying ${keys.length} key(s) individually`);
         for (const key of keys) {
-          results.push(await send({ patch: { [key]: call.patch[key] } }));
+          const keyed = await send({ patch: { [key]: call.patch[key] } });
+          results.push(keyed);
+          if (keyed._tag === "Failure" && isHubTransportFailure(keyed.cause)) break;
         }
+        if (results.at(-1)?._tag === "Failure" && isHubTransportFailure((results.at(-1) as { cause?: unknown }).cause)) break;
       }
       const failed = results.filter((r) => r._tag !== "Success").length;
       if (failed > 0) console.warn(`[hub] settings replay on ${sandboxId}: ${failed} of ${results.length} call(s) failed`);
@@ -8533,12 +8569,6 @@ export class HubServer {
     console.log(`[hub] T3 UI requested server update -> ${targetVersion} (${channel}); baking base snapshot`);
     setStage("downloading");
     const baseBake = await this.lifecycle.bake("base", { t3Version: targetVersion, t3Channel: channel });
-    // Persist the freshly probed descriptor itself, not just the target version string: capabilities are
-    // version-specific and an older boot must never be allowed to replace them (the bake is the target).
-    if (baseBake.descriptor && sameT3Version(typeof baseBake.descriptor.serverVersion === "string" ? baseBake.descriptor.serverVersion : null, targetVersion)) {
-      const templates = this.state.getTemplates();
-      this.state.setTemplates(baseBake.descriptor, baseBake.authSession ?? templates.authSession);
-    }
     const bakes: Record<string, string> = {};
     const baseBakedAt = this.state.getBake("base")?.bakedAt;
     if (baseBakedAt) bakes.base = baseBakedAt;

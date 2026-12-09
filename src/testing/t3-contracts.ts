@@ -13,6 +13,28 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+let nodeSeaPluginRegistered = false;
+
+/** T3 server chunks import Node's single-executable API; Bun has no such builtin. */
+function registerNodeSeaShim(): void {
+  if (nodeSeaPluginRegistered) return;
+  nodeSeaPluginRegistered = true;
+  Bun.plugin({
+    name: "t3-node-sea-shim",
+    setup(builder) {
+      builder.module("node:sea", () => ({
+        exports: {
+          isSea: () => false,
+          getAsset: () => undefined,
+          getAssetAsBlob: () => undefined,
+          getRawAsset: () => undefined,
+        },
+        loader: "object",
+      }));
+    },
+  });
+}
+
 const DEFAULT_ASAR = "/Applications/T3 Code (Nightly).app/Contents/Resources/app.asar";
 const SERVER_DIST = "apps/server/dist";
 
@@ -128,8 +150,9 @@ function structuralExportMatch(name: string, value: unknown): boolean {
     return requests instanceof Map && requests.has("server.getConfig");
   }
   if (typeof value === "function" && (value.name === name || value.name === `${name}$1`)) return true;
-  if (name === "Void" && value && typeof value === "object") {
-    const tag = (value as { _tag?: unknown; ast?: { _tag?: unknown } })._tag ?? (value as { ast?: { _tag?: unknown } }).ast?._tag;
+  if (name === "Void" && value && (typeof value === "object" || typeof value === "function")) {
+    const tagged = value as { _tag?: unknown; ast?: { _tag?: unknown } };
+    const tag = tagged._tag ?? tagged.ast?._tag;
     return tag === "Void" || tag === "VoidKeyword";
   }
   return false;
@@ -152,7 +175,8 @@ function resolveModuleExport(source: string, map: Map<string, string>, mod: AnyM
 }
 
 export async function importBySourceName(dir: string, wanted: string[]): Promise<(name: string) => unknown> {
-  for (const name of readdirSync(dir)) {
+  registerNodeSeaShim();
+  for (const name of readdirSync(dir).sort()) {
     if (!name.endsWith(".mjs")) continue;
     const source = readFileSync(join(dir, name), "latin1");
     if (!/export\s*\{/.test(source)) continue;
@@ -161,7 +185,13 @@ export async function importBySourceName(dir: string, wanted: string[]): Promise
       wanted.some((key) => source.includes(key)) || (wanted.includes("WsRpcGroup") && source.includes("server.getConfig"));
     if (!structurallyInteresting) continue;
     const map = exportMap(source);
-    const mod = (await import(join(dir, name))) as AnyModule;
+    let mod: AnyModule;
+    try {
+      mod = (await import(join(dir, name))) as AnyModule;
+    } catch {
+      // Rolldown chunks share strings; an unrelated chunk must not abort the scan by throwing at import.
+      continue;
+    }
     const values = new Map(wanted.map((key) => [key, resolveModuleExport(source, map, mod, key)] as const));
     if (!wanted.every((key) => values.get(key) !== undefined)) continue;
     return (key: string) => values.get(key) ?? resolveModuleExport(source, map, mod, key);
@@ -191,7 +221,7 @@ async function load(): Promise<T3Contracts | null> {
     : await extractServerChunks(asarPath, cacheDir);
 
   const schema = await importBySourceName(cacheDir, ["decodeUnknownExit", "toCodecJson"]);
-  const model = await importBySourceName(cacheDir, ["WsRpcGroup", "AttachmentCreateUploadUrlResult", "EnvironmentHttpApi"]);
+  const model = await importBySourceName(cacheDir, ["WsRpcGroup", "EnvironmentHttpApi"]);
   const httpApi = model("EnvironmentHttpApi") as { groups: Record<string, { endpoints: Record<string, { success: Set<unknown> }> }> };
   const decodeUnknownExit = schema("decodeUnknownExit") as (s: unknown) => (v: unknown) => { _tag: string; toString(): string };
   const toCodecJson = schema("toCodecJson") as (s: unknown) => unknown;

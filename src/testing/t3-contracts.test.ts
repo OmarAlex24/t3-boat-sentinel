@@ -46,12 +46,37 @@ describe("T3 contract bundle parsing", () => {
       expect((get("toCodecJson") as () => string)()).toBe("codec");
       expect((get("decodeUnknownExit") as () => string)()).toBe("exit");
 
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // A second fixture gets its own directory: scan order must never decide which schema wins.
+    const aliasedDir = mkdtempSync(join(tmpdir(), "t3-contract-schema-aliased-"));
+    try {
       writeFileSync(
-        join(dir, "schema-aliased.mjs"),
+        join(aliasedDir, "schema-aliased.mjs"),
         'function toCodecJson$1(){return "aliased"};function decodeUnknownExit(){return "exit-direct"};const AE=toCodecJson$1;export{AE as Xn,decodeUnknownExit as jt};',
       );
-      const getAliased = await importBySourceName(dir, ["toCodecJson", "decodeUnknownExit"]);
+      const getAliased = await importBySourceName(aliasedDir, ["toCodecJson", "decodeUnknownExit"]);
       expect((getAliased("toCodecJson") as () => string)()).toBe("aliased");
+    } finally {
+      rmSync(aliasedDir, { recursive: true, force: true });
+    }
+  });
+
+  test("skips chunks that throw on import and matches Schema.Void as a function", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "t3-contract-throwing-"));
+    try {
+      writeFileSync(join(dir, "aaa-throws.mjs"), 'throw new Error("server.getConfig side effect");export{};');
+      writeFileSync(
+        join(dir, "schema.mjs"),
+        'function Void$1(){};Void$1.ast={_tag:"Void"};function decodeUnknownExit(){return "exit"};function toCodecJson(){return "codec"};export{Void$1 as vv,decodeUnknownExit as de,toCodecJson as tc};',
+      );
+      const get = await importBySourceName(dir, ["Void", "decodeUnknownExit", "toCodecJson"]);
+      expect(typeof get("Void")).toBe("function");
+      expect((get("decodeUnknownExit") as () => string)()).toBe("exit");
+      const sea = (await import("node:sea")) as { isSea(): boolean };
+      expect(sea.isSea()).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

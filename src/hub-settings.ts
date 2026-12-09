@@ -69,8 +69,43 @@ const REPLACE_KEYS = new Set([
   "reviewGuideModelSelection",
   "disabledSkills",
 ]);
-/** Pre-`projectSettingsOverrides` per-project maps; T3 translates them, they are not merged. */
-const LEGACY_PROJECT_KEYS = new Set(["projectAgentBrowserAccessOverrides", "projectAutoPullOverrides", "projectScriptOverrides"]);
+/** T3 0.1.16's `ProjectSettingsOverrides.fields`; newer unknown keys round-trip storage but are not accepted from a patch. */
+const PROJECT_OVERRIDE_KEYS = new Set([
+  "worktreeCleanup",
+  "defaultModelSelection",
+  "defaultRuntimeMode",
+  "defaultThreadEnvMode",
+  "newWorktreesStartFromOrigin",
+  "worktreeSubmodules",
+  "defaultAutoPull",
+  "defaultProjectScripts",
+  "enableAgentBrowserAccess",
+  "enableAgentDeviceAccess",
+  "textGenerationModelSelection",
+  "threadTitleInstructions",
+  "sourceControlWriterModelSelection",
+  "reviewGuideModelSelection",
+  "reviewGuideInstructions",
+  "sourceControlWritingStyle",
+  "removeAgentCreditsOnMerge",
+  "branchNamingMode",
+  "branchNamePrefix",
+  "branchNameInstructions",
+  "pullRequestMergeMethod",
+  "sidebarAutoSettleOnMerge",
+  "sidebarAutoSettleAfterDays",
+  "sidebarAutoSettleKeepPullRequests",
+  "continueThreadsAfterServerUpdate",
+  "responseStreamingMode",
+  "speechProjectCustomWords",
+  "providerInstances",
+  "mcpServers",
+  "disabledSkills",
+]);
+
+function pickOverrideKeys(entry: unknown, known: boolean): Obj {
+  return Object.fromEntries(Object.entries(isObject(entry) ? entry : {}).filter(([key]) => PROJECT_OVERRIDE_KEYS.has(key) === known));
+}
 
 type Obj = Record<string, unknown>;
 
@@ -256,6 +291,35 @@ function translateLegacyProjectOverridePatch(current: Obj, patch: Obj): Obj {
 }
 
 /**
+ * T3 0.1.16's `mergeProjectSettingsOverridesPatch`: a patch entry replaces the project's known
+ * keys. Unknown stored keys survive a downgrade, unknown new writes are dropped, and stored
+ * `providerInstances` survive only an entry that does not own that key.
+ */
+function mergeProjectSettingsOverridesForHub(current: unknown, patch: unknown): Obj {
+  const out: Obj = { ...(isObject(current) ? current : {}) };
+  for (const [projectId, entry] of Object.entries(isObject(patch) ? patch : {})) {
+    if (entry === null) {
+      delete out[projectId];
+      continue;
+    }
+    const stored = isObject(out[projectId]) ? (out[projectId] as Obj) : {};
+    const fields = isObject(entry) ? entry : {};
+    const known = pickOverrideKeys(fields, true);
+    if (isObject(known.mcpServers)) {
+      known.mcpServers = Object.fromEntries(Object.entries(known.mcpServers).map(([name, server]) => [name, redactMcpServerForHub(server)]));
+    }
+    out[projectId] = {
+      ...pickOverrideKeys(stored, false),
+      ...known,
+      ...(Object.hasOwn(fields, "providerInstances") || stored.providerInstances === undefined
+        ? {}
+        : { providerInstances: stored.providerInstances }),
+    };
+  }
+  return out;
+}
+
+/**
  * Applies a `ServerSettingsPatch` like T3's `applyServerSettingsPatch`, to the Hub's own copy.
  * Secret-bearing keys are skipped, and the derived background-activity, idle-compaction and legacy
  * per-project fields are not recomputed: a VM's reply replaces this copy whenever one answers.
@@ -288,7 +352,7 @@ export function applyServerSettingsPatch(current: Obj, patch: Obj): Obj {
 
   const merged: Obj = {};
   for (const [key, value] of Object.entries(rest)) {
-    if (value === undefined || LEGACY_PROJECT_KEYS.has(key)) continue;
+    if (value === undefined) continue;
     if (SECRET_BEARING_KEYS.has(key) && key !== "mcpServers") continue;
     merged[key] = value;
   }
@@ -353,22 +417,8 @@ export function applyServerSettingsPatch(current: Obj, patch: Obj): Obj {
     ];
   }
   if (isObject(projectSettingsOverrides)) {
-    const stored = isObject(current.projectSettingsOverrides) ? current.projectSettingsOverrides : {};
-    const out: Obj = { ...stored };
-    for (const [projectId, entry] of Object.entries(projectSettingsOverrides)) {
-      if (entry === null) {
-        delete out[projectId];
-        continue;
-      }
-      const prev = isObject(stored[projectId]) ? (stored[projectId] as Obj) : {};
-      const fields = isObject(entry) ? { ...entry } : {};
-      if (isObject(fields.mcpServers)) {
-        fields.mcpServers = Object.fromEntries(Object.entries(fields.mcpServers).map(([name, server]) => [name, redactMcpServerForHub(server)]));
-      }
-      // Project entries merge key by key; per-project providerInstances are replaced only when present.
-      out[projectId] = { ...prev, ...fields };
-    }
-    next.projectSettingsOverrides = Object.fromEntries(Object.entries(out).filter(([, e]) => isObject(e) && Object.keys(e).length > 0));
+    const mergedOverrides = mergeProjectSettingsOverridesForHub(current.projectSettingsOverrides, projectSettingsOverrides);
+    next.projectSettingsOverrides = Object.fromEntries(Object.entries(mergedOverrides).filter(([, e]) => isObject(e) && Object.keys(e).length > 0));
   }
   if (isObject(textGenerationModelSelection)) {
     const sel = textGenerationModelSelection;
@@ -398,8 +448,10 @@ export function applyProviderInstanceMutation(settings: Obj, mutation: ProviderI
   if (mutation.operation === "remove") delete providerInstances[mutation.instanceId];
   else providerInstances[mutation.instanceId] = hubSafeInstance(mutation.instance, providerInstances[mutation.instanceId]);
   const next: Obj = { ...settings, providerInstances };
-  // T3 also detaches a removed instance from every per-project override.
-  if (mutation.operation === "remove" && isObject(settings.projectSettingsOverrides)) {
+  // Resetting a default instance keeps its per-project switches; a custom id may be reused.
+  const removed = isObject(settings.providerInstances) ? settings.providerInstances[mutation.instanceId] : undefined;
+  const driver = isObject(removed) && typeof removed.driver === "string" ? removed.driver : undefined;
+  if (mutation.operation === "remove" && driver !== undefined && mutation.instanceId !== driver && isObject(settings.projectSettingsOverrides)) {
     next.projectSettingsOverrides = Object.fromEntries(
       Object.entries(settings.projectSettingsOverrides).map(([projectId, override]) => {
         if (!isObject(override) || !isObject(override.providerInstances) || !(mutation.instanceId in override.providerInstances)) {
@@ -558,7 +610,10 @@ function carryMcpVariableSecrets(variable: Obj, previousServers: unknown, server
   if (value.length > 0 || valueRedacted !== true) return { ...rest, value };
   const source = findMcpSecretSource(previousServers, serverName, kind, rest, storedAs);
   const sourceValue = typeof source?.value === "string" ? source.value : "";
-  return sourceValue.length > 0 && source?.valueRedacted !== true ? { ...rest, value: sourceValue } : { ...rest, value: "" };
+  if (sourceValue.length > 0 && source?.valueRedacted !== true) return { ...rest, value: sourceValue };
+  // No raw secret exists in the Hub overlay. Keep this as T3's redacted echo (and its rename source),
+  // so each VM resolves it against its own secret store instead of clearing that store.
+  return { ...rest, value: "", valueRedacted: true, ...(storedAs !== undefined ? { storedAs } : {}) };
 }
 
 function carryMcpServerSecrets(server: unknown, previousServers: unknown, serverName: string): unknown {
@@ -608,6 +663,24 @@ function composeDeltas(earlier: unknown, later: unknown[]): unknown[] {
     byKey.set(favoriteKey(change), change);
   }
   return [...byKey.values()];
+}
+
+/** Reflects the per-project detach side effect of removing a custom provider instance in the overlay. */
+function detachRemovedInstanceInOverlay(acc: Obj, current: Obj, instanceId: string): void {
+  const currentEntries = isObject(current.projectSettingsOverrides) ? current.projectSettingsOverrides : {};
+  const out: Obj = { ...(isObject(acc.projectSettingsOverrides) ? acc.projectSettingsOverrides : {}) };
+  let changed = false;
+  for (const [projectId, currentEntry] of Object.entries(currentEntries)) {
+    if (!isObject(currentEntry) || !isObject(currentEntry.providerInstances) || !(instanceId in currentEntry.providerInstances)) continue;
+    if (out[projectId] === null) continue;
+    const overlayEntry = isObject(out[projectId]) ? (out[projectId] as Obj) : currentEntry;
+    const source = isObject(overlayEntry.providerInstances) ? overlayEntry.providerInstances : currentEntry.providerInstances;
+    const providerInstances = { ...source };
+    delete providerInstances[instanceId];
+    out[projectId] = { ...overlayEntry, providerInstances };
+    changed = true;
+  }
+  if (changed) acc.projectSettingsOverrides = out;
 }
 
 /**
@@ -686,11 +759,18 @@ export function recordSettingsUpdate(
             continue;
           }
           const prev = isObject(out[projectId]) ? (out[projectId] as Obj) : {};
-          const fields = isObject(entry) ? { ...entry } : entry;
-          if (isObject(fields) && isObject(fields.mcpServers)) {
-            fields.mcpServers = carryMcpServersSecrets(fields.mcpServers, isObject(prev.mcpServers) ? prev.mcpServers : {});
+          const fields = isObject(entry) ? { ...entry } : {};
+          const known = pickOverrideKeys(fields, true);
+          if (isObject(known.mcpServers)) {
+            known.mcpServers = carryMcpServersSecrets(known.mcpServers, isObject(prev.mcpServers) ? prev.mcpServers : {});
           }
-          out[projectId] = isObject(fields) ? { ...prev, ...fields } : fields;
+          out[projectId] = {
+            ...pickOverrideKeys(prev, false),
+            ...known,
+            ...(Object.hasOwn(fields, "providerInstances") || prev.providerInstances === undefined
+              ? {}
+              : { providerInstances: prev.providerInstances }),
+          };
         }
         acc.projectSettingsOverrides = out;
         break;
@@ -727,7 +807,7 @@ export function recordSettingsUpdate(
         break;
       }
       default:
-        if (ENTRY_KEYS.has(key) || LEGACY_PROJECT_KEYS.has(key)) {
+        if (ENTRY_KEYS.has(key)) {
           acc[key] = { ...(isObject(acc[key]) ? acc[key] : {}), ...(isObject(value) ? value : {}) };
         } else if (REPLACE_KEYS.has(key)) {
           acc[key] = value;
@@ -748,10 +828,23 @@ export function recordSettingsUpdate(
   }
   const m = input.providerInstanceMutation;
   if (m) {
+    const prior = previousInstance(instances[m.instanceId]);
     instances[m.instanceId] =
       m.operation === "remove"
         ? { operation: "remove" }
-        : { operation: "upsert", instance: carryRedactedSecrets(m.instance, previousInstance(instances[m.instanceId])) as Obj };
+        : { operation: "upsert", instance: carryRedactedSecrets(m.instance, prior) as Obj };
+    if (m.operation === "remove") {
+      const stored = isObject(current.providerInstances) ? current.providerInstances[m.instanceId] : undefined;
+      const driver =
+        (isObject(stored) && typeof stored.driver === "string" ? stored.driver : undefined) ??
+        (isObject(prior) && typeof prior.driver === "string" ? prior.driver : undefined);
+      if (driver !== undefined && m.instanceId !== driver) {
+        // Mutations apply after the patch. Compaction keeps only the final instance operation, so without
+        // this entry a remove-then-recreate replay would resurrect the removed id's per-project switch.
+        const patched = applyServerSettingsPatch(current, input.patch);
+        detachRemovedInstanceInOverlay(acc, patched, m.instanceId);
+      }
+    }
   }
   return { version: 1, patch: acc, modelOrders, providerInstances: instances, updatedAt: now };
 }

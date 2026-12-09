@@ -66,7 +66,7 @@ describe("hub settings T3 0.1.16 patch semantics", () => {
     expect(JSON.stringify(overlayReplayCalls(overlay))).toContain("Bearer raw-secret");
   });
 
-  test("mcpServers storedAs echoes follow renames, while unknown echoes become explicit empty secrets", () => {
+  test("mcpServers storedAs echoes follow renames, while unknown echoes stay redacted for each VM's own store", () => {
     const serverWith = (name: string, extra: Record<string, unknown> = {}) => ({
       enabled: true,
       transport: {
@@ -84,7 +84,14 @@ describe("hub settings T3 0.1.16 patch semantics", () => {
 
     const unknownEcho = serverWith("GONE", { value: "", valueRedacted: true, storedAs: { server: "api", variable: "MISSING" } });
     overlay = recordSettingsUpdate(overlay, input({ mcpServers: { api: unknownEcho } }), baseSettings());
-    expect(((overlay.patch.mcpServers as any).api.transport.env as any[])[0]).toEqual({ name: "GONE", value: "", sensitive: true });
+    // No raw secret exists in the overlay: keep T3's echo so each VM resolves its own store.
+    expect(((overlay.patch.mcpServers as any).api.transport.env as any[])[0]).toEqual({
+      name: "GONE",
+      value: "",
+      sensitive: true,
+      valueRedacted: true,
+      storedAs: { server: "api", variable: "MISSING" },
+    });
   });
 
   test("mcpServers secret echoes are carried inside projectSettingsOverrides too", () => {
@@ -107,43 +114,66 @@ describe("hub settings T3 0.1.16 patch semantics", () => {
     expect(carried.valueRedacted).toBeUndefined();
   });
 
-  test("projectSettingsOverrides merge existing keys, replace explicit providerInstances, and null deletes", () => {
+  test("projectSettingsOverrides replace known keys, preserve omitted providerInstances, and null deletes", () => {
     const current = {
       ...baseSettings(),
       projectSettingsOverrides: {
         p1: {
           defaultAutoPull: true,
-          branchNamePrefix: "keep",
+          branchNamePrefix: "reset-me",
           providerInstances: { codex: { enabled: true } },
+          keptFromNewerServer: 3,
         },
       },
     };
     const merged = applyServerSettingsPatch(current, {
-      projectSettingsOverrides: { p1: { defaultAutoPull: false } },
+      projectSettingsOverrides: { p1: { defaultAutoPull: false, addedByNewerClient: "dropped" } },
     });
+    // T3 replaces the entry's known keys: omitting branchNamePrefix resets it. Provider instances
+    // are the one compatibility exception, and unknown stored keys survive a downgrade.
     expect(merged.projectSettingsOverrides).toEqual({
       p1: {
         defaultAutoPull: false,
-        branchNamePrefix: "keep",
         providerInstances: { codex: { enabled: true } },
+        keptFromNewerServer: 3,
       },
     });
 
     const replaced = applyServerSettingsPatch(current, {
       projectSettingsOverrides: { p1: { providerInstances: { codex: { enabled: false } } } },
     });
-    expect((replaced.projectSettingsOverrides as any).p1.providerInstances).toEqual({ codex: { enabled: false } });
-    expect((replaced.projectSettingsOverrides as any).p1.branchNamePrefix).toBe("keep");
+    expect((replaced.projectSettingsOverrides as any).p1).toEqual({
+      providerInstances: { codex: { enabled: false } },
+      keptFromNewerServer: 3,
+    });
 
+    const emptied = applyServerSettingsPatch(current, { projectSettingsOverrides: { p1: {} } });
+    expect((emptied.projectSettingsOverrides as any).p1).toEqual({
+      providerInstances: { codex: { enabled: true } },
+      keptFromNewerServer: 3,
+    });
     const deleted = applyServerSettingsPatch(current, { projectSettingsOverrides: { p1: null } });
     expect(deleted.projectSettingsOverrides).toEqual({});
 
     let overlay = recordSettingsUpdate(null, input({ projectSettingsOverrides: { p1: { defaultAutoPull: true, threadTitleInstructions: "x" } } }), current);
     overlay = recordSettingsUpdate(overlay, input({ projectSettingsOverrides: { p1: { defaultAutoPull: false } } }), current);
-    expect(overlay.patch.projectSettingsOverrides).toEqual({ p1: { defaultAutoPull: false, threadTitleInstructions: "x" } });
+    // The second whole-entry write resets threadTitleInstructions by omitting it.
+    expect(overlay.patch.projectSettingsOverrides).toEqual({ p1: { defaultAutoPull: false } });
     overlay = recordSettingsUpdate(overlay, input({ projectSettingsOverrides: { p1: null } }), current);
     expect(overlay.patch.projectSettingsOverrides).toEqual({ p1: null });
     expect((applySettingsOverlay(current, overlay).projectSettingsOverrides as Record<string, unknown>).p1).toBeUndefined();
+  });
+
+  test("projectSettingsOverrides overlay replays providerInstances across entries that omit the key", () => {
+    let overlay = recordSettingsUpdate(
+      null,
+      input({ projectSettingsOverrides: { p1: { defaultAutoPull: true, providerInstances: { codex: { enabled: false } } } } }),
+      baseSettings(),
+    );
+    overlay = recordSettingsUpdate(overlay, input({ projectSettingsOverrides: { p1: { defaultAutoPull: false } } }), baseSettings());
+    expect(overlay.patch.projectSettingsOverrides).toEqual({
+      p1: { defaultAutoPull: false, providerInstances: { codex: { enabled: false } } },
+    });
   });
 
   test("removing a provider instance also detaches it from projectSettingsOverrides", () => {
@@ -163,6 +193,51 @@ describe("hub settings T3 0.1.16 patch semantics", () => {
     expect((next.projectSettingsOverrides as any).p2.providerInstances).toEqual({ other: { enabled: true } });
   });
 
+  test("removing a default or absent provider instance does not detach project overrides", () => {
+    const current = {
+      ...baseSettings(),
+      providerInstances: { codex: { driver: "codex" } },
+      projectSettingsOverrides: { p1: { providerInstances: { codex: { enabled: false }, missing: { enabled: false } } } },
+    };
+    const resetDefault = applyProviderInstanceMutation(current, { operation: "remove", instanceId: "codex" });
+    expect((resetDefault.projectSettingsOverrides as any).p1.providerInstances).toEqual({
+      codex: { enabled: false },
+      missing: { enabled: false },
+    });
+    const absent = applyProviderInstanceMutation(current, { operation: "remove", instanceId: "missing" });
+    expect((absent.projectSettingsOverrides as any).p1.providerInstances).toEqual({
+      codex: { enabled: false },
+      missing: { enabled: false },
+    });
+  });
+
+  test("the overlay records the project detach so remove-then-recreate cannot resurrect it", () => {
+    const current = {
+      ...baseSettings(),
+      providerInstances: { codex_work: { driver: "codex" } },
+      projectSettingsOverrides: {
+        p1: { branchNamePrefix: "keep", providerInstances: { codex_work: { enabled: false }, codex: { enabled: true } } },
+      },
+    };
+    let overlay = recordSettingsUpdate(
+      null,
+      { patch: {}, providerInstanceMutation: { operation: "remove", instanceId: "codex_work" } },
+      current,
+    );
+    expect((overlay.patch.projectSettingsOverrides as any).p1).toEqual({
+      branchNamePrefix: "keep",
+      providerInstances: { codex: { enabled: true } },
+    });
+    overlay = recordSettingsUpdate(
+      overlay,
+      { patch: {}, providerInstanceMutation: { operation: "create", instanceId: "codex_work", instance: { driver: "codex" } } },
+      current,
+    );
+    expect((overlay.patch.projectSettingsOverrides as any).p1.providerInstances).toEqual({ codex: { enabled: true } });
+    const replayed = applySettingsOverlay(current, overlay);
+    expect((replayed.projectSettingsOverrides as any).p1.providerInstances).toEqual({ codex: { enabled: true } });
+  });
+
   test("legacy per-project patch maps translate into projectSettingsOverrides without overriding explicit entries", () => {
     const current = {
       ...baseSettings(),
@@ -174,7 +249,8 @@ describe("hub settings T3 0.1.16 patch semantics", () => {
     };
     const next = applyServerSettingsPatch(current, patch);
     expect(next.projectSettingsOverrides).toEqual({
-      p1: { branchNamePrefix: "keep", defaultAutoPull: true },
+      // An explicit projectSettingsOverrides entry is a whole-entry replacement: it resets omitted keys.
+      p1: { defaultAutoPull: true },
     });
     // T3 filters empty project entries after the merge.
     expect((next.projectSettingsOverrides as Record<string, unknown>).p2).toBeUndefined();
