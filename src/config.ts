@@ -380,6 +380,12 @@ export interface HubPreviewConfig {
   projectAgentTabs?: boolean;
 }
 
+export interface HubIngressConfig {
+  origins: readonly string[];
+  pairingOrigin: string;
+  forwardWatchdog?: boolean;
+}
+
 export interface HubConfig {
   /** Public hostname for the single unified T3 Environment multiplexer (e.g. "boat.example.com"). */
   host: string;
@@ -403,6 +409,7 @@ export interface HubConfig {
   preview?: HubPreviewConfig;
   /** Thresholds of the VM health log (observational only); each one falls back to its default. */
   vmHealth?: Partial<VmHealthThresholds>;
+  ingress?: HubIngressConfig;
 }
 
 export type SandboxProviderConfig =
@@ -611,6 +618,7 @@ export interface EnvironmentEntryConfig {
   maxParkedSandboxes?: number;
   autoArchiveAfterHours?: number;
   autoArchiveOnLimit?: boolean;
+  ingress?: HubIngressConfig;
   preview?: HubPreviewConfig;
   vmHealth?: VmHealthConfig;
   /** Optional per-environment overrides for `boat` (e.g. baseSnapshot, defaultSize, hostVisibility) or `t3`. */
@@ -1262,6 +1270,29 @@ function parseBoatOverride(raw: unknown, pathPrefix: string, base: BoatConfig): 
   return pickExplicitConfig(parseBoatConfig(raw, pathPrefix, base), raw, BOAT_CONFIG_KEYS);
 }
 
+function parseHubIngressConfig(rawValue: unknown, pathPrefix: string): HubIngressConfig {
+  const raw = configObject(rawValue, pathPrefix);
+  rejectUnknownConfigKeys(raw, ["origins", "pairingOrigin", "forwardWatchdog"], pathPrefix);
+  if (!Array.isArray(raw.origins)) throw new Error(`Config "${pathPrefix}.origins" must be an array of strings`);
+  const origins = raw.origins.map((origin: unknown, i) => {
+    if (typeof origin !== "string" || !origin.trim()) {
+      throw new Error(`Config "${pathPrefix}.origins[${i}]" must be a non-empty string`);
+    }
+    return origin;
+  });
+  const pairingOrigin = raw.pairingOrigin;
+  if (typeof pairingOrigin !== "string" || !pairingOrigin.trim()) {
+    throw new Error(`Config "${pathPrefix}.pairingOrigin" must be a non-empty string`);
+  }
+  return {
+    origins,
+    pairingOrigin,
+    ...(raw.forwardWatchdog !== undefined
+      ? { forwardWatchdog: booleanField(raw.forwardWatchdog, `${pathPrefix}.forwardWatchdog`, false) }
+      : {}),
+  };
+}
+
 function parseEnvironmentsConfig(
   rawValue: unknown,
   ctx: {
@@ -1369,6 +1400,7 @@ function parseEnvironmentsConfig(
       ...(maxParkedSandboxes !== undefined ? { maxParkedSandboxes } : {}),
       ...(autoArchiveAfterHours !== undefined ? { autoArchiveAfterHours } : {}),
       ...(raw.autoArchiveOnLimit !== undefined ? { autoArchiveOnLimit: raw.autoArchiveOnLimit === true } : {}),
+      ...(raw.ingress !== undefined ? { ingress: parseHubIngressConfig(raw.ingress, `${path}.ingress`) } : {}),
       ...(raw.preview !== undefined ? { preview: parseHubPreviewConfig(raw.preview, `${path}.preview`)! } : {}),
       ...(raw.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(raw.vmHealth) } : {}),
       ...(raw.boat !== undefined ? { boat: parseBoatOverride(raw.boat, `${path}.boat`, ctx.rootBoat)! } : {}),
@@ -1591,6 +1623,10 @@ export function resolveEnvironmentConfigs(config: SentinelConfig): ResolvedEnvir
     ];
   }
 
+  if (config.hub?.ingress !== undefined) {
+    throw new Error('Config invalid: root "hub.ingress" is not allowed when "environments" is configured; set ingress under each environment that needs it.');
+  }
+
   const entries = Object.entries(config.environments);
   const defaultId = entries.find(([, entry]) => entry.default === true)?.[0] ?? entries[0]?.[0] ?? "default";
   const resolved = entries.map(([id, entry]) => {
@@ -1609,6 +1645,7 @@ export function resolveEnvironmentConfigs(config: SentinelConfig): ResolvedEnvir
       maxParkedSandboxes: entry.maxParkedSandboxes ?? rootHub?.maxParkedSandboxes ?? DEFAULT_MAX_PARKED_SANDBOXES,
       ...(autoArchiveAfterHours > 0 ? { autoArchiveAfterHours } : {}),
       ...(entry.autoArchiveOnLimit ?? rootHub?.autoArchiveOnLimit ? { autoArchiveOnLimit: true } : {}),
+      ...(entry.ingress !== undefined ? { ingress: entry.ingress } : {}),
       ...(entry.preview ?? rootHub?.preview ? { preview: entry.preview ?? rootHub!.preview! } : {}),
       ...(Object.keys(vmHealth).length > 0 ? { vmHealth } : {}),
     };
@@ -1803,6 +1840,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       ),
       ...(autoArchiveAfterHours > 0 ? { autoArchiveAfterHours } : {}),
       ...(parsed.hub.autoArchiveOnLimit === true ? { autoArchiveOnLimit: true } : {}),
+      ...(parsed.hub.ingress !== undefined ? { ingress: parseHubIngressConfig(parsed.hub.ingress, "hub.ingress") } : {}),
       ...(preview ? { preview } : {}),
       ...(parsed.hub.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(parsed.hub.vmHealth) } : {}),
     } as HubConfig;

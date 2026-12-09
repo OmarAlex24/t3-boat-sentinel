@@ -525,6 +525,10 @@ Every MCP tool also accepts an optional `env` argument (for example `{ "env": "i
 
 ---
 
+### Hub relay origins
+
+Set `environments.<id>.ingress` to list the canonical `origins` and select a `pairingOrigin`. The relay preserves Host including any non-default port and replaces its client IP forwarding headers. Discovery and MCP OAuth use the matched origin. An embedder can use `serveControl: false` and serve the control handler privately. `forwardWatchdog` enables that environment's authenticated guest callback at the pairing origin. The dedicated single-Hub `hubIngress` option also keeps control off that listener. Exact Hub ingress and the desktop port gateway are mutually exclusive.
+
 ## Development
 
 ```bash

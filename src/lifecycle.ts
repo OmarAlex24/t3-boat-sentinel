@@ -178,6 +178,7 @@ export class LifecycleManager {
 
   private readonly boat: SandboxProvider;
   private readonly isExternalSandboxOwner?: (sandbox: { id: string; name?: string }) => boolean;
+  private readonly watchdogCallbackOrigin?: string;
   /** Provider sign-ins synced across chat VMs (`t3.persistProviderSessions`). */
   readonly providerSessions: ProviderSessionStore;
   /** Exact T3 versions for providers without snapshots (`t3.version: latest`). */
@@ -192,9 +193,11 @@ export class LifecycleManager {
       t3Releases?: T3ReleaseResolver;
       /** Multi-environment guard: true for a sandbox owned by (or named for) another environment in this process. */
       isExternalSandboxOwner?: (sandbox: { id: string; name?: string }) => boolean;
+      watchdogCallbackOrigin?: string;
     } = {},
   ) {
     this.isExternalSandboxOwner = opts.isExternalSandboxOwner;
+    this.watchdogCallbackOrigin = opts.watchdogCallbackOrigin;
     this.boat = asSandboxProvider(provider);
     this.providerSessions = new ProviderSessionStore(config, this.boat);
     this.t3Releases = opts.t3Releases ?? new T3ReleaseResolver();
@@ -1390,11 +1393,12 @@ export class LifecycleManager {
       }
     }
     const staged = opts.injectProviderSessions && canStageSessions ? this.providerSessions.stagedCredentials() : [];
+    const callbackOrigin = (watchdogSlotKey.startsWith("hub:") ? this.watchdogCallbackOrigin : undefined) ?? `https://${this.config.controlHost}`;
     const bootSecrets = JSON.stringify(
       {
         slot: watchdogSlotKey,
         sandboxId,
-        callbackUrl: `https://${this.config.controlHost}/internal/watchdog`,
+        callbackUrl: `${callbackOrigin}/internal/watchdog`,
         watchdogSecret,
         sleepAfterSecs: this.config.boat.sleepAfterSecs,
         archiveGraceSecs: this.config.boat.archiveGraceSecs,

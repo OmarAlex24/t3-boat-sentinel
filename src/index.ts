@@ -12,7 +12,7 @@ import {
   type SandboxProvider,
 } from "./providers/index.ts";
 import { createBoatOAuthManagerFromConfig, type BoatOAuthManager } from "./boat-oauth.ts";
-import { effectiveSecretsMode, loadConfig, resolveEnvironmentConfigs, type SentinelConfig } from "./config.ts";
+import { effectiveSecretsMode, loadConfig, resolveEnvironmentConfigs, type HubIngressConfig, type SentinelConfig } from "./config.ts";
 import { ControlPlane } from "./control.ts";
 import { DashboardAuth } from "./dashboard-auth.ts";
 import type { EnvironmentRuntime } from "./environment.ts";
@@ -83,6 +83,8 @@ export function createSentinelServer(
   providerOrLegacy?: SandboxProvider | LegacyBoatClient,
   opts: {
     startBackgroundLoops?: boolean;
+    hubIngress?: HubIngressConfig;
+    serveControl?: boolean;
     klav?: KlavClient;
     boatOAuth?: BoatOAuthManager;
     dashboardAuth?: DashboardAuth;
@@ -94,6 +96,38 @@ export function createSentinelServer(
   } = {},
 ): SentinelServerHandle {
   const resolved = resolveEnvironmentConfigs(config);
+  if (opts.hubIngress && config.environments) {
+    throw new Error("Set ingress on each named environment instead of using hubIngress");
+  }
+  const serveControl = opts.serveControl !== false && !opts.hubIngress;
+  const legacyHosts = new Set([
+    ...(serveControl ? [config.controlHost, "localhost", "127.0.0.1"] : []),
+    config.llmProxy?.host,
+    config.mcpProxy?.host,
+    ...(config.extraLlmProxies ?? []).map((proxy) => proxy.host),
+    ...resolved.filter(({ config }) => !config.hub?.ingress && !opts.hubIngress).map(({ host }) => host),
+  ].flatMap((host) => host ? [host.toLowerCase().split(":")[0]] : []));
+  const ingressById = new Map<string, HubIngressConfig>();
+  const ingressByAuthority = new Map<string, { envId: string; origin: string; forwardWatchdog: boolean }>();
+  for (const entry of resolved) {
+    const ingress = entry.config.hub?.ingress ?? opts.hubIngress;
+    if (!ingress) continue;
+    if (!entry.config.hub || entry.config.hub.preview?.mode === "desktop-proxy") {
+      throw new Error("Hub ingress requires a Hub without the desktop port gateway");
+    }
+    if (!ingress.origins.includes(ingress.pairingOrigin)) {
+      throw new Error("Hub ingress pairingOrigin must be one of its origins");
+    }
+    for (const origin of ingress.origins) {
+      const url = new URL(origin);
+      if ((url.protocol !== "http:" && url.protocol !== "https:") || url.origin !== origin ||
+          ingressByAuthority.has(url.host) || legacyHosts.has(url.hostname)) {
+        throw new Error("Hub ingress requires canonical HTTP(S) origins with unique, unreserved authorities");
+      }
+      ingressByAuthority.set(url.host, { envId: entry.id, origin, forwardWatchdog: ingress.forwardWatchdog === true });
+    }
+    ingressById.set(entry.id, ingress);
+  }
   const boatApiEnvs = resolved.filter((env) => env.config.provider?.type === "boat-api");
   const primaryBoatApiEnv = boatApiEnvs.find((env) => env.isDefault) ?? boatApiEnvs[0];
   const boatOAuthByEnv = new Map<string, BoatOAuthManager>();
@@ -131,6 +165,7 @@ export function createSentinelServer(
   for (const entry of resolved) {
     const override = opts.providers?.[entry.id] ?? (entry.isDefault ? providerOrLegacy : undefined);
     const envOAuth = boatOAuthByEnv.get(entry.id);
+    const ingress = ingressById.get(entry.id);
     const provider = override ? asSandboxProvider(override) : createSandboxProvider(entry.config, { boatOAuth: envOAuth });
     const state = new StateStore(entry.config.stateDir, entry.config, {
       projectSnapshotNamespace: entry.isDefault ? undefined : entry.id,
@@ -138,12 +173,14 @@ export function createSentinelServer(
     });
     const lifecycle = new LifecycleManager(entry.config, state, provider, klav, {
       isExternalSandboxOwner: (sandbox) => externalSandboxOwner(entry.id, sandbox),
+      watchdogCallbackOrigin: ingress?.forwardWatchdog ? ingress.pairingOrigin : undefined,
     });
     const proxy = new SlotProxy(entry.config, state, lifecycle, rateLimiter);
     const hub = entry.config.hub
       ? new HubServer(entry.config, state, provider, lifecycle, klav, rateLimiter, {
           previewSlugSalt: multiEnvironment ? entry.id : undefined,
           envId: multiEnvironment ? entry.id : undefined,
+          pairingOrigin: ingress?.pairingOrigin,
         })
       : undefined;
     environments.set(entry.id, {
@@ -253,7 +290,7 @@ export function createSentinelServer(
 
   const hubByHost = new Map<string, EnvironmentRuntime>();
   for (const env of environments.values()) {
-    if (env.config.hub?.host) hubByHost.set(env.config.hub.host.toLowerCase(), env);
+    if (env.config.hub?.host && !ingressById.has(env.id)) hubByHost.set(env.config.hub.host.toLowerCase(), env);
   }
 
   server = Bun.serve<ServerWsData>({
@@ -262,7 +299,22 @@ export function createSentinelServer(
     // Bun defaults idleTimeout to 10s, which resets long proxy/control requests. Max is 255s.
     idleTimeout: 255,
     fetch(req) {
-      const host = (req.headers.get("host") ?? "").split(":")[0].toLowerCase();
+      const authority = (req.headers.get("host") ?? "").toLowerCase();
+      const ingress = ingressByAuthority.get(authority);
+      if (ingress) {
+        const path = new URL(req.url).pathname;
+        if (path === "/internal/watchdog") {
+          return ingress.forwardWatchdog && req.method === "POST"
+            ? control.handle(req, ingress.envId)
+            : applySecurityHeaders(new Response("Not found", { status: 404 }));
+        }
+        if (path === "/api/pair" || path === "/api/token" || path === "/api/projects" || path.startsWith("/api/projects/")) {
+          return applySecurityHeaders(new Response("Not found", { status: 404 }));
+        }
+        return environments.get(ingress.envId)!.hub!.handleHttp(req, upgradeServerFor<HubSocketData>(ingress.envId), ingress.origin);
+      }
+      if (opts.hubIngress) return applySecurityHeaders(new Response("Not found", { status: 404 }));
+      const host = authority.split(":")[0];
       const matchedLlmProxy = llmProxies.get(host);
       if (matchedLlmProxy) {
         return matchedLlmProxy.handle(req);
@@ -280,7 +332,7 @@ export function createSentinelServer(
           return gateway.handleHttp(req, upgradeServerFor<PortGatewayWsData>(env.id));
         }
       }
-      if (host === config.controlHost.toLowerCase() || host === "localhost" || host === "127.0.0.1") {
+      if (serveControl && (host === config.controlHost.toLowerCase() || host === "localhost" || host === "127.0.0.1")) {
         return control.handle(req);
       }
       const slotName = defaultEnv.proxy.resolveSlotFromHost(req.headers.get("host"));
@@ -517,7 +569,7 @@ async function main(): Promise<void> {
       for (const env of resolveEnvironmentConfigs(config)) {
         if (env.config.hub) {
           console.log(
-            `[sentinel] hub${env.isDefault ? "" : ` (${env.id})`}: https://${env.config.hub.host} (max ${env.config.hub.maxSandboxes} sandboxes, provider ${env.config.provider?.type ?? "boat"})`,
+            `[sentinel] hub${env.isDefault ? "" : ` (${env.id})`}: ${env.config.hub.ingress?.pairingOrigin ?? `https://${env.config.hub.host}`} (max ${env.config.hub.maxSandboxes} sandboxes, provider ${env.config.provider?.type ?? "boat"})`,
           );
         }
       }

@@ -249,9 +249,8 @@ export class HubMcpOAuthHandler {
   }
 
   /** Returns a Response if the request matches an MCP OAuth / discovery path, else null. */
-  async handleHttp(req: Request, url: URL): Promise<Response | null> {
+  async handleHttp(req: Request, url: URL, origin = requestOrigin(req, this.config.hub?.host)): Promise<Response | null> {
     const path = url.pathname;
-    const origin = requestOrigin(req, this.config.hub?.host);
     const resource = `${origin}/mcp`;
 
     if (

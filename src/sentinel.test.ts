@@ -1523,6 +1523,42 @@ describe("MCP server handlers", () => {
 });
 
 describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", () => {
+  test("an embedded Hub only routes declared authorities and derives OAuth metadata from the match", async () => {
+    const config = makeTestConfig();
+    const direct = "http://direct.example.test:8444";
+    const publicOrigin = "https://hub.example.test:8443";
+    config.hub = { host: "hub.example.test", label: "Hub", maxSandboxes: 2 };
+    const handle = createSentinelServer(config, new MockBoat(), {
+      startBackgroundLoops: false,
+      hubIngress: { origins: [publicOrigin, direct], pairingOrigin: direct, forwardWatchdog: true },
+    });
+    cleanups.push(() => handle.stop());
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const path = "/.well-known/t3/environment";
+    for (const host of ["hub.example.test", "hub.example.test.:8443", "hub.example.test:8444", "localhost", "127.0.0.1"]) {
+      expect((await fetch(base + path, { headers: { host } })).status).toBe(404);
+    }
+    expect((await fetch(base + path)).status).toBe(404);
+    for (const origin of [publicOrigin, direct]) {
+      const headers = { host: new URL(origin).host, "x-forwarded-host": "untrusted.example.test", "x-forwarded-proto": "https" };
+      expect(await (await fetch(base + path, { headers })).json()).toMatchObject({
+        environmentId: handle.state.getHub()!.environmentId,
+      });
+      expect(await (await fetch(base + "/.well-known/oauth-protected-resource/mcp", { headers })).json()).toMatchObject({
+        resource: origin + "/mcp",
+      });
+      const challenge = await fetch(base + "/mcp", { method: "POST", headers });
+      expect(challenge.status).toBe(401);
+      expect(challenge.headers.get("www-authenticate")).toContain(origin + "/.well-known/oauth-protected-resource/mcp");
+      expect((await fetch(base + "/internal/watchdog", { method: "POST", headers })).status).toBe(401);
+    }
+    const pair = { method: "POST", headers: { authorization: `Bearer ${config.controlSecret}`, "content-type": "application/json" }, body: '{"slot":"hub"}' };
+    expect((await fetch(base + "/api/pair", { ...pair, headers: { ...pair.headers, host: new URL(direct).host } })).status).toBe(404);
+    const localPair = await handle.control.handle(new Request(base + "/api/pair", pair));
+    expect(localPair.status).toBe(200);
+    expect(new URL((await localPair.json()).url).origin).toBe(direct);
+  });
+
   const cleanups: Array<() => void> = [];
   afterEach(() => {
     while (cleanups.length) cleanups.pop()!();
