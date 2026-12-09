@@ -17,7 +17,7 @@ import {
   rateLimitedResponse,
   type AuthRateLimiter,
 } from "./security.ts";
-import { buildAutoProjectConfig, type StateStore } from "./state.ts";
+import { buildAutoProjectConfig, countsTowardHubLimit, type HubSandboxRecord, type StateStore } from "./state.ts";
 import type { SelfUpdater } from "./self-update.ts";
 
 export type ControlEnvironment = EnvironmentRuntime;
@@ -326,6 +326,7 @@ export class ControlPlane {
         });
         const baseBake = state.getBake("base");
         const hubState = state.getHub();
+        const hubSandboxes = state.listHubSandboxes();
         const hubInfo =
           config.hub && hubState
             ? {
@@ -336,7 +337,9 @@ export class ControlPlane {
                 maxParkedSandboxes: config.hub.maxParkedSandboxes ?? DEFAULT_MAX_PARKED_SANDBOXES,
                 parkedTtlHours: config.boat.parkedTtlHours ?? DEFAULT_PARKED_TTL_HOURS,
                 pairedClients: hubState.clients.map((c) => ({ id: c.id, label: c.label, pairedAt: c.pairedAt })),
-                sandboxes: state.listHubSandboxes().map((sb) => ({
+                activeCount: hubSandboxes.filter((sb) => countsTowardHubLimit(sb)).length,
+                parkedCount: hubSandboxes.filter(isParkedHubSandbox).length,
+                sandboxes: hubSandboxes.map((sb) => ({
                   sandboxId: sb.sandboxId,
                   project: sb.project,
                   phase: sb.phase,
@@ -362,6 +365,7 @@ export class ControlPlane {
             capabilities: Array.from(provider.capabilities),
           },
           t3: config.t3,
+          defaultSize: config.boat.defaultSize,
           wakePolicy: config.wakePolicy,
           baseSnapshot: {
             name: config.boat.baseSnapshot,
@@ -738,22 +742,31 @@ export class ControlPlane {
     provider: string;
     isDefault: boolean;
     running: number;
+    active: number;
     parked: number;
     maxSandboxes: number;
     t3Version: string;
   }> {
-    return Array.from(this.environments.values()).map((env) => ({
-      id: env.id,
-      label: env.label,
-      host: env.host,
-      provider: env.config.provider?.type ?? env.provider?.name ?? env.lifecycle.getProvider().name,
-      isDefault: env.isDefault,
-      running: env.state.listHubSandboxes().filter((sb) => sb.phase === "running").length,
-      parked: env.state.listHubSandboxes().filter((sb) => sb.phase === "sleeping" && sb.parkedAt).length,
-      maxSandboxes: env.config.hub?.maxSandboxes ?? 0,
-      t3Version: env.config.t3.version,
-    }));
+    return Array.from(this.environments.values()).map((env) => {
+      const sandboxes = env.state.listHubSandboxes();
+      return {
+        id: env.id,
+        label: env.label,
+        host: env.host,
+        provider: env.config.provider?.type ?? env.provider?.name ?? env.lifecycle.getProvider().name,
+        isDefault: env.isDefault,
+        running: sandboxes.filter((sb) => sb.phase === "running").length,
+        active: sandboxes.filter((sb) => countsTowardHubLimit(sb)).length,
+        parked: sandboxes.filter(isParkedHubSandbox).length,
+        maxSandboxes: env.config.hub?.maxSandboxes ?? 0,
+        t3Version: env.config.t3.version,
+      };
+    });
   }
+}
+
+function isParkedHubSandbox(sb: HubSandboxRecord): boolean {
+  return sb.phase === "sleeping" && Boolean(sb.parkedAt);
 }
 
 function isLoopbackHost(hostHeader: string | null): boolean {
@@ -792,9 +805,27 @@ function renderDashboardHtml(config: SentinelConfig): string {
     .badge.provisioning { border-color: var(--blue); color: var(--blue); }
     .badge.empty { color: var(--muted); }
     .meta { color: var(--muted); font-size: 0.8rem; margin-top: 4px; word-break: break-all; }
-    .toast { margin: 10px 0; padding: 10px 12px; border-radius: 8px; background: #1e293b; font-size: 0.85rem; white-space: pre-wrap; display: none; }
+    .toast { margin: 10px 0; padding: 10px 12px; border-radius: 8px; background: #1e293b; font-size: 0.85rem; white-space: pre-wrap; overflow-wrap: anywhere; display: none; }
     .toast.show { display: block; }
     label.chk { display: inline-flex; align-items: center; gap: 6px; font-size: 0.82rem; color: var(--muted); cursor: pointer; }
+    .env-bar { padding: 10px; }
+    .env-bar-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 0 4px 8px; }
+    .env-bar-head h2 { margin: 0; font-size: 0.8rem; color: var(--muted); font-weight: 600; letter-spacing: 0.02em; }
+    .env-tabs { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+    .env-tab { display: flex; flex-direction: column; align-items: stretch; gap: 6px; text-align: left; min-width: 0; padding: 10px 12px; border-radius: 10px; background: #101218; border: 1px solid var(--border); color: var(--fg); transition: border-color .15s, background .15s; }
+    .env-tab:hover { border-color: #3a4050; }
+    .env-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .env-tab[aria-selected="true"] { border-color: var(--accent); background: rgba(245, 158, 11, 0.08); box-shadow: inset 3px 0 0 var(--accent); }
+    .env-tab-label { font-weight: 600; font-size: 0.92rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .env-tab .badge { flex-shrink: 0; color: var(--muted); }
+    .env-tab-stats { display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap; font-size: 0.78rem; color: var(--muted); }
+    .env-dot { width: 7px; height: 7px; border-radius: 50%; background: #3a4050; display: inline-block; margin-right: 5px; vertical-align: middle; }
+    .env-dot.live { background: var(--green); }
+    .env-parked { color: var(--accent); }
+    #envScoped { transition: opacity .15s; }
+    #envScoped.switching { opacity: 0.45; pointer-events: none; }
+    .pair-banner .row-left { flex: 1; min-width: 0; }
+    .pair-banner input { flex: 1; min-width: 0; width: 100%; }
   </style>
 </head>
 <body>
@@ -835,26 +866,33 @@ function renderDashboardHtml(config: SentinelConfig): string {
 
   <div id="dashboardContent" style="display:none">
     <div id="selfUpdate"></div>
+    <div id="envSwitcher" class="card env-bar" style="display:none"></div>
+    <div id="pairBanner"></div>
+    <div id="envScoped">
     <div id="boatOAuth"></div>
     <div id="hub"></div>
 
     <div class="card">
-      <h2>+ Add GitHub Repo (no YAML edits)</h2>
+      <div class="row" style="margin-bottom:10px;justify-content:flex-start">
+        <h2 style="margin:0">+ Add GitHub Repo (no YAML edits)</h2>
+        <span id="repoEnvBadge" class="badge provisioning" style="display:none"></span>
+      </div>
       <div class="row" style="margin-bottom:8px">
         <input id="repoInput" type="text" placeholder="owner/repo or https://github.com/owner/repo.git" style="flex:2;min-width:220px" />
         <select id="repoSize">
           <option value="">Size: ${defaultSize} (default)</option>
-          <option value="default">default (2vCPU/4GB)</option>
+          <option value="default">default</option>
           <option value="medium">medium</option>
-          <option value="large">large (4vCPU/8GB)</option>
+          <option value="large">large</option>
         </select>
         <button class="primary" onclick="addRepo()">Add &amp; Bake</button>
       </div>
-      <label class="chk"><input id="repoBake" type="checkbox" checked /> Immediately bake immutable <code>env-&lt;repo&gt;</code> snapshot</label>
+      <label class="chk"><input id="repoBake" type="checkbox" checked /> <span id="repoBakeText">Immediately bake immutable <code>env-&lt;repo&gt;</code> snapshot</span></label>
     </div>
 
     <div id="projects"></div>
     <div id="slots"></div>
+    </div>
   </div>
 
   <script>
@@ -876,8 +914,37 @@ function renderDashboardHtml(config: SentinelConfig): string {
         body: body ? JSON.stringify(body) : undefined,
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      if (!res.ok) {
+        const err = new Error(data.error || ('HTTP ' + res.status));
+        err.status = res.status;
+        throw err;
+      }
       return data;
+    }
+    // Multi-environment selection. Environment-scoped calls carry selectedEnvId; whole-process
+    // routes (/api/self-update/*, /api/jobs/:id) never do (the backend rejects env there).
+    let selectedEnvId = new URLSearchParams(window.location.search).get('env') || null;
+    // True once the user (URL ?env=, OAuth return, tab click) picked an environment: such a selection is
+    // forwarded even before /api/status says how many environments exist. Single-env pages never send env.
+    let explicitEnvSelection = Boolean(selectedEnvId);
+    let environments = [];
+    let loadSeq = 0;
+    let inFlightLoad = null; // { seq, envId } of the newest /api/status request still pending
+    let envSwitchCount = 0;
+    let fallbackAttemptedForEnv = null;
+    function isMultiEnv() { return environments.length > 1; }
+    function activeEnv() { return environments.find(e => e.id === selectedEnvId) || null; }
+    function shouldSendEnv() { return Boolean(selectedEnvId && (isMultiEnv() || explicitEnvSelection)); }
+    function withEnv(body) { return shouldSendEnv() ? { ...(body || {}), env: selectedEnvId } : body; }
+    function envQuery() { return shouldSendEnv() ? '?env=' + encodeURIComponent(selectedEnvId) : ''; }
+    // sessionStorage is best-effort: it can throw (private mode, quota, disabled storage).
+    function sessionGet(key) { try { return sessionStorage.getItem(key); } catch { return null; } }
+    function sessionSet(key, value) { try { sessionStorage.setItem(key, value); } catch {} }
+    function sessionRemove(key) { try { sessionStorage.removeItem(key); } catch {} }
+    function setEnvParam(id) {
+      const u = new URL(window.location.href);
+      if (id) u.searchParams.set('env', id); else u.searchParams.delete('env');
+      history.replaceState(history.state, '', u.pathname + u.search + u.hash);
     }
     async function pollJob(jobId) {
       while (true) {
@@ -959,10 +1026,112 @@ function renderDashboardHtml(config: SentinelConfig): string {
       renderAuthUi();
       if (authState.user || tokenEl.value.trim()) await load();
     }
-    async function load() {
+    let renderedEnvIds = null;
+    function renderEnvSwitcher() {
+      const el = document.getElementById('envSwitcher');
+      const panel = document.getElementById('envScoped');
+      if (!isMultiEnv()) {
+        el.style.display = 'none';
+        el.innerHTML = '';
+        renderedEnvIds = null;
+        panel.removeAttribute('role');
+        panel.removeAttribute('aria-labelledby');
+        return;
+      }
+      el.style.display = 'block';
+      const ids = JSON.stringify(environments.map(e => e.id));
+      // Rebuild only when the set of environments changes; otherwise update in place so focus survives polls.
+      if (ids !== renderedEnvIds) {
+        renderedEnvIds = ids;
+        el.innerHTML = \`
+          <div class="env-bar-head">
+            <h2 id="envSwitcherTitle">Environment</h2>
+            <span class="meta" style="margin:0" data-role="env-count"></span>
+          </div>
+          <div class="env-tabs" role="tablist" aria-labelledby="envSwitcherTitle">
+            \${environments.map((e, i) => \`<button type="button" class="env-tab" role="tab" id="envTab-\${i}" aria-controls="envScoped" data-env-id="\${esc(e.id)}">
+              <span class="env-tab-label" data-role="label"></span>
+              <span class="env-tab-stats">
+                <span class="badge" data-role="provider"></span>
+                <span><span class="env-dot" data-role="dot"></span><span data-role="count"></span></span>
+                <span class="env-parked" data-role="parked"></span>
+              </span>
+            </button>\`).join('')}
+          </div>
+        \`;
+      }
+      el.querySelector('[data-role="env-count"]').textContent = environments.length + ' configured';
+      const tabs = el.querySelectorAll('.env-tab');
+      environments.forEach((e, i) => {
+        const tab = tabs[i];
+        const active = e.id === selectedEnvId;
+        const parked = Number(e.parked) || 0;
+        tab.setAttribute('aria-selected', active ? 'true' : 'false');
+        tab.tabIndex = active ? 0 : -1;
+        tab.title = e.host || e.id;
+        tab.querySelector('[data-role="label"]').textContent = e.label || e.id;
+        tab.querySelector('[data-role="provider"]').textContent = e.provider || 'provider';
+        tab.querySelector('[data-role="dot"]').classList.toggle('live', Number(e.active) > 0);
+        tab.querySelector('[data-role="count"]').textContent = (Number(e.active) || 0) + ' / ' + (Number(e.maxSandboxes) || 0) + ' VMs';
+        const parkedEl = tab.querySelector('[data-role="parked"]');
+        parkedEl.textContent = parked > 0 ? parked + ' parked' : '';
+        parkedEl.style.display = parked > 0 ? '' : 'none';
+        if (active) {
+          panel.setAttribute('role', 'tabpanel');
+          panel.setAttribute('aria-labelledby', tab.id);
+        }
+      });
+    }
+    function renderRepoEnvHint() {
+      const badge = document.getElementById('repoEnvBadge');
+      const text = document.getElementById('repoBakeText');
+      const env = isMultiEnv() ? activeEnv() : null;
+      if (env) {
+        badge.style.display = 'inline-block';
+        badge.textContent = 'into ' + (env.label || env.id);
+      } else {
+        badge.style.display = 'none';
+        badge.textContent = '';
+      }
+      text.innerHTML = env && !env.isDefault
+        ? 'Immediately bake immutable golden snapshot'
+        : 'Immediately bake immutable <code>env-&lt;repo&gt;</code> snapshot';
+    }
+    function selectEnv(id) {
+      if (!id || id === selectedEnvId) return;
+      selectedEnvId = id;
+      explicitEnvSelection = true;
+      envSwitchCount++;
+      setEnvParam(id);
+      renderEnvSwitcher();
+      renderRepoEnvHint();
+      document.getElementById('pairBanner').innerHTML = '';
+      document.getElementById('envScoped').classList.add('switching');
+      load();
+    }
+    async function load(opts) {
       if (!authState.user && !tokenEl.value.trim()) return;
+      const requestedEnv = selectedEnvId;
+      // Background ticks never supersede a pending load for the same environment (slow /api/status would
+      // otherwise be discarded every 8s and never paint). User-initiated loads always supersede.
+      if (opts && opts.isPoll && inFlightLoad && inFlightLoad.envId === requestedEnv) return;
+      const seq = ++loadSeq;
+      const query = envQuery();
+      inFlightLoad = { seq, envId: requestedEnv };
+      let retryDefault = false;
       try {
-        const data = await api('/api/status');
+        const data = await api('/api/status' + query);
+        // A newer load() (env switch or poll) superseded this one: never let a stale response repaint.
+        if (seq !== loadSeq) return;
+        fallbackAttemptedForEnv = null;
+        environments = Array.isArray(data.environments) ? data.environments : [];
+        selectedEnvId = data.activeEnvironmentId || requestedEnv;
+        document.getElementById('repoSize').options[0].textContent = 'Size: ' + (data.defaultSize || 'default') + ' (default)';
+        document.getElementById('envScoped').classList.remove('switching');
+        renderEnvSwitcher();
+        renderRepoEnvHint();
+        const envInfo = activeEnv();
+        const providerName = (envInfo && envInfo.provider) || (data.provider && data.provider.name) || '';
         // -1. Sentinel Self-Update banner (shows when update available)
         const su = data.selfUpdate;
         if (su && su.updateAvailable) {
@@ -971,13 +1140,13 @@ function renderDashboardHtml(config: SentinelConfig): string {
               <div class="row">
                 <div class="row-left">
                   <strong>Sentinel Update Available</strong>
-                  <span class="badge running">\${esc(su.currentCommit || '?')} → \${esc(su.latestCommit || '?')} (\${su.commitsBehind} commit\${su.commitsBehind === 1 ? '' : 's'})</span>
+                  <span class="badge running">\${esc(su.currentCommit || '?')} → \${esc(su.latestCommit || '?')} (\${Number(su.commitsBehind) || 0} commit\${su.commitsBehind === 1 ? '' : 's'})</span>
                 </div>
                 <div class="row-left">
-                  <button class="primary sm" onclick="applySelfUpdate()">Update &amp; Restart</button>
+                  <button class="primary sm" data-action="self-update">Update &amp; Restart</button>
                 </div>
               </div>
-              <div class="meta">\${su.autoApply ? 'Auto-update is enabled (will apply automatically when idle).' : 'Click Update & Restart to apply now.'}</div>
+              <div class="meta">\${su.autoApply ? 'Auto-update is enabled (will apply automatically when idle).' : 'Click Update & Restart to apply now.'}\${isMultiEnv() ? ' Applies to the whole Sentinel process (all environments).' : ''}</div>
             </div>
           \`;
         } else {
@@ -998,14 +1167,14 @@ function renderDashboardHtml(config: SentinelConfig): string {
                 </div>
                 <div class="row-left">
                   \${oa.connected
-                    ? \`<button class="sm" onclick="startBoatOAuth()">Reconnect</button><button class="danger sm" onclick="disconnectBoatOAuth()">Disconnect</button>\`
-                    : \`<button class="primary sm" onclick="startBoatOAuth()">Sign in with Boat</button>\`}
+                    ? \`<button class="sm" data-action="oauth-start">Reconnect</button><button class="danger sm" data-action="oauth-disconnect">Disconnect</button>\`
+                    : \`<button class="primary sm" data-action="oauth-start">Sign in with Boat</button>\`}
                 </div>
               </div>
               \${oa.connected && (oa.orgs || []).length > 0 ? \`
                 <div class="row" style="margin-top:8px">
                   <span class="meta" style="margin:0">Active Boat org:</span>
-                  <select onchange="setBoatOrg(this.value)">
+                  <select data-action="set-org">
                     <option value="">Personal / Default</option>
                     \${orgOptions}
                   </select>
@@ -1020,22 +1189,28 @@ function renderDashboardHtml(config: SentinelConfig): string {
         if (data.hub) {
           const h = data.hub;
           const sbs = h.sandboxes || [];
+          const paired = (h.pairedClients || []).length;
+          // Server-computed with countsTowardHubLimit (running + provisioning + unparked sleeping).
+          const active = Number(h.activeCount) || 0;
+          const parked = Number(h.parkedCount) || 0;
           document.getElementById('hub').innerHTML = \`
             <div class="card">
               <div class="row">
                 <div class="row-left">
                   <strong>Hub: \${esc(h.label)}</strong>
-                  <span class="badge running">\${sbs.length} / \${h.maxSandboxes} VMs</span>
-                  <span class="badge">\${h.pairedClients.length} paired device\${h.pairedClients.length === 1 ? '' : 's'}</span>
+                  \${providerName ? \`<span class="badge provisioning">\${esc(providerName)}</span>\` : ''}
+                  <span class="badge running">\${active} / \${Number(h.maxSandboxes) || 0} VMs</span>
+                  \${parked > 0 ? \`<span class="badge sleeping">\${parked} parked</span>\` : ''}
+                  <span class="badge">\${paired} paired device\${paired === 1 ? '' : 's'}</span>
                 </div>
                 <div class="row-left">
-                  <button class="primary sm" onclick="pair('hub')">Pair Device</button>
-                  \${sbs.length > 0 ? \`<button class="danger sm" onclick="act('/api/reset',{slot:'hub'})">Destroy All</button>\` : ''}
+                  <button class="primary sm" data-action="pair" data-slot="hub">Pair Device</button>
+                  \${sbs.length > 0 ? '<button class="danger sm" data-action="reset" data-slot="hub">Destroy All</button>' : ''}
                 </div>
               </div>
-              <div class="meta">\${esc(h.url)} · default size: \${esc(data.t3?.channel || '')} · pending deletes: \${data.pendingDeletes}</div>
+              <div class="meta">\${esc(h.url)} · default size: \${esc(data.defaultSize || '')} · channel: \${esc(data.t3?.channel || '')} · pending deletes: \${Number(data.pendingDeletes) || 0}</div>
               \${sbs.length === 0
-                ? '<div class="meta" style="margin-top:10px">No active sandboxes ($0/hr). Start a chat in T3 Code Desktop or Mobile to auto-spawn a fresh Boat VM.</div>'
+                ? '<div class="meta" style="margin-top:10px">No active sandboxes ($0/hr). Start a chat in T3 Code Desktop or Mobile to auto-spawn a fresh sandbox VM.</div>'
                 : sbs.map(sb => \`
                   <div class="subcard">
                     <div class="row">
@@ -1044,7 +1219,7 @@ function renderDashboardHtml(config: SentinelConfig): string {
                         <span class="badge \${esc(sb.phase)}">\${esc(sb.phase)}</span>
                         <span class="meta" style="margin:0">\${esc(sb.sandboxId)}</span>
                       </div>
-                      <button class="danger sm" onclick="act('/api/reset',{slot:'hub:\${esc(sb.sandboxId)}'})">Destroy</button>
+                      <button class="danger sm" data-action="reset" data-slot="hub:\${esc(sb.sandboxId)}">Destroy</button>
                     </div>
                     <div class="meta">threads: \${(sb.threadIds || []).length}\${sb.klavAgent ? ' · klav: ' + esc(sb.klavAgent) : ''} · created: \${sb.createdAt ? new Date(sb.createdAt).toLocaleTimeString() : '-'}</div>
                   </div>
@@ -1061,7 +1236,7 @@ function renderDashboardHtml(config: SentinelConfig): string {
           <div class="card">
             <div class="row" style="margin-bottom:8px">
               <h2 style="margin:0">Projects &amp; Immutable Golden Snapshots</h2>
-              <button class="sm" onclick="bake('base')">Bake \${esc(base.name || 'base-t3')}</button>
+              <button class="sm" data-action="bake" data-target="base">Bake \${esc(base.name || 'base-t3')}</button>
             </div>
             <div class="meta">Base: \${esc(base.name || 'base-t3')} · \${esc(base.t3Version || 'not baked')} · \${base.lastBakeAt ? new Date(base.lastBakeAt).toLocaleString() : 'never'}</div>
             \${(data.projects || []).map(p => \`
@@ -1074,8 +1249,8 @@ function renderDashboardHtml(config: SentinelConfig): string {
                     \${p.dynamic ? '<span class="badge">dynamic</span>' : ''}
                   </div>
                   <div class="row-left">
-                    <button class="sm" onclick="bake('\${esc(p.name)}')">Bake</button>
-                    \${p.dynamic ? \`<button class="danger sm" onclick="removeProject('\${esc(p.name)}')">Remove</button>\` : ''}
+                    <button class="sm" data-action="bake" data-target="\${esc(p.name)}">Bake</button>
+                    \${p.dynamic ? \`<button class="danger sm" data-action="remove-project" data-name="\${esc(p.name)}">Remove</button>\` : ''}
                   </div>
                 </div>
                 <div class="meta">\${p.repo ? esc(p.repo) + ' · ' : ''}last bake: \${p.lastBakeAt ? new Date(p.lastBakeAt).toLocaleString() : 'not baked yet'}\${p.klavProject ? ' · klav: ' + esc(p.klavProject) : ''}</div>
@@ -1094,13 +1269,13 @@ function renderDashboardHtml(config: SentinelConfig): string {
                   <div class="row">
                     <strong>\${esc(s.label)} <span class="badge \${esc(s.phase)}">\${esc(s.phase)}</span></strong>
                     <div class="row-left">
-                      \${s.phase === 'sleeping' ? \`<button class="sm" onclick="act('/api/wake',{slot:'\${esc(s.name)}',async:true},true)">Wake</button>\` : ''}
-                      \${s.phase === 'running' ? \`<button class="sm" onclick="act('/api/sleep',{slot:'\${esc(s.name)}'})">Sleep</button>\` : ''}
-                      \${s.sandboxId ? \`<button class="danger sm" onclick="act('/api/reset',{slot:'\${esc(s.name)}'})">Reset</button>\` : ''}
-                      <button class="sm" onclick="pair('\${esc(s.name)}')">Pair</button>
+                      \${s.phase === 'sleeping' ? \`<button class="sm" data-action="wake" data-slot="\${esc(s.name)}">Wake</button>\` : ''}
+                      \${s.phase === 'running' ? \`<button class="sm" data-action="sleep" data-slot="\${esc(s.name)}">Sleep</button>\` : ''}
+                      \${s.sandboxId ? \`<button class="danger sm" data-action="reset" data-slot="\${esc(s.name)}">Reset</button>\` : ''}
+                      <button class="sm" data-action="pair" data-slot="\${esc(s.name)}">Pair</button>
                     </div>
                   </div>
-                  <div class="meta">\${esc(s.url)} · project: \${esc(s.project || 'free')} · paired: \${s.pairedClients.length}</div>
+                  <div class="meta">\${esc(s.url)} · project: \${esc(s.project || 'free')} · paired: \${(s.pairedClients || []).length}</div>
                   \${s.lastError ? \`<div class="meta" style="color:#fca5a5">Error: \${esc(s.lastError)}</div>\` : ''}
                 </div>
               \`).join('')}
@@ -1109,31 +1284,50 @@ function renderDashboardHtml(config: SentinelConfig): string {
         } else {
           document.getElementById('slots').innerHTML = '';
         }
-      } catch (e) { toast('Error: ' + e.message); }
+      } catch (e) {
+        if (seq !== loadSeq) return;
+        document.getElementById('envScoped').classList.remove('switching');
+        if (query && e.status === 400 && /^Unknown environment/.test(e.message) && fallbackAttemptedForEnv !== requestedEnv) {
+          // Bad/stale ?env= (or an environment removed since): drop it and retry against the default environment.
+          fallbackAttemptedForEnv = requestedEnv;
+          selectedEnvId = null;
+          explicitEnvSelection = false;
+          setEnvParam(null);
+          toast('Environment "' + requestedEnv + '" is not configured; showing the default environment.');
+          retryDefault = true;
+        } else {
+          toast('Error: ' + e.message);
+        }
+      } finally {
+        if (inFlightLoad && inFlightLoad.seq === seq) inFlightLoad = null;
+      }
+      if (retryDefault) return load();
     }
     async function addRepo() {
       const repo = document.getElementById('repoInput').value.trim();
       const size = document.getElementById('repoSize').value || undefined;
       const bakeNow = document.getElementById('repoBake').checked;
       if (!repo) return toast('Enter owner/repo or git URL first.');
-      toast('Adding ' + repo + (bakeNow ? ' and baking immutable snapshot (1-3 min)...' : '...'));
+      const env = isMultiEnv() ? activeEnv() : null;
+      const where = env ? ' to ' + (env.label || env.id) : '';
+      toast('Adding ' + repo + where + (bakeNow ? ' and baking immutable snapshot (1-3 min)...' : '...'));
       try {
-        const res = await api('/api/projects', { repo, size, bake: bakeNow });
+        const res = await api('/api/projects', withEnv({ repo, size, bake: bakeNow }));
         document.getElementById('repoInput').value = '';
         load();
         if (res.jobId) {
           const r = await pollJob(res.jobId);
-          toast('Project "' + res.name + '" added & snapshot ' + r.snapshot + ' ready!');
+          toast('Project "' + res.name + '" added' + where + ' & snapshot ' + r.snapshot + ' ready!');
           load();
         } else {
-          toast('Project "' + res.name + '" added (pushed live to T3 Code).');
+          toast('Project "' + res.name + '" added' + where + ' (pushed live to T3 Code).');
         }
       } catch (e) { toast('Error: ' + e.message); }
     }
     async function removeProject(name) {
       if (!confirm('Remove dynamic project "' + name + '"?')) return;
       try {
-        await api('/api/projects/' + encodeURIComponent(name), null, 'DELETE');
+        await api('/api/projects/' + encodeURIComponent(name) + envQuery(), null, 'DELETE');
         toast('Removed project "' + name + '".');
         load();
       } catch (e) { toast('Error: ' + e.message); }
@@ -1141,23 +1335,57 @@ function renderDashboardHtml(config: SentinelConfig): string {
     async function act(ep, body, isJob) {
       toast('Running ' + ep + '...');
       try {
-        const r = await api(ep, body);
+        const r = await api(ep, withEnv(body));
         if (isJob && r.jobId) await pollJob(r.jobId);
         toast('Done.');
         load();
       } catch (e) { toast('Error: ' + e.message); }
     }
     async function pair(slot) {
+      const targetEnvId = selectedEnvId;
+      const switchAt = envSwitchCount;
+      // The user switched environments while /api/pair was pending: drop the old environment's link.
+      const stale = () => envSwitchCount !== switchAt || (targetEnvId !== null && selectedEnvId !== targetEnvId);
       try {
-        const r = await api('/api/pair', { slot });
-        await navigator.clipboard?.writeText(r.url).catch(() => {});
-        toast('Pairing link (copied, valid 15 min):\\n' + r.url);
-      } catch (e) { toast('Error: ' + e.message); }
+        const env = isMultiEnv() ? activeEnv() : null;
+        const r = await api('/api/pair', withEnv({ slot }));
+        if (stale()) return;
+        const copied = await (navigator.clipboard ? navigator.clipboard.writeText(r.url).then(() => true, () => false) : Promise.resolve(false));
+        if (stale()) return;
+        let host = '';
+        try { host = new URL(r.url).host; } catch {}
+        const target = (env ? (env.label || env.id) + ' · ' : '') + (host || slot);
+        const expires = r.expiresAt ? new Date(r.expiresAt).toLocaleTimeString() : '15 min';
+        document.getElementById('pairBanner').innerHTML = \`
+          <div class="card pair-banner">
+            <div class="row" style="margin-bottom:8px">
+              <div class="row-left">
+                <strong>Pair a device</strong>
+                <span class="badge provisioning">\${esc(target)}</span>
+              </div>
+              <button class="sm" data-action="dismiss-pair" aria-label="Dismiss pairing link">Dismiss</button>
+            </div>
+            <div class="row">
+              <div class="row-left"><input id="pairUrl" type="text" readonly value="\${esc(r.url)}" aria-label="Pairing link" /></div>
+              <button class="primary sm" data-action="copy-pair">Copy</button>
+            </div>
+            <div class="meta">Single-use link · valid until \${esc(expires)}\${copied ? ' · copied to clipboard' : ''}</div>
+          </div>
+        \`;
+        toast('Pairing link for ' + target + (copied ? ' copied to clipboard (valid 15 min).' : ' ready below (valid 15 min).'));
+      } catch (e) { if (!stale()) toast('Error: ' + e.message); }
+    }
+    async function copyPairUrl() {
+      const input = document.getElementById('pairUrl');
+      if (!input) return;
+      input.select();
+      const ok = navigator.clipboard ? await navigator.clipboard.writeText(input.value).then(() => true, () => false) : false;
+      toast(ok ? 'Pairing link copied.' : 'Select the link and copy it manually.');
     }
     async function bake(target) {
       toast('Baking immutable snapshot for ' + target + ' (1-4 min)...');
       try {
-        const started = await api('/api/bake', { target, async: true });
+        const started = await api('/api/bake', withEnv({ target, async: true }));
         const r = await pollJob(started.jobId);
         toast('Snapshot ' + r.snapshot + ' updated (' + r.t3Version + ').');
         load();
@@ -1166,6 +1394,7 @@ function renderDashboardHtml(config: SentinelConfig): string {
     async function applySelfUpdate() {
       try {
         toast('Updating Sentinel and restarting...');
+        // Whole-process route: never carries env.
         const r = await api('/api/self-update/apply', { force: false });
         if (r.deferred) return toast('Update deferred: ' + (r.reason || 'busy'));
         if (r.updated) toast('Updated ' + (r.fromCommit || '') + ' → ' + (r.toCommit || '') + '. Restarting...');
@@ -1174,13 +1403,14 @@ function renderDashboardHtml(config: SentinelConfig): string {
     }
     async function startBoatOAuth() {
       try {
-        const r = await api('/api/boat/oauth/start', {});
+        const r = await api('/api/boat/oauth/start', withEnv({}));
+        if (shouldSendEnv()) sessionSet('t3_sentinel_oauth_env', selectedEnvId);
         window.location.href = r.url;
       } catch (e) { toast('Error: ' + e.message); }
     }
     async function setBoatOrg(org) {
       try {
-        await api('/api/boat/oauth/org', { org: org || null });
+        await api('/api/boat/oauth/org', withEnv({ org: org || null }));
         toast('Updated active Boat organization.');
         load();
       } catch (e) { toast('Error: ' + e.message); }
@@ -1188,18 +1418,63 @@ function renderDashboardHtml(config: SentinelConfig): string {
     async function disconnectBoatOAuth() {
       if (!confirm('Disconnect Sign in with Boat and revoke tokens?')) return;
       try {
-        await api('/api/boat/oauth/disconnect', {});
+        await api('/api/boat/oauth/disconnect', withEnv({}));
         toast('Disconnected from Boat.');
         load();
       } catch (e) { toast('Error: ' + e.message); }
     }
+    // Dynamic controls use data-* attributes + delegated listeners (no user values in inline handlers).
+    document.getElementById('dashboardContent').addEventListener('click', (ev) => {
+      const tab = ev.target.closest('[data-env-id]');
+      if (tab) return selectEnv(tab.dataset.envId);
+      const btn = ev.target.closest('button[data-action]');
+      if (!btn) return;
+      const d = btn.dataset;
+      switch (d.action) {
+        case 'pair': return pair(d.slot);
+        case 'reset': return act('/api/reset', { slot: d.slot });
+        case 'wake': return act('/api/wake', { slot: d.slot, async: true }, true);
+        case 'sleep': return act('/api/sleep', { slot: d.slot });
+        case 'bake': return bake(d.target);
+        case 'remove-project': return removeProject(d.name);
+        case 'self-update': return applySelfUpdate();
+        case 'oauth-start': return startBoatOAuth();
+        case 'oauth-disconnect': return disconnectBoatOAuth();
+        case 'copy-pair': return copyPairUrl();
+        case 'dismiss-pair': document.getElementById('pairBanner').innerHTML = ''; return;
+      }
+    });
+    document.getElementById('envSwitcher').addEventListener('keydown', (ev) => {
+      const tab = ev.target.closest('[role="tab"]');
+      if (!tab) return;
+      const tabs = Array.from(document.querySelectorAll('#envSwitcher [role="tab"]'));
+      const i = tabs.indexOf(tab);
+      const next = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: tabs.length - 1 }[ev.key];
+      if (next === undefined) return;
+      ev.preventDefault();
+      const target = tabs[(next + tabs.length) % tabs.length];
+      selectEnv(target.dataset.envId);
+      target.focus();
+    });
+    document.getElementById('dashboardContent').addEventListener('change', (ev) => {
+      if (ev.target.matches('select[data-action="set-org"]')) setBoatOrg(ev.target.value);
+    });
     (function showOAuthNotice() {
       const p = new URLSearchParams(window.location.search);
+      const oauthEnv = sessionGet('t3_sentinel_oauth_env');
+      if (oauthEnv) {
+        sessionRemove('t3_sentinel_oauth_env');
+        if (!selectedEnvId && (p.get('boat_oauth') || p.get('boat_oauth_error'))) {
+          selectedEnvId = oauthEnv;
+          explicitEnvSelection = true;
+          setEnvParam(oauthEnv);
+        }
+      }
       if (p.get('boat_oauth') === 'connected') toast('Connected to Boat via Sign in with Boat (OAuth 2 + PKCE).');
       else if (p.get('boat_oauth_error')) toast('Boat OAuth error: ' + p.get('boat_oauth_error'));
     })();
     boot();
-    setInterval(load, 8000);
+    setInterval(() => load({ isPoll: true }), 8000);
   </script>
 </body>
 </html>`;

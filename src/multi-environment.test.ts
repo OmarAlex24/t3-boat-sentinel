@@ -7,6 +7,7 @@ import { createSentinelServer, controlPathWithEnv, hubT3VersionWarning, parseCon
 import { INSTABOX_MISSING_KEY_MESSAGE } from "./providers/instabox.ts";
 import type { CreateSandboxOptions, ExecResult, SandboxInfo, SandboxProvider } from "./providers/types.ts";
 import { REPO_SYNC_MARKER } from "./repo-sync.ts";
+import { multiConfig } from "./testing/multi-env-config.ts";
 import { HubPortGateway } from "./hub-port-gateway.ts";
 import { handleMcpRequest } from "./mcp.ts";
 import { JobManager } from "./jobs.ts";
@@ -257,55 +258,6 @@ function startFakeVm(tag: string) {
   });
   cleanups.push(() => server.stop(true));
   return { url: `http://127.0.0.1:${server.port}`, seenMethods, projectId, stop: () => server.stop(true) };
-}
-
-function multiConfig(stateDir: string): SentinelConfig {
-  return {
-    domain: "example.com",
-    controlHost: "ctrl.example.com",
-    listenHost: "127.0.0.1",
-    listenPort: 0,
-    stateDir,
-    controlSecret: "ctrl-secret",
-    t3: { version: "0.1.0", channel: "stable", autoUpdateOnWake: false },
-    boat: {
-      defaultSize: "default",
-      baseSnapshot: "base-t3",
-      sleepAfterSecs: 600,
-      archiveGraceSecs: 20,
-      deleteWhen: "archived",
-      archiveAction: "delete",
-      settleAction: "park",
-      reaperIntervalSecs: 300,
-      maxSleepingHours: 0,
-      sandboxPrefix: "t3s-",
-      injectFiles: [],
-    },
-    wakePolicy: "manual",
-    slots: [],
-    projects: {
-      "my-app": {
-        snapshot: "env-my-app",
-        workdir: "/home/user/my-app",
-        bakeCmd: "true",
-      },
-    },
-    environments: {
-      boat: {
-        default: true,
-        host: "boat.test.local",
-        label: "Boat Env",
-        provider: { type: "boat" },
-        maxSandboxes: 3,
-      },
-      instabox: {
-        host: "instabox.test.local",
-        label: "InstaBox Env",
-        provider: { type: "instabox", apiKey: "test-key" },
-        maxSandboxes: 2,
-      },
-    },
-  } as SentinelConfig;
 }
 
 async function pairAndConnect(handle: SentinelServerHandle, controlHost: string, host: string, env?: string) {
