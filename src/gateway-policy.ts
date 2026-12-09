@@ -92,6 +92,22 @@ export interface GatewayRuntimePolicy {
   deletionInProgressMessage?: string;
 }
 
+export interface GatewayExternalThread {
+  id: string;
+  shell: Record<string, unknown>;
+  projection: Record<string, unknown>;
+}
+
+export interface GatewayExternalThreadsPolicy {
+  reserves(id: unknown): boolean;
+  targets(payload: unknown): boolean;
+  targetsQuery?(key: string, value: string): boolean;
+  readOnlyMessage?: string;
+  readOnlyCode?: string;
+  unavailableMessage?: string;
+  snapshotViaSocketCode?: string;
+}
+
 export interface GatewayPresentationPolicy {
   serverConfig?(): {
     settings: Record<string, unknown>;
@@ -105,5 +121,6 @@ export interface GatewayPolicy {
   catalog?: GatewayCatalogPolicy;
   access?: GatewayAccessPolicy;
   runtime?: GatewayRuntimePolicy;
+  externalThreads?: GatewayExternalThreadsPolicy;
   presentation?: GatewayPresentationPolicy;
 }

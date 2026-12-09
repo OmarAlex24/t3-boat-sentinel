@@ -1161,6 +1161,9 @@ export class HubMcpHandler {
     caller: HubMcpCaller,
   ): Promise<Record<string, unknown>> {
     const policy = this.config.gatewayPolicy;
+    if (policy?.externalThreads?.targets(args)) {
+      throw new HubMcpToolError("capability_denied", policy.externalThreads.readOnlyMessage ?? "External threads are read-only.");
+    }
     const denial = policy?.access?.mcpDenied?.(name, args);
     if (denial) throw new HubMcpToolError(denial.code, denial.message);
     switch (name) {

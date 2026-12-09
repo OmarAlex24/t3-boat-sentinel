@@ -47,7 +47,7 @@ import {
   type SentinelConfig,
 } from "./config.ts";
 import type {
-  GatewayGuestConnection, GatewayGuestReads, GatewayThreadMaintenance, GatewayThreadSandbox,
+  GatewayExternalThread, GatewayGuestConnection, GatewayGuestReads, GatewayThreadMaintenance, GatewayThreadSandbox,
 } from "./gateway-policy.ts";
 import {
   DEFAULT_DISPATCH_TIMEOUT_MS,
@@ -1179,6 +1179,7 @@ export class HubServer {
   private readonly worktreeToSandbox = new Map<string, string>();
   /** Each active chat's sidebar row; stored on disk (`shellStore`) while the chat has a sandbox. */
   private readonly threadShells = new Map<string, Record<string, unknown>>();
+  private readonly externalThreadViews = new Map<string, GatewayExternalThread>();
   private readonly sandboxViews = new WeakMap<HubSandboxRecord, GatewayThreadSandbox>();
   private readonly guestConnections = new WeakMap<HubVmBridge, GatewayGuestConnection>();
   private readonly activityRevisions = new WeakMap<HubSandboxRecord, number>();
@@ -1602,6 +1603,14 @@ export class HubServer {
     return this.config.gatewayPolicy?.runtime;
   }
 
+  private get externalThreadPolicy() {
+    return this.config.gatewayPolicy?.externalThreads;
+  }
+
+  private isExternalThread(id: unknown): id is string {
+    return typeof id === "string" && this.externalThreadPolicy?.reserves(id) === true;
+  }
+
   private isMutation(tag: string, payload: unknown): boolean {
     return this.runtimePolicy?.isMutation?.(tag, payload) ?? true;
   }
@@ -1841,7 +1850,7 @@ export class HubServer {
     const observed = new Set(observedIds);
     const pending = new Set(sb.pendingThreadDeletes);
     for (const id of sb.threadIds) {
-      if (this.threadToSandbox.get(id) !== sb.sandboxId || observed.has(id)) continue;
+      if (this.threadToSandbox.get(id) !== sb.sandboxId || this.isExternalThread(id) || observed.has(id)) continue;
       if (!pending.has(id) && this.threadShells.has(id)) continue;
       if (!pending.has(id)) this.stageMaintenanceDelete(sb, id);
       this.finishMaintenanceDelete(sb.sandboxId, id);
@@ -1869,7 +1878,7 @@ export class HubServer {
     const sb = this.state.getHubSandbox(id);
     const bridge = this.liveGuestBridge(connection);
     const ownsThread = () => sb?.threadIds.includes(threadId) && this.threadToSandbox.get(threadId) === id;
-    if (!sb || !bridge || this.projectKeyFromHubId(sb.hubProjectId) !== sb.project || !ownsThread() ||
+    if (!sb || !bridge || this.projectKeyFromHubId(sb.hubProjectId) !== sb.project || this.isExternalThread(threadId) || !ownsThread() ||
         this.managedIdleBlocked(sb) || this.maintenanceStamp(connection) !== stamp) return false;
     this.threadDeletionFences.add(id);
     bridge.setDeletionFence(true);
@@ -2899,6 +2908,40 @@ export class HubServer {
     });
   }
 
+  updateExternalThreads(input: readonly GatewayExternalThread[]): void {
+    if (!this.externalThreadPolicy) throw new Error("External thread projections are disabled");
+    const views = structuredClone(input).filter((view) =>
+      this.isExternalThread(view.id) && view.shell.id === view.id &&
+      recordValue(view.projection.thread)?.id === view.id &&
+      recordValue(view.projection.thread)?.projectId === view.shell.projectId &&
+      typeof view.shell.projectId === "string" && this.projectKeyFromHubId(view.shell.projectId) !== null &&
+      !this.threadToSandbox.has(view.id) && !this.pendingThreads.has(view.id));
+    const currentIds = new Set(views.map(({ id }) => id));
+    for (const id of this.externalThreadViews.keys()) {
+      if (currentIds.has(id)) continue;
+      this.externalThreadViews.delete(id);
+      this.broadcastShellItem({ kind: "thread.removed", sequence: this.state.nextHubSequence(), location: "active", threadId: id });
+      for (const client of this.clients) {
+        for (const [key, sub] of client.data.localStreams) {
+          if (sub.tag !== "external.subscribeThread" || sub.payload !== id) continue;
+          client.data.localStreams.delete(key);
+          this.sendTypedFailure(client, sub.rawId, "orchestration.subscribeThread", { threadId: id },
+            "This external thread is no longer available.");
+        }
+      }
+    }
+    for (const view of views) {
+      const current = this.externalThreadViews.get(view.id);
+      if (current) {
+        view.shell.lastVisitedAt = current.shell.lastVisitedAt;
+        (view.projection.thread as Record<string, unknown>).lastVisitedAt = current.shell.lastVisitedAt;
+        if (JSON.stringify(view) === JSON.stringify(current)) continue;
+      }
+      this.externalThreadViews.set(view.id, view);
+      this.broadcastExternalThread(view);
+    }
+  }
+
   private finishMaintenanceDelete(sandboxId: string, threadId: string): void {
     const sandbox = this.state.getHubSandbox(sandboxId);
     if (!sandbox?.pendingThreadDeletes?.includes(threadId)) return;
@@ -2924,13 +2967,78 @@ export class HubServer {
     }
   }
 
+  private broadcastExternalThread(view: GatewayExternalThread): number {
+    const sequence = this.state.nextHubSequence();
+    this.broadcastShellItem({ kind: "thread.updated", sequence, location: "active", thread: view.shell });
+    for (const client of this.clients) {
+      for (const sub of client.data.localStreams.values()) {
+        if (sub.tag !== "external.subscribeThread" || sub.payload !== view.id) continue;
+        sendRpcFrame(client, {
+          _tag: "Chunk", requestId: sub.rawId,
+          values: [{ kind: "snapshot", snapshotSequence: sequence, projection: view.projection }],
+        });
+      }
+    }
+    return sequence;
+  }
+
+  private serveExternalThread(ws: ServerWebSocket<HubWsData>, reqId: string | number, tag: string, payload: unknown): void {
+    const input = recordValue(payload);
+    const id = input?.threadId;
+    const view = this.isExternalThread(id) ? this.externalThreadViews.get(id) : undefined;
+    const sequence = this.state.ensureHub().sequence;
+    const unambiguous = input && !this.externalThreadPolicy?.targets({ ...input, threadId: undefined }) &&
+      (input.projectId == null || input.projectId === view?.shell.projectId);
+    if (view && unambiguous) {
+      if (tag === "orchestration.getThreadProjection") {
+        sendRpcExitSuccess(ws, reqId, view.projection);
+        return;
+      }
+      if (tag === "orchestration.getThreadFamily") {
+        sendRpcExitSuccess(ws, reqId, { snapshotSequence: sequence, threads: [view.shell] });
+        return;
+      }
+      if (tag === "orchestration.subscribeThread") {
+        ws.data.localStreams.set(String(reqId), { rawId: reqId, tag: "external.subscribeThread", payload: view.id });
+        const values: unknown[] = [{ kind: "snapshot", snapshotSequence: sequence, projection: view.projection }];
+        if (input.requestCompletionMarker) values.push({ kind: "synchronized" });
+        sendRpcFrame(ws, { _tag: "Chunk", requestId: reqId, values });
+        return;
+      }
+      if (tag === "orchestration.dispatchCommand" && input.type === "thread.visit") {
+        const updatedAt = String(view.shell.updatedAt);
+        const visitedAt = view.shell.lastVisitedAt;
+        if (typeof visitedAt !== "string" || visitedAt < updatedAt) {
+          const visited = new Date().toISOString();
+          view.shell.lastVisitedAt = visited;
+          (view.projection.thread as Record<string, unknown>).lastVisitedAt = visited;
+          sendRpcExitSuccess(ws, reqId, { sequence: this.broadcastExternalThread(view) });
+        } else {
+          sendRpcExitSuccess(ws, reqId, { sequence });
+        }
+        return;
+      }
+    }
+    if (tag === "orchestration.getThreadFamily") {
+      sendRpcExitFail(ws, reqId, { _tag: "OrchestrationV2GetShellSnapshotError", message: (this.externalThreadPolicy?.unavailableMessage ?? "External thread is unavailable.") });
+      return;
+    }
+    const message = tag === "orchestration.getThreadProjection" || tag === "orchestration.subscribeThread"
+      ? (this.externalThreadPolicy?.unavailableMessage ?? "External thread is unavailable.") : (this.externalThreadPolicy?.readOnlyMessage ?? "External threads are read-only.");
+    this.sendTypedFailure(ws, reqId, tag, payload, message);
+  }
+
   private buildMergedShellSnapshot(): Record<string, unknown> {
     const hub = this.state.ensureHub(this.config.hub?.label ?? "Boat", Object.keys(this.state.getAllProjects(this.config)));
     return {
       schemaVersion: 2,
       snapshotSequence: hub.sequence,
       projects: this.buildHubProjects(),
-      threads: Array.from(this.threadShells, ([threadId, row]) => this.servedShellRow(threadId, row)),
+      threads: [
+        ...Array.from(this.threadShells).filter(([id]) => !this.isExternalThread(id))
+          .map(([id, row]) => this.servedShellRow(id, row)),
+        ...Array.from(this.externalThreadViews.values(), (view) => view.shell),
+      ],
       archivedThreads: [],
     };
   }
@@ -3192,6 +3300,17 @@ export class HubServer {
       return withCors(Response.json(this.buildMergedShellSnapshot()));
     }
 
+    const targetsQuery = this.externalThreadPolicy?.targetsQuery;
+    if (targetsQuery && Array.from(url.searchParams).some(([key, value]) =>
+      /(?:^id$|threadIds?$|cwd$|root$|path$|workdir$)/i.test(key) && targetsQuery(key, value))) {
+      const ticket = url.searchParams.get("wsTicket");
+      const clientId = authenticateClient(hub.clients, req.headers)?.id ??
+        (ticket ? this.checkClientTicket(ticket, "media") ?? this.checkClientTicket(ticket, "rpc") : null);
+      return withCors(clientId
+        ? Response.json({ error: (this.externalThreadPolicy?.readOnlyCode ?? "external_thread_read_only"), message: (this.externalThreadPolicy?.readOnlyMessage ?? "External threads are read-only.") }, { status: 403 })
+        : Response.json({ error: "unauthorized" }, { status: 401 }));
+    }
+
     // 7. Attachment upload route (staged locally if pre-spawn, else proxied to owning VM)
     if (req.method === "POST" && path.startsWith(ATTACHMENT_UPLOAD_ROUTE_PREFIX)) {
       const uploadToken = path.slice(ATTACHMENT_UPLOAD_ROUTE_PREFIX.length);
@@ -3295,6 +3414,24 @@ export class HubServer {
     // 11. Other authenticated HTTP requests -> forward to any running sandbox if available
     if (!authenticateClient(hub.clients, req.headers)) {
       return withCors(Response.json({ error: "unauthorized" }, { status: 401 }));
+    }
+    if (this.externalThreadPolicy) {
+      const issuePath = /^\/api\/orchestration\/threads\/([^/]+)(.*)$/.exec(path);
+      let id: string | undefined;
+      try {
+        id = issuePath ? decodeURIComponent(issuePath[1]) : undefined;
+      } catch {
+        return withCors(Response.json({ error: "not_found" }, { status: 404 }));
+      }
+      if (this.isExternalThread(id)) {
+        if (req.method !== "GET" && req.method !== "HEAD") {
+          return withCors(Response.json({ error: (this.externalThreadPolicy?.readOnlyCode ?? "external_thread_read_only"), message: (this.externalThreadPolicy?.readOnlyMessage ?? "External threads are read-only.") }, { status: 403 }));
+        }
+        if (this.externalThreadViews.has(id) && /^(?:|\/(?:bounded|history|transcript))$/.test(issuePath![2])) {
+          return withCors(Response.json({ error: (this.externalThreadPolicy?.snapshotViaSocketCode ?? "external_thread_snapshot_via_socket") }, { status: 503 }));
+        }
+        return withCors(Response.json({ error: "not_found" }, { status: 404 }));
+      }
     }
     // Thread snapshots go to the thread's own VM. Another VM answers 404, and the client then treats
     // the thread as deleted; a 503 makes it fall back to the socket, which the Hub serves while booting.
@@ -3431,7 +3568,7 @@ export class HubServer {
       if (frame._tag === "Request") {
         console.log(`[hub-ws] req id=${JSON.stringify(frame.id)} (${typeof frame.id}) tag=${frame.tag}`);
       }
-      if ((this.allocationPolicy || this.accessPolicy?.rpcDenied) && frame._tag === "Request" && frame.id !== undefined && frame.tag) {
+      if ((this.allocationPolicy || this.externalThreadPolicy || this.accessPolicy?.rpcDenied) && frame._tag === "Request" && frame.id !== undefined && frame.tag) {
         const payload = recordValue(frame.payload);
         const dispatch = frame.tag === "orchestration.dispatchCommand";
         if (this.allocationPolicy && dispatch && typeof payload?.type !== "string") {
@@ -3442,6 +3579,10 @@ export class HubServer {
         const id = payload?.threadId;
         if (this.allocationPolicy && admitsThread && id !== undefined && (typeof id !== "string" || !id.trim())) {
           this.sendTypedFailure(ws, frame.id, frame.tag, frame.payload, "threadId must be a non-empty string");
+          continue;
+        }
+        if (this.externalThreadPolicy?.targets(frame.payload)) {
+          this.serveExternalThread(ws, frame.id, frame.tag, frame.payload);
           continue;
         }
       }
@@ -8774,7 +8915,7 @@ export class HubServer {
         for (const t of snap.threads ?? []) {
           let rewritten = rewriteProjectIds(t, sb.vmProjectId, sb.hubProjectId) as Record<string, unknown>;
           const tid = String(rewritten.id ?? "");
-          if (!tid) continue;
+          if (!tid || this.isExternalThread(tid)) continue;
           const owner = this.threadToSandbox.get(tid);
           if (this.accessPolicy?.requireThreadOwnership && (t.projectId !== sb.vmProjectId || (owner && owner !== sandboxId))) continue;
           listed.add(tid);
@@ -8819,7 +8960,7 @@ export class HubServer {
       } else if (item.kind === "thread.updated" && item.thread && typeof item.thread === "object") {
         let rewritten = rewriteProjectIds(item.thread, sb.vmProjectId, sb.hubProjectId) as Record<string, unknown>;
         const tid = String(rewritten.id ?? "");
-        if (!tid) continue;
+        if (!tid || this.isExternalThread(tid)) continue;
         const row = item.thread as Record<string, unknown>;
         const owner = this.threadToSandbox.get(tid);
         if (this.accessPolicy?.requireThreadOwnership && (row.projectId !== sb.vmProjectId || (owner && owner !== sandboxId))) continue;
@@ -8846,6 +8987,7 @@ export class HubServer {
           thread: this.servedShellRow(tid, rewritten),
         });
       } else if (item.kind === "thread.removed" && typeof item.threadId === "string") {
+        if (this.isExternalThread(item.threadId)) continue;
         if (this.accessPolicy?.requireThreadOwnership && this.threadToSandbox.get(item.threadId) !== sandboxId) continue;
         if (this.threadToSandbox.get(item.threadId) === sandboxId) {
           this.emitHubEvent({ type: "thread-removed", sandboxId, projectKey: sb.project, threadId: item.threadId, source: "stream" });

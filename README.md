@@ -48,6 +48,7 @@ An application can set `gatewayPolicy` in code on a named environment, or on `Se
 | `catalog` | Select configured projects only, require the provisioned checkout, or supply an allocation ledger. Allocation mode derives a stable guest name from the environment, project and thread, and reuses explicit MCP request IDs across restarts. Admission receives an abort signal and must observe it before reserving an allocation. |
 | `access` | Deny RPCs or MCP tools, restrict paths, and control unbound guest fallback. Strict thread routing requires an explicit thread's own sandbox. |
 | `runtime` | Reconcile provider-initiated suspension, classify guest requests as reads or writes, replace watchdog or cleanup behavior, and provide an idle observation policy. Classify unfamiliar requests as writes. |
+| `externalThreads` | Reserve a namespace for read-only Hub projections supplied through `updateExternalThreads`. Sentinel owns subscriptions, shell sequencing and authentication. |
 | `presentation` | Supply bootstrap settings, provider summaries, project model defaults and capability visibility. |
 
 Embedders with their own idle detector can run `startConfiguredIdleSweep` or call `sweepConfiguredIdle` on their own schedule. Idle and thread maintenance use fixed guest reads. Maintenance keeps the deletion fence, pending delete journal, and guest command in Sentinel. A bounded confirmation can inspect external eligibility, then Sentinel rechecks sandbox ownership and the activity stamp before deleting.
