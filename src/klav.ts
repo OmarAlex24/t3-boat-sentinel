@@ -12,12 +12,18 @@ export interface KlavProvisionResult {
   project: string;
 }
 
+export interface KlavProvisionOptions {
+  /** Starts the proxy sandbox with exactly these profiles instead of merging the configured global/project set. */
+  exclusiveProfiles?: string[];
+}
+
 export interface KlavClient {
   provisionForSandbox(
     boat: KlavSandboxTransport,
     sandboxId: string,
     projectKlav: ProjectKlavConfig,
     remoteHome?: string,
+    opts?: KlavProvisionOptions,
   ): Promise<KlavProvisionResult>;
   revokeForSandbox(handle: string): Promise<void>;
 }
@@ -84,25 +90,29 @@ export function buildKlavSystemdEnvCommand(envShPath: string, envSystemdPath: st
 
 /** `git config` lines that send each configured HTTPS Git host through this sandbox's Klav profile. */
 export function buildKlavGitInsteadOfCommands(gitProfile: string, gitHosts: readonly string[] = KLAV_DEFAULT_GIT_HOSTS): string[] {
-  return gitHosts.map((host, index) => {
-    const add = index === 0 ? "" : "--add ";
-    return `git config --global ${add}url."http://127.0.0.1:${KLAV_FORWARD_PORT}/${gitProfile}/".insteadOf "https://${host}/"`;
-  });
+  return [...new Set(gitHosts.map((host) => host.toLowerCase()))].map(
+    (host) => `git config --global --add url."http://127.0.0.1:${KLAV_FORWARD_PORT}/${gitProfile}/".insteadOf "https://${host}/"`,
+  );
+}
+
+/** Removes every Git rewrite pointed at this VM's loopback Klav forwarder, regardless of profile. */
+export function buildKlavGitInsteadOfCleanupScript(): string {
+  return `klav_git_keys="$(git config --global --get-regexp '^url[.]http://127[.]0[.]0[.]1:${KLAV_FORWARD_PORT}/.*[.]insteadof$' 2>/dev/null || true)"; if [ -n "$klav_git_keys" ]; then printf '%s\n' "$klav_git_keys" | while read -r key _value; do git config --global --unset-all "$key" >/dev/null 2>&1 || true; done; fi`;
 }
 
 /** Best-effort removal of the temporary Git proxy inside a bake VM before its snapshot is taken. */
 export function buildKlavGitProxyCleanupScript(): string {
   return [
     "if command -v klav-forward >/dev/null 2>&1; then if command -v timeout >/dev/null 2>&1; then timeout 20 klav-forward down >/dev/null 2>&1 || true; else klav-forward down >/dev/null 2>&1 || true; fi; fi",
-    `klav_git_keys="$(git config --global --get-regexp '^url[.]http://127[.]0[.]0[.]1:${KLAV_FORWARD_PORT}/.*[.]insteadof$' 2>/dev/null || true)"; if [ -n "$klav_git_keys" ]; then printf '%s\n' "$klav_git_keys" | while read -r key _value; do git config --global --unset-all "$key" >/dev/null 2>&1 || true; done; fi`,
+    buildKlavGitInsteadOfCleanupScript(),
   ].join("\n");
 }
 
 function setupLinesWithGitProxy(setupLines: readonly string[], gitCommands: readonly string[]): string[] {
-  if (gitCommands.length === 0) return [...setupLines];
+  const gitLines = [buildKlavGitInsteadOfCleanupScript(), ...gitCommands];
   const upIndex = setupLines.findIndex((line) => line.trim().startsWith("klav-forward up --daemon"));
-  if (upIndex < 0) return [...setupLines, ...gitCommands];
-  return [...setupLines.slice(0, upIndex + 1), ...gitCommands, ...setupLines.slice(upIndex + 1)];
+  if (upIndex < 0) return [...setupLines, ...gitLines];
+  return [...setupLines.slice(0, upIndex + 1), ...gitLines, ...setupLines.slice(upIndex + 1)];
 }
 
 export function buildKlavT3McpMergeCommand(input: {
@@ -330,9 +340,10 @@ export class KlavCliProvider implements KlavClient {
     sandboxId: string,
     projectKlav: ProjectKlavConfig,
     remoteHome = "/home/user",
+    opts: KlavProvisionOptions = {},
   ): Promise<KlavProvisionResult> {
     if (this.cfg.mode === "proxy") {
-      return this.provisionProxySandbox(boat, sandboxId, projectKlav, remoteHome);
+      return this.provisionProxySandbox(boat, sandboxId, projectKlav, remoteHome, opts);
     }
     return this.provisionEphemeralAgent(boat, sandboxId, projectKlav, remoteHome);
   }
@@ -438,9 +449,12 @@ export class KlavCliProvider implements KlavClient {
     sandboxId: string,
     projectKlav: ProjectKlavConfig,
     remoteHome: string,
+    opts: KlavProvisionOptions,
   ): Promise<KlavProvisionResult> {
-    const routing = resolveKlavRouting(this.cfg, projectKlav);
-    const profiles = routing.profiles;
+    const routing = opts.exclusiveProfiles
+      ? resolveKlavRouting(undefined, { gitProfile: projectKlav.gitProfile ?? this.cfg.gitProfile })
+      : resolveKlavRouting(this.cfg, projectKlav);
+    const profiles = opts.exclusiveProfiles ? [...new Set(opts.exclusiveProfiles)] : routing.profiles;
     if (profiles.length === 0) {
       throw new Error(
         "Klav proxy mode requires at least one profile in `klav.profiles`/`project.klav.profiles` or an effective `anthropicProfile`/`openaiProfile`/`gitProfile`",

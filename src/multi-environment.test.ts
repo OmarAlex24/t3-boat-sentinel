@@ -700,6 +700,59 @@ describe("multi-environment unbaked project refs", () => {
       ["origin/main", true],
     ]);
   });
+
+  test("shared lookup prefers a later environment's full refs over an earlier default-branch-only match", async () => {
+    const cfg = multiConfig(tempDir());
+    cfg.projects["my-app"]!.repo = "https://github.com/Acme/Widget";
+    cfg.environments!.third = {
+      host: "third.test.local",
+      label: "Third Env",
+      provider: { type: "instabox", apiKey: "test-key" },
+      maxSandboxes: 2,
+    };
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: {
+        boat: new MiniProvider("boat-mock", "http://127.0.0.1:1"),
+        instabox: new MiniProvider("instabox-mock", "http://127.0.0.1:1"),
+        third: new MiniProvider("third-mock", "http://127.0.0.1:1"),
+      },
+    });
+    cleanups.push(() => handle.stop());
+
+    const fullRefs = {
+      isRepo: true,
+      hasPrimaryRemote: true,
+      nextCursor: null,
+      totalCount: 2,
+      refs: [
+        { name: "trunk", current: true, isDefault: true, isRemote: false, worktreePath: null },
+        { name: "origin/trunk", current: false, isDefault: true, isRemote: true, remoteName: "origin", worktreePath: null },
+      ],
+    };
+    handle.environments.get("instabox")!.state.updateHub((hub) => {
+      hub.projectTemplates["my-app"] = { defaultBranch: "master" };
+    });
+    handle.environments.get("third")!.state.updateHub((hub) => {
+      hub.projectTemplates["my-app"] = { vcsRefs: fullRefs, defaultBranch: "trunk" };
+    });
+
+    const boat = await pairAndConnect(handle, cfg.controlHost, "boat.test.local", "boat");
+    boat.request("refs-prefer-full", "vcs.listRefs", { cwd: "/home/user/my-app" });
+    const preferred = await boat.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refs-prefer-full");
+    expect((preferred.exit as { value: unknown }).value).toEqual(fullRefs);
+
+    handle.environments.get("third")!.state.updateHub((hub) => {
+      delete hub.projectTemplates["my-app"];
+    });
+    boat.request("refs-default-only", "vcs.listRefs", { cwd: "/home/user/my-app" });
+    const fallback = await boat.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refs-default-only");
+    const value = (fallback.exit as { value: { refs: Array<{ name: string; isDefault: boolean }> } }).value;
+    expect(value.refs.map((r) => [r.name, r.isDefault])).toEqual([
+      ["master", true],
+      ["origin/master", true],
+    ]);
+  });
 });
 
 describe("adversarial review regression coverage", () => {

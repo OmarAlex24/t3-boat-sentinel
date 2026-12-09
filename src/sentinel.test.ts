@@ -24,6 +24,7 @@ import {
   parseForwarderProbe,
   type ForwarderFacts,
   type KlavClient,
+  type KlavProvisionOptions,
 } from "./klav.ts";
 import { HubWakeCooldownError, redactForLog, wakeBackoffMs } from "./hub-wake.ts";
 import { BakeCancelledError, LifecycleManager, defaultPreviewAllowedHosts, gitIdentityScript, isRedundantAutoGitFetchBootCmd } from "./lifecycle.ts";
@@ -881,15 +882,18 @@ describe("LifecycleManager hardening", () => {
       defaultAllow: [],
       defaultDeny: [],
       defaultExpires: "8h",
+      profiles: ["northflank", "affectui"],
+      anthropicProfile: "cliproxy",
+      openaiProfile: "openai",
       gitProfile: "github-git",
     };
     const state = new StateStore(config.stateDir, config);
     const boat = new MockBoat();
-    const provisioned: Array<{ sandboxId: string; project: ProjectKlavConfig }> = [];
+    const provisioned: Array<{ sandboxId: string; project: ProjectKlavConfig; opts?: KlavProvisionOptions }> = [];
     const revoked: string[] = [];
     const klav: KlavClient = {
-      async provisionForSandbox(_boat, sandboxId, project) {
-        provisioned.push({ sandboxId, project });
+      async provisionForSandbox(_boat, sandboxId, project, _remoteHome, opts) {
+        provisioned.push({ sandboxId, project, opts });
         return { agentName: `bake-klav-${provisioned.length}`, project: project.gitProfile ?? "" };
       },
       async revokeForSandbox(handle) {
@@ -902,7 +906,13 @@ describe("LifecycleManager hardening", () => {
     expect(provisioned).toEqual([]);
 
     await lifecycle.bake("my-app");
-    expect(provisioned).toEqual([{ sandboxId: "sb-2", project: { profiles: ["github-git"], gitProfile: "github-git" } }]);
+    expect(provisioned).toEqual([
+      {
+        sandboxId: "sb-2",
+        project: { profiles: ["github-git"], gitProfile: "github-git" },
+        opts: { exclusiveProfiles: ["github-git"] },
+      },
+    ]);
     expect(revoked).toEqual(["bake-klav-1"]);
     const bakeCmdIndex = boat.execScripts.indexOf(config.projects["my-app"]!.bakeCmd!);
     const cleanupIndex = boat.execScripts.findIndex((script) => script.includes("klav-forward down") && script.includes("--get-regexp"));

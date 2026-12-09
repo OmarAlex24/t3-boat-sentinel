@@ -5,6 +5,11 @@
 
 type Ref = Record<string, unknown> & { name?: unknown; isDefault?: unknown; isRemote?: unknown };
 
+/** Looks up another environment's cached template for the same repository. */
+export type SharedProjectTemplateLookup = (repo: string) =>
+  | { defaultBranch?: string | null; vcsRefs?: Record<string, unknown> }
+  | undefined;
+
 /** Whether a stored value still has the shape the app's `vcs.listRefs` schema needs. */
 export function isVcsRefsResult(value: unknown): value is { refs: Ref[] } {
   const v = value as Record<string, unknown> | null;

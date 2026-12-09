@@ -30,7 +30,7 @@ import { SlotProxy, type WsData } from "./proxy.ts";
 import { AuthRateLimiter, applySecurityHeaders } from "./security.ts";
 import { SelfUpdater, type CmdRunner } from "./self-update.ts";
 import type { WebSocketUpgradeServer } from "./ws-upgrade.ts";
-import { isVcsRefsResult } from "./vcs-refs.ts";
+import { isVcsRefsResult, type SharedProjectTemplateLookup } from "./vcs-refs.ts";
 import { StateStore } from "./state.ts";
 
 export type ServerWsData = WsData | HubSocketData | PortGatewayWsData;
@@ -123,15 +123,16 @@ export function createSentinelServer(
   const sharedState = createProviderSessionSharedState();
   const normalizedRepoKey = (repo: string): string | null => {
     try {
-      const normalized = normalizeGitRemoteUrl(repo).trim().toLowerCase();
+      const normalized = normalizeGitRemoteUrl(repo).trim();
       return normalized || null;
     } catch {
       return null;
     }
   };
-  const findSharedProjectTemplate = (repo: string, selfId: string): { defaultBranch?: string | null; vcsRefs?: Record<string, unknown> } | undefined => {
+  const findSharedProjectTemplate = (repo: string, selfId: string): ReturnType<SharedProjectTemplateLookup> => {
     const wanted = normalizedRepoKey(repo);
     if (!wanted) return undefined;
+    let defaultBranchOnly: ReturnType<SharedProjectTemplateLookup>;
     for (const other of environments.values()) {
       if (other.id === selfId) continue;
       for (const [projectKey, project] of Object.entries(other.state.getAllProjects(other.config))) {
@@ -140,15 +141,16 @@ export function createSentinelServer(
         if (!template) continue;
         const vcsRefs = isVcsRefsResult(template.vcsRefs) ? (template.vcsRefs as Record<string, unknown>) : undefined;
         const defaultBranch = typeof template.defaultBranch === "string" && template.defaultBranch.trim() ? template.defaultBranch : undefined;
-        if (vcsRefs || defaultBranch) {
+        if (vcsRefs) {
           return {
             ...(defaultBranch ? { defaultBranch } : {}),
-            ...(vcsRefs ? { vcsRefs } : {}),
+            vcsRefs,
           };
         }
+        if (defaultBranch && !defaultBranchOnly) defaultBranchOnly = { defaultBranch };
       }
     }
-    return undefined;
+    return defaultBranchOnly;
   };
   const externalSandboxOwner = (selfId: string, sandbox: { id: string; name?: string }): boolean => {
     for (const other of environments.values()) {

@@ -1086,10 +1086,16 @@ export class LifecycleManager {
         let bakeKlavSandbox: string | null = null;
         if (bakeGitProfile && this.klav) {
           console.log(`[bake] starting ephemeral Klav Git proxy sandbox for ${target} (profile=${bakeGitProfile})...`);
-          const prov = await this.klav.provisionForSandbox(this.boat, tempId, {
-            profiles: [bakeGitProfile],
-            gitProfile: bakeGitProfile,
-          });
+          const prov = await this.klav.provisionForSandbox(
+            this.boat,
+            tempId,
+            {
+              profiles: [bakeGitProfile],
+              gitProfile: bakeGitProfile,
+            },
+            undefined,
+            { exclusiveProfiles: [bakeGitProfile] },
+          );
           bakeKlavSandbox = prov.agentName;
         }
 

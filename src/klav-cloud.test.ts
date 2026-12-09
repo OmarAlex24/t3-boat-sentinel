@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
-import { effectiveProjectKlav, loadConfig, resolveKlavLlmRouting, validateKlavGitHost } from "./config.ts";
+import { effectiveProjectKlav, loadConfig, resolveKlavRouting, validateKlavGitHost } from "./config.ts";
 import {
+  buildKlavGitInsteadOfCleanupScript,
   buildKlavGitInsteadOfCommands,
   buildKlavGitProxyCleanupScript,
   buildKlavSystemdEnvCommand,
@@ -109,7 +110,7 @@ describe("Klav Cloud proxy configuration", () => {
   });
 
   test("project LLM profiles override top-level defaults and are auto-included in sandbox profiles", () => {
-    const routing = resolveKlavLlmRouting(
+    const routing = resolveKlavRouting(
       { anthropicProfile: "cliproxy", openaiProfile: "openai" },
       { profiles: ["github"], anthropicProfile: "anthropic" },
     );
@@ -125,14 +126,16 @@ describe("Klav Cloud proxy configuration", () => {
       expect(cfg.klav?.gitProfile).toBe("github-git");
       expect(cfg.klav?.gitHosts).toEqual(["github.com", "gitee.com"]);
       expect(loadConfig(writeConfig(dir, baseKlav)).klav?.gitHosts).toEqual(["github.com"]);
+      const deduped = loadConfig(writeConfig(dir, `${baseKlav}  gitProfile: github-git\n  gitHosts: [GitHub.COM, github.com, gitee.com]\n`));
+      expect(deduped.klav?.gitHosts).toEqual(["github.com", "gitee.com"]);
 
       const projectCfg = loadConfig(writeConfig(dir, `${baseKlav}  gitProfile: global-git\n`, "    klav:\n      gitProfile: project-git\n"));
       expect(projectCfg.projects.app?.klav?.gitProfile).toBe("project-git");
-      expect(resolveKlavLlmRouting(projectCfg.klav, projectCfg.projects.app?.klav)).toEqual({
+      expect(resolveKlavRouting(projectCfg.klav, projectCfg.projects.app?.klav)).toEqual({
         gitProfile: "project-git",
         profiles: ["project-git"],
       });
-      expect(resolveKlavLlmRouting({ profiles: ["ops", "github-git"], gitProfile: "github-git" }, {})).toEqual({
+      expect(resolveKlavRouting({ profiles: ["ops", "github-git"], gitProfile: "github-git" }, {})).toEqual({
         gitProfile: "github-git",
         profiles: ["ops", "github-git"],
       });
@@ -140,8 +143,12 @@ describe("Klav Cloud proxy configuration", () => {
       expect(() => loadConfig(writeConfig(dir, `${baseKlav}  gitProfile: GitHubGit\n`))).toThrow(/valid Klav profile name/);
       expect(() => loadConfig(writeConfig(dir, baseKlav, "    klav:\n      gitProfile: Bad_Profile\n"))).toThrow(/projects\.app\.klav\.gitProfile/);
       expect(() => loadConfig(writeConfig(dir, `${baseKlav}  gitHosts: github.com\n`))).toThrow(/"klav\.gitHosts" must be an array/);
+      expect(() => loadConfig(writeConfig(dir, `${baseKlav}  gitProfile: github-git\n  gitHosts: []\n`))).toThrow(/"klav\.gitHosts" must not be empty/);
+      expect(() => loadConfig(writeConfig(dir, `${baseKlav}  gitHosts: [github.com]\n`))).toThrow(/klav\.gitHosts" requires/);
+      const projectOnly = loadConfig(writeConfig(dir, `${baseKlav}  gitHosts: [github.com]\n`, "    klav:\n      gitProfile: project-git\n"));
+      expect(projectOnly.projects.app?.klav?.gitProfile).toBe("project-git");
       for (const bad of ["https://github.com", "github.com:443", "github.com/path", "bad host", "127.0.0.1", "-github.com"]) {
-        expect(() => loadConfig(writeConfig(dir, `${baseKlav}  gitHosts: ['${bad}']\n`))).toThrow(/valid bare hostname/);
+        expect(() => loadConfig(writeConfig(dir, `${baseKlav}  gitProfile: github-git\n  gitHosts: ['${bad}']\n`))).toThrow(/valid bare hostname/);
       }
       expect(() => validateKlavGitHost('"github.com"', "test")).toThrow(/valid bare hostname/);
     } finally {
@@ -154,7 +161,7 @@ describe("Klav Cloud proxy configuration", () => {
     for (const project of [{}, undefined]) {
       const klavProject = effectiveProjectKlav(global, project);
       expect(klavProject).toEqual({});
-      expect(resolveKlavLlmRouting(global, klavProject!)).toEqual({
+      expect(resolveKlavRouting(global, klavProject!)).toEqual({
         anthropicProfile: "cliproxy",
         openaiProfile: "openai",
         profiles: ["cliproxy", "openai"],
@@ -170,7 +177,7 @@ describe("Klav Cloud proxy configuration", () => {
     for (const candidate of [project, undefined]) {
       const klavProject = effectiveProjectKlav(global, candidate);
       expect(klavProject).toEqual({});
-      expect(resolveKlavLlmRouting(global, klavProject!)).toEqual({ profiles: ["affectui"] });
+      expect(resolveKlavRouting(global, klavProject!)).toEqual({ profiles: ["affectui"] });
     }
   });
 
@@ -184,7 +191,7 @@ describe("Klav Cloud proxy configuration", () => {
     const own = { profiles: ["github", "maple"], anthropicProfile: "anthropic", ttl: "2h" };
     const klavProject = effectiveProjectKlav(global, { klav: own });
     expect(klavProject).toBe(own);
-    expect(resolveKlavLlmRouting(global, klavProject!)).toEqual({
+    expect(resolveKlavRouting(global, klavProject!)).toEqual({
       anthropicProfile: "anthropic",
       openaiProfile: "openai",
       profiles: ["affectui", "github", "maple", "anthropic", "openai"],
@@ -199,7 +206,7 @@ describe("Klav Cloud proxy configuration", () => {
       expect(cfg.secretsMode).toBe("klav");
       expect(cfg.projects.app?.klav).toBeUndefined();
       const klavProject = effectiveProjectKlav(cfg.klav, cfg.projects.app);
-      expect(resolveKlavLlmRouting(cfg.klav, klavProject!).profiles).toEqual(["cliproxy", "openai"]);
+      expect(resolveKlavRouting(cfg.klav, klavProject!).profiles).toEqual(["cliproxy", "openai"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -218,7 +225,7 @@ describe("Klav Cloud proxy configuration", () => {
     const own = { profiles: ["github"], anthropicProfile: "anthropic", ttl: "2h" };
     const klavProject = effectiveProjectKlav(global, { klav: own });
     expect(klavProject).toBe(own);
-    expect(resolveKlavLlmRouting(global, klavProject!)).toEqual({
+    expect(resolveKlavRouting(global, klavProject!)).toEqual({
       anthropicProfile: "anthropic",
       openaiProfile: "openai",
       profiles: ["github", "anthropic", "openai"],
@@ -532,6 +539,61 @@ class RecordingTransport {
   }
 }
 
+class LocalExecutingTransport {
+  scripts: string[] = [];
+  private readonly shmDir: string;
+  constructor(
+    private readonly home: string,
+    private readonly binDir: string,
+  ) {
+    this.shmDir = join(home, ".shm");
+    mkdirSync(this.shmDir, { recursive: true });
+  }
+  async upload(_sandboxId: string, localPath: string, remotePath: string) {
+    const dest = remotePath.startsWith("/dev/shm/") ? join(this.shmDir, remotePath.slice("/dev/shm/".length)) : remotePath;
+    copyFileSync(localPath, dest);
+  }
+  async execOk(_sandboxId: string, script: string) {
+    this.scripts.push(script);
+    const localScript = script.replaceAll("/dev/shm/", `${this.shmDir}/`);
+    const proc = Bun.spawnSync(["bash", "-c", localScript], {
+      env: {
+        ...process.env,
+        HOME: this.home,
+        PATH: `${this.binDir}:${process.env.PATH ?? ""}`,
+        GIT_CONFIG_NOSYSTEM: "1",
+      },
+    });
+    if (proc.exitCode !== 0) {
+      throw new Error(`local provision script failed (${proc.exitCode}): ${proc.stderr.toString()}`);
+    }
+    return proc.stdout.toString();
+  }
+}
+
+function writeFakeKlavForward(dir: string): string {
+  const binDir = join(dir, "forward-bin");
+  mkdirSync(binDir, { recursive: true });
+  const bin = join(binDir, "klav-forward");
+  writeFileSync(
+    bin,
+    `#!/bin/sh
+case "$1" in
+  env) printf '%s\\n' "export KLAV_FORWARD_URL='http://127.0.0.1:8790'" ;;
+  *) exit 0 ;;
+esac
+`,
+  );
+  chmodSync(bin, 0o755);
+  return binDir;
+}
+
+function gitOutput(home: string, args: string[]): string {
+  return Bun.spawnSync(["git", ...args], {
+    env: { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: "1" },
+  }).stdout.toString().trim();
+}
+
 function writeFakeKlav(
   dir: string,
   failureJson?: string,
@@ -673,13 +735,109 @@ describe("KlavCliProvider proxy sandbox delivery", () => {
       const args = readFileSync(argsFile, "utf8").trim().split("\n");
       expect(args.filter((x, i) => args[i - 1] === "--profile")).toEqual(["github-git"]);
       const script = boat.scripts.join("\n");
-      const first = 'git config --global url."http://127.0.0.1:8790/github-git/".insteadOf "https://github.com/"';
+      const cleanup = buildKlavGitInsteadOfCleanupScript();
+      const first = 'git config --global --add url."http://127.0.0.1:8790/github-git/".insteadOf "https://github.com/"';
       const second = 'git config --global --add url."http://127.0.0.1:8790/github-git/".insteadOf "https://gitee.com/"';
+      expect(script).toContain(cleanup);
       expect(script).toContain(first);
       expect(script).toContain(second);
-      expect(script.indexOf("klav-forward up --daemon")).toBeLessThan(script.indexOf(first));
+      expect(script.indexOf("klav-forward up --daemon")).toBeLessThan(script.indexOf(cleanup));
+      expect(script.indexOf(cleanup)).toBeLessThan(script.indexOf(first));
       expect(script.indexOf(first)).toBeLessThan(script.indexOf(second));
       expect(script.indexOf(second)).toBeLessThan(script.indexOf('eval "$(klav-forward env)"'));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("re-provisioning the same VM with multiple gitHosts cleans stale rewrites and succeeds", async () => {
+    const dir = tempDir("t3-klav-git-reprovision-");
+    try {
+      const { bin } = writeFakeKlav(dir);
+      const forwardBin = writeFakeKlavForward(dir);
+      const home = join(dir, "home");
+      mkdirSync(home);
+      const cfg = { ...globalKlav, bin, gitProfile: "github-git", gitHosts: ["github.com", "gitee.com"] };
+      const provider = new KlavCliProvider(cfg);
+      const boat = new LocalExecutingTransport(home, forwardBin) as LocalExecutingTransport & KlavSandboxTransport;
+
+      await provider.provisionForSandbox(boat, "vm1", effectiveProjectKlav(cfg, undefined)!, home);
+      await provider.provisionForSandbox(boat, "vm1", effectiveProjectKlav(cfg, undefined)!, home);
+
+      expect(boat.scripts).toHaveLength(2);
+      const key = "url.http://127.0.0.1:8790/github-git/.insteadOf";
+      expect(gitOutput(home, ["config", "--global", "--get-all", key]).split("\n")).toEqual(["https://github.com/", "https://gitee.com/"]);
+      expect(gitOutput(home, ["ls-remote", "--get-url", "https://github.com/o/r"])).toBe("http://127.0.0.1:8790/github-git/o/r");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("switching or removing gitProfile replaces and removes stale loopback rewrites", async () => {
+    const dir = tempDir("t3-klav-git-switch-");
+    try {
+      const { bin } = writeFakeKlav(dir);
+      const forwardBin = writeFakeKlavForward(dir);
+      const home = join(dir, "home");
+      mkdirSync(home);
+      const boat = new LocalExecutingTransport(home, forwardBin) as LocalExecutingTransport & KlavSandboxTransport;
+      const provision = async (gitProfile?: string) => {
+        const cfg = {
+          ...globalKlav,
+          bin,
+          profiles: ["affectui"],
+          gitHosts: ["github.com", "gitee.com"],
+          ...(gitProfile ? { gitProfile } : {}),
+        };
+        const provider = new KlavCliProvider(cfg);
+        await provider.provisionForSandbox(boat, "vm1", effectiveProjectKlav(cfg, undefined)!, home);
+      };
+      const rewrittenUrl = () => gitOutput(home, ["ls-remote", "--get-url", "https://github.com/o/r"]);
+      const loopbackEntries = () => gitOutput(home, ["config", "--global", "--get-regexp", "^url[.]http://127[.]0[.]0[.]1:8790/"]);
+
+      await provision("github-git");
+      expect(rewrittenUrl()).toBe("http://127.0.0.1:8790/github-git/o/r");
+
+      await provision("github-git2");
+      expect(rewrittenUrl()).toBe("http://127.0.0.1:8790/github-git2/o/r");
+      expect(loopbackEntries()).not.toContain("github-git/");
+      expect(loopbackEntries()).toContain("github-git2/");
+
+      await provision(undefined);
+      expect(rewrittenUrl()).toBe("https://github.com/o/r");
+      expect(loopbackEntries()).toBe("");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("exclusiveProfiles starts a least-privilege sandbox without global LLM or MCP profiles", async () => {
+    const dir = tempDir("t3-klav-cli-");
+    try {
+      const { bin, argsFile } = writeFakeKlav(dir);
+      const cfg = {
+        ...globalKlav,
+        bin,
+        profiles: ["northflank", "affectui"],
+        anthropicProfile: "cliproxy",
+        openaiProfile: "openai",
+        gitProfile: "github-git",
+      };
+      const provider = new KlavCliProvider(cfg);
+      const boat = new RecordingTransport() as RecordingTransport & KlavSandboxTransport;
+      await provider.provisionForSandbox(
+        boat,
+        "bake-vm",
+        { profiles: ["github-git"], gitProfile: "github-git" },
+        undefined,
+        { exclusiveProfiles: ["github-git"] },
+      );
+
+      const args = readFileSync(argsFile, "utf8").trim().split("\n");
+      expect(args.filter((x, i) => args[i - 1] === "--profile")).toEqual(["github-git"]);
+      const script = boat.scripts.join("\n");
+      expect(script).toContain('url."http://127.0.0.1:8790/github-git/".insteadOf');
+      expect(script).not.toContain("OPENAI_BASE_URL");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

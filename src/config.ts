@@ -217,7 +217,8 @@ export function validateKlavGitHost(value: unknown, name: string): string {
 
 function parseKlavGitHosts(raw: unknown, name: string): string[] {
   if (!Array.isArray(raw)) throw new Error(`Config "${name}" must be an array`);
-  return raw.map((host, i) => validateKlavGitHost(host, `${name}[${i}]`));
+  if (raw.length === 0) throw new Error(`Config "${name}" must not be empty`);
+  return [...new Set(raw.map((host, i) => validateKlavGitHost(host, `${name}[${i}]`)))];
 }
 
 export interface ProjectKlavConfig {
@@ -2032,6 +2033,15 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     }
   }
 
+  if (
+    klav?.mode === "proxy" &&
+    parsed.klav?.gitHosts !== undefined &&
+    !klav.gitProfile &&
+    !Object.values(projects).some((proj) => proj.klav?.gitProfile)
+  ) {
+    throw new Error('Config "klav.gitHosts" requires klav.gitProfile or at least one projects.<name>.klav.gitProfile');
+  }
+
   const resolvedConfig: SentinelConfig = {
     domain,
     controlHost,
@@ -2249,8 +2259,6 @@ export interface ResolvedKlavRouting {
   profiles: string[];
 }
 
-export type ResolvedKlavLlmRouting = ResolvedKlavRouting;
-
 /**
  * Klav settings a project's VMs are provisioned with, or `null` for no Klav. A project without its own
  * `klav` block (including dynamic Hub projects and projects no longer configured) still gets a proxy
@@ -2292,9 +2300,6 @@ export function resolveKlavRouting(
     profiles,
   };
 }
-
-/** Backwards-compatible name for the project's effective Klav routing. */
-export const resolveKlavLlmRouting = resolveKlavRouting;
 
 function expandLocalHome(p: string): string {
   if (p === "~") return homedir();
