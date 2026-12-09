@@ -150,8 +150,10 @@ export interface HubMcpBridge {
   getCachedProjection?: (threadId: string) => Record<string, unknown> | undefined;
   /** Cached Hub ServerConfig (contains harvested providers/models, works at 0 VMs). */
   getServerConfig?: () => Record<string, unknown>;
-  /** Runs one unary RPC through the Hub's own router (settings updates and thread commands included). */
-  callHubRpc?: (tag: string, payload: unknown) => Promise<{ _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }>;
+  /** Applies a settings patch through the Hub's typed settings path. */
+  updateSettings?: (patch: Record<string, unknown>) => Promise<{ _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }>;
+  /** Dispatches one non-turn organization/configuration thread command through the Hub. */
+  dispatchThreadCommand?: (command: Record<string, unknown>) => Promise<{ _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }>;
   /** Build a full T3 Project record for a registered Hub project. */
   buildProjectShell?: (projectKey: string, proj: ProjectConfig) => Record<string, unknown>;
   /** Next monotonic Hub orchestration sequence for `OrchestrationV2DispatchCommandResult`. */
@@ -1015,6 +1017,13 @@ export class HubMcpHandler {
     }
   }
 
+  /** T3's environment-settings writes are full-access only, not merely non-read-only. */
+  private assertFullAccess(caller: HubMcpCaller, what: string): void {
+    if (caller.runtimeMode !== "full-access" || caller.interactionMode !== "default") {
+      throw new HubMcpToolError("capability_denied", `This tool can ${what} only with full access.`);
+    }
+  }
+
   private isFencedLink(caller: HubMcpCaller): boolean {
     return caller.peerLink && caller.access !== "full-access";
   }
@@ -1299,8 +1308,8 @@ export class HubMcpHandler {
   }
 
   private async updateSettingsThroughHub(patch: Record<string, unknown>): Promise<Record<string, unknown>> {
-    if (!this.bridge.callHubRpc) throw new HubMcpToolError("orchestration_error", "This Hub cannot update settings.");
-    const exit = await this.bridge.callHubRpc("server.updateSettings", { patch });
+    if (!this.bridge.updateSettings) throw new HubMcpToolError("orchestration_error", "This Hub cannot update settings.");
+    const exit = await this.bridge.updateSettings(patch);
     if (exit._tag === "Failure") {
       throw new HubMcpToolError("orchestration_error", `Settings update failed: ${formatRpcFailure(exit.cause)}`);
     }
@@ -1316,19 +1325,63 @@ export class HubMcpHandler {
     return {
       environmentId: hub.environmentId,
       label: typeof desc.label === "string" && desc.label ? desc.label : hub.label,
-      serverVersion: typeof desc.serverVersion === "string" && desc.serverVersion ? desc.serverVersion : "0.1.16-nightly.20261208.5927",
+      serverVersion: typeof desc.serverVersion === "string" ? desc.serverVersion : "",
       platform: desc.platform && typeof desc.platform === "object" ? desc.platform : { os: process.platform, arch: process.arch },
       preferences: this.environmentPreferences(),
     };
   }
 
-  private async toolEnvironmentPreferencesUpdate(args: Record<string, unknown>, caller: HubMcpCaller): Promise<Record<string, unknown>> {
-    this.assertCanWrite(caller);
-    this.assertNotFencedLink(caller, "change environment settings");
+  private validateEnvironmentPreferencesPatch(args: Record<string, unknown>): Record<string, unknown> {
     const patch: Record<string, unknown> = {};
-    for (const key of ["defaultThreadEnvMode", "newWorktreesStartFromOrigin", "enableProviderUpdateChecks", "backgroundActivity", "sourceControlWritingStyle"] as const) {
-      if (args[key] !== undefined) patch[key] = args[key];
+    const invalid = (message: string): never => {
+      throw new HubMcpToolError("invalid_request", message);
+    };
+    if (args.defaultThreadEnvMode !== undefined) {
+      const value = args.defaultThreadEnvMode;
+      if (value !== null && value !== "local" && value !== "worktree") invalid("`defaultThreadEnvMode` must be \"local\", \"worktree\", or null.");
+      patch.defaultThreadEnvMode = value;
     }
+    for (const key of ["newWorktreesStartFromOrigin", "enableProviderUpdateChecks"] as const) {
+      if (args[key] !== undefined) {
+        if (typeof args[key] !== "boolean") invalid(`\`${key}\` must be a boolean.`);
+        patch[key] = args[key];
+      }
+    }
+    if (args.backgroundActivity !== undefined) {
+      const value = args.backgroundActivity;
+      if (!value || typeof value !== "object" || Array.isArray(value)) invalid("`backgroundActivity` must be an object.");
+      const bg = value as Record<string, unknown>;
+      for (const key of Object.keys(bg)) if (key !== "profile") invalid(`Unknown backgroundActivity field "${key}".`);
+      // Verified against T3 0.1.16: these are its background-activity profile values.
+      if (bg.profile !== "balanced" && bg.profile !== "performance" && bg.profile !== "battery-saver") {
+        invalid("`backgroundActivity.profile` must be \"balanced\", \"performance\", or \"battery-saver\".");
+      }
+      patch.backgroundActivity = { profile: bg.profile };
+    }
+    if (args.sourceControlWritingStyle !== undefined) {
+      const value = args.sourceControlWritingStyle;
+      if (!value || typeof value !== "object" || Array.isArray(value)) invalid("`sourceControlWritingStyle` must be an object.");
+      const style = value as Record<string, unknown>;
+      const allowed = new Set(["mode", "followChangeRequestTemplates", "customInstructions"]);
+      for (const key of Object.keys(style)) if (!allowed.has(key)) invalid(`Unknown sourceControlWritingStyle field "${key}".`);
+      if (style.mode !== undefined && style.mode !== "repo_conventions" && style.mode !== "conventional_commits" && style.mode !== "custom") {
+        invalid("`sourceControlWritingStyle.mode` must be \"repo_conventions\", \"conventional_commits\", or \"custom\".");
+      }
+      if (style.followChangeRequestTemplates !== undefined && typeof style.followChangeRequestTemplates !== "boolean") {
+        invalid("`sourceControlWritingStyle.followChangeRequestTemplates` must be a boolean.");
+      }
+      if (style.customInstructions !== undefined && typeof style.customInstructions !== "string") {
+        invalid("`sourceControlWritingStyle.customInstructions` must be a string.");
+      }
+      patch.sourceControlWritingStyle = { ...style };
+    }
+    return patch;
+  }
+
+  private async toolEnvironmentPreferencesUpdate(args: Record<string, unknown>, caller: HubMcpCaller): Promise<Record<string, unknown>> {
+    this.assertFullAccess(caller, "change environment settings");
+    this.assertNotFencedLink(caller, "change environment settings");
+    const patch = this.validateEnvironmentPreferencesPatch(args);
     const saved = await this.updateSettingsThroughHub(patch);
     return this.environmentPreferences(saved);
   }
@@ -1416,7 +1469,7 @@ export class HubMcpHandler {
     }
   }
 
-  private mcpVariables(input: unknown, existing: unknown, transportKind: "stdio" | "http", field: "env" | "headers"): Array<Record<string, unknown>> {
+  private mcpVariables(input: unknown, existing: unknown, field: "env" | "headers"): Array<Record<string, unknown>> {
     if (input === undefined) return [];
     if (!input || typeof input !== "object" || Array.isArray(input)) {
       throw new HubMcpToolError("invalid_request", `\`${field}\` must be an object mapping names to values.`);
@@ -1431,11 +1484,11 @@ export class HubMcpHandler {
     }
     return Object.entries(input as Record<string, unknown>).map(([name, value]) => {
       if (!name.trim()) throw new HubMcpToolError("invalid_request", `\`${field}\` contains an empty name.`);
-      if (typeof value === "string") return { name, value, sensitive: false };
+      if (typeof value === "string") return { name, value, sensitive: /(KEY|TOKEN|SECRET|PASSWORD)/i.test(name) };
       if (value && typeof value === "object" && (value as { stored?: unknown }).stored === true) {
         const prior = existingByName.get(name);
-        const priorTransportMatches = prior !== undefined;
-        if (!priorTransportMatches || prior.sensitive !== true) {
+        const hasStoredSecret = prior?.sensitive === true && (prior.valueRedacted === true || (typeof prior.value === "string" && prior.value !== ""));
+        if (!hasStoredSecret) {
           throw new HubMcpToolError("invalid_request", `No secret is stored for ${name}.`);
         }
         return { name, value: "", sensitive: true, valueRedacted: true };
@@ -1444,7 +1497,7 @@ export class HubMcpHandler {
         throw new HubMcpToolError("invalid_request", "secretRef values must be consumed inside the VM that issued them; save this server from that thread.");
       }
       throw new HubMcpToolError("invalid_request", `Invalid value for ${name}.`);
-    }).map((entry) => ({ ...entry, transportKind }));
+    });
   }
 
   private buildMcpServerConfig(
@@ -1453,6 +1506,14 @@ export class HubMcpHandler {
     inherited: Record<string, unknown> | undefined,
     projectId: string | undefined,
   ): Record<string, unknown> {
+    const allowedKeys = new Set(["enabled", "command", "args", "env", "url", "headers", "oauth"]);
+    for (const key of Object.keys(server)) {
+      if (!allowedKeys.has(key)) throw new HubMcpToolError("invalid_request", `Unknown MCP server field "${key}".`);
+    }
+    if (server.enabled !== undefined && typeof server.enabled !== "boolean") {
+      throw new HubMcpToolError("invalid_request", "`enabled` must be a boolean.");
+    }
+    const enabled = server.enabled !== false;
     const hasCommand = server.command !== undefined;
     const hasUrl = server.url !== undefined;
     if (!hasCommand && !hasUrl) {
@@ -1466,7 +1527,6 @@ export class HubMcpHandler {
     if (hasUrl && (server.args !== undefined || server.env !== undefined)) throw new HubMcpToolError("invalid_request", "`args` and `env` go with `command`.");
     if (hasCommand && server.oauth !== undefined) throw new HubMcpToolError("invalid_request", "`oauth` goes with `url`.");
     const existingTransport = existing?.transport && typeof existing.transport === "object" ? (existing.transport as Record<string, unknown>) : undefined;
-    const enabled = server.enabled !== false;
     if (hasCommand) {
       if (typeof server.command !== "string" || !server.command.trim()) throw new HubMcpToolError("invalid_request", "`command` must be a non-empty string.");
       if (server.args !== undefined && (!Array.isArray(server.args) || server.args.some((a) => typeof a !== "string"))) {
@@ -1479,13 +1539,13 @@ export class HubMcpHandler {
           type: "stdio",
           command: server.command.trim(),
           args: Array.isArray(server.args) ? server.args : [],
-          env: this.mcpVariables(server.env, sameTransport ? existingTransport.env : undefined, "stdio", "env").map(({ transportKind: _t, ...v }) => v),
+          env: this.mcpVariables(server.env, sameTransport ? existingTransport.env : undefined, "env"),
         },
       };
     }
     if (typeof server.url !== "string" || !server.url.trim()) throw new HubMcpToolError("invalid_request", "`url` must be a non-empty string.");
     const sameTransport = existingTransport?.type === "http";
-    const headers = this.mcpVariables(server.headers, sameTransport ? existingTransport.headers : undefined, "http", "headers").map(({ transportKind: _t, ...v }) => v);
+    const headers = this.mcpVariables(server.headers, sameTransport ? existingTransport.headers : undefined, "headers");
     let oauth: Record<string, unknown> | undefined;
     if (server.oauth !== undefined) {
       if (!server.oauth || typeof server.oauth !== "object" || Array.isArray(server.oauth)) throw new HubMcpToolError("invalid_request", "`oauth` must be an object.");
@@ -1498,7 +1558,8 @@ export class HubMcpHandler {
           const prior = sameTransport && existingTransport.oauth && typeof existingTransport.oauth === "object"
             ? ((existingTransport.oauth as Record<string, unknown>).clientSecret as Record<string, unknown> | undefined)
             : undefined;
-          if (!prior || prior.sensitive !== true) throw new HubMcpToolError("invalid_request", "No OAuth client secret is stored for this server.");
+          const hasStoredSecret = prior?.sensitive === true && (prior.valueRedacted === true || (typeof prior.value === "string" && prior.value !== ""));
+          if (!hasStoredSecret) throw new HubMcpToolError("invalid_request", "No OAuth client secret is stored for this server.");
           oauth.clientSecret = { value: "", sensitive: true, valueRedacted: true };
         } else {
           throw new HubMcpToolError("invalid_request", "Invalid OAuth client secret.");
@@ -1509,7 +1570,7 @@ export class HubMcpHandler {
   }
 
   private async toolMcpServerUpdate(args: Record<string, unknown>, caller: HubMcpCaller): Promise<Record<string, unknown>> {
-    this.assertCanWrite(caller);
+    this.assertFullAccess(caller, "change MCP servers");
     this.assertNotFencedLink(caller, "change environment settings");
     const name = requireString(args.name, "name");
     this.validateMcpServerName(name);
@@ -1548,8 +1609,8 @@ export class HubMcpHandler {
   }
 
   private async dispatchThreadCommand(command: Record<string, unknown>): Promise<Record<string, unknown>> {
-    if (!this.bridge.callHubRpc) throw new HubMcpToolError("orchestration_error", "This Hub cannot dispatch thread commands.");
-    const exit = await this.bridge.callHubRpc("orchestration.dispatchCommand", command);
+    if (!this.bridge.dispatchThreadCommand) throw new HubMcpToolError("orchestration_error", "This Hub cannot dispatch thread commands.");
+    const exit = await this.bridge.dispatchThreadCommand(command);
     if (exit._tag === "Failure") throw new HubMcpToolError("orchestration_error", `Command failed: ${formatRpcFailure(exit.cause)}`);
     const value = exit.value && typeof exit.value === "object" ? (exit.value as Record<string, unknown>) : {};
     return { sequence: typeof value.sequence === "number" ? value.sequence : this.nextSequence() };
@@ -1560,6 +1621,9 @@ export class HubMcpHandler {
     const action = requireString(args.action, "action");
     if (action !== "group" && action !== "ungroup") throw new HubMcpToolError("invalid_request", `Unsupported group action "${action}".`);
     this.requireThreadForMutation(caller, threadId);
+    if (this.serverSettings().threadGroupsEnabled !== true) {
+      throw new HubMcpToolError("capability_denied", "Thread groups is off on this machine. Turn it on in its Settings → Labs.");
+    }
     const shell = this.bridge.getThreadShell(threadId);
     if (!shell) throw new HubMcpToolError("thread_not_found", `Thread "${threadId}" was not found.`);
     const current = shell.group && typeof shell.group === "object" ? (shell.group as Record<string, unknown>) : null;
@@ -1593,7 +1657,10 @@ export class HubMcpHandler {
     if (typeof args.runId === "string" && args.runId.trim()) payload.runId = args.runId.trim();
     const exit = await this.bridge.callVmUnary(sb.sandboxId, "orchestration.forceStopThread", payload, 12_000);
     if (exit._tag === "Failure") throw new HubMcpToolError("orchestration_error", `Force stop failed: ${formatRpcFailure(exit.cause)}`);
-    return exit.value && typeof exit.value === "object" ? (exit.value as Record<string, unknown>) : { outcome: "released", sharedWithThreadIds: [] };
+    if (!exit.value || typeof exit.value !== "object" || Array.isArray(exit.value)) {
+      throw new HubMcpToolError("orchestration_error", "Force stop returned no result.");
+    }
+    return exit.value as Record<string, unknown>;
   }
 
   private async toolThreadUpdate(args: Record<string, unknown>, caller: HubMcpCaller): Promise<Record<string, unknown>> {

@@ -383,9 +383,7 @@ const THREAD_ROUTED_METHODS = new Set([
   "orchestration.getThreadFamily",
   "orchestration.getWorktreeThreadIds",
   "orchestration.getWorkflowScript",
-  "orchestration.subscribePromptSuggestion",
   "orchestration.getNativeChildWork",
-  "orchestration.getThreadLinkMetadata",
   "threads.moveWorkspace",
 ]);
 
@@ -427,7 +425,7 @@ const KEEP_OPEN_SUBSCRIPTIONS = new Set([
   "subscribeResourceTelemetry",
   "pullRequests.subscribeRefreshes",
   "workflows.subscribe",
-  "subscribeHtmlPreviewTheme",
+  "workflows.counts",
   "pullRequests.subscribeLinkedThreadRefreshes",
 ]);
 
@@ -1433,7 +1431,8 @@ export class HubServer {
         anyRunningSandbox: () => this.anyRunningSandbox(),
         getCachedProjection: (threadId) => this.readProjectionCache(threadId) ?? undefined,
         getServerConfig: () => this.buildHubServerConfig(),
-        callHubRpc: (tag, payload) => this.invokeHubRpcForMcp(tag, payload),
+        updateSettings: (patch) => this.runSettingsUpdateForMcp(patch),
+        dispatchThreadCommand: (command) => this.dispatchManagedThreadCommand(command),
         buildProjectShell: (key, proj) => this.buildProjectShell(key, proj),
         nextSequence: () => this.state.nextHubSequence(),
       },
@@ -1821,7 +1820,7 @@ export class HubServer {
     // A subscribe that opened before any usable VM was answered locally and therefore never entered
     // providerStreams. Adopt it now or the panel never sees the flow starting on this VM.
     for (const [key, sub] of ws.data.localStreams) {
-      if (!PROVIDER_SETUP_STREAMS.has(sub.tag) || sub.tag === "provider.chatgpt.handoff.subscribe" || ws.data.upstreamRequests.has(key)) continue;
+      if (!PROVIDER_SETUP_STREAMS.has(sub.tag) || ws.data.upstreamRequests.has(key)) continue;
       if (providerInstanceIdOf(sub.payload) !== instanceId) continue;
       ws.data.localStreams.delete(key);
       this.forwardProviderStream(bridge, ws, sub.rawId, sub.tag, sub.payload, []);
@@ -2140,7 +2139,7 @@ export class HubServer {
     if (!bridge?.isOpen()) return;
     for (const client of this.clients) {
       for (const [key, sub] of client.data.localStreams) {
-        if (!PROVIDER_SETUP_STREAMS.has(sub.tag) || sub.tag === "provider.chatgpt.handoff.subscribe") continue;
+        if (!PROVIDER_SETUP_STREAMS.has(sub.tag)) continue;
         client.data.localStreams.delete(key);
         this.forwardProviderStream(bridge, client, sub.rawId, sub.tag, sub.payload, []);
       }
@@ -3237,12 +3236,22 @@ export class HubServer {
 
     if (tag === "orchestration.subscribePromptSuggestion") {
       const tid = extractThreadId(payload);
-      if (tid && !this.threadShells.get(tid) && !this.pendingThreads.has(tid)) {
-        // A suggestion stream has no initial value. Keep an unknown/sleeping thread's stream silent
-        // rather than failing the composer while no VM can answer.
-        ws.data.localStreams.set(reqKey, { rawId: reqId, tag, payload });
+      if (!tid) {
+        sendRpcExitFailure(ws, reqId, `Missing threadId for ${tag}`);
         return;
       }
+      await this.routeThreadBoundQuietStream(ws, reqId, tag, payload, headers, tid);
+      return;
+    }
+
+    if (tag === "subscribeHtmlPreviewTheme") {
+      const tid = extractThreadId(payload);
+      if (!tid) {
+        sendRpcExitFailure(ws, reqId, `Missing threadId for ${tag}`);
+        return;
+      }
+      await this.routeThreadBoundQuietStream(ws, reqId, tag, payload, headers, tid);
+      return;
     }
 
     if (tag === "orchestration.getThreadTitles" && payload && typeof payload === "object" && Array.isArray((payload as { threadIds?: unknown }).threadIds)) {
@@ -3255,6 +3264,21 @@ export class HubServer {
         if (typeof title === "string") titles[rawId] = title;
       }
       sendRpcExitSuccess(ws, reqId, titles);
+      return;
+    }
+
+    if (tag === "orchestration.getThreadLinkMetadata" && payload && typeof payload === "object" && Array.isArray((payload as { threadIds?: unknown }).threadIds)) {
+      const metadata: Record<string, { title: string; projectId: string | null }> = {};
+      for (const rawId of (payload as { threadIds: unknown[] }).threadIds) {
+        if (typeof rawId !== "string" || !rawId) continue;
+        const shell = this.threadShells.get(rawId) ?? (this.pendingThreads.get(rawId)?.record.projection?.thread as Record<string, unknown> | undefined);
+        if (!shell || typeof shell.title !== "string") continue;
+        metadata[rawId] = {
+          title: shell.title,
+          projectId: typeof shell.projectId === "string" ? shell.projectId : null,
+        };
+      }
+      sendRpcExitSuccess(ws, reqId, metadata);
       return;
     }
 
@@ -3371,50 +3395,62 @@ export class HubServer {
       sendRpcExitSuccess(ws, reqId, { links: [] });
       return;
     }
-    if (tag === "workflows.counts") {
-      sendRpcFrame(ws, { _tag: "Chunk", requestId: reqId, values: [{ running: 0, waiting: 0 }] });
-      return;
-    }
-    if (tag === "workflows.subscribe") {
-      ws.data.localStreams.set(reqKey, { rawId: reqId, tag, payload });
-      sendRpcFrame(ws, { _tag: "Chunk", requestId: reqId, values: [{ type: "snapshot", workflows: [], runs: [] }] });
-      return;
-    }
-    if (tag === "subscribeHtmlPreviewTheme") {
-      ws.data.localStreams.set(reqKey, { rawId: reqId, tag, payload });
-      sendRpcFrame(ws, { _tag: "Chunk", requestId: reqId, values: [null] });
-      return;
-    }
     sendRpcExitFailure(ws, reqId, `No active Boat sandbox to handle ${tag}; start a thread first.`);
   }
 
-  /** Runs one Hub-routed RPC for the Hub MCP server and collects its unary Exit. */
-  private async invokeHubRpcForMcp(
-    tag: string,
-    payload: unknown,
-  ): Promise<{ _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }> {
-    const reqId = `hub-mcp-${randomUUID()}`;
+  /** Applies one settings patch through the Hub's typed settings path for MCP tools. */
+  private async runSettingsUpdateForMcp(patch: Record<string, unknown>): Promise<{ _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }> {
     const frames: Array<Record<string, unknown>> = [];
-    const ws = {
-      data: {
-        kind: "hub",
-        clientId: "hub-mcp",
-        localStreams: new Map(),
-        upstreamRequests: new Map(),
+    const responder: RpcFrameTarget = {
+      data: { frameParts: false },
+      sendText: (text) => {
+        frames.push(JSON.parse(String(text)) as Record<string, unknown>);
       },
-      sendText: (text: string) => {
-        try {
-          frames.push(JSON.parse(text) as Record<string, unknown>);
-        } catch {
-          // malformed frames are impossible from the Hub itself; ignore them defensively
-        }
-      },
-    } as unknown as ServerWebSocket<HubWsData>;
-    await this.handleClientFrame(ws, { _tag: "Request", id: reqId, tag, payload, headers: [] });
-    const frame = frames.find((f) => f._tag === "Exit" && f.requestId === reqId);
-    const exit = frame?.exit as { _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown } | undefined;
-    if (!exit) throw new Error(`Hub RPC ${tag} did not produce a unary Exit`);
-    return exit;
+    };
+    await this.runUpdateSettings(responder, "mcp-settings", { patch });
+    const exit = frames.find((f) => f._tag === "Exit")?.exit as { _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown } | undefined;
+    return exit ?? { _tag: "Failure", cause: hubDefectCause("Settings update produced no result") };
+  }
+
+  /**
+   * The narrow command path MCP management tools use. It is intentionally limited to non-turn
+   * organization/configuration commands; user-message dispatch stays on the websocket router.
+   */
+  private async dispatchManagedThreadCommand(command: Record<string, unknown>): Promise<{ _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }> {
+    const supported = new Set(["thread.group.set", "thread.metadata.update", "thread.model-selection.set"]);
+    const type = typeof command.type === "string" ? command.type : "";
+    const threadId = typeof command.threadId === "string" ? command.threadId : "";
+    if (!supported.has(type)) return { _tag: "Failure", cause: hubDefectCause(`Unsupported managed thread command "${type}"`) };
+    if (!threadId) return { _tag: "Failure", cause: hubDefectCause("Missing threadId") };
+    const expired = this.expiredThread(threadId);
+    if (expired) return { _tag: "Failure", cause: hubDefectCause(expiredNoticeFor(expired, this.parkedTtlMs)) };
+
+    const asleep = this.parkedSandboxForThread(threadId) ?? this.idleSleepingSandboxForThread(threadId);
+    if (asleep && type === "thread.group.set") {
+      const row = this.threadShells.get(threadId);
+      const refusal = asleepRecordRefusal(row, command, { threadGroupsEnabled: this.threadGroupsEnabled() });
+      if (refusal) return { _tag: "Failure", cause: hubDefectCause(`Not recording ${type} while the VM sleeps: ${refusal}`) };
+      const now = new Date().toISOString();
+      const applied = applyThreadCommandToRow(row!, command, now);
+      this.state.updateHubSandbox(asleep.sandboxId, (s) => {
+        s.queuedCommands = [...(s.queuedCommands ?? []), { threadId, payload: command, queuedAt: now }];
+      });
+      this.setThreadShell(threadId, applied.row);
+      this.patchCachedProjectionThread(threadId, command, now);
+      const sequence = this.state.nextHubSequence();
+      this.broadcastShellItem({ kind: "thread.updated", sequence, location: applied.location, thread: this.servedShellRow(threadId, applied.row) });
+      return { _tag: "Success", value: { sequence } };
+    }
+
+    try {
+      const sb = await this.resolveSandboxForThread(threadId);
+      const bridge = sb ? this.bridges.get(sb.sandboxId) : undefined;
+      if (!sb || !bridge?.isOpen()) return { _tag: "Failure", cause: hubDefectCause("The chat's VM is not connected") };
+      const payload = rewriteProjectIds(command, sb.hubProjectId, sb.vmProjectId);
+      return await bridge.callUnary("orchestration.dispatchCommand", payload, 20_000);
+    } catch (err) {
+      return { _tag: "Failure", cause: hubDefectCause(err instanceof Error ? err.message : String(err)) };
+    }
   }
 
   private async handleLaunchThread(
@@ -3582,7 +3618,7 @@ export class HubServer {
         handOffAfter = tid;
         console.log(`[hub] chat ${tid}: new message after a failed delivery; its view moves to the VM once it is sent`);
       }
-      if (!pending && cmdType !== "thread.group.set" && (await this.handleParkedThreadCommand(ws, reqId, cmdType, payload, tid))) return;
+      if (!pending && (await this.handleParkedThreadCommand(ws, reqId, cmdType, payload, tid))) return;
       if (!pending && ASLEEP_RECORDED_COMMANDS.has(cmdType) && (await this.recordCommandWhileAsleep(ws, reqId, cmdType, payload, tid))) return;
       if (closes && !pending && this.threadSandboxIsGone(tid)) {
         // Its VM record is gone (or it never had one): nothing can apply the close, so the Hub drops the chat
@@ -4706,6 +4742,12 @@ export class HubServer {
 
   // ── Settled chats whose VM is parked ───────────────────────────────────────────────────────────
 
+  /** Whether the Hub's current T3 settings enable thread groups. */
+  private threadGroupsEnabled(): boolean {
+    const settings = this.buildHubServerConfig().settings;
+    return Boolean(settings && typeof settings === "object" && (settings as Record<string, unknown>).threadGroupsEnabled === true);
+  }
+
   /** True when a VM whose chats are all settled is parked instead of deleted. */
   private parksSettledChats(): boolean {
     return this.config.boat.settleAction === "park" && this.config.boat.deleteWhen === "archived-or-settled";
@@ -4864,7 +4906,7 @@ export class HubServer {
     }
     if (this.heldTurns.has(threadId)) return false;
     const row = this.threadShells.get(threadId);
-    if (asleepRecordRefusal(row, payload) !== null) return false;
+    if (asleepRecordRefusal(row, payload, { threadGroupsEnabled: this.threadGroupsEnabled() }) !== null) return false;
 
     const now = new Date().toISOString();
     // A settle carries the time the user settled, not the time its VM wakes
@@ -4892,7 +4934,7 @@ export class HubServer {
     this.broadcastShellItem({ kind: "thread.updated", sequence, location: applied.location, thread: this.servedShellRow(threadId, applied.row) });
     sendRpcExitSuccess(ws, reqId, { sequence });
     const count = updated?.queuedCommands?.length ?? entries.length;
-    const verb = cmdType === "thread.archive" ? "archived" : "settled";
+    const verb = cmdType === "thread.archive" ? "archived" : cmdType === "thread.group.set" ? ((payload.group ?? null) === null ? "ungrouped" : "grouped") : "settled";
     console.log(`[hub] chat ${threadId} ${verb} while ${sb.sandboxId} sleeps: recorded without waking (${count} command${count === 1 ? "" : "s"} queued)`);
     if (applied.location === "active" && this.liveLocalThreadSubs(threadId).length > 0) {
       const view = this.sleepingThreadView(threadId, sb.sandboxId);
@@ -5989,6 +6031,47 @@ export class HubServer {
     if (!sandboxId || this.destroyingSandboxes.has(sandboxId)) return false;
     const sb = this.state.getHubSandbox(sandboxId);
     return !!sb && sb.phase !== "destroying";
+  }
+
+  /** True while a chat-bound stream should stay open locally and quiet because its VM cannot serve it now. */
+  private threadStreamWaitsForVm(threadId: string): boolean {
+    if (this.pendingThreads.has(threadId) || this.inFlightSpawns.has(threadId)) return true;
+    if (this.expiredThread(threadId) || this.parkedSandboxForThread(threadId) || this.idleSleepingSandboxForThread(threadId)) return true;
+    const sb = this.sandboxOfThread(threadId);
+    if (!sb) return true;
+    return sb.phase !== "running" || this.inFlightWakes.has(sb.sandboxId) || this.inFlightSleeps.has(sb.sandboxId);
+  }
+
+  /** Routes a stream scoped to one chat to that chat's VM when awake; otherwise keeps it open and quiet. */
+  private async routeThreadBoundQuietStream(
+    ws: ServerWebSocket<HubWsData>,
+    reqId: string | number,
+    tag: string,
+    payload: unknown,
+    headers: unknown,
+    threadId: string,
+  ): Promise<void> {
+    if (this.threadStreamWaitsForVm(threadId)) {
+      ws.data.localStreams.set(String(reqId), { rawId: reqId, tag, payload });
+      return;
+    }
+    await this.forwardToThreadVm(ws, reqId, tag, payload, headers, threadId);
+  }
+
+  /** Gives quiet chat-bound streams to the VM of their own chat once that VM opens. */
+  private adoptThreadBoundQuietStreams(sandboxId: string): void {
+    const bridge = this.bridges.get(sandboxId);
+    if (!bridge?.isOpen()) return;
+    for (const client of this.clients) {
+      for (const [key, sub] of client.data.localStreams) {
+        if (sub.tag !== "orchestration.subscribePromptSuggestion" && sub.tag !== "subscribeHtmlPreviewTheme") continue;
+        if (client.data.upstreamRequests.has(key)) continue;
+        const threadId = extractThreadId(sub.payload);
+        if (!threadId || this.threadToSandbox.get(threadId) !== sandboxId || this.threadStreamWaitsForVm(threadId)) continue;
+        client.data.localStreams.delete(key);
+        bridge.forwardToClient(client, sub.rawId, sub.tag, sub.payload ?? {}, []);
+      }
+    }
   }
 
   /**
@@ -7744,6 +7827,7 @@ export class HubServer {
         this.adoptFanoutStreams(sandboxId);
         this.adoptDiscoveredServersStreams(sandboxId);
         this.handOffLocalVcsStreams(sandboxId);
+        this.adoptThreadBoundQuietStreams(sandboxId);
         if (this.lastPreviewProfiles !== undefined) {
           void this.bridges.get(sandboxId)?.callUnary("preview.reportProfiles", this.lastPreviewProfiles, 10_000);
         }
@@ -8159,7 +8243,7 @@ export class HubServer {
    * VM's result (T3 applied it there). With no VM, applies it to the Hub's copy. Either way it is
    * recorded in the overlay that new VMs replay, and pushed to `subscribeServerConfig` clients.
    */
-  private async runUpdateSettings(ws: ServerWebSocket<HubWsData>, reqId: string | number, payload: unknown): Promise<void> {
+  private async runUpdateSettings(ws: RpcFrameTarget, reqId: string | number, payload: unknown): Promise<void> {
     const parsed = parseSettingsUpdate(payload);
     if (!parsed.ok) {
       // A T3 server answers a payload its schema rejects with a defect, not a typed error
@@ -9562,7 +9646,13 @@ export function splitSocketFrame(frame: string, partBytes = SOCKET_FRAME_PART_BY
   return parts;
 }
 
-function sendRpcFrame(ws: ServerWebSocket<HubWsData>, frame: Record<string, unknown>): void {
+/** The narrow frame sink both real Hub sockets and internal in-process callers implement. */
+type RpcFrameTarget = {
+  data?: { frameParts?: boolean };
+  sendText(data: string, compress?: boolean): unknown;
+};
+
+function sendRpcFrame(ws: RpcFrameTarget, frame: Record<string, unknown>): void {
   try {
     const encoded = JSON.stringify(frame);
     if (ws.data?.frameParts) {
@@ -9577,7 +9667,7 @@ function sendRpcFrame(ws: ServerWebSocket<HubWsData>, frame: Record<string, unkn
   }
 }
 
-function sendRpcExitSuccess(ws: ServerWebSocket<HubWsData>, requestId: string | number, value: unknown): void {
+function sendRpcExitSuccess(ws: RpcFrameTarget, requestId: string | number, value: unknown): void {
   sendRpcFrame(ws, {
     _tag: "Exit",
     requestId,
@@ -9613,7 +9703,7 @@ function isHubTransportFailure(cause: unknown): boolean {
 }
 
 /** Ends a request with an untyped failure (`Die`): the client decodes it for every RPC. */
-function sendRpcExitFailure(ws: ServerWebSocket<HubWsData>, requestId: string | number, message: string): void {
+function sendRpcExitFailure(ws: RpcFrameTarget, requestId: string | number, message: string): void {
   sendRpcFrame(ws, {
     _tag: "Exit",
     requestId,
@@ -9622,7 +9712,7 @@ function sendRpcExitFailure(ws: ServerWebSocket<HubWsData>, requestId: string | 
 }
 
 /** Ends a request with a typed failure; `error._tag` must be in that RPC's error union. */
-function sendRpcExitFail(ws: ServerWebSocket<HubWsData>, requestId: string | number, error: Record<string, unknown>): void {
+function sendRpcExitFail(ws: RpcFrameTarget, requestId: string | number, error: Record<string, unknown>): void {
   sendRpcFrame(ws, {
     _tag: "Exit",
     requestId,

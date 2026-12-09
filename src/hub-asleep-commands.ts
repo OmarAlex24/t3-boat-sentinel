@@ -27,10 +27,15 @@ export interface HubQueuedCommand {
  * Why the Hub must not record this command for a sleeping chat (it wakes the VM as before), or null
  * when it may. `row` is the chat's sidebar row as the Hub keeps it.
  */
-export function asleepRecordRefusal(row: Record<string, unknown> | undefined, payload: Record<string, unknown>): string | null {
+export function asleepRecordRefusal(
+  row: Record<string, unknown> | undefined,
+  payload: Record<string, unknown>,
+  opts: { threadGroupsEnabled?: boolean } = {},
+): string | null {
   if (!row) return "the Hub has no row for the chat";
   if (row.archivedAt != null || row.deletedAt != null) return "the chat is not open";
   if (payload.type === "thread.group.set") {
+    if (opts.threadGroupsEnabled !== true) return "thread groups is off on this machine";
     if (payload.expectedGroup !== undefined && !sameThreadGroup(row.group ?? null, payload.expectedGroup)) {
       return "the chat's group differs from the one the command expects";
     }
@@ -81,7 +86,7 @@ export function applyThreadCommandToRow(
   }
   if (payload.type === "thread.group.set") {
     return {
-      row: { ...row, group: payload.group ?? null, updatedAt: now },
+      row: { ...row, group: payload.group ?? null },
       location: row.archivedAt != null ? "archive" : "active",
     };
   }
