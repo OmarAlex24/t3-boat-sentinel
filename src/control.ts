@@ -19,6 +19,19 @@ import {
 import { buildAutoProjectConfig, type StateStore } from "./state.ts";
 import type { SelfUpdater } from "./self-update.ts";
 
+export interface ControlEnvironment {
+  id: string;
+  label: string;
+  host: string | null;
+  isDefault: boolean;
+  config: SentinelConfig;
+  state: StateStore;
+  lifecycle: LifecycleManager;
+  proxy: SlotProxy;
+  hub?: HubServer;
+  provider?: { readonly name: string };
+}
+
 /**
  * Control plane served on `https://ctrl.<domain>`:
  * - `/internal/watchdog`: authenticated with per-sandbox `watchdogSecret` (never shared across VMs!)
@@ -28,6 +41,8 @@ import type { SelfUpdater } from "./self-update.ts";
  */
 export class ControlPlane {
   private readonly cfAccess?: CloudflareAccessVerifier;
+  private readonly environments: Map<string, ControlEnvironment>;
+  private readonly defaultEnvironmentId: string;
 
   constructor(
     private readonly config: SentinelConfig,
@@ -41,7 +56,27 @@ export class ControlPlane {
     private readonly dashboardAuth?: DashboardAuth,
     private readonly selfUpdater?: SelfUpdater,
     private readonly agentConfigSync?: AgentConfigSync,
+    environments?: Map<string, ControlEnvironment>,
   ) {
+    this.environments =
+      environments ??
+      new Map([
+        [
+          "default",
+          {
+            id: "default",
+            label: config.hub?.label ?? "Boat",
+            host: config.hub?.host ?? null,
+            isDefault: true,
+            config,
+            state,
+            lifecycle,
+            proxy,
+            hub,
+          },
+        ],
+      ]);
+    this.defaultEnvironmentId = Array.from(this.environments.values()).find((env) => env.isDefault)?.id ?? Array.from(this.environments.keys())[0];
     if (config.security?.cloudflareAccess) {
       this.cfAccess = new CloudflareAccessVerifier(config.security.cloudflareAccess);
     }
@@ -57,7 +92,7 @@ export class ControlPlane {
     }
 
     if (req.method === "GET" && path === "/health") {
-      return applySecurityHeaders(Response.json({ ok: true, secretsMode: effectiveSecretsMode(this.config) }));
+      return applySecurityHeaders(Response.json({ ok: true, secretsMode: effectiveSecretsMode(this.config), environments: this.environmentSummary() }));
     }
 
     // Per-sandbox watchdog callback (validates against THAT slot or hub sandbox's unique secret!)
@@ -72,32 +107,39 @@ export class ControlPlane {
         return applySecurityHeaders(Response.json({ error: "unauthorized" }, { status: 401 }));
       }
 
-      const payload = (await req.json()) as WatchdogEventPayload;
-      if (this.hub && payload.slot?.startsWith("hub:")) {
-        const sb = this.state.getHubSandbox(payload.sandboxId);
-        if (!sb || !sb.watchdogSecret || !safeEqual(token, sb.watchdogSecret)) {
-          this.rateLimiter?.recordFailure("watchdog", ip, 5 * 60_000);
-          return applySecurityHeaders(Response.json({ error: "unauthorized" }, { status: 401 }));
-        }
-        this.rateLimiter?.recordSuccess("watchdog", ip);
-        const ack = this.hub.watchdogEventAck(payload);
-        void this.hub.handleWatchdogEvent(payload).catch((err) => {
-          console.error("[control] hub watchdog event failed:", err);
-        });
-        return applySecurityHeaders(Response.json({ accepted: true, ...ack }));
+      const payload = (await req.json()) as WatchdogEventPayload & { envId?: unknown };
+      const explicitEnvId = typeof payload.envId === "string" && payload.envId.trim() ? payload.envId.trim() : null;
+      if (explicitEnvId && !this.environments.has(explicitEnvId)) {
+        return applySecurityHeaders(Response.json({ error: `Unknown environment: ${explicitEnvId}` }, { status: 400 }));
       }
+      const candidates = explicitEnvId ? [this.environments.get(explicitEnvId)!] : Array.from(this.environments.values());
 
-      const slot = this.state.getSlot(payload.slot);
-      if (!slot || !slot.watchdogSecret || slot.sandboxId !== payload.sandboxId || !safeEqual(token, slot.watchdogSecret)) {
+      if (payload.slot?.startsWith("hub:")) {
+        for (const env of candidates) {
+          const sb = env.state.getHubSandbox(payload.sandboxId);
+          if (!env.hub || !sb || !sb.watchdogSecret || !safeEqual(token, sb.watchdogSecret)) continue;
+          this.rateLimiter?.recordSuccess("watchdog", ip);
+          const ack = env.hub.watchdogEventAck(payload);
+          void env.hub.handleWatchdogEvent(payload).catch((err) => {
+            console.error("[control] hub watchdog event failed:", err);
+          });
+          return applySecurityHeaders(Response.json({ accepted: true, ...ack }));
+        }
         this.rateLimiter?.recordFailure("watchdog", ip, 5 * 60_000);
         return applySecurityHeaders(Response.json({ error: "unauthorized" }, { status: 401 }));
       }
 
-      this.rateLimiter?.recordSuccess("watchdog", ip);
-      void this.lifecycle.handleWatchdogEvent(payload).catch((err) => {
-        console.error("[control] watchdog event failed:", err);
-      });
-      return applySecurityHeaders(Response.json({ accepted: true }));
+      for (const env of candidates) {
+        const slot = env.state.getSlot(payload.slot);
+        if (!slot || !slot.watchdogSecret || slot.sandboxId !== payload.sandboxId || !safeEqual(token, slot.watchdogSecret)) continue;
+        this.rateLimiter?.recordSuccess("watchdog", ip);
+        void env.lifecycle.handleWatchdogEvent(payload).catch((err) => {
+          console.error("[control] watchdog event failed:", err);
+        });
+        return applySecurityHeaders(Response.json({ accepted: true }));
+      }
+      this.rateLimiter?.recordFailure("watchdog", ip, 5 * 60_000);
+      return applySecurityHeaders(Response.json({ error: "unauthorized" }, { status: 401 }));
     }
 
     // Optional origin-side Cloudflare Access JWT verification for Dashboard & Control API
@@ -180,11 +222,19 @@ export class ControlPlane {
 
   private async handleApi(req: Request, url: URL, path: string): Promise<Response> {
     try {
+      const selected = await this.selectEnvironment(req, url);
+      if ("response" in selected) return selected.response;
+      const env = selected.env;
+      const config = env.config;
+      const state = env.state;
+      const lifecycle = env.lifecycle;
+      const proxy = env.proxy;
+      const hub = env.hub;
       if (req.method === "GET" && path === "/api/status") {
-        const slots = this.state.listSlots().map((s) => ({
+        const slots = state.listSlots().map((s) => ({
           name: s.name,
           label: s.label,
-          url: `https://${s.name}.${this.config.domain}`,
+          url: `https://${s.name}.${config.domain}`,
           phase: s.phase,
           generation: s.generation,
           project: s.project,
@@ -197,34 +247,34 @@ export class ControlPlane {
           sleepingSince: s.sleepingSince,
           lastError: s.lastError,
         }));
-        const allProjects = this.state.getAllProjects(this.config);
+        const allProjects = state.getAllProjects(config);
         const projects = Object.entries(allProjects).map(([name, p]) => {
-          const bake = this.state.getBake(name);
+          const bake = state.getBake(name);
           return {
             name,
             repo: p.repo ?? null,
             workdir: p.workdir,
-            size: p.size ?? this.config.boat.defaultSize,
+            size: p.size ?? config.boat.defaultSize,
             snapshot: p.snapshot,
             klavProject: p.klav?.project ?? (p.klav?.profiles ? p.klav.profiles.join(",") : null),
-            dynamic: !Object.prototype.hasOwnProperty.call(this.config.projects, name),
+            dynamic: !Object.prototype.hasOwnProperty.call(config.projects, name),
             lastBakeAt: bake?.bakedAt ?? null,
             t3Version: bake?.t3Version ?? null,
           };
         });
-        const baseBake = this.state.getBake("base");
-        const hubState = this.state.getHub();
+        const baseBake = state.getBake("base");
+        const hubState = state.getHub();
         const hubInfo =
-          this.config.hub && hubState
+          config.hub && hubState
             ? {
-                url: `https://${this.config.hub.host}`,
+                url: `https://${config.hub.host}`,
                 label: hubState.label,
                 environmentId: hubState.environmentId,
-                maxSandboxes: this.config.hub.maxSandboxes,
-                maxParkedSandboxes: this.config.hub.maxParkedSandboxes ?? DEFAULT_MAX_PARKED_SANDBOXES,
-                parkedTtlHours: this.config.boat.parkedTtlHours ?? DEFAULT_PARKED_TTL_HOURS,
+                maxSandboxes: config.hub.maxSandboxes,
+                maxParkedSandboxes: config.hub.maxParkedSandboxes ?? DEFAULT_MAX_PARKED_SANDBOXES,
+                parkedTtlHours: config.boat.parkedTtlHours ?? DEFAULT_PARKED_TTL_HOURS,
                 pairedClients: hubState.clients.map((c) => ({ id: c.id, label: c.label, pairedAt: c.pairedAt })),
-                sandboxes: this.state.listHubSandboxes().map((sb) => ({
+                sandboxes: state.listHubSandboxes().map((sb) => ({
                   sandboxId: sb.sandboxId,
                   project: sb.project,
                   phase: sb.phase,
@@ -238,34 +288,36 @@ export class ControlPlane {
                 })),
               }
             : null;
-        const provider = this.lifecycle.getProvider();
-        const secretsMode = effectiveSecretsMode(this.config);
+        const provider = lifecycle.getProvider();
+        const secretsMode = effectiveSecretsMode(config);
         return Response.json({
+          activeEnvironmentId: env.id,
+          environments: this.environmentSummary(),
           secretsMode,
-          secrets: secretsModeStatus(this.config),
+          secrets: secretsModeStatus(config),
           provider: {
             name: provider.name,
             capabilities: Array.from(provider.capabilities),
           },
-          t3: this.config.t3,
-          wakePolicy: this.config.wakePolicy,
+          t3: config.t3,
+          wakePolicy: config.wakePolicy,
           baseSnapshot: {
-            name: this.config.boat.baseSnapshot,
+            name: config.boat.baseSnapshot,
             lastBakeAt: baseBake?.bakedAt ?? null,
             t3Version: baseBake?.t3Version ?? null,
             syncHash: baseBake?.syncManifest?.rootHash ? baseBake.syncManifest.rootHash.slice(0, 12) : null,
             syncedFileCount: baseBake?.syncManifest ? Object.keys(baseBake.syncManifest.files).length : 0,
           },
           boatOAuth: this.boatOAuth ? this.boatOAuth.getStatus() : { configured: false, connected: false },
-          mcpProxy: this.config.mcpProxy
-            ? { host: this.config.mcpProxy.host, servers: Object.keys(this.config.mcpProxy.servers).sort() }
+          mcpProxy: config.mcpProxy
+            ? { host: config.mcpProxy.host, servers: Object.keys(config.mcpProxy.servers).sort() }
             : null,
           selfUpdate: this.selfUpdater ? this.selfUpdater.getStatus() : null,
           agentConfigSync: this.agentConfigSync ? this.agentConfigSync.getStatus() : null,
           ...(hubInfo ? { hub: hubInfo } : {}),
           slots,
           projects,
-          pendingDeletes: this.state.listPendingDeletes().length,
+          pendingDeletes: state.listPendingDeletes().length,
         });
       }
 
@@ -310,7 +362,7 @@ export class ControlPlane {
           async?: boolean;
         };
         const runSpawn = async () => {
-          const res = await this.lifecycle.spawn(body.project, {
+          const res = await lifecycle.spawn(body.project, {
             slot: body.slot,
             replace: body.replace,
             prompt: body.prompt,
@@ -323,7 +375,7 @@ export class ControlPlane {
             ok: true,
             slot: res.slot.name,
             label: res.slot.label,
-            url: `https://${res.slot.name}.${this.config.domain}`,
+            url: `https://${res.slot.name}.${config.domain}`,
             sandboxId: res.slot.sandboxId,
             project: res.slot.project,
             klavAgent: res.slot.klavAgentName,
@@ -345,10 +397,10 @@ export class ControlPlane {
         const body = (await req.json()) as { target: string; async?: boolean; idempotencyKey?: string };
         const isAsync = body.async === true || url.searchParams.get("async") === "1";
         if (isAsync) {
-          const job = this.jobs.start("bake", () => this.lifecycle.bake(body.target), body.idempotencyKey);
+          const job = this.jobs.start("bake", () => lifecycle.bake(body.target), body.idempotencyKey);
           return Response.json({ ok: true, jobId: job.id, status: job.status }, { status: 202 });
         }
-        const result = await this.lifecycle.bake(body.target);
+        const result = await lifecycle.bake(body.target);
         return Response.json({ ok: true, target: body.target, ...result });
       }
 
@@ -356,46 +408,46 @@ export class ControlPlane {
         const body = (await req.json()) as { slot: string; async?: boolean };
         if (body.async === true || url.searchParams.get("async") === "1") {
           const job = this.jobs.start("wake", async () => {
-            const slot = await this.lifecycle.wake(body.slot);
+            const slot = await lifecycle.wake(body.slot);
             return { ok: true, slot: slot.name, phase: slot.phase };
           });
           return Response.json({ ok: true, jobId: job.id, status: job.status }, { status: 202 });
         }
-        const slot = await this.lifecycle.wake(body.slot);
+        const slot = await lifecycle.wake(body.slot);
         return Response.json({ ok: true, slot: slot.name, phase: slot.phase });
       }
 
       if (req.method === "POST" && path === "/api/sleep") {
         const body = (await req.json()) as { slot: string };
-        const slot = await this.lifecycle.sleep(body.slot);
+        const slot = await lifecycle.sleep(body.slot);
         return Response.json({ ok: true, slot: slot.name, phase: slot.phase });
       }
 
       if (req.method === "POST" && path === "/api/reset") {
         const body = (await req.json()) as { slot: string };
-        if (this.hub && body.slot === "hub") {
-          for (const sb of this.state.listHubSandboxes()) {
-            await this.hub.destroyHubSandbox(sb.sandboxId, "api-reset-all");
+        if (hub && body.slot === "hub") {
+          for (const sb of state.listHubSandboxes()) {
+            await hub.destroyHubSandbox(sb.sandboxId, "api-reset-all");
           }
           return Response.json({ ok: true, slot: "hub", phase: "empty" });
         }
-        if (this.hub && body.slot.startsWith("hub:")) {
+        if (hub && body.slot.startsWith("hub:")) {
           const sbId = body.slot.slice(4);
-          await this.hub.destroyHubSandbox(sbId, "api-reset");
+          await hub.destroyHubSandbox(sbId, "api-reset");
           return Response.json({ ok: true, slot: body.slot, phase: "empty" });
         }
-        const slot = await this.lifecycle.destroy(body.slot, "api-reset");
+        const slot = await lifecycle.destroy(body.slot, "api-reset");
         return Response.json({ ok: true, slot: slot.name, phase: slot.phase });
       }
 
       if (req.method === "POST" && path === "/api/pair") {
         const body = (await req.json()) as { slot: string };
         if (body.slot === "hub") {
-          if (!this.hub) return Response.json({ ok: false, error: "Hub is not enabled in sentinel.yaml" }, { status: 400 });
-          const pair = this.hub.createPairingLink();
+          if (!hub) return Response.json({ ok: false, error: "Hub is not enabled in sentinel.yaml" }, { status: 400 });
+          const pair = hub.createPairingLink();
           return Response.json({ ok: true, slot: "hub", ...pair });
         }
-        const pair = this.proxy.createPairingLink(body.slot);
+        const pair = proxy.createPairingLink(body.slot);
         return Response.json({ ok: true, slot: body.slot, ...pair });
       }
 
@@ -405,21 +457,21 @@ export class ControlPlane {
         if (slot !== "hub") {
           return Response.json({ ok: false, error: "Machine tokens are currently supported for slot \"hub\" only." }, { status: 400 });
         }
-        if (!this.hub || !this.config.hub) {
+        if (!hub || !config.hub) {
           return Response.json({ ok: false, error: "Hub is not enabled in sentinel.yaml" }, { status: 400 });
         }
-        const minted = this.hub.mintClientToken(body.label ?? "machine");
+        const minted = hub.mintClientToken(body.label ?? "machine");
         return Response.json({
           ok: true,
           slot: "hub",
-          mcpUrl: `https://${this.config.hub.host}/mcp`,
+          mcpUrl: `https://${config.hub.host}/mcp`,
           ...minted,
         });
       }
 
       const resizeMatch = /^\/api\/hub\/sandboxes\/([^/]+)\/resize$/.exec(path);
       if (req.method === "POST" && resizeMatch) {
-        if (!this.hub) return Response.json({ ok: false, error: "Hub is not enabled in sentinel.yaml" }, { status: 400 });
+        if (!hub) return Response.json({ ok: false, error: "Hub is not enabled in sentinel.yaml" }, { status: 400 });
         const sandboxId = decodeURIComponent(resizeMatch[1]);
         let body: { size?: unknown; autoContinue?: unknown };
         try {
@@ -434,10 +486,10 @@ export class ControlPlane {
         if (body.autoContinue !== undefined && typeof body.autoContinue !== "boolean") {
           return Response.json({ ok: false, error: '"autoContinue" must be true or false' }, { status: 400 });
         }
-        if (!this.state.getHubSandbox(sandboxId)) {
+        if (!state.getHubSandbox(sandboxId)) {
           return Response.json({ ok: false, error: `Hub sandbox "${sandboxId}" not found` }, { status: 404 });
         }
-        const result = await this.hub.upsizeHubSandbox(sandboxId, size, {
+        const result = await hub.upsizeHubSandbox(sandboxId, size, {
           trigger: "control-api",
           autoContinue: body.autoContinue as boolean | undefined,
           force: true,
@@ -464,10 +516,10 @@ export class ControlPlane {
           bake?: boolean;
         };
         const { name, project } = buildAutoProjectConfig(body);
-        this.state.addDynamicProject(name, project);
-        this.hub?.notifyProjectAdded(name);
+        state.addDynamicProject(name, project);
+        hub?.notifyProjectAdded(name);
         if (body.bake !== false) {
-          const job = this.jobs.start("bake", () => this.lifecycle.bake(name));
+          const job = this.jobs.start("bake", () => lifecycle.bake(name));
           return Response.json(
             { ok: true, name, project, jobId: job.id, status: job.status },
             { status: 202 },
@@ -479,18 +531,18 @@ export class ControlPlane {
       const deleteProjMatch = /^\/api\/projects\/([^/]+)$/.exec(path);
       if (req.method === "DELETE" && deleteProjMatch) {
         const projName = decodeURIComponent(deleteProjMatch[1]);
-        if (Object.prototype.hasOwnProperty.call(this.config.projects, projName)) {
+        if (Object.prototype.hasOwnProperty.call(config.projects, projName)) {
           return Response.json(
             { ok: false, error: `Project "${projName}" is defined in sentinel.yaml and cannot be deleted dynamically.` },
             { status: 400 },
           );
         }
-        const removedHubId = this.state.removeDynamicProject(projName);
-        if (!removedHubId && !this.state.getAllProjects(this.config)[projName]) {
+        const removedHubId = state.removeDynamicProject(projName);
+        if (!removedHubId && !state.getAllProjects(config)[projName]) {
           return Response.json({ ok: false, error: `Dynamic project "${projName}" not found` }, { status: 404 });
         }
         if (removedHubId) {
-          this.hub?.notifyProjectRemoved(removedHubId);
+          hub?.notifyProjectRemoved(removedHubId);
         }
         return Response.json({ ok: true, removed: projName });
       }
@@ -529,19 +581,19 @@ export class ControlPlane {
         if (!PROVIDER_INSTANCE_ID_RE.test(instanceId)) {
           return Response.json({ ok: false, error: "Invalid provider instance ID" }, { status: 400 });
         }
-        const { removed } = this.lifecycle.providerSessions.forget(instanceId);
+        const { removed } = lifecycle.providerSessions.forget(instanceId);
         return Response.json({ ok: true, instanceId, removed });
       }
 
       if (req.method === "POST" && path === "/api/revoke") {
         const body = (await req.json()) as { slot: string; clientId?: string };
         if (body.slot === "hub") {
-          const hub = this.state.updateHub((h) => {
+          const hub = state.updateHub((h) => {
             h.clients = body.clientId ? h.clients.filter((c) => c.id !== body.clientId) : [];
           });
           return Response.json({ ok: true, slot: "hub", pairedClients: hub.clients.length });
         }
-        const slot = this.state.updateSlot(body.slot, (s) => {
+        const slot = state.updateSlot(body.slot, (s) => {
           s.clients = body.clientId ? s.clients.filter((c) => c.id !== body.clientId) : [];
         });
         return Response.json({ ok: true, slot: slot.name, pairedClients: slot.clients.length });
@@ -552,6 +604,48 @@ export class ControlPlane {
       const msg = err instanceof Error ? err.message : String(err);
       return Response.json({ ok: false, error: msg }, { status: 400 });
     }
+  }
+
+  private async selectEnvironment(req: Request, url: URL): Promise<{ env: ControlEnvironment } | { response: Response }> {
+    let requested = url.searchParams.get("env")?.trim() || null;
+    if (!requested && req.method !== "GET" && req.method !== "HEAD") {
+      try {
+        const body = (await req.clone().json()) as { env?: unknown };
+        if (typeof body?.env === "string" && body.env.trim()) requested = body.env.trim();
+      } catch {
+        // Endpoint-specific JSON parsing reports malformed bodies as before.
+      }
+    }
+    const id = requested || this.defaultEnvironmentId;
+    const env = this.environments.get(id);
+    if (!env) {
+      return { response: Response.json({ error: `Unknown environment: ${id}` }, { status: 400 }) };
+    }
+    return { env };
+  }
+
+  private environmentSummary(): Array<{
+    id: string;
+    label: string;
+    host: string | null;
+    provider: string;
+    isDefault: boolean;
+    running: number;
+    parked: number;
+    maxSandboxes: number;
+    t3Version: string;
+  }> {
+    return Array.from(this.environments.values()).map((env) => ({
+      id: env.id,
+      label: env.label,
+      host: env.host,
+      provider: env.config.provider?.type ?? env.provider?.name ?? env.lifecycle.getProvider().name,
+      isDefault: env.isDefault,
+      running: env.state.listHubSandboxes().filter((sb) => sb.phase === "running").length,
+      parked: env.state.listHubSandboxes().filter((sb) => sb.phase === "sleeping" && sb.parkedAt).length,
+      maxSandboxes: env.config.hub?.maxSandboxes ?? 0,
+      t3Version: env.config.t3.version,
+    }));
   }
 }
 

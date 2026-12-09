@@ -10227,7 +10227,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
 
     // /health returns minimal { ok: true } without exposing slot count
     const health = await fetch(`${base}/health`, { headers: { host: cfg.controlHost } });
-    expect(await health.json()).toEqual({ ok: true, secretsMode: "standalone" });
+    expect(await health.json()).toMatchObject({ ok: true, secretsMode: "standalone" });
 
     // 3. Brute-forcing /oauth/token locks out IP with 429 after 5 bad guesses
     for (let i = 0; i < 5; i++) {

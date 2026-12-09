@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import YAML from "yaml";
 import { PROVIDER_INSTANCE_ID_RE } from "./provider-sessions.ts";
 import type { SyncDirConfig } from "./sync-dirs.ts";
@@ -522,6 +522,109 @@ export interface AgentConfigSyncConfig {
   checkIntervalMinutes?: number;
 }
 
+export interface T3Config {
+  /** Exact T3 semver to pin (recommended, e.g. "0.0.48") or "latest". */
+  version: string;
+  channel: "stable" | "nightly";
+  /** Default false: update cleanly during bake rather than mutating a live chat VM mid-session. */
+  autoUpdateOnWake: boolean;
+  /** Optional JSON file on sentinel merged into `~/.t3/userdata/settings.json` on every VM boot (inherits providers & preferences). */
+  settingsFile?: string;
+  /** Optional ACP Registry agent IDs to pre-prepare into `baseSnapshot` during `bake base` (e.g. ["devin"]); every bake verifies them. */
+  prepareAcpAgents?: string[];
+  /** Optional managed provider instance IDs to pre-install into `baseSnapshot` during `bake base` (e.g. ["antigravity"]); every bake verifies them. */
+  installProviders?: string[];
+  /** Pre-install T3's pinned server browser into `baseSnapshot` during `bake base` (default false). */
+  preinstallBrowser?: boolean;
+  /**
+   * Optional provider instance IDs whose sign-in is kept across chat VMs (e.g. ["antigravity", "acpRegistry_devin"]).
+   * The credential file is captured from a signed-in VM into `<stateDir>/credentials/<instanceId>/`
+   * (0600) and copied into every new VM; never into snapshots. Supported: driver antigravity, and
+   * driver acpRegistry with agentId devin (see `DRIVER_CREDENTIALS`).
+   */
+  persistProviderSessions?: string[];
+}
+
+export interface BoatConfig {
+  bin?: string;
+  /** Exposure mode for Boat's hosted port 3773: "public" (default, protected by T3 Bearer token) or "private" (Boat token/cookie-gated). */
+  hostVisibility?: "public" | "private";
+  defaultSize: string;
+  baseSnapshot: string;
+  /** Optional starting Boat snapshot when baking `baseSnapshot` (e.g. a Klav template like `klav-sandbox-4ff6ca3a`). */
+  baseFrom?: string;
+  /** Optional shell command run during `bake base` (e.g. install dormant `tailscale`, `northflank` CLI, etc.). */
+  baseBakeCmd?: string;
+  baseBakeHourUtc?: number;
+  sleepAfterSecs: number;
+  archiveGraceSecs: number;
+  /** Trigger cleanup when chats are `archived` or `archived-or-settled`. */
+  deleteWhen: "archived" | "archived-or-settled";
+  /** Action on archive: `delete` immediately (after grace) or `stop` (keeps disk up to 14d). */
+  archiveAction: "delete" | "stop";
+  /**
+   * Hub only, with `deleteWhen: archived-or-settled`: what happens to a chat VM whose chats are all
+   * settled but not all archived or deleted. `park` (default) stops it like an idle sleep and keeps
+   * the chat in the sidebar; it does not count toward `hub.maxSandboxes` and wakes only when the chat
+   * is continued (kept up to `parkedTtlHours` and `hub.maxParkedSandboxes`, then deleted in Boat and
+   * kept read only). `delete` deletes it.
+   */
+  settleAction: "park" | "delete";
+  /**
+   * Hub only: hours to keep a parked (settled) VM stopped before deleting it in Boat and marking its
+   * chat read only (default 48 = 2 days; Boat itself drops stopped VM disks after 14 days / 336h).
+   */
+  parkedTtlHours?: number;
+  reaperIntervalSecs: number;
+  /** Safety cap in hours for sleeping sandboxes (0 = disabled, default 0 to prevent surprise data loss). */
+  maxSleepingHours: number;
+  sandboxPrefix: string;
+  /** Optional files on sentinel uploaded into every spawned VM (never frozen into golden snapshots). */
+  injectFiles: InjectFileConfig[];
+  /**
+   * Content-hashed directories synced from sentinel host (e.g. `~/.claude/skills` -> `~/.claude/skills`).
+   * Baked into `baseSnapshot` with a SHA-256 manifest; new VMs upload ONLY changed/added files (0 bytes when unchanged).
+   */
+  syncDirs?: SyncDirConfig[];
+  /** Global default automatic VM upsizing; undefined/false disables it unless a project overrides it. */
+  autoUpsize?: AutoUpsizeConfig | false;
+  /** Global runaway-command auto-kill settings; enabled with defaults when omitted, false disables it unless a project overrides it. */
+  autoKillRunaway?: AutoKillRunawayConfig | false;
+}
+
+export type VmHealthConfig = Partial<VmHealthThresholds>;
+
+export interface EnvironmentEntryConfig {
+  /** Mark as default environment (inherits root `stateDir` so existing Boat deployments need zero migration). */
+  default?: boolean;
+  /** Public hostname for this environment's T3 Hub (e.g. "instabox.example.com"). */
+  host: string;
+  /** Display label shown in T3 Code & Dashboard (defaults to key). */
+  label?: string;
+  /** Optional explicit state directory. Default env uses root `config.stateDir`; others default to `join(config.stateDir, "environments", id)`. */
+  stateDir?: string;
+  /** Sandbox provider backend for this environment (boat, boat-api, instabox, celesto, sandbox-sdk). */
+  provider: SandboxProviderConfig;
+  /** Optional overrides for Hub settings (inherits top-level `hub` defaults when omitted). */
+  maxSandboxes?: number;
+  maxParkedSandboxes?: number;
+  autoArchiveAfterHours?: number;
+  autoArchiveOnLimit?: boolean;
+  preview?: HubPreviewConfig;
+  vmHealth?: VmHealthConfig;
+  /** Optional per-environment overrides for `boat` (e.g. baseSnapshot, defaultSize, hostVisibility) or `t3`. */
+  boat?: Partial<BoatConfig>;
+  t3?: Partial<T3Config>;
+}
+
+export interface ResolvedEnvironmentConfig {
+  id: string;
+  label: string;
+  host: string | null;
+  isDefault: boolean;
+  config: SentinelConfig;
+}
+
 export interface SentinelConfig {
   domain: string;
   controlHost: string;
@@ -536,74 +639,8 @@ export interface SentinelConfig {
    */
   secretsMode?: SecretsMode;
   notifyUrl?: string;
-  t3: {
-    /** Exact T3 semver to pin (recommended, e.g. "0.0.48") or "latest". */
-    version: string;
-    channel: "stable" | "nightly";
-    /** Default false: update cleanly during bake rather than mutating a live chat VM mid-session. */
-    autoUpdateOnWake: boolean;
-    /** Optional JSON file on sentinel merged into `~/.t3/userdata/settings.json` on every VM boot (inherits providers & preferences). */
-    settingsFile?: string;
-    /** Optional ACP Registry agent IDs to pre-prepare into `baseSnapshot` during `bake base` (e.g. ["devin"]); every bake verifies them. */
-    prepareAcpAgents?: string[];
-    /** Optional managed provider instance IDs to pre-install into `baseSnapshot` during `bake base` (e.g. ["antigravity"]); every bake verifies them. */
-    installProviders?: string[];
-    /** Pre-install T3's pinned server browser into `baseSnapshot` during `bake base` (default false). */
-    preinstallBrowser?: boolean;
-    /**
-     * Optional provider instance IDs whose sign-in is kept across chat VMs (e.g. ["antigravity", "acpRegistry_devin"]).
-     * The credential file is captured from a signed-in VM into `<stateDir>/credentials/<instanceId>/`
-     * (0600) and copied into every new VM; never into snapshots. Supported: driver antigravity, and
-     * driver acpRegistry with agentId devin (see `DRIVER_CREDENTIALS`).
-     */
-    persistProviderSessions?: string[];
-  };
-  boat: {
-    bin?: string;
-    /** Exposure mode for Boat's hosted port 3773: "public" (default, protected by T3 Bearer token) or "private" (Boat token/cookie-gated). */
-    hostVisibility?: "public" | "private";
-    defaultSize: string;
-    baseSnapshot: string;
-    /** Optional starting Boat snapshot when baking `baseSnapshot` (e.g. a Klav template like `klav-sandbox-4ff6ca3a`). */
-    baseFrom?: string;
-    /** Optional shell command run during `bake base` (e.g. install dormant `tailscale`, `northflank` CLI, etc.). */
-    baseBakeCmd?: string;
-    baseBakeHourUtc?: number;
-    sleepAfterSecs: number;
-    archiveGraceSecs: number;
-    /** Trigger cleanup when chats are `archived` or `archived-or-settled`. */
-    deleteWhen: "archived" | "archived-or-settled";
-    /** Action on archive: `delete` immediately (after grace) or `stop` (keeps disk up to 14d). */
-    archiveAction: "delete" | "stop";
-    /**
-     * Hub only, with `deleteWhen: archived-or-settled`: what happens to a chat VM whose chats are all
-     * settled but not all archived or deleted. `park` (default) stops it like an idle sleep and keeps
-     * the chat in the sidebar; it does not count toward `hub.maxSandboxes` and wakes only when the chat
-     * is continued (kept up to `parkedTtlHours` and `hub.maxParkedSandboxes`, then deleted in Boat and
-     * kept read only). `delete` deletes it.
-     */
-    settleAction: "park" | "delete";
-    /**
-     * Hub only: hours to keep a parked (settled) VM stopped before deleting it in Boat and marking its
-     * chat read only (default 48 = 2 days; Boat itself drops stopped VM disks after 14 days / 336h).
-     */
-    parkedTtlHours?: number;
-    reaperIntervalSecs: number;
-    /** Safety cap in hours for sleeping sandboxes (0 = disabled, default 0 to prevent surprise data loss). */
-    maxSleepingHours: number;
-    sandboxPrefix: string;
-    /** Optional files on sentinel uploaded into every spawned VM (never frozen into golden snapshots). */
-    injectFiles: InjectFileConfig[];
-    /**
-     * Content-hashed directories synced from sentinel host (e.g. `~/.claude/skills` -> `~/.claude/skills`).
-     * Baked into `baseSnapshot` with a SHA-256 manifest; new VMs upload ONLY changed/added files (0 bytes when unchanged).
-     */
-    syncDirs?: SyncDirConfig[];
-    /** Global default automatic VM upsizing; undefined/false disables it unless a project overrides it. */
-    autoUpsize?: AutoUpsizeConfig | false;
-    /** Global runaway-command auto-kill settings; enabled with defaults when omitted, false disables it unless a project overrides it. */
-    autoKillRunaway?: AutoKillRunawayConfig | false;
-  };
+  t3: T3Config;
+  boat: BoatConfig;
   klav?: KlavGlobalConfig;
   llmProxy?: LlmProxyConfig;
   /** Additional zero-trust LLM proxy hostnames sharing each sandbox's ephemeral `llmToken` without changing Claude's primary `ANTHROPIC_BASE_URL`. */
@@ -612,6 +649,8 @@ export interface SentinelConfig {
   mcpProxy?: McpProxyConfig;
   /** Optional unified single-environment Hub multiplexer (1 T3 Environment -> N parallel Boat VMs, 1 chat = 1 VM). */
   hub?: HubConfig;
+  /** Optional isolated Hub environments hosted by this one Sentinel process. */
+  environments?: Record<string, EnvironmentEntryConfig>;
   /** Optional modular sandbox provider backend (defaults to native Boat CLI when omitted). */
   provider?: SandboxProviderConfig;
   /** Optional link security hardening (Cloudflare Access JWT verification + rate limiting). */
@@ -633,6 +672,7 @@ export interface SentinelConfig {
 }
 
 const SLOT_NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+const ENVIRONMENT_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const BOAT_ENVIRONMENT_NAME_RE = /^[A-Za-z0-9._-]+$/;
 const BASH_ENV_UNSAFE_RE = /[\s\x00-\x1f\x7f-\x9f"'\\$%=]/;
 const ENV_PLACEHOLDER_RE = /\$\{([A-Z0-9_]+)\}/g;
@@ -745,6 +785,402 @@ function parseLlmProxyEntry(raw: unknown, pathPrefix: string): LlmProxyConfig {
     upstreamUrl: requireString(entry.upstreamUrl, `${pathPrefix}.upstreamUrl`).replace(/\/+$/, ""),
     upstreamApiKey: requireSecret(entry.upstreamApiKey, `${pathPrefix}.upstreamApiKey`),
   };
+}
+
+function parseHubPreviewConfig(rawValue: unknown, pathPrefix: string): HubPreviewConfig | undefined {
+  if (rawValue === undefined) return undefined;
+  if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) {
+    throw new Error(`Config "${pathPrefix}" must be an object`);
+  }
+  const raw = rawValue as Partial<HubPreviewConfig>;
+  if (raw.mode !== undefined && raw.mode !== "server" && raw.mode !== "desktop-proxy") {
+    throw new Error(`Invalid ${pathPrefix}.mode ${JSON.stringify(raw.mode)}: expected "server" or "desktop-proxy"`);
+  }
+
+  const hostSet = raw.edgeWorkerHost !== undefined && raw.edgeWorkerHost !== null && String(raw.edgeWorkerHost).trim() !== "";
+  const secretSet = raw.edgeWorkerSecret !== undefined && raw.edgeWorkerSecret !== null && String(raw.edgeWorkerSecret).trim() !== "";
+  if (hostSet !== secretSet) {
+    throw new Error(`Config ${pathPrefix}.edgeWorkerHost and ${pathPrefix}.edgeWorkerSecret must be set together`);
+  }
+  const edgeWorkerHost = hostSet
+    ? requireString(raw.edgeWorkerHost, `${pathPrefix}.edgeWorkerHost`).replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase()
+    : undefined;
+  const edgeWorkerSecret = secretSet ? requireSecret(raw.edgeWorkerSecret, `${pathPrefix}.edgeWorkerSecret`) : undefined;
+  const streamMaxWidth = optionalPositiveInteger(raw.streamMaxWidth, `${pathPrefix}.streamMaxWidth`);
+  const streamMaxHeight = optionalPositiveInteger(raw.streamMaxHeight, `${pathPrefix}.streamMaxHeight`);
+  const streamQuality = optionalStreamQuality(raw.streamQuality);
+
+  if (raw.projectAgentTabs !== undefined && typeof raw.projectAgentTabs !== "boolean") {
+    throw new Error(`Config "${pathPrefix}.projectAgentTabs" must be true or false`);
+  }
+
+  return {
+    mode: raw.mode === "desktop-proxy" ? "desktop-proxy" : "server",
+    ...(edgeWorkerHost ? { edgeWorkerHost } : {}),
+    ...(edgeWorkerSecret ? { edgeWorkerSecret } : {}),
+    ...(streamMaxWidth !== undefined ? { streamMaxWidth } : {}),
+    ...(streamMaxHeight !== undefined ? { streamMaxHeight } : {}),
+    ...(streamQuality !== undefined ? { streamQuality } : {}),
+    ...(raw.coalesceInput === true ? { coalesceInput: true } : {}),
+    ...(raw.projectAgentTabs !== undefined ? { projectAgentTabs: raw.projectAgentTabs } : {}),
+  };
+}
+
+function parseAutoArchiveHours(rawAutoArchiveHours: unknown, pathPrefix: string): number {
+  let autoArchiveAfterHours = 0;
+  if (rawAutoArchiveHours !== undefined && rawAutoArchiveHours !== null && rawAutoArchiveHours !== "") {
+    const n = Number(rawAutoArchiveHours);
+    if (!Number.isFinite(n) || n < 0) {
+      throw new Error(`Invalid ${pathPrefix}: expected a non-negative number, got ${JSON.stringify(rawAutoArchiveHours)}`);
+    }
+    autoArchiveAfterHours = n;
+  }
+  return autoArchiveAfterHours;
+}
+
+/** Parses and validates one modular sandbox provider block (shared by the root provider and every environment). */
+export function parseProviderConfig(rawProvider: unknown, pathPrefix = "provider"): SandboxProviderConfig | undefined {
+  if (rawProvider === undefined || rawProvider === null) return undefined;
+  if (!rawProvider || typeof rawProvider !== "object" || Array.isArray(rawProvider)) {
+    throw new Error(`Config "${pathPrefix}" must be an object`);
+  }
+  const raw = rawProvider as Record<string, unknown>;
+  if (raw.type === "sandbox-sdk") {
+    return {
+      type: "sandbox-sdk",
+      adapter: requireString(raw.adapter, `${pathPrefix}.adapter`),
+      options: raw.options as Record<string, unknown> | undefined,
+      sizeMap: raw.sizeMap as Record<string, unknown> | undefined,
+      sentinelLabel: typeof raw.sentinelLabel === "string" ? raw.sentinelLabel : undefined,
+    };
+  }
+  if (raw.type === "celesto") {
+    const configured = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
+    // An unset `${VAR}` placeholder stays literal after expansion: treat it as missing
+    // May stay empty: CLI commands that only call the daemon need no key. `serve` and the first
+    // Celesto API call fail clearly without one.
+    const apiKey = configured && !/^\$\{[A-Z0-9_]+\}$/.test(configured) ? configured : (process.env.CELESTO_API_KEY ?? "").trim();
+    const sizeMap =
+      raw.sizeMap && typeof raw.sizeMap === "object"
+        ? Object.fromEntries(Object.entries(raw.sizeMap as Record<string, unknown>).map(([k, v]) => [k, String(v)]))
+        : undefined;
+    return {
+      type: "celesto",
+      apiKey,
+      ...(typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? { baseUrl: raw.baseUrl.trim() } : {}),
+      ...(typeof raw.templateId === "string" && raw.templateId.trim() ? { templateId: raw.templateId.trim() } : {}),
+      ...(typeof raw.user === "string" && raw.user.trim() ? { user: raw.user.trim() } : {}),
+      ...(sizeMap ? { sizeMap } : {}),
+    };
+  }
+  if (raw.type === "instabox") {
+    const configured = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
+    // An unset `${VAR}` placeholder stays literal after expansion: treat it as missing.
+    // May stay empty: CLI commands that only call the daemon need no key. `serve` and the first
+    // InstaBox API call fail clearly without one.
+    const apiKey = configured && !/^\$\{[A-Z0-9_]+\}$/.test(configured) ? configured : (process.env.INSTABOX_API_KEY ?? "").trim();
+    const sizeMap: Record<string, string | { vcpus: number; memMiB: number }> = {};
+    if (raw.sizeMap !== undefined) {
+      if (!raw.sizeMap || typeof raw.sizeMap !== "object" || Array.isArray(raw.sizeMap)) {
+        throw new Error(`Config invalid: ${pathPrefix}.sizeMap must be an object for the instabox provider`);
+      }
+      for (const [size, entry] of Object.entries(raw.sizeMap as Record<string, unknown>)) {
+        if (typeof entry === "string" && entry.trim()) {
+          sizeMap[size] = entry.trim();
+        } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+          const spec = entry as Record<string, unknown>;
+          const vcpus = spec.vcpus;
+          const memMiB = spec.memMiB;
+          if (
+            typeof vcpus !== "number" ||
+            !Number.isFinite(vcpus) ||
+            !Number.isInteger(vcpus) ||
+            vcpus < 1 ||
+            typeof memMiB !== "number" ||
+            !Number.isFinite(memMiB) ||
+            !Number.isInteger(memMiB) ||
+            memMiB < 1
+          ) {
+            throw new Error(`Config invalid: ${pathPrefix}.sizeMap.${size} must contain positive integer vcpus and memMiB`);
+          }
+          sizeMap[size] = { vcpus, memMiB };
+        } else {
+          throw new Error(`Config invalid: ${pathPrefix}.sizeMap.${size} must be a size alias or { vcpus, memMiB }`);
+        }
+      }
+    }
+    const portAccess = raw.portAccess === undefined ? undefined : raw.portAccess;
+    if (portAccess !== undefined && portAccess !== "private" && portAccess !== "public") {
+      throw new Error(`Config invalid: ${pathPrefix}.portAccess must be "private" or "public" for the instabox provider`);
+    }
+    let idleSuspendMinutes: number | undefined;
+    if (raw.idleSuspendMinutes !== undefined) {
+      const rawIdle = raw.idleSuspendMinutes;
+      const n =
+        typeof rawIdle === "number"
+          ? rawIdle
+          : typeof rawIdle === "string" && rawIdle.trim() !== ""
+            ? Number(rawIdle)
+            : Number.NaN;
+      if (!Number.isInteger(n) || (n !== 0 && (n < 5 || n > 30))) {
+        throw new Error(`Config invalid: ${pathPrefix}.idleSuspendMinutes must be 0 or a whole number from 5 through 30`);
+      }
+      idleSuspendMinutes = n;
+    }
+    let baseUrl: string | undefined;
+    if (typeof raw.baseUrl === "string" && raw.baseUrl.trim()) {
+      baseUrl = raw.baseUrl.trim();
+      let parsedBaseUrl: URL;
+      try {
+        parsedBaseUrl = new URL(baseUrl);
+      } catch {
+        throw new Error(`Config invalid: ${pathPrefix}.baseUrl must be a valid URL for the instabox provider`);
+      }
+      const localDev = parsedBaseUrl.protocol === "http:" && (parsedBaseUrl.hostname === "localhost" || parsedBaseUrl.hostname === "127.0.0.1");
+      if (parsedBaseUrl.protocol !== "https:" && !localDev) {
+        throw new Error(`Config invalid: ${pathPrefix}.baseUrl must use https:// (http:// is allowed only for localhost/127.0.0.1)`);
+      }
+    }
+    return {
+      type: "instabox",
+      apiKey,
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(typeof raw.templateId === "string" && raw.templateId.trim() ? { templateId: raw.templateId.trim() } : {}),
+      ...(portAccess ? { portAccess } : {}),
+      ...(Object.keys(sizeMap).length > 0 ? { sizeMap } : {}),
+      ...(idleSuspendMinutes !== undefined ? { idleSuspendMinutes } : {}),
+    };
+  }
+  if (raw.type === "boat-api") {
+    const optEnv = (field: unknown, envKey: string): string | undefined => {
+      const s = typeof field === "string" ? field.trim() : "";
+      const val = s && !/^\$\{[A-Z0-9_]+\}$/.test(s) ? s : (process.env[envKey] ?? "").trim();
+      return val || undefined;
+    };
+    const clientId = optEnv(raw.clientId, "BOAT_OAUTH_CLIENT_ID");
+    const clientSecret = optEnv(raw.clientSecret, "BOAT_OAUTH_CLIENT_SECRET");
+    const apiKey = optEnv(raw.apiKey, "BOAT_API_KEY");
+    return {
+      type: "boat-api",
+      ...(clientId ? { clientId } : {}),
+      ...(clientSecret ? { clientSecret } : {}),
+      ...(typeof raw.redirectUri === "string" && raw.redirectUri.trim() ? { redirectUri: raw.redirectUri.trim() } : {}),
+      ...(Array.isArray(raw.scopes) ? { scopes: raw.scopes.map(String) } : {}),
+      ...(apiKey ? { apiKey } : {}),
+      ...(typeof raw.org === "string" && raw.org.trim() ? { org: raw.org.trim() } : {}),
+      ...(typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? { baseUrl: raw.baseUrl.trim() } : {}),
+      ...(typeof raw.oauthBaseUrl === "string" && raw.oauthBaseUrl.trim() ? { oauthBaseUrl: raw.oauthBaseUrl.trim() } : {}),
+    };
+  }
+  return { type: "boat" };
+}
+
+function normalizeHostName(raw: unknown, pathPrefix: string): string {
+  return requireString(raw, pathPrefix).replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase();
+}
+
+function parseObjectOverride<T extends object>(raw: unknown, pathPrefix: string): Partial<T> | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Config "${pathPrefix}" must be an object`);
+  }
+  return raw as Partial<T>;
+}
+
+function parseEnvironmentsConfig(
+  rawValue: unknown,
+  ctx: {
+    stateDir: string;
+    controlHost: string;
+    llmProxy?: LlmProxyConfig;
+    extraLlmProxies?: LlmProxyConfig[];
+    mcpProxy?: McpProxyConfig;
+  },
+): Record<string, EnvironmentEntryConfig> | undefined {
+  if (rawValue === undefined) return undefined;
+  if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) {
+    throw new Error('Config "environments" must be an object keyed by environment id');
+  }
+  const entries = Object.entries(rawValue as Record<string, unknown>);
+  if (entries.length === 0) {
+    throw new Error('Config "environments" must contain at least one environment');
+  }
+
+  for (const [id] of entries) {
+    if (!ENVIRONMENT_ID_RE.test(id)) {
+      throw new Error(
+        `Invalid environment id "${id}": use lowercase alphanumeric characters and hyphens, starting with alphanumeric (1-32 chars)`,
+      );
+    }
+  }
+  const explicitDefaults = entries.filter(([, raw]) =>
+    Boolean(raw && typeof raw === "object" && !Array.isArray(raw) && (raw as Record<string, unknown>).default === true),
+  );
+  if (explicitDefaults.length > 1) {
+    throw new Error('Config invalid: at most one environment may set default: true');
+  }
+  const defaultId = explicitDefaults[0]?.[0] ?? entries[0][0];
+
+  const reservedHosts = new Map<string, string>();
+  reservedHosts.set(ctx.controlHost.replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase(), "controlHost");
+  if (ctx.mcpProxy) reservedHosts.set(ctx.mcpProxy.host, "mcpProxy.host");
+  if (ctx.llmProxy) reservedHosts.set(ctx.llmProxy.host, "llmProxy.host");
+  ctx.extraLlmProxies?.forEach((proxy, i) => reservedHosts.set(proxy.host, `extraLlmProxies[${i}].host`));
+
+  const hosts = new Map<string, string>();
+  const stateDirs = new Map<string, string>();
+  const out: Record<string, EnvironmentEntryConfig> = {};
+  for (const [id, rawEntry] of entries) {
+    const path = `environments.${id}`;
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+      throw new Error(`Config "${path}" must be an object`);
+    }
+    const raw = rawEntry as Record<string, unknown>;
+    if (raw.default !== undefined && typeof raw.default !== "boolean") {
+      throw new Error(`Config "${path}.default" must be true or false`);
+    }
+    const host = normalizeHostName(raw.host, `${path}.host`);
+    const hostOwner = hosts.get(host);
+    if (hostOwner) {
+      throw new Error(`Config invalid: ${path}.host "${host}" duplicates ${hostOwner}. Environment hostnames must be unique.`);
+    }
+    const reservedOwner = reservedHosts.get(host);
+    if (reservedOwner) {
+      throw new Error(`Config invalid: ${path}.host "${host}" collides with ${reservedOwner}. Choose a unique hostname.`);
+    }
+    hosts.set(host, `${path}.host`);
+
+    const provider = parseProviderConfig(raw.provider, `${path}.provider`);
+    if (!provider) {
+      throw new Error(`Config is missing required object "${path}.provider"`);
+    }
+
+    let label: string | undefined;
+    if (raw.label !== undefined) {
+      label = requireString(raw.label, `${path}.label`);
+    }
+    let stateDir: string | undefined;
+    if (raw.stateDir !== undefined) {
+      stateDir = resolve(expandLocalHome(requireString(raw.stateDir, `${path}.stateDir`)));
+    }
+
+    let maxSandboxes: number | undefined;
+    if (raw.maxSandboxes !== undefined) {
+      const n = Number(raw.maxSandboxes);
+      if (!Number.isFinite(n) || n < 1) {
+        throw new Error(`Invalid ${path}.maxSandboxes: expected a number >= 1, got ${JSON.stringify(raw.maxSandboxes)}`);
+      }
+      maxSandboxes = Math.max(1, n);
+    }
+    const maxParkedSandboxes =
+      raw.maxParkedSandboxes !== undefined
+        ? parseNonNegativeInteger(raw.maxParkedSandboxes, `${path}.maxParkedSandboxes`, DEFAULT_MAX_PARKED_SANDBOXES)
+        : undefined;
+    const autoArchiveAfterHours =
+      raw.autoArchiveAfterHours !== undefined ? parseAutoArchiveHours(raw.autoArchiveAfterHours, `${path}.autoArchiveAfterHours`) : undefined;
+    if (raw.autoArchiveOnLimit !== undefined && typeof raw.autoArchiveOnLimit !== "boolean") {
+      throw new Error(`Config "${path}.autoArchiveOnLimit" must be true or false`);
+    }
+
+    const entry: EnvironmentEntryConfig = {
+      ...(raw.default === true ? { default: true } : {}),
+      host,
+      ...(label ? { label } : {}),
+      ...(stateDir ? { stateDir } : {}),
+      provider,
+      ...(maxSandboxes !== undefined ? { maxSandboxes } : {}),
+      ...(maxParkedSandboxes !== undefined ? { maxParkedSandboxes } : {}),
+      ...(autoArchiveAfterHours !== undefined ? { autoArchiveAfterHours } : {}),
+      ...(raw.autoArchiveOnLimit !== undefined ? { autoArchiveOnLimit: raw.autoArchiveOnLimit === true } : {}),
+      ...(raw.preview !== undefined ? { preview: parseHubPreviewConfig(raw.preview, `${path}.preview`)! } : {}),
+      ...(raw.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(raw.vmHealth) } : {}),
+      ...(raw.boat !== undefined ? { boat: parseObjectOverride<BoatConfig>(raw.boat, `${path}.boat`)! } : {}),
+      ...(raw.t3 !== undefined ? { t3: parseObjectOverride<T3Config>(raw.t3, `${path}.t3`)! } : {}),
+    };
+
+    const resolvedStateDir = entry.stateDir ?? (id === defaultId ? ctx.stateDir : join(ctx.stateDir, "environments", id));
+    const stateOwner = stateDirs.get(resolvedStateDir);
+    if (stateOwner) {
+      throw new Error(`Config invalid: ${path} resolves stateDir "${resolvedStateDir}" duplicating ${stateOwner}`);
+    }
+    stateDirs.set(resolvedStateDir, path);
+    out[id] = entry;
+  }
+  return out;
+}
+
+function mergeDefined<T extends object>(base: T, override: Partial<T> | undefined): T {
+  if (!override) return { ...base };
+  const merged: Record<string, unknown> = { ...(base as Record<string, unknown>) };
+  for (const [key, value] of Object.entries(override)) {
+    if (value !== undefined) merged[key] = value;
+  }
+  return merged as T;
+}
+
+/**
+ * Resolves the isolated environment configs hosted by one Sentinel process.
+ * Without `environments`, the single returned environment is exactly the legacy root config.
+ */
+export function resolveEnvironmentConfigs(config: SentinelConfig): ResolvedEnvironmentConfig[] {
+  if (!config.environments) {
+    return [
+      {
+        id: "default",
+        label: config.hub?.label ?? "Boat",
+        host: config.hub?.host ?? null,
+        isDefault: true,
+        config,
+      },
+    ];
+  }
+
+  const entries = Object.entries(config.environments);
+  const defaultId = entries.find(([, entry]) => entry.default === true)?.[0] ?? entries[0]?.[0] ?? "default";
+  return entries.map(([id, entry]) => {
+    const isDefault = id === defaultId;
+    const stateDir = entry.stateDir ?? (isDefault ? config.stateDir : join(config.stateDir, "environments", id));
+    const rootHub = config.hub;
+    const autoArchiveAfterHours = entry.autoArchiveAfterHours ?? rootHub?.autoArchiveAfterHours ?? 0;
+    const vmHealth = {
+      ...(rootHub?.vmHealth ?? {}),
+      ...(entry.vmHealth ?? {}),
+    };
+    const hub: HubConfig = {
+      host: entry.host,
+      label: entry.label ?? id,
+      maxSandboxes: entry.maxSandboxes ?? rootHub?.maxSandboxes ?? 10,
+      maxParkedSandboxes: entry.maxParkedSandboxes ?? rootHub?.maxParkedSandboxes ?? DEFAULT_MAX_PARKED_SANDBOXES,
+      ...(autoArchiveAfterHours > 0 ? { autoArchiveAfterHours } : {}),
+      ...(entry.autoArchiveOnLimit ?? rootHub?.autoArchiveOnLimit ? { autoArchiveOnLimit: true } : {}),
+      ...(entry.preview ?? rootHub?.preview ? { preview: entry.preview ?? rootHub!.preview! } : {}),
+      ...(Object.keys(vmHealth).length > 0 ? { vmHealth } : {}),
+    };
+    const {
+      environments: _environments,
+      hub: _rootHubConfig,
+      provider: _rootProvider,
+      stateDir: _rootStateDir,
+      boat: rootBoat,
+      t3: rootT3,
+      ...inherited
+    } = config;
+    const envConfig: SentinelConfig = {
+      ...inherited,
+      stateDir,
+      t3: mergeDefined(rootT3, entry.t3),
+      boat: mergeDefined(rootBoat, entry.boat),
+      hub,
+      provider: entry.provider,
+    };
+    return {
+      id,
+      label: hub.label,
+      host: hub.host,
+      isDefault,
+      config: envConfig,
+    };
+  });
 }
 
 export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentinel.yaml"): SentinelConfig {
@@ -921,53 +1357,8 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
 
   let hub: HubConfig | undefined;
   if (parsed.hub) {
-    let preview: HubPreviewConfig | undefined;
-    if (parsed.hub.preview !== undefined) {
-      if (!parsed.hub.preview || typeof parsed.hub.preview !== "object") {
-        throw new Error(`Config "hub.preview" must be an object`);
-      }
-      const raw = parsed.hub.preview as Partial<HubPreviewConfig>;
-      if (raw.mode !== undefined && raw.mode !== "server" && raw.mode !== "desktop-proxy") {
-        throw new Error(`Invalid hub.preview.mode ${JSON.stringify(raw.mode)}: expected "server" or "desktop-proxy"`);
-      }
-
-      const hostSet = raw.edgeWorkerHost !== undefined && raw.edgeWorkerHost !== null && String(raw.edgeWorkerHost).trim() !== "";
-      const secretSet = raw.edgeWorkerSecret !== undefined && raw.edgeWorkerSecret !== null && String(raw.edgeWorkerSecret).trim() !== "";
-      if (hostSet !== secretSet) {
-        throw new Error(`Config hub.preview.edgeWorkerHost and hub.preview.edgeWorkerSecret must be set together`);
-      }
-      const edgeWorkerHost = hostSet
-        ? requireString(raw.edgeWorkerHost, "hub.preview.edgeWorkerHost").replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase()
-        : undefined;
-      const edgeWorkerSecret = secretSet ? requireSecret(raw.edgeWorkerSecret, "hub.preview.edgeWorkerSecret") : undefined;
-      const streamMaxWidth = optionalPositiveInteger(raw.streamMaxWidth, "hub.preview.streamMaxWidth");
-      const streamMaxHeight = optionalPositiveInteger(raw.streamMaxHeight, "hub.preview.streamMaxHeight");
-      const streamQuality = optionalStreamQuality(raw.streamQuality);
-
-      if (raw.projectAgentTabs !== undefined && typeof raw.projectAgentTabs !== "boolean") {
-        throw new Error(`Config "hub.preview.projectAgentTabs" must be true or false`);
-      }
-
-      preview = {
-        mode: raw.mode === "desktop-proxy" ? "desktop-proxy" : "server",
-        ...(edgeWorkerHost ? { edgeWorkerHost } : {}),
-        ...(edgeWorkerSecret ? { edgeWorkerSecret } : {}),
-        ...(streamMaxWidth !== undefined ? { streamMaxWidth } : {}),
-        ...(streamMaxHeight !== undefined ? { streamMaxHeight } : {}),
-        ...(streamQuality !== undefined ? { streamQuality } : {}),
-        ...(raw.coalesceInput === true ? { coalesceInput: true } : {}),
-        ...(raw.projectAgentTabs !== undefined ? { projectAgentTabs: raw.projectAgentTabs } : {}),
-      };
-    }
-    const rawAutoArchiveHours: unknown = parsed.hub.autoArchiveAfterHours;
-    let autoArchiveAfterHours = 0;
-    if (rawAutoArchiveHours !== undefined && rawAutoArchiveHours !== null && rawAutoArchiveHours !== "") {
-      const n = Number(rawAutoArchiveHours);
-      if (!Number.isFinite(n) || n < 0) {
-        throw new Error(`Invalid hub.autoArchiveAfterHours: expected a non-negative number, got ${JSON.stringify(rawAutoArchiveHours)}`);
-      }
-      autoArchiveAfterHours = n;
-    }
+    const preview = parseHubPreviewConfig(parsed.hub.preview, "hub.preview");
+    const autoArchiveAfterHours = parseAutoArchiveHours(parsed.hub.autoArchiveAfterHours, "hub.autoArchiveAfterHours");
     hub = {
       host: requireString(parsed.hub.host, "hub.host").replace(/^https?:\/\//, "").replace(/\/+$/, "").toLowerCase(),
       label: parsed.hub.label ? String(parsed.hub.label).trim() : "Boat",
@@ -1007,138 +1398,14 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     }
   }
 
-  let provider: SandboxProviderConfig | undefined;
-  if (parsed.provider) {
-    if (parsed.provider.type === "sandbox-sdk") {
-      provider = {
-        type: "sandbox-sdk",
-        adapter: requireString(parsed.provider.adapter, "provider.adapter"),
-        options: parsed.provider.options,
-        sizeMap: parsed.provider.sizeMap,
-        sentinelLabel: parsed.provider.sentinelLabel,
-      };
-    } else if (parsed.provider.type === "celesto") {
-      const raw = parsed.provider as Record<string, unknown>;
-      const configured = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
-      // An unset `${VAR}` placeholder stays literal after expansion: treat it as missing
-      // May stay empty: CLI commands that only call the daemon need no key. `serve` and the first
-      // Celesto API call fail clearly without one.
-      const apiKey = configured && !/^\$\{[A-Z0-9_]+\}$/.test(configured) ? configured : (process.env.CELESTO_API_KEY ?? "").trim();
-      const sizeMap =
-        raw.sizeMap && typeof raw.sizeMap === "object"
-          ? Object.fromEntries(Object.entries(raw.sizeMap as Record<string, unknown>).map(([k, v]) => [k, String(v)]))
-          : undefined;
-      provider = {
-        type: "celesto",
-        apiKey,
-        ...(typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? { baseUrl: raw.baseUrl.trim() } : {}),
-        ...(typeof raw.templateId === "string" && raw.templateId.trim() ? { templateId: raw.templateId.trim() } : {}),
-        ...(typeof raw.user === "string" && raw.user.trim() ? { user: raw.user.trim() } : {}),
-        ...(sizeMap ? { sizeMap } : {}),
-      };
-    } else if (parsed.provider.type === "instabox") {
-      const raw = parsed.provider as Record<string, unknown>;
-      const configured = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
-      // An unset `${VAR}` placeholder stays literal after expansion: treat it as missing.
-      // May stay empty: CLI commands that only call the daemon need no key. `serve` and the first
-      // InstaBox API call fail clearly without one.
-      const apiKey = configured && !/^\$\{[A-Z0-9_]+\}$/.test(configured) ? configured : (process.env.INSTABOX_API_KEY ?? "").trim();
-      const sizeMap: Record<string, string | { vcpus: number; memMiB: number }> = {};
-      if (raw.sizeMap !== undefined) {
-        if (!raw.sizeMap || typeof raw.sizeMap !== "object" || Array.isArray(raw.sizeMap)) {
-          throw new Error("Config invalid: provider.sizeMap must be an object for the instabox provider");
-        }
-        for (const [size, entry] of Object.entries(raw.sizeMap as Record<string, unknown>)) {
-          if (typeof entry === "string" && entry.trim()) {
-            sizeMap[size] = entry.trim();
-          } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-            const spec = entry as Record<string, unknown>;
-            const vcpus = spec.vcpus;
-            const memMiB = spec.memMiB;
-            if (
-              typeof vcpus !== "number" ||
-              !Number.isFinite(vcpus) ||
-              !Number.isInteger(vcpus) ||
-              vcpus < 1 ||
-              typeof memMiB !== "number" ||
-              !Number.isFinite(memMiB) ||
-              !Number.isInteger(memMiB) ||
-              memMiB < 1
-            ) {
-              throw new Error(`Config invalid: provider.sizeMap.${size} must contain positive integer vcpus and memMiB`);
-            }
-            sizeMap[size] = { vcpus, memMiB };
-          } else {
-            throw new Error(`Config invalid: provider.sizeMap.${size} must be a size alias or { vcpus, memMiB }`);
-          }
-        }
-      }
-      const portAccess = raw.portAccess === undefined ? undefined : raw.portAccess;
-      if (portAccess !== undefined && portAccess !== "private" && portAccess !== "public") {
-        throw new Error('Config invalid: provider.portAccess must be "private" or "public" for the instabox provider');
-      }
-      let idleSuspendMinutes: number | undefined;
-      if (raw.idleSuspendMinutes !== undefined) {
-        const rawIdle = raw.idleSuspendMinutes;
-        const n =
-          typeof rawIdle === "number"
-            ? rawIdle
-            : typeof rawIdle === "string" && rawIdle.trim() !== ""
-              ? Number(rawIdle)
-              : Number.NaN;
-        if (!Number.isInteger(n) || (n !== 0 && (n < 5 || n > 30))) {
-          throw new Error("Config invalid: provider.idleSuspendMinutes must be 0 or a whole number from 5 through 30");
-        }
-        idleSuspendMinutes = n;
-      }
-      let baseUrl: string | undefined;
-      if (typeof raw.baseUrl === "string" && raw.baseUrl.trim()) {
-        baseUrl = raw.baseUrl.trim();
-        let parsedBaseUrl: URL;
-        try {
-          parsedBaseUrl = new URL(baseUrl);
-        } catch {
-          throw new Error("Config invalid: provider.baseUrl must be a valid URL for the instabox provider");
-        }
-        const localDev = parsedBaseUrl.protocol === "http:" && (parsedBaseUrl.hostname === "localhost" || parsedBaseUrl.hostname === "127.0.0.1");
-        if (parsedBaseUrl.protocol !== "https:" && !localDev) {
-          throw new Error("Config invalid: provider.baseUrl must use https:// (http:// is allowed only for localhost/127.0.0.1)");
-        }
-      }
-      provider = {
-        type: "instabox",
-        apiKey,
-        ...(baseUrl ? { baseUrl } : {}),
-        ...(typeof raw.templateId === "string" && raw.templateId.trim() ? { templateId: raw.templateId.trim() } : {}),
-        ...(portAccess ? { portAccess } : {}),
-        ...(Object.keys(sizeMap).length > 0 ? { sizeMap } : {}),
-        ...(idleSuspendMinutes !== undefined ? { idleSuspendMinutes } : {}),
-      };
-    } else if (parsed.provider.type === "boat-api") {
-      const raw = parsed.provider as Record<string, unknown>;
-      const optEnv = (field: unknown, envKey: string): string | undefined => {
-        const s = typeof field === "string" ? field.trim() : "";
-        const val = s && !/^\$\{[A-Z0-9_]+\}$/.test(s) ? s : (process.env[envKey] ?? "").trim();
-        return val || undefined;
-      };
-      const clientId = optEnv(raw.clientId, "BOAT_OAUTH_CLIENT_ID");
-      const clientSecret = optEnv(raw.clientSecret, "BOAT_OAUTH_CLIENT_SECRET");
-      const apiKey = optEnv(raw.apiKey, "BOAT_API_KEY");
-      provider = {
-        type: "boat-api",
-        ...(clientId ? { clientId } : {}),
-        ...(clientSecret ? { clientSecret } : {}),
-        ...(typeof raw.redirectUri === "string" && raw.redirectUri.trim() ? { redirectUri: raw.redirectUri.trim() } : {}),
-        ...(Array.isArray(raw.scopes) ? { scopes: raw.scopes.map(String) } : {}),
-        ...(apiKey ? { apiKey } : {}),
-        ...(typeof raw.org === "string" && raw.org.trim() ? { org: raw.org.trim() } : {}),
-        ...(typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? { baseUrl: raw.baseUrl.trim() } : {}),
-        ...(typeof raw.oauthBaseUrl === "string" && raw.oauthBaseUrl.trim() ? { oauthBaseUrl: raw.oauthBaseUrl.trim() } : {}),
-      };
-    } else {
-      provider = { type: "boat" };
-    }
-  }
+  const provider = parseProviderConfig(parsed.provider, "provider");
+  const environments = parseEnvironmentsConfig((parsed as Record<string, unknown>).environments, {
+    stateDir,
+    controlHost,
+    llmProxy,
+    extraLlmProxies,
+    mcpProxy,
+  });
 
   let selfUpdate: SelfUpdateConfig | undefined;
   if (parsed.selfUpdate && typeof parsed.selfUpdate === "object") {
@@ -1216,11 +1483,13 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
   const git = parseGitIdentityConfig(parsed.git, "git");
 
   const slots = Array.isArray(parsed.slots) ? parsed.slots : [];
-  if (slots.length === 0 && !hub) {
-    throw new Error("Config must define at least one slot in `slots` or configure `hub`");
+  if (slots.length === 0 && !hub && !environments) {
+    throw new Error("Config must define at least one slot in `slots` or configure `hub`/`environments`");
   }
   const seen = new Set<string>();
-  const desktopProxyEnabled = hub?.preview?.mode === "desktop-proxy";
+  const desktopProxyEnabled =
+    hub?.preview?.mode === "desktop-proxy" ||
+    Object.values(environments ?? {}).some((env) => env.preview?.mode === "desktop-proxy");
   for (const s of slots) {
     if (!s?.name || !SLOT_NAME_RE.test(s.name)) {
       throw new Error(`Invalid slot name "${s?.name}". Use lowercase alphanumeric + hyphens.`);
@@ -1310,6 +1579,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     extraLlmProxies,
     mcpProxy,
     hub,
+    ...(environments ? { environments } : {}),
     provider,
     selfUpdate,
     agentConfig,

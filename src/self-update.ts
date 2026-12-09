@@ -124,6 +124,11 @@ export class SelfUpdater {
     this.restartDelayMs = opts.restartDelayMs ?? 500;
   }
 
+  /** Current in-flight Sentinel work reported by the injected busy probe (multi-environment aware in serve). */
+  busyReason(): string | null {
+    return this.isBusy();
+  }
+
   getStatus(): SelfUpdateStatus {
     return {
       enabled: this.enabled,

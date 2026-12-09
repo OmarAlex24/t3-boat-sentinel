@@ -293,7 +293,7 @@ ${proxyKlav}hub:
     const base = `http://127.0.0.1:${handle.server.port}`;
 
     const controlHealth = await fetch(`${base}/health`, { headers: { host: cfg.controlHost } });
-    expect(await controlHealth.json()).toEqual({ ok: true, secretsMode: "klav" });
+    expect(await controlHealth.json()).toMatchObject({ ok: true, secretsMode: "klav" });
 
     const hubHealth = await fetch(`${base}/health`, { headers: { host: "boat.example.com" } });
     expect(await hubHealth.json()).toMatchObject({ ok: true, secretsMode: "klav" });

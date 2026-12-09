@@ -226,6 +226,8 @@ import { ensureT3Project } from "./t3rpc.ts";
 import { compareT3Versions, normalizeT3Version, sameT3Version } from "./t3-release.ts";
 
 export interface HubWsData {
+  /** Owning environment id in a multi-environment Sentinel process. */
+  envId?: string;
   kind: "hub";
   clientId: string;
   /** Client opted into T3's `frameParts=1` chunking protocol for large RPC frames. */
@@ -1327,6 +1329,7 @@ export class HubServer {
     private readonly lifecycle: LifecycleManager,
     private readonly klav?: KlavClient,
     private readonly rateLimiter?: AuthRateLimiter,
+    opts: { previewSlugSalt?: string } = {},
   ) {
     this.boat = asSandboxProvider(provider);
     this.devinAuthCallbacks = new DevinAuthCallbackBook((instanceId) => this.lifecycle.providerSessions.isDevinAcpInstance(instanceId));
@@ -1357,6 +1360,7 @@ export class HubServer {
         bootstrapHost: this.config.hub?.host,
         edgeWorkerHost: previewCfg.edgeWorkerHost,
         edgeWorkerSecret: previewCfg.edgeWorkerSecret,
+        slugSalt: opts.previewSlugSalt,
       });
     }
     this.shellStore = new HubShellStore(config.stateDir, (threadId) => this.keepsStoredShell(threadId));

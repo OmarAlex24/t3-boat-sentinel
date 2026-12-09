@@ -7,7 +7,7 @@ import {
   rateLimitedResponse,
   type AuthRateLimiter,
 } from "./security.ts";
-import type { StateStore } from "./state.ts";
+import type { HubSandboxRecord, SlotRecord } from "./state.ts";
 import { redactForLog } from "./hub-wake.ts";
 
 const STRIP_REQ_HEADERS = new Set([
@@ -33,6 +33,11 @@ function singleLineError(err: unknown): string {
   return err instanceof Error ? `${err.name}: ${redacted}` : redacted;
 }
 
+export interface SandboxTokenState {
+  listSlots(): SlotRecord[];
+  listHubSandboxes(): HubSandboxRecord[];
+}
+
 /**
  * Zero-trust per-sandbox LLM API proxy (runs on sentinel host).
  *
@@ -46,7 +51,7 @@ function singleLineError(err: unknown): string {
 export class LlmProxy {
   constructor(
     private readonly cfg: LlmProxyConfig,
-    private readonly state: StateStore,
+    private readonly state: SandboxTokenState,
     private readonly rateLimiter?: AuthRateLimiter,
   ) {}
 

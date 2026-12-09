@@ -87,6 +87,8 @@ interface PreviewInputCoalescerState {
 }
 
 export interface HubMediaWsData {
+  /** Owning environment id in a multi-environment Sentinel process. */
+  envId?: string;
   kind: "hub-media";
   clientId: string;
   /** Path and query for the VM, without the Hub's `wsTicket`. */

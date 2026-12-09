@@ -40,6 +40,8 @@ export interface TunnelUpstreamConnection {
 }
 
 export interface HubTunnelWsData {
+  /** Owning environment id in a multi-environment Sentinel process. */
+  envId?: string;
   kind: "hub-tunnel";
   clientId: string;
   sandboxId: string;

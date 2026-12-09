@@ -22,6 +22,8 @@ import {
 import type { SlotRecord, StateStore } from "./state.ts";
 
 export interface WsData {
+  /** Owning environment id in a multi-environment Sentinel process. */
+  envId?: string;
   slotName: string;
   targetPathAndQuery: string;
   upstream: WebSocket | null;

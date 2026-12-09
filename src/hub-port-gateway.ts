@@ -50,9 +50,13 @@ export interface HubPortGatewayOptions {
   bootstrapTtlMs?: number;
   sessionTtlMs?: number;
   secureCookies?: boolean;
+  /** Optional environment namespace for preview slugs in multi-environment Sentinel processes. */
+  slugSalt?: string;
 }
 
 export interface PortGatewayWsData {
+  /** Owning environment id in a multi-environment Sentinel process. */
+  envId?: string;
   kind: "port-gateway";
   sandboxId: string;
   port: number;
@@ -155,6 +159,7 @@ export class HubPortGateway {
   private readonly bootstrapTtlMs: number;
   private readonly sessionTtlMs: number;
   private readonly secureCookies: boolean;
+  private readonly slugSalt?: string;
 
   private readonly slugToSandbox = new Map<string, string>();
   private readonly sessionEpochs = new Map<string, string>();
@@ -175,11 +180,16 @@ export class HubPortGateway {
     this.bootstrapTtlMs = options.bootstrapTtlMs ?? DEFAULT_BOOTSTRAP_TTL_MS;
     this.sessionTtlMs = options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
     this.secureCookies = options.secureCookies ?? true;
+    this.slugSalt = options.slugSalt;
+  }
+
+  private slugFor(sandboxId: string): string {
+    return this.slugSalt ? sandboxSlug(`${this.slugSalt}\0${sandboxId}`) : sandboxSlug(sandboxId);
   }
 
   buildPreviewUrl(sandboxId: string, port: number, pathAndQuery = "/"): string {
     assertValidPreviewPort(port);
-    const slug = sandboxSlug(sandboxId);
+    const slug = this.slugFor(sandboxId);
     this.slugToSandbox.set(slug, sandboxId);
     if (!this.sessionEpochs.has(sandboxId)) this.sessionEpochs.set(sandboxId, randomBytes(8).toString("hex"));
     const token = this.mintToken({ s: sandboxId, p: port, exp: Date.now() + this.bootstrapTtlMs }, "bootstrap");
@@ -221,7 +231,7 @@ export class HubPortGateway {
       return null;
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    const expectedSlug = sandboxSlug(sandboxId);
+    const expectedSlug = this.slugFor(sandboxId);
     const gatewayHost =
       parseGatewayHost(parsed.host, this.domain) ??
       (this.edgeWorkerHost ? parseGatewayHost(parsed.host, this.edgeWorkerHost) : null);
@@ -302,6 +312,12 @@ export class HubPortGateway {
 
   resolveHost(hostHeader: string | null): { port: number; slug: string; hostname: string } | null {
     return parseGatewayHost(hostHeader, this.domain);
+  }
+
+  /** Resolves a preview host only when this gateway owns its sandbox slug (multi-environment routing). */
+  resolveOwnedHost(hostHeader: string | null): { port: number; slug: string; hostname: string } | null {
+    const host = this.resolveHost(hostHeader);
+    return host && this.slugToSandbox.has(host.slug) ? host : null;
   }
 
   async handleHttp(req: Request, server: Bun.Server<any>): Promise<Response | undefined> {
