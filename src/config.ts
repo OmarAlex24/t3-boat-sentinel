@@ -199,6 +199,28 @@ export function validateKlavProfileName(value: unknown, name: string): string {
   return profile;
 }
 
+/** Git HTTPS hosts routed through a Klav profile when `gitProfile` is set. */
+export const KLAV_DEFAULT_GIT_HOSTS: readonly string[] = ["github.com"];
+
+/** Bare DNS hostnames only: no scheme, credentials, port, path, whitespace or quotes. */
+export function validateKlavGitHost(value: unknown, name: string): string {
+  const host = requireString(value, name).toLowerCase();
+  const valid =
+    host.length <= 253 &&
+    !/^\d+(?:\.\d+)+$/.test(host) &&
+    host.split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+  if (!valid) {
+    throw new Error(`Config "${name}" must be a valid bare hostname like github.com (no scheme, port, path, whitespace or quotes)`);
+  }
+  return host;
+}
+
+function parseKlavGitHosts(raw: unknown, name: string): string[] {
+  if (!Array.isArray(raw)) throw new Error(`Config "${name}" must be an array`);
+  if (raw.length === 0) throw new Error(`Config "${name}" must not be empty`);
+  return [...new Set(raw.map((host, i) => validateKlavGitHost(host, `${name}[${i}]`)))];
+}
+
 export interface ProjectKlavConfig {
   /** For `klav.mode: "proxy"` (ADR 0036 §4): proxy profiles granted to the sandbox (e.g. ["northflank", "github"]). */
   profiles?: string[];
@@ -208,6 +230,8 @@ export interface ProjectKlavConfig {
   anthropicProfile?: string;
   /** Proxy mode: profile OpenAI-compatible clients use through the VM's local klav-forward. */
   openaiProfile?: string;
+  /** Proxy mode: profile whose credential Git HTTPS uses through the VM's local klav-forward. */
+  gitProfile?: string;
   /** For `klav.mode: "agent"`: Klav project path (e.g. "Work/my-app"). */
   project?: string;
   allow?: string[];
@@ -248,6 +272,10 @@ export interface KlavGlobalConfig {
   anthropicProfile?: string;
   /** Proxy mode: default profile OpenAI-compatible clients use when a project does not override it. */
   openaiProfile?: string;
+  /** Proxy mode: default profile Git HTTPS uses when a project does not override it. */
+  gitProfile?: string;
+  /** Proxy mode: Git HTTPS hosts rewritten to the VM's local klav-forward (default `["github.com"]`). */
+  gitHosts?: string[];
   /** Proxy mode: path on sentinel host to `klav-tailnet-up` script installed to `/usr/local/sbin/klav-tailnet-up` during bake. */
   tailnetUpScriptPath?: string;
   /**
@@ -1721,6 +1749,10 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
         ...(parsed.klav.openaiProfile !== undefined
           ? { openaiProfile: validateKlavProfileName(parsed.klav.openaiProfile, "klav.openaiProfile") }
           : {}),
+        ...(parsed.klav.gitProfile !== undefined
+          ? { gitProfile: validateKlavProfileName(parsed.klav.gitProfile, "klav.gitProfile") }
+          : {}),
+        gitHosts: parsed.klav.gitHosts !== undefined ? parseKlavGitHosts(parsed.klav.gitHosts, "klav.gitHosts") : [...KLAV_DEFAULT_GIT_HOSTS],
         tailnetUpScriptPath: parsed.klav.tailnetUpScriptPath ? resolve(parsed.klav.tailnetUpScriptPath) : undefined,
         tailscaleOauthFile: parsed.klav.tailscaleOauthFile ? resolve(parsed.klav.tailscaleOauthFile) : undefined,
         tailnetName: parsed.klav.tailnetName ? String(parsed.klav.tailnetName).trim() : "-",
@@ -1992,10 +2024,22 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       if (proj.klav.openaiProfile !== undefined) {
         proj.klav.openaiProfile = validateKlavProfileName(proj.klav.openaiProfile, `projects.${key}.klav.openaiProfile`);
       }
+      if (proj.klav.gitProfile !== undefined) {
+        proj.klav.gitProfile = validateKlavProfileName(proj.klav.gitProfile, `projects.${key}.klav.gitProfile`);
+      }
     }
     if (proj.klav && !klav) {
       throw new Error(`Project "${key}" configures \`klav\`, but top-level \`klav\` config is missing`);
     }
+  }
+
+  if (
+    klav?.mode === "proxy" &&
+    parsed.klav?.gitHosts !== undefined &&
+    !klav.gitProfile &&
+    !Object.values(projects).some((proj) => proj.klav?.gitProfile)
+  ) {
+    throw new Error('Config "klav.gitHosts" requires klav.gitProfile or at least one projects.<name>.klav.gitProfile');
   }
 
   const resolvedConfig: SentinelConfig = {
@@ -2207,10 +2251,11 @@ function optionalStreamQuality(val: unknown): number | undefined {
   return n === 0 ? undefined : n;
 }
 
-export interface ResolvedKlavLlmRouting {
+export interface ResolvedKlavRouting {
   anthropicProfile?: string;
   openaiProfile?: string;
-  /** Proxy profiles for `klav sandbox start`; effective LLM profiles are auto-included. */
+  gitProfile?: string;
+  /** Proxy profiles for `klav sandbox start`; effective LLM and Git profiles are auto-included. */
   profiles: string[];
 }
 
@@ -2220,35 +2265,38 @@ export interface ResolvedKlavLlmRouting {
  * sandbox in proxy mode when top-level `klav.profiles` or `klav.anthropicProfile`/`openaiProfile` give it routing.
  */
 export function effectiveProjectKlav(
-  globalKlav: Pick<KlavGlobalConfig, "mode" | "profiles" | "anthropicProfile" | "openaiProfile"> | undefined,
+  globalKlav: Pick<KlavGlobalConfig, "mode" | "profiles" | "anthropicProfile" | "openaiProfile" | "gitProfile"> | undefined,
   project: Pick<ProjectConfig, "klav"> | undefined,
 ): ProjectKlavConfig | null {
   if (project?.klav) return project.klav;
   if (
     globalKlav?.mode === "proxy" &&
-    (globalKlav.anthropicProfile || globalKlav.openaiProfile || (globalKlav.profiles?.length ?? 0) > 0)
+    (globalKlav.anthropicProfile || globalKlav.openaiProfile || globalKlav.gitProfile || (globalKlav.profiles?.length ?? 0) > 0)
   ) {
     return {};
   }
   return null;
 }
 
-/** Project Klav routing with top-level proxy and LLM profile defaults applied. */
-export function resolveKlavLlmRouting(
-  globalKlav: Pick<KlavGlobalConfig, "profiles" | "anthropicProfile" | "openaiProfile"> | undefined,
-  projectKlav: Pick<ProjectKlavConfig, "profiles" | "anthropicProfile" | "openaiProfile"> | undefined,
-): ResolvedKlavLlmRouting {
+/** Project Klav routing with top-level proxy, LLM and Git profile defaults applied. */
+export function resolveKlavRouting(
+  globalKlav: Pick<KlavGlobalConfig, "profiles" | "anthropicProfile" | "openaiProfile" | "gitProfile"> | undefined,
+  projectKlav: Pick<ProjectKlavConfig, "profiles" | "anthropicProfile" | "openaiProfile" | "gitProfile"> | undefined,
+): ResolvedKlavRouting {
   const anthropicProfile = projectKlav?.anthropicProfile ?? globalKlav?.anthropicProfile;
   const openaiProfile = projectKlav?.openaiProfile ?? globalKlav?.openaiProfile;
+  const gitProfile = projectKlav?.gitProfile ?? globalKlav?.gitProfile;
   const profiles = [...new Set([
     ...(globalKlav?.profiles ?? []),
     ...(projectKlav?.profiles ?? []),
     ...(anthropicProfile ? [anthropicProfile] : []),
     ...(openaiProfile ? [openaiProfile] : []),
+    ...(gitProfile ? [gitProfile] : []),
   ])];
   return {
     ...(anthropicProfile ? { anthropicProfile } : {}),
     ...(openaiProfile ? { openaiProfile } : {}),
+    ...(gitProfile ? { gitProfile } : {}),
     profiles,
   };
 }

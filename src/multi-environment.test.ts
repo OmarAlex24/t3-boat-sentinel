@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, namespacedProjectSnapshotName, resolveEnvironmentConfigs, type SentinelConfig } from "./config.ts";
@@ -90,6 +90,10 @@ class MiniProvider implements SandboxProvider {
   private next = 0;
   private sandboxes = new Map<string, SandboxInfo>();
   saveGate: Promise<void> | null = null;
+  bakeServerConfig: Record<string, unknown> | null = null;
+  credentialContent: string | null = null;
+  downloadGate: Promise<void> | null = null;
+  readonly downloads: string[] = [];
 
   constructor(
     readonly name: string,
@@ -116,10 +120,14 @@ class MiniProvider implements SandboxProvider {
     return { url: this.upstreamUrl };
   }
   async exec(_id: string, script: string): Promise<ExecResult> {
+    if (script.includes("antigravity-oauth-token") && script.includes("wc -c")) {
+      const content = this.credentialContent;
+      return { exitCode: 0, stdout: content ? `antigravity-oauth-token ${Buffer.byteLength(content)}\n` : "", stderr: "" };
+    }
     if (script.includes(REPO_SYNC_MARKER)) {
       return { exitCode: 0, stdout: JSON.stringify({ status: "skipped", reason: "not-a-repository" }), stderr: "" };
     }
-    if (script.includes(RUN_PROVISION)) {
+    if (script.includes(RUN_PROVISION) && !script.includes("BAKE_CLEAN=1")) {
       return {
         exitCode: 0,
         stdout: JSON.stringify({
@@ -133,7 +141,7 @@ class MiniProvider implements SandboxProvider {
             capabilities: { repositoryIdentity: true },
           },
           authSession: authSession(),
-          upstreamToken: `${this.name}-upstream-token`,
+          upstreamTokenFile: "/dev/shm/.t3s-upstream-token.json",
           t3Version: "t3 v0.1.0",
         }),
         stderr: "",
@@ -153,6 +161,7 @@ class MiniProvider implements SandboxProvider {
             capabilities: { repositoryIdentity: true },
           },
           authSession: authSession(),
+          ...(this.bakeServerConfig ? { serverConfig: this.bakeServerConfig } : {}),
           cleaned: true,
         }),
         stderr: "",
@@ -166,6 +175,16 @@ class MiniProvider implements SandboxProvider {
     return result.stdout;
   }
   async upload(): Promise<void> {}
+  async download(_id: string, remotePath: string, localPath: string): Promise<void> {
+    this.downloads.push(remotePath);
+    if (this.downloadGate) await this.downloadGate;
+    if (remotePath === "/dev/shm/.t3s-upstream-token.json" || remotePath === "/tmp/.t3s-upstream-token.json") {
+      writeFileSync(localPath, JSON.stringify({ upstreamToken: `${this.name}-upstream-token` }), { mode: 0o600 });
+      return;
+    }
+    if (this.credentialContent === null) throw new Error("no credential file");
+    writeFileSync(localPath, this.credentialContent, { mode: 0o600 });
+  }
   async pause(id: string): Promise<void> {
     const sb = this.sandboxes.get(id);
     if (sb) sb.state = "stopped";
@@ -395,6 +414,154 @@ describe("multi-environment config", () => {
 });
 
 describe("multi-environment Sentinel runtime", () => {
+  test("a base bake's serverConfig seeds a cold Hub, updates settings before any chat VM, and a rebake preserves user settings", async () => {
+    const vm = startFakeVm("bake-config");
+    const boatProvider = new MiniProvider("boat-bake-config", vm.url);
+    const instaProvider = new MiniProvider("instabox-bake-config", vm.url);
+    const cfg = multiConfig(tempDir());
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: { boat: boatProvider, instabox: instaProvider },
+    });
+    cleanups.push(() => handle.stop());
+    const boatEnv = handle.environments.get("boat")!;
+    const client = await pairAndConnect(handle, cfg.controlHost, "boat.test.local");
+    client.request("config-stream", "subscribeServerConfig", {});
+    const initial = await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "config-stream");
+    expect(JSON.stringify(initial)).toContain("claudeAgent");
+    client.request("update-before-bake", "server.updateSettings", { patch: { workflowsEnabled: true } });
+    const beforeBakeExit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "update-before-bake");
+    expect((beforeBakeExit.exit as { _tag?: string })._tag).toBe("Success");
+    expect(boatEnv.state.listHubSandboxes()).toEqual([]);
+    client.request("get-before-bake", "server.getConfig", {});
+    const beforeBakeConfigExit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "get-before-bake");
+    const beforeBakeConfig = (beforeBakeConfigExit.exit as { value?: Record<string, unknown> }).value ?? {};
+    expect((beforeBakeConfig.settings as Record<string, unknown>).workflowsEnabled).toBe(true);
+
+    const bakedProviders = [
+      { instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, installed: true },
+      { instanceId: "antigravity", driver: "antigravity", enabled: true, installed: true },
+    ];
+    boatProvider.bakeServerConfig = {
+      cwd: "/home/user/baked",
+      keybindings: [],
+      providers: bakedProviders,
+      settings: {
+        providerInstances: {
+          claudeAgent: { driver: "claudeAgent", enabled: true },
+          antigravity: { driver: "antigravity", enabled: true },
+        },
+      },
+    };
+    await boatEnv.lifecycle.bake("base");
+    expect(handle.environments.get("instabox")!.state.getHub()?.serverConfig).toBeNull();
+    expect(boatEnv.state.listHubSandboxes()).toEqual([]);
+    expect(boatEnv.state.getHub()?.serverConfig?.cwd).toBe("/home/user/baked");
+    expect(boatEnv.state.getHub()?.serverConfig?.providers).toEqual(bakedProviders);
+    expect((boatEnv.state.getHub()?.serverConfig?.settings as Record<string, unknown>).workflowsEnabled).toBe(true);
+
+    const seededSnapshot = await client.waitForFrame((f) =>
+      f._tag === "Chunk" &&
+      f.requestId === "config-stream" &&
+      (f.values as Array<{ type?: string; config?: { cwd?: string } }>).some((v) => v.type === "snapshot" && v.config?.cwd === "/home/user/baked"),
+    );
+    expect(seededSnapshot).toBeTruthy();
+
+    client.request("get-config", "server.getConfig", {});
+    const configExit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "get-config");
+    const configValue = (configExit.exit as { value?: Record<string, unknown> }).value ?? {};
+    expect(configValue.providers).toEqual(bakedProviders);
+    expect((configValue.settings as { providerInstances?: Record<string, unknown> }).providerInstances?.antigravity).toBeTruthy();
+
+    client.request("update-settings", "server.updateSettings", { patch: { threadGroupsEnabled: true } });
+    const updateExit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "update-settings");
+    expect((updateExit.exit as { _tag?: string })._tag).toBe("Success");
+    expect((boatEnv.state.getHub()?.serverConfig?.settings as Record<string, unknown>).threadGroupsEnabled).toBe(true);
+    expect(boatEnv.state.listHubSandboxes()).toEqual([]);
+
+    boatProvider.bakeServerConfig = {
+      ...boatProvider.bakeServerConfig,
+      cwd: "/home/user/rebaked",
+      settings: {
+        providerInstances: {
+          claudeAgent: { driver: "claudeAgent", enabled: true },
+          antigravity: { driver: "antigravity", enabled: true },
+        },
+        threadGroupsEnabled: false,
+        newBakeDefault: true,
+      },
+    };
+    await boatEnv.lifecycle.bake("base");
+    const settings = boatEnv.state.getHub()?.serverConfig?.settings as Record<string, unknown>;
+    expect(boatEnv.state.getHub()?.serverConfig?.cwd).toBe("/home/user/baked");
+    expect(settings.threadGroupsEnabled).toBe(true);
+    expect(settings.workflowsEnabled).toBe(true);
+    expect(settings.newBakeDefault).toBeUndefined();
+  }, 20_000);
+
+  test("provider sessions use the root credentials directory across environments and forget-session clears both", async () => {
+    const vm = startFakeVm("shared-sessions");
+    const boatProvider = new MiniProvider("boat-sessions", vm.url);
+    const instaProvider = new MiniProvider("instabox-sessions", vm.url);
+    const cfg = multiConfig(tempDir());
+    cfg.t3.persistProviderSessions = ["antigravity"];
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: { boat: boatProvider, instabox: instaProvider },
+    });
+    cleanups.push(() => handle.stop());
+    const token = JSON.stringify({ token: { access_token: "ya29.SHARED-SECRET", expiry: "2027-01-01T00:00:00Z" } });
+    boatProvider.credentialContent = token;
+    const boatSessions = handle.environments.get("boat")!.lifecycle.providerSessions;
+    const instaSessions = handle.environments.get("instabox")!.lifecycle.providerSessions;
+
+    await boatSessions.capture("boat-vm", "antigravity");
+    const rootFile = join(cfg.stateDir, "credentials", "antigravity", "antigravity-oauth-token");
+    expect(readFileSync(rootFile, "utf8")).toBe(token);
+    expect(existsSync(join(cfg.stateDir, "environments", "instabox", "credentials", "antigravity", "antigravity-oauth-token"))).toBe(false);
+    const stagedOnInsta = instaSessions.stagedCredentials();
+    expect(stagedOnInsta.map((cred) => cred.localPath)).toEqual([rootFile]);
+    expect(stagedOnInsta[0].remotePath).toContain("antigravity-oauth-token");
+
+    const forget = await fetch(`http://127.0.0.1:${handle.server.port}/api/forget-session?env=instabox`, {
+      method: "POST",
+      headers: { host: cfg.controlHost, authorization: "Bearer ctrl-secret", "content-type": "application/json" },
+      body: JSON.stringify({ instanceId: "antigravity" }),
+    });
+    expect(forget.status).toBe(200);
+    expect((await forget.json()) as { removed?: boolean }).toMatchObject({ removed: true });
+    expect(boatSessions.stagedCredentials()).toEqual([]);
+    expect(instaSessions.stagedCredentials()).toEqual([]);
+  });
+
+  test("a forget in one environment wins an in-flight capture from another", async () => {
+    const vm = startFakeVm("shared-session-forget-race");
+    const boatProvider = new MiniProvider("boat-session-forget", vm.url);
+    const instaProvider = new MiniProvider("instabox-session-forget", vm.url);
+    const cfg = multiConfig(tempDir());
+    cfg.t3.persistProviderSessions = ["antigravity"];
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: { boat: boatProvider, instabox: instaProvider },
+    });
+    cleanups.push(() => handle.stop());
+    const token = JSON.stringify({ token: { access_token: "ya29.STALE-SECRET", expiry: "2027-01-01T00:00:00Z" } });
+    instaProvider.credentialContent = token;
+    let releaseDownload!: () => void;
+    instaProvider.downloadGate = new Promise<void>((resolve) => {
+      releaseDownload = resolve;
+    });
+    const boatSessions = handle.environments.get("boat")!.lifecycle.providerSessions;
+    const instaSessions = handle.environments.get("instabox")!.lifecycle.providerSessions;
+
+    const capture = instaSessions.capture("instabox-vm", "antigravity");
+    await until(() => instaProvider.downloads.length > 0);
+    boatSessions.forget("antigravity");
+    releaseDownload();
+    await capture;
+    expect(existsSync(join(cfg.stateDir, "credentials", "antigravity", "antigravity-oauth-token"))).toBe(false);
+  });
+
   test("routes HTTP, WebSocket RPC, watchdog, control API, and busy detection by owning environment", async () => {
     const boatVm = startFakeVm("boatvm");
     const instaVm = startFakeVm("instavm");
@@ -491,6 +658,106 @@ describe("multi-environment Sentinel runtime", () => {
   }, 20_000);
 });
 
+
+describe("multi-environment unbaked project refs", () => {
+  test("instabox reuses boat's cached refs for the same normalized repo, then falls back to main when no cache exists", async () => {
+    const cfg = multiConfig(tempDir());
+    cfg.projects["my-app"]!.repo = "https://github.com/Acme/Widget";
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: { boat: new MiniProvider("boat-mock", "http://127.0.0.1:1"), instabox: new MiniProvider("instabox-mock", "http://127.0.0.1:1") },
+    });
+    cleanups.push(() => handle.stop());
+
+    // The same repository written in two common spellings must still share its read-only template cache.
+    handle.environments.get("boat")!.config.projects["my-app"]!.repo = "git@github.com:Acme/Widget.git";
+    handle.environments.get("instabox")!.config.projects["my-app"]!.repo = "https://github.com/acme/widget";
+    const cachedRefs = {
+      isRepo: true,
+      hasPrimaryRemote: true,
+      nextCursor: null,
+      totalCount: 2,
+      refs: [
+        { name: "master", current: true, isDefault: true, isRemote: false, worktreePath: null },
+        { name: "origin/master", current: false, isDefault: true, isRemote: true, remoteName: "origin", worktreePath: null },
+      ],
+    };
+    handle.environments.get("boat")!.state.updateHub((hub) => {
+      hub.projectTemplates["my-app"] = { vcsRefs: cachedRefs };
+    });
+
+    const insta = await pairAndConnect(handle, cfg.controlHost, "instabox.test.local", "instabox");
+    insta.request("refs-shared", "vcs.listRefs", { cwd: "/home/user/my-app" });
+    const shared = await insta.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refs-shared");
+    expect((shared.exit as { value: unknown }).value).toEqual(cachedRefs);
+
+    handle.environments.get("boat")!.state.updateHub((hub) => {
+      delete hub.projectTemplates["my-app"];
+    });
+    insta.request("refs-fallback", "vcs.listRefs", { cwd: "/home/user/my-app" });
+    const fallback = await insta.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refs-fallback");
+    const value = (fallback.exit as { value: { refs: Array<{ name: string; isDefault: boolean }>; hasPrimaryRemote: boolean; totalCount: number } }).value;
+    expect(value.hasPrimaryRemote).toBe(true);
+    expect(value.totalCount).toBe(2);
+    expect(value.refs.map((r) => [r.name, r.isDefault])).toEqual([
+      ["main", true],
+      ["origin/main", true],
+    ]);
+  });
+
+  test("shared lookup prefers a later environment's full refs over an earlier default-branch-only match", async () => {
+    const cfg = multiConfig(tempDir());
+    cfg.projects["my-app"]!.repo = "https://github.com/Acme/Widget";
+    cfg.environments!.third = {
+      host: "third.test.local",
+      label: "Third Env",
+      provider: { type: "instabox", apiKey: "test-key" },
+      maxSandboxes: 2,
+    };
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: {
+        boat: new MiniProvider("boat-mock", "http://127.0.0.1:1"),
+        instabox: new MiniProvider("instabox-mock", "http://127.0.0.1:1"),
+        third: new MiniProvider("third-mock", "http://127.0.0.1:1"),
+      },
+    });
+    cleanups.push(() => handle.stop());
+
+    const fullRefs = {
+      isRepo: true,
+      hasPrimaryRemote: true,
+      nextCursor: null,
+      totalCount: 2,
+      refs: [
+        { name: "trunk", current: true, isDefault: true, isRemote: false, worktreePath: null },
+        { name: "origin/trunk", current: false, isDefault: true, isRemote: true, remoteName: "origin", worktreePath: null },
+      ],
+    };
+    handle.environments.get("instabox")!.state.updateHub((hub) => {
+      hub.projectTemplates["my-app"] = { defaultBranch: "master" };
+    });
+    handle.environments.get("third")!.state.updateHub((hub) => {
+      hub.projectTemplates["my-app"] = { vcsRefs: fullRefs, defaultBranch: "trunk" };
+    });
+
+    const boat = await pairAndConnect(handle, cfg.controlHost, "boat.test.local", "boat");
+    boat.request("refs-prefer-full", "vcs.listRefs", { cwd: "/home/user/my-app" });
+    const preferred = await boat.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refs-prefer-full");
+    expect((preferred.exit as { value: unknown }).value).toEqual(fullRefs);
+
+    handle.environments.get("third")!.state.updateHub((hub) => {
+      delete hub.projectTemplates["my-app"];
+    });
+    boat.request("refs-default-only", "vcs.listRefs", { cwd: "/home/user/my-app" });
+    const fallback = await boat.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refs-default-only");
+    const value = (fallback.exit as { value: { refs: Array<{ name: string; isDefault: boolean }> } }).value;
+    expect(value.refs.map((r) => [r.name, r.isDefault])).toEqual([
+      ["master", true],
+      ["origin/master", true],
+    ]);
+  });
+});
 
 describe("adversarial review regression coverage", () => {
   const envs = `environments:

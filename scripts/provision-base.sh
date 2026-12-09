@@ -612,6 +612,48 @@ run_provider_setup() {
     '
 }
 
+capture_server_config() {
+  local js_runner="node"
+  if command -v bun >/dev/null 2>&1; then js_runner="bun"; elif [ -x "$HOME/.bun/bin/bun" ]; then js_runner="$HOME/.bun/bin/bun"; fi
+  SMOKE_TOK="$1" timeout 45 "$js_runner" -e '
+    (async () => {
+      if (typeof WebSocket === "undefined") throw new Error("WebSocket global unavailable in JS runtime");
+      const base = "http://127.0.0.1:3773";
+      const tickRes = await fetch(base + "/api/auth/websocket-ticket/rpc", {
+        method: "POST",
+        headers: { authorization: "Bearer " + process.env.SMOKE_TOK },
+      });
+      if (!tickRes.ok) throw new Error("ws ticket failed: HTTP " + tickRes.status);
+      const { ticket } = await tickRes.json();
+      const ws = new WebSocket("ws://127.0.0.1:3773/ws?wsTicket=" + encodeURIComponent(ticket) + "&orchestrationProtocol=2");
+      await new Promise((res, rej) => {
+        ws.addEventListener("open", res);
+        ws.addEventListener("error", () => rej(new Error("local t3 ws failed")));
+      });
+      const exit = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("server.getConfig timed out")), 30000);
+        ws.addEventListener("message", (ev) => {
+          const raw = JSON.parse(String(ev.data));
+          for (const f of Array.isArray(raw) ? raw : [raw]) {
+            if (f._tag === "Ping") ws.send(JSON.stringify({ _tag: "Pong" }));
+            else if (f._tag === "Exit" && String(f.requestId) === "1") {
+              clearTimeout(timer);
+              resolve(f.exit);
+            }
+          }
+        });
+        ws.send(JSON.stringify({ _tag: "Request", id: 1, tag: "server.getConfig", payload: {}, headers: [] }));
+      });
+      try { ws.close(); } catch {}
+      if (!exit || exit._tag !== "Success" || !exit.value || typeof exit.value !== "object") {
+        throw new Error("server.getConfig failed: " + JSON.stringify(exit));
+      }
+      console.log(JSON.stringify(exit.value));
+      process.exit(0);
+    })().catch((err) => { console.error("[bake] could not capture server.getConfig: " + (err && err.message ? err.message : String(err))); process.exit(1); });
+  '
+}
+
 # Pre-install T3's pinned headless browser into ~/.t3/tools by using T3 itself: open a temporary
 # server-runtime preview tab, attach to its stream until the browser install completes, then close it.
 preinstall_browser() {
@@ -804,6 +846,13 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/acp_token.json \
       "$HOME/.local/share/devin/credentials.toml" \
       "$HOME"/.t3/caches/acp-auth-*.json
+    # A project bake's temporary Klav Git proxy must never be frozen into a golden snapshot.
+    if [ -f "$HOME/.gitconfig" ]; then
+      klav_git_keys="$(git config --global --get-regexp '^url[.]http://127[.]0[.]0[.]1:8790/.*[.]insteadof$' 2>/dev/null || true)"
+      if [ -n "$klav_git_keys" ]; then
+        printf '%s\n' "$klav_git_keys" | while read -r key _value; do git config --global --unset-all "$key" >/dev/null 2>&1 || true; done
+      fi
+    fi
     for supervisor_script in "$sentinel_dir"/*-supervisor.sh; do
       [ -f "$supervisor_script" ] || continue
       sed -i 's/^export BASH_ENV=.*/unset BASH_ENV/' "$supervisor_script"
@@ -891,6 +940,14 @@ if [ "$BAKE_CLEAN" = "1" ]; then
     run_provider_setup "$smoke_token"
   fi
 
+  server_config=""
+  if server_config="$(capture_server_config "$smoke_token")" && [ -n "$server_config" ]; then
+    echo "[bake] captured server.getConfig template" >&2
+  else
+    server_config=""
+    echo "[bake] server.getConfig capture unavailable; continuing without it" >&2
+  fi
+
   # Optional browser pre-bake. The stream attach triggers T3's pinned, checksum-verified
   # chrome-headless-shell install; the wipe below removes userdata but intentionally keeps ~/.t3/tools.
   if [ "$T3_PREINSTALL_BROWSER" = "1" ]; then
@@ -972,14 +1029,50 @@ if [ "$BAKE_CLEAN" = "1" ]; then
     echo "[bake] project default branch: ${default_branch:-unknown}; captured: $(printf '%s' "$project_capture" | grep -o '"projectShell"\|"vcsRefs"' | tr '\n' ' ')" >&2
   fi
 
+  server_config_path=""
+  if [ -n "$server_config" ]; then
+    server_config_path="$sentinel_dir/bake-server-config.json"
+    printf '%s\n' "$server_config" >"$server_config_path"
+    chmod 600 "$server_config_path"
+  fi
+
   # Stop services and wipe per-VM userdata (DB, environment-id, tokens, logs, worktrees, settings)
   # while preserving cached provider/ACP tool binaries (`providers/`, `cache/`, `tools/`, `acp-registry/`)
   wipe_and_verify_clean
 
-  DESC="$descriptor" SESS="$auth_session" VER="$ver" CAPTURE="$project_capture" BRANCH="$default_branch" node -e '
+  DESC="$descriptor" SESS="$auth_session" VER="$ver" CAPTURE="$project_capture" BRANCH="$default_branch" \
+    CONFIG_PATH="$server_config_path" SMOKE_TOK="$smoke_token" node -e '
+    const fs = require("fs");
     let capture = {};
     try { capture = process.env.CAPTURE ? JSON.parse(process.env.CAPTURE) : {}; } catch { capture = {}; }
     const desc = JSON.parse(process.env.DESC);
+    let serverConfig = null;
+    const configPath = process.env.CONFIG_PATH || "";
+    if (configPath) {
+      try {
+        const smokeToken = process.env.SMOKE_TOK || "";
+        let raw = fs.readFileSync(configPath, "utf8");
+        if (smokeToken) raw = raw.split(smokeToken).join("");
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          delete parsed.environment;
+          delete parsed.auth;
+          if (parsed.settings && typeof parsed.settings === "object" && !Array.isArray(parsed.settings)) {
+            for (const key of [
+              "projectSettingsOverrides",
+              "projectScriptOverrides",
+              "projectAutoPullOverrides",
+              "projectAgentBrowserAccessOverrides",
+            ]) delete parsed.settings[key];
+          }
+          serverConfig = parsed;
+        }
+      } catch (err) {
+        console.error("[bake] dropping unusable server.getConfig capture: " + (err && err.message ? err.message : String(err)));
+      } finally {
+        try { fs.rmSync(configPath, { force: true }); } catch {}
+      }
+    }
     const rawVer = (process.env.VER || "").trim();
     const t3Version = rawVer && rawVer !== "unknown"
       ? rawVer
@@ -988,6 +1081,7 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       t3Version,
       descriptor: desc,
       authSession: JSON.parse(process.env.SESS || "{}"),
+      ...(serverConfig ? { serverConfig } : {}),
       ...(capture.projectShell ? { projectShell: capture.projectShell } : {}),
       ...(capture.vcsRefs ? { vcsRefs: capture.vcsRefs } : {}),
       ...(process.env.BRANCH ? { defaultBranch: process.env.BRANCH } : {}),

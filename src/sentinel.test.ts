@@ -17,12 +17,14 @@ import {
 } from "./config.ts";
 import { createSentinelServer, type SentinelServerHandle } from "./index.ts";
 import {
+  buildKlavGitProxyCleanupScript,
   forwarderProbeScript,
   forwarderStopScript,
   judgeForwarder,
   parseForwarderProbe,
   type ForwarderFacts,
   type KlavClient,
+  type KlavProvisionOptions,
 } from "./klav.ts";
 import { HubWakeCooldownError, redactForLog, wakeBackoffMs } from "./hub-wake.ts";
 import { BakeCancelledError, LifecycleManager, defaultPreviewAllowedHosts, gitIdentityScript, isRedundantAutoGitFetchBootCmd } from "./lifecycle.ts";
@@ -140,6 +142,8 @@ class MockBoat implements BoatClient {
 
   /** While set, `saveSnapshot` waits on it (a snapshot still being written). */
   saveGate: Promise<void> | null = null;
+  /** Optional ServerConfig a bake's provisioning output reports. */
+  bakeServerConfig: Record<string, unknown> | null = null;
 
   async saveSnapshot(id: string, name: string): Promise<void> {
     if (this.saveGate) await this.saveGate;
@@ -194,6 +198,7 @@ class MockBoat implements BoatClient {
             scopes: ["orchestration:read", "orchestration:operate"],
             permissions: ["orchestration:read", "orchestration:operate"],
           },
+          ...(this.bakeServerConfig ? { serverConfig: this.bakeServerConfig } : {}),
           cleaned: true,
         }),
         stderr: "",
@@ -839,6 +844,121 @@ describe("LifecycleManager hardening", () => {
     await tick();
     await tick();
     expect(attempts).toBe(1);
+  });
+
+  test("repo sync waits for Klav only when an effective gitProfile is configured", async () => {
+    const run = async (gitProfile: boolean) => {
+      const config = makeTestConfig();
+      config.klav = {
+        mode: "proxy",
+        defaultTtl: "8h",
+        defaultAllow: [],
+        defaultDeny: [],
+        defaultExpires: "8h",
+        anthropicProfile: "cliproxy",
+        ...(gitProfile ? { gitProfile: "github-git" } : {}),
+      };
+      const state = new StateStore(config.stateDir, config);
+      const boat = new MockBoat();
+      const lifecycle = new LifecycleManager(config, state, boat);
+      const events: string[] = [];
+      boat.execHook = (_id, script) => {
+        if (script.includes(REPO_SYNC_MARKER)) events.push("repoSync");
+        return undefined;
+      };
+      let releaseKlav!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseKlav = resolve;
+      });
+      const beforeBoot = gate.then(() => {
+        events.push("beforeBoot");
+      });
+      const provisioning = lifecycle.provisionStandaloneVm({
+        sandboxId: `sb-order-${gitProfile}`,
+        watchdogSlotKey: "hub:sb-order",
+        environmentId: "env",
+        label: "Boat",
+        projectName: "my-app",
+        project: { snapshot: "env-my-app", repo: "https://github.com/acme/my-app.git", workdir: "/home/user/my-app" },
+        watchdogSecret: "w",
+        llmToken: null,
+        mintToken: false,
+        syncRepoToRemote: true,
+        beforeBoot,
+      });
+      for (let i = 0; i < 20 && !events.includes("repoSync"); i++) await Bun.sleep(10);
+      if (gitProfile) expect(events).not.toContain("repoSync");
+      else expect(events).toContain("repoSync");
+      releaseKlav();
+      await provisioning;
+      return events;
+    };
+
+    const withGit = await run(true);
+    expect(withGit.indexOf("beforeBoot")).toBeGreaterThanOrEqual(0);
+    expect(withGit.indexOf("beforeBoot")).toBeLessThan(withGit.indexOf("repoSync"));
+
+    const withoutGit = await run(false);
+    expect(withoutGit.indexOf("repoSync")).toBeGreaterThanOrEqual(0);
+    expect(withoutGit.indexOf("repoSync")).toBeLessThan(withoutGit.indexOf("beforeBoot"));
+  });
+
+  test("a project bake wraps bakeCmd in an ephemeral Klav Git proxy and removes it before the snapshot", async () => {
+    const config = makeTestConfig();
+    config.klav = {
+      mode: "proxy",
+      defaultTtl: "8h",
+      defaultAllow: [],
+      defaultDeny: [],
+      defaultExpires: "8h",
+      profiles: ["northflank", "affectui"],
+      anthropicProfile: "cliproxy",
+      openaiProfile: "openai",
+      gitProfile: "github-git",
+    };
+    const state = new StateStore(config.stateDir, config);
+    const boat = new MockBoat();
+    const provisioned: Array<{ sandboxId: string; project: ProjectKlavConfig; opts?: KlavProvisionOptions }> = [];
+    const revoked: string[] = [];
+    const klav: KlavClient = {
+      async provisionForSandbox(_boat, sandboxId, project, _remoteHome, opts) {
+        provisioned.push({ sandboxId, project, opts });
+        return { agentName: `bake-klav-${provisioned.length}`, project: project.gitProfile ?? "" };
+      },
+      async revokeForSandbox(handle) {
+        revoked.push(handle);
+      },
+    };
+    const lifecycle = new LifecycleManager(config, state, boat, klav);
+
+    await lifecycle.bake("base");
+    expect(provisioned).toEqual([]);
+
+    await lifecycle.bake("my-app");
+    expect(provisioned).toEqual([
+      {
+        sandboxId: "sb-2",
+        project: { profiles: ["github-git"], gitProfile: "github-git" },
+        opts: { exclusiveProfiles: ["github-git"] },
+      },
+    ]);
+    expect(revoked).toEqual(["bake-klav-1"]);
+    const bakeCmdIndex = boat.execScripts.indexOf(config.projects["my-app"]!.bakeCmd!);
+    const cleanupIndex = boat.execScripts.findIndex((script) => script.includes("klav-forward down") && script.includes("--get-regexp"));
+    const snapshotScriptIndex = boat.execScripts.reduce((latest, script, index) => (script.includes("BAKE_CLEAN=1") ? index : latest), -1);
+    expect(bakeCmdIndex).toBeGreaterThanOrEqual(0);
+    expect(cleanupIndex).toBeGreaterThan(bakeCmdIndex);
+    expect(snapshotScriptIndex).toBeGreaterThan(cleanupIndex);
+    expect(boat.execScripts[cleanupIndex]).toBe(buildKlavGitProxyCleanupScript());
+
+    // A failing bakeCmd still tears down and revokes the temporary proxy before the temp VM is deleted.
+    boat.execHook = (_id, script) =>
+      script === config.projects["my-app"]!.bakeCmd ? Promise.resolve({ exitCode: 1, stdout: "", stderr: "bake exploded" }) : undefined;
+    await expect(lifecycle.bake("my-app")).rejects.toThrow("bake exploded");
+    expect(provisioned).toHaveLength(2);
+    expect(revoked).toEqual(["bake-klav-1", "bake-klav-2"]);
+    expect(boat.execScripts.filter((script) => script.includes("klav-forward down") && script.includes("--get-regexp"))).toHaveLength(2);
+    expect(boat.savedSnapshots.filter((snap) => snap.name === "env-my-app")).toHaveLength(1);
   });
 
   test("reaper never kills an in-flight bake VM; env-* always bakes from base-t3", async () => {
@@ -7421,6 +7541,127 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     });
   });
 
+  describe("bake serverConfig seeding", () => {
+    const until = async (cond: () => boolean, timeoutMs = 5_000) => {
+      const start = Date.now();
+      while (!cond()) {
+        if (Date.now() - start > timeoutMs) throw new Error("condition not met in time");
+        await Bun.sleep(20);
+      }
+    };
+    const authProviders = (status: string) => [
+      { instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, installed: true, status: "ready" },
+      { instanceId: "antigravity", driver: "antigravity", enabled: true, installed: true, status: "ready", auth: { status } },
+    ];
+    const fullSettings = () => ({
+      providerInstances: {
+        claudeAgent: { driver: "claudeAgent", enabled: true },
+        antigravity: { driver: "antigravity", enabled: true },
+      },
+    });
+    const providerAuthStatus = (providers: unknown, instanceId: string) => {
+      if (!Array.isArray(providers)) return undefined;
+      const provider = providers.find((p) => p && typeof p === "object" && (p as { instanceId?: unknown }).instanceId === instanceId) as
+        | { auth?: { status?: unknown } }
+        | undefined;
+      return provider?.auth?.status;
+    };
+
+    test("a base rebake never replaces live provider auth, and a project bake never seeds serverConfig", async () => {
+      const vm = startFakeVmT3Server("vm-bake-live-auth", {
+        configSnapshot: {
+          cwd: "/home/user/live",
+          keybindings: [],
+          providers: authProviders("unauthenticated"),
+          settings: fullSettings(),
+        },
+        applySettings: true,
+      });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-bake-live-auth-");
+      const client = await connectHubClient(handle, cfg);
+      client.request("cfg", "subscribeServerConfig", {});
+      await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "cfg");
+      await launchThreadOnHub(client, "thread-bake-live-auth");
+      await until(() => handle.state.getHub()?.serverConfig?.cwd === "/home/user/live");
+
+      vm.pushConfigItems([{ version: 1, type: "providerStatuses", payload: { providers: authProviders("authenticated") } }]);
+      await client.waitForFrame(
+        (f) =>
+          f._tag === "Chunk" &&
+          f.requestId === "cfg" &&
+          (f.values as Array<{ type?: string; payload?: { providers?: unknown } }>).some(
+            (v) => v.type === "providerStatuses" && providerAuthStatus(v.payload?.providers, "antigravity") === "authenticated",
+          ),
+      );
+      expect(providerAuthStatus(handle.state.getHub()?.serverConfig?.providers, "antigravity")).toBe("authenticated");
+
+      client.inbox.length = 0;
+      boat.bakeServerConfig = {
+        cwd: "/home/user/rebaked",
+        keybindings: [],
+        providers: authProviders("unauthenticated"),
+        settings: { ...fullSettings(), newBakeDefault: true },
+      };
+      await handle.lifecycle.bake("base");
+
+      expect(providerAuthStatus(handle.state.getHub()?.serverConfig?.providers, "antigravity")).toBe("authenticated");
+      expect(handle.state.getHub()?.serverConfig?.cwd).toBe("/home/user/live");
+      expect((handle.state.getHub()?.serverConfig?.settings as Record<string, unknown>).newBakeDefault).toBeUndefined();
+      client.request("get-after-rebake", "server.getConfig", {});
+      const configExit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "get-after-rebake");
+      const config = (configExit.exit as { value?: Record<string, unknown> }).value;
+      expect(providerAuthStatus(config?.providers, "antigravity")).toBe("authenticated");
+      await Bun.sleep(100);
+      expect(JSON.stringify(client.inbox)).not.toContain('"status":"unauthenticated"');
+
+      const beforeProjectBake = JSON.stringify(handle.state.getHub()?.serverConfig);
+      boat.bakeServerConfig = {
+        cwd: "/home/user/project-bake",
+        keybindings: [],
+        providers: authProviders("unauthenticated"),
+        settings: { ...fullSettings(), projectBakeOnly: true },
+      };
+      await handle.lifecycle.bake("my-app");
+      expect(JSON.stringify(handle.state.getHub()?.serverConfig)).toBe(beforeProjectBake);
+    }, 20_000);
+
+    test("incomplete bake settings do not break updateSettings or drop pre-bake overlay edits", async () => {
+      const vm = startFakeVmT3Server("vm-bake-partial-settings");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-bake-partial-settings-");
+      const client = await connectHubClient(handle, cfg);
+      const update = async (id: string, patch: Record<string, unknown>) => {
+        client.request(id, "server.updateSettings", { patch });
+        const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === id);
+        return exit.exit as { _tag: string; value?: Record<string, unknown> };
+      };
+
+      const beforeBake = await update("update-before-partial-bake", { workflowsEnabled: true });
+      expect(beforeBake._tag).toBe("Success");
+      expect(handle.state.getHub()?.settingsOverlay?.patch.workflowsEnabled).toBe(true);
+
+      boat.bakeServerConfig = {
+        cwd: "/home/user/incomplete-settings-bake",
+        keybindings: [],
+        providers: authProviders("unauthenticated"),
+        settings: {},
+      };
+      await handle.lifecycle.bake("base");
+      expect(handle.state.getHub()?.serverConfig?.cwd).toBe("/home/user/incomplete-settings-bake");
+      expect(handle.state.getHub()?.serverConfig?.settings).toBeUndefined();
+
+      const afterBake = await update("update-after-partial-bake", { threadGroupsEnabled: true });
+      expect(afterBake._tag).toBe("Success");
+      expect(afterBake.value?.workflowsEnabled).toBe(true);
+      expect(afterBake.value?.threadGroupsEnabled).toBe(true);
+      expect(afterBake.value?.providerInstances).toBeTruthy();
+      const storedSettings = handle.state.getHub()?.serverConfig?.settings as Record<string, unknown>;
+      expect(storedSettings.workflowsEnabled).toBe(true);
+      expect(storedSettings.threadGroupsEnabled).toBe(true);
+    }, 20_000);
+  });
+
   describe("persisted provider sessions (Antigravity sign-in sync)", () => {
     const AG_HASH = createHash("sha256").update("antigravity").digest("hex");
     const AG_STAGED = `~/.t3-sentinel/provider-sessions/.t3/userdata/providers/antigravity/${AG_HASH}/antigravity-acp/antigravity-oauth-token`;
@@ -7848,6 +8089,45 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(execs).toBe(0);
       expect(existsSync(storedPath(dir))).toBe(false);
       expect(warnings.filter((w) => w.includes("no file download")).length).toBe(1);
+    });
+
+    test("standalone stores on the same stateDir do not share in-memory status or suppression", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "t3-sentinel-ag-standalone-"));
+      cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+      const base = makeTestConfig(0);
+      const cfg: SentinelConfig = { ...base, stateDir: dir, t3: { ...base.t3, persistProviderSessions: ["antigravity"] } };
+      const token = agToken("ya29.STANDALONE-SECRET", "2026-12-01T00:00:00Z");
+      let listings = 0;
+      const provider = {
+        name: "fake",
+        capabilities: new Set(),
+        exec: async (_id: string, script: string) => {
+          if (!script.includes("wc -c")) return { exitCode: 0, stdout: "", stderr: "" };
+          listings++;
+          return { exitCode: 0, stdout: listingFor(token), stderr: "" };
+        },
+        download: async (_id: string, _remote: string, local: string) => writeFileSync(local, token),
+      } as unknown as SandboxProvider;
+      const first = new ProviderSessionStore(cfg, provider);
+      const second = new ProviderSessionStore(cfg, provider);
+      first.debounceMs = 1;
+      second.debounceMs = 1;
+
+      first.observe("vm-a", agProviders("authenticated"));
+      await first.settle();
+      expect(first.lastStatusOf("vm-a", "antigravity")).toBe("authenticated");
+      expect(second.lastStatusOf("vm-a", "antigravity")).toBeUndefined();
+      expect(listings).toBe(1);
+
+      first.forget("antigravity");
+      const afterForget = listings;
+      // No sandboxCreatedAt: only the first store's in-memory suppression could block this capture.
+      // The on-disk sign-out marker alone does not apply without the VM's creation time.
+      second.observe("vm-a", agProviders("authenticated"));
+      await second.settle();
+      expect(listings).toBe(afterForget + 1);
+      first.stop();
+      second.stop();
     });
 
     test("a successful sign-out forwarded by the Hub deletes the stored copy; forget-session API validates input", async () => {
@@ -11780,6 +12060,72 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       }
     }
 
+    test("a fresh Hub boot gates repo sync on Klav only when gitProfile is set", async () => {
+      const run = async (gitProfile: boolean) => {
+        const vm = startFakeVmT3Server(`vm-klav-boot-order-${gitProfile}`);
+        cleanups.push(() => vm.server.stop(true));
+        const events: string[] = [];
+        let releaseKlav!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          releaseKlav = resolve;
+        });
+        const orderingKlav: KlavClient = {
+          async provisionForSandbox(_boat, sandboxId) {
+            events.push("klav:start");
+            await gate;
+            events.push("klav:done");
+            return { agentName: `ksb-${sandboxId}`, project: "dev" };
+          },
+          async revokeForSandbox() {},
+        };
+        const { cfg, handle, boat } = await startHubWithVm(vm, `t3-sentinel-klav-boot-order-${gitProfile}-`, {
+          klav: orderingKlav,
+          patchConfig: (c) => ({
+            ...c,
+            klav: {
+              mode: "proxy",
+              defaultTtl: "8h",
+              defaultAllow: [],
+              defaultDeny: [],
+              defaultExpires: "8h",
+              anthropicProfile: "cliproxy",
+              ...(gitProfile ? { gitProfile: "github-git" } : {}),
+            },
+            projects: {
+              "my-app": {
+                ...c.projects["my-app"]!,
+                repo: "https://github.com/acme/my-app.git",
+                klav: { profiles: ["dev"] },
+              },
+            },
+          }),
+        });
+        boat.execHook = (_id, script) => {
+          if (script.includes(REPO_SYNC_MARKER)) events.push("repoSync");
+          return undefined;
+        };
+        const client = await connectHubClient(handle, cfg);
+        const threadId = `thread-klav-order-${gitProfile}`;
+        const hubProjectId = await subscribeHubShell(client);
+        client.request(`launch-${threadId}`, "orchestration.launchThread", clientLaunchPayload(threadId, hubProjectId));
+
+        for (let i = 0; i < 100 && !events.includes("klav:start"); i++) await Bun.sleep(10);
+        expect(events).toContain("klav:start");
+        for (let i = 0; i < 10; i++) await Bun.sleep(10);
+        if (gitProfile) expect(events).not.toContain("repoSync");
+        else expect(events).toContain("repoSync");
+        releaseKlav();
+        await client.waitForFrame(shellThreadUpdate(threadId, (t) => t.status === "running"));
+        expect(events).toContain("repoSync");
+        return events;
+      };
+
+      const withGit = await run(true);
+      expect(withGit.indexOf("klav:done")).toBeLessThan(withGit.indexOf("repoSync"));
+      const withoutGit = await run(false);
+      expect(withoutGit.indexOf("repoSync")).toBeLessThan(withoutGit.indexOf("klav:done"));
+    });
+
     test("sleep stops klav-forward and ends the Klav sandbox before pausing", async () => {
       const { hub, handle, log } = await startKlavHub();
       await hub.sleepHubSandbox("sb-k");
@@ -12180,15 +12526,24 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       });
       expect(derived.repositoryIdentity.canonicalKey).toBe(normalizeGitRemoteUrl("git@github.com:OmarAlex24/webservice_panel.git"));
 
-      // No refs listed yet: an empty, schema-valid list rather than a guessed `main`
+      // No environment has listed refs yet: an unbaked repo still offers its conventional default branch
       const none = await a.call("vcs.listRefs", { cwd });
-      expect(none!.exit!.value).toEqual({ isRepo: true, hasPrimaryRemote: true, nextCursor: null, totalCount: 0, refs: [] });
+      expect(none!.exit!.value).toEqual({
+        isRepo: true,
+        hasPrimaryRemote: true,
+        nextCursor: null,
+        totalCount: 2,
+        refs: [
+          { name: "main", current: true, isDefault: true, isRemote: false, worktreePath: null },
+          { name: "origin/main", current: false, isDefault: true, isRemote: true, remoteName: "origin", worktreePath: null },
+        ],
+      });
 
       // Refs an older Hub stored in a shape the app no longer decodes are not served
       handle.state.updateHub((h) => {
         h.projectTemplates["my-app"] = { vcsRefs: { branches: [{ name: "main" }] } };
       });
-      expect((await a.call("vcs.listRefs", { cwd }))!.exit!.value.refs).toEqual([]);
+      expect((await a.call("vcs.listRefs", { cwd }))!.exit!.value.refs.map((r: { name: string }) => r.name)).toEqual(["main", "origin/main"]);
 
       // The bake recorded the default branch (`origin/HEAD`): that branch, locally and on origin
       handle.state.updateHub((h) => {
@@ -12984,7 +13339,7 @@ describe("repository identity of Boat projects (T3's RepositoryIdentityResolver)
     expect(identity.canonicalKey).toBe("github.com/acme/app");
   });
 
-  test("the fallback refs never guess a branch, and decode with the app's schema", () => {
+  test("the fallback refs use only an explicit branch, and decode with the app's schema", () => {
     expect(fallbackVcsRefs(null, true)).toEqual({ isRepo: true, hasPrimaryRemote: true, nextCursor: null, totalCount: 0, refs: [] });
     expect((fallbackVcsRefs("master", true).refs as Array<{ name: string }>).map((r) => r.name)).toEqual(["master", "origin/master"]);
     expect((fallbackVcsRefs("trunk", false).refs as Array<{ name: string }>).map((r) => r.name)).toEqual(["trunk"]);

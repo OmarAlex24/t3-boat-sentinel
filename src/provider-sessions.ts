@@ -165,6 +165,16 @@ interface ObservedProvider {
   auth?: { status?: unknown } | null;
 }
 
+export interface ProviderSessionSharedState {
+  lastStatus: Map<string, string>;
+  suppressed: Set<string>;
+  generation: Map<string, number>;
+}
+
+export function createProviderSessionSharedState(): ProviderSessionSharedState {
+  return { lastStatus: new Map(), suppressed: new Set(), generation: new Map() };
+}
+
 export class ProviderSessionStore {
   /** Delay between an `authenticated` status and the capture; lets a burst of status updates settle. */
   debounceMs = 3_000;
@@ -177,12 +187,12 @@ export class ProviderSessionStore {
   /** ACP Registry instances: instance ID -> `config.agentId` (null for `source: local` agents). */
   private readonly settingsAgentIds = new Map<string, string | null>();
   private readonly observedDrivers = new Map<string, string>();
-  /** `${sandboxId}\0${instanceId}` -> last auth status seen from that VM. */
-  private readonly lastStatus = new Map<string, string>();
+  /** `${stateDir}\0${sandboxId}\0${instanceId}` -> last auth status seen from that VM. */
+  private readonly lastStatus: Map<string, string>;
   /** VMs whose copy must not be captured again after a sign-out until they re-authenticate. */
-  private readonly suppressed = new Set<string>();
+  private readonly suppressed: Set<string>;
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly generation = new Map<string, number>();
+  private readonly generation: Map<string, number>;
   private readonly warnedDrivers = new Set<string>();
   private warnedNoDownload = false;
   /** In-flight captures, so tests and teardown can await them. */
@@ -193,8 +203,13 @@ export class ProviderSessionStore {
   constructor(
     private readonly config: SentinelConfig,
     private readonly boat: SandboxProvider,
+    opts: { credentialsDir?: string; sharedState?: ProviderSessionSharedState } = {},
   ) {
-    this.baseDir = join(config.stateDir, "credentials");
+    this.baseDir = opts.credentialsDir ?? join(config.stateDir, "credentials");
+    const shared = opts.sharedState ?? createProviderSessionSharedState();
+    this.lastStatus = shared.lastStatus;
+    this.suppressed = shared.suppressed;
+    this.generation = shared.generation;
     this.enabled = new Set(
       (config.t3.persistProviderSessions ?? []).filter((id) => PROVIDER_INSTANCE_ID_RE.test(id)),
     );
@@ -289,6 +304,10 @@ export class ProviderSessionStore {
     return spec ?? null;
   }
 
+  private statusKey(sandboxId: string, instanceId: string): string {
+    return `${this.config.stateDir}\0${sandboxId}\0${instanceId}`;
+  }
+
   private instanceDir(instanceId: string): string {
     return join(this.baseDir, instanceId);
   }
@@ -358,7 +377,7 @@ export class ProviderSessionStore {
 
   /** Marks a VM as already holding the stored copy, so its first `authenticated` report is not re-read. */
   markInjected(sandboxId: string, instanceIds: Iterable<string>): void {
-    for (const id of instanceIds) this.lastStatus.set(key(sandboxId, id), "authenticated");
+    for (const id of instanceIds) this.lastStatus.set(this.statusKey(sandboxId, id), "authenticated");
   }
 
   /**
@@ -374,7 +393,7 @@ export class ProviderSessionStore {
       const instanceId = p.instanceId;
       if (typeof p.driver === "string") this.observedDrivers.set(instanceId, p.driver);
       const status = p.enabled === false ? "disabled" : typeof p.auth?.status === "string" ? p.auth.status : "unknown";
-      const k = key(sandboxId, instanceId);
+      const k = this.statusKey(sandboxId, instanceId);
       const prev = this.lastStatus.get(k);
       if (prev === undefined && this.signedOutBefore(instanceId, sandboxCreatedAt)) this.suppressed.add(k);
       this.lastStatus.set(k, status);
@@ -395,7 +414,7 @@ export class ProviderSessionStore {
    */
   captureAfterSignIn(sandboxId: string, instanceId: string): void {
     if (!this.enabled.has(instanceId)) return;
-    const k = key(sandboxId, instanceId);
+    const k = this.statusKey(sandboxId, instanceId);
     this.suppressed.delete(k);
     this.lastStatus.set(k, "authenticated");
     const pending = this.timers.get(k);
@@ -409,7 +428,7 @@ export class ProviderSessionStore {
   }
 
   private scheduleCapture(sandboxId: string, instanceId: string): void {
-    const k = key(sandboxId, instanceId);
+    const k = this.statusKey(sandboxId, instanceId);
     const existing = this.timers.get(k);
     if (existing) clearTimeout(existing);
     this.timers.set(
@@ -473,7 +492,7 @@ export class ProviderSessionStore {
    */
   async capture(sandboxId: string, instanceId: string, timeoutSecs = 30): Promise<void> {
     const spec = this.specFor(instanceId);
-    if (!spec || this.suppressed.has(key(sandboxId, instanceId)) || !this.canDownload()) return;
+    if (!spec || this.suppressed.has(this.statusKey(sandboxId, instanceId)) || !this.canDownload()) return;
     const gen = this.generation.get(instanceId) ?? 0;
     const files = resolveFiles(spec, instanceId);
     const names = files.map((f) => f.spec.name);
@@ -488,7 +507,7 @@ export class ProviderSessionStore {
         .join("") + "true";
 
     // A failed read is retried on the VM's next `authenticated` report
-    const allowRetry = () => this.lastStatus.delete(key(sandboxId, instanceId));
+    const allowRetry = () => this.lastStatus.delete(this.statusKey(sandboxId, instanceId));
     let present: string[];
     try {
       const res = await this.boat.exec(sandboxId, listing, timeoutSecs);
@@ -524,7 +543,7 @@ export class ProviderSessionStore {
       found.set(name, content);
     }
     // A sign-out (or forget) happened while reading: drop this copy
-    if ((this.generation.get(instanceId) ?? 0) !== gen || this.suppressed.has(key(sandboxId, instanceId))) return;
+    if ((this.generation.get(instanceId) ?? 0) !== gen || this.suppressed.has(this.statusKey(sandboxId, instanceId))) return;
 
     for (const fileSpec of spec.files) {
       const content = found.get(fileSpec.name);
@@ -593,7 +612,7 @@ export class ProviderSessionStore {
 
   /** Last status this VM reported for the instance. */
   lastStatusOf(sandboxId: string, instanceId: string): string | undefined {
-    return this.lastStatus.get(key(sandboxId, instanceId));
+    return this.lastStatus.get(this.statusKey(sandboxId, instanceId));
   }
 
   /**
@@ -602,15 +621,15 @@ export class ProviderSessionStore {
    */
   async pullBeforeDestroy(sandboxId: string): Promise<void> {
     const ids = this.enabledInstances().filter((id) => {
-      const k = key(sandboxId, id);
+      const k = this.statusKey(sandboxId, id);
       return this.lastStatus.get(k) === "authenticated" && !this.suppressed.has(k);
     });
     if (ids.length === 0 || !this.canDownload()) return;
     for (const id of ids) {
-      const t = this.timers.get(key(sandboxId, id));
+      const t = this.timers.get(this.statusKey(sandboxId, id));
       if (t) {
         clearTimeout(t);
-        this.timers.delete(key(sandboxId, id));
+        this.timers.delete(this.statusKey(sandboxId, id));
       }
     }
     const timeoutSecs = Math.max(1, Math.ceil(this.teardownTimeoutMs / 1000));
@@ -622,7 +641,7 @@ export class ProviderSessionStore {
 
   /** Drops all tracking for a VM that is gone. */
   forgetSandbox(sandboxId: string): void {
-    const prefix = `${sandboxId}\0`;
+    const prefix = `${this.config.stateDir}\0${sandboxId}\0`;
     for (const [k, t] of this.timers) {
       if (k.startsWith(prefix)) {
         clearTimeout(t);
@@ -687,10 +706,6 @@ function parseListing(stdout: string, names: string[]): string[] {
     out.push(name);
   }
   return out;
-}
-
-function key(sandboxId: string, instanceId: string): string {
-  return `${sandboxId}\0${instanceId}`;
 }
 
 function writeAtomic0600(baseDir: string, dir: string, target: string, content: Buffer): void {
