@@ -1,4 +1,5 @@
 import type { ServerWebSocket } from "bun";
+import type { WebSocketUpgradeServer } from "./ws-upgrade.ts";
 import type { MediaSandbox } from "./hub-media.ts";
 import { safeCloseCode } from "./proxy.ts";
 
@@ -40,6 +41,8 @@ export interface TunnelUpstreamConnection {
 }
 
 export interface HubTunnelWsData {
+  /** Owning environment id in a multi-environment Sentinel process. */
+  envId?: string;
   kind: "hub-tunnel";
   clientId: string;
   sandboxId: string;
@@ -351,7 +354,7 @@ export class HubTunnelProxy {
   async handleUpgrade(
     req: Request,
     url: URL,
-    server: Bun.Server<any>,
+    server: WebSocketUpgradeServer<HubTunnelWsData>,
     clientId: string,
   ): Promise<Response | undefined> {
     if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") {
@@ -393,7 +396,7 @@ export class HubTunnelProxy {
 
     this.onConnected?.(clientId, port, winner.sandbox.sandboxId);
 
-    const upgraded = (server as unknown as Bun.Server<HubTunnelWsData>).upgrade(req, {
+    const upgraded = server.upgrade(req, {
       data: {
         kind: "hub-tunnel",
         clientId,

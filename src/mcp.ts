@@ -23,7 +23,7 @@ const TOOLS = [
     description:
       "List the Hub environment (live per-chat Boat sandboxes), any legacy slots, configured & dynamically added projects, and golden snapshot freshness.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    inputSchema: { type: "object", properties: {} },
+    inputSchema: { type: "object", properties: { env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." } } },
   },
   {
     name: "sentinel_add_project",
@@ -33,6 +33,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." },
         repo: { type: "string", description: "GitHub shorthand `owner/repo` or full git clone URL." },
         name: { type: "string", description: "Optional short project slug (defaults to repo name)." },
         size: { type: "string", description: "Optional Boat VM size override (e.g. default, medium, large)." },
@@ -53,6 +54,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." },
         jobId: { type: "string", description: "The jobId returned by sentinel_spawn, sentinel_wake, or sentinel_bake." },
       },
       required: ["jobId"],
@@ -66,6 +68,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." },
         project: { type: "string", description: "Configured project name (e.g. my-app, scratch)." },
         slot: { type: "string", description: "Optional explicit slot name (e.g. boat-1). Picks a free slot if omitted." },
         replace: { type: "boolean", description: "Must be true to destroy and replace an occupied slot. Default false." },
@@ -89,7 +92,10 @@ const TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     inputSchema: {
       type: "object",
-      properties: { slot: { type: "string" } },
+      properties: {
+        env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." },
+        slot: { type: "string" },
+      },
       required: ["slot"],
     },
   },
@@ -99,7 +105,10 @@ const TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     inputSchema: {
       type: "object",
-      properties: { slot: { type: "string" } },
+      properties: {
+        env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." },
+        slot: { type: "string" },
+      },
       required: ["slot"],
     },
   },
@@ -110,7 +119,10 @@ const TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     inputSchema: {
       type: "object",
-      properties: { slot: { type: "string" } },
+      properties: {
+        env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." },
+        slot: { type: "string" },
+      },
       required: ["slot"],
     },
   },
@@ -122,6 +134,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." },
         target: { type: "string", description: "`base` or a configured project name." },
         idempotencyKey: { type: "string" },
       },
@@ -192,11 +205,16 @@ async function dispatchTool(
   args: Record<string, unknown>,
   api: McpApiClient,
 ): Promise<Record<string, unknown>> {
+  const env = args.env === undefined ? undefined : String(args.env).trim();
+  if (args.env !== undefined && !env) throw new Error('"env" must be a non-empty environment id');
+  const path = (p: string) => (env ? `${p}${p.includes("?") ? "&" : "?"}env=${encodeURIComponent(env)}` : p);
+  const envBody = env ? { env } : {};
   switch (name) {
     case "sentinel_status":
-      return api.call("/api/status");
+      return api.call(path("/api/status"));
     case "sentinel_add_project":
-      return api.call("/api/projects", {
+      return api.call(path("/api/projects"), {
+        ...envBody,
         repo: String(args.repo),
         ...(args.name ? { name: String(args.name) } : {}),
         ...(args.size ? { size: String(args.size) } : {}),
@@ -204,9 +222,10 @@ async function dispatchTool(
         ...(args.bake !== undefined ? { bake: Boolean(args.bake) } : {}),
       });
     case "sentinel_job":
-      return api.call(`/api/jobs/${encodeURIComponent(String(args.jobId))}`);
+      return api.call(path(`/api/jobs/${encodeURIComponent(String(args.jobId))}`));
     case "sentinel_spawn":
-      return api.call("/api/spawn", {
+      return api.call(path("/api/spawn"), {
+        ...envBody,
         project: String(args.project),
         async: true,
         ...(args.slot ? { slot: String(args.slot) } : {}),
@@ -219,13 +238,14 @@ async function dispatchTool(
         ...(args.runtimeMode ? { runtimeMode: String(args.runtimeMode) } : {}),
       });
     case "sentinel_wake":
-      return api.call("/api/wake", { slot: String(args.slot), async: true });
+      return api.call(path("/api/wake"), { ...envBody, slot: String(args.slot), async: true });
     case "sentinel_sleep":
-      return api.call("/api/sleep", { slot: String(args.slot) });
+      return api.call(path("/api/sleep"), { ...envBody, slot: String(args.slot) });
     case "sentinel_reset":
-      return api.call("/api/reset", { slot: String(args.slot) });
+      return api.call(path("/api/reset"), { ...envBody, slot: String(args.slot) });
     case "sentinel_bake":
-      return api.call("/api/bake", {
+      return api.call(path("/api/bake"), {
+        ...envBody,
         target: String(args.target),
         async: true,
         ...(args.idempotencyKey ? { idempotencyKey: String(args.idempotencyKey) } : {}),

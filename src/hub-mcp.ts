@@ -4283,7 +4283,7 @@ export class HubMcpHandler {
       git: args.git,
     });
 
-    this.state.addDynamicProject(name, project);
+    const storedProject = this.state.addDynamicProject(name, project);
     const projectId = this.bridge.ensureHubProjectId(name);
     this.bridge.notifyProjectAdded(name);
 
@@ -4297,8 +4297,8 @@ export class HubMcpHandler {
       name,
       projectId,
       workdir: project.workdir,
-      snapshot: project.snapshot,
-      repositoryIdentity: this.buildRepositoryIdentity(name, project),
+      snapshot: storedProject.snapshot,
+      repositoryIdentity: this.buildRepositoryIdentity(name, storedProject),
       baking: shouldBake,
       fallbackReady: true,
     };

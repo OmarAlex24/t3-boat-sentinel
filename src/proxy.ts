@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ServerWebSocket } from "bun";
+import type { WebSocketUpgradeServer } from "./ws-upgrade.ts";
 import {
   CLIENT_TOKEN_TTL_SECS,
   DEFAULT_T3_PERMISSIONS,
@@ -22,6 +23,8 @@ import {
 import type { SlotRecord, StateStore } from "./state.ts";
 
 export interface WsData {
+  /** Owning environment id in a multi-environment Sentinel process. */
+  envId?: string;
   slotName: string;
   targetPathAndQuery: string;
   upstream: WebSocket | null;
@@ -157,7 +160,7 @@ export class SlotProxy {
   async handleHttp(
     slotName: string,
     req: Request,
-    server: Bun.Server<WsData>,
+    server: WebSocketUpgradeServer<WsData>,
   ): Promise<Response | undefined> {
     if (req.method === "OPTIONS") {
       return withCors(new Response(null, { status: 204 }));
@@ -290,7 +293,7 @@ export class SlotProxy {
     slotName: string,
     req: Request,
     url: URL,
-    server: Bun.Server<WsData>,
+    server: WebSocketUpgradeServer<WsData>,
   ): Promise<Response | undefined> {
     let slot = this.state.getSlot(slotName)!;
     const auth = this.getSlotAuth(slotName);

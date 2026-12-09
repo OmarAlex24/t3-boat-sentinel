@@ -117,6 +117,50 @@ hub:
 #   #   huge: { vcpus: 16, memMiB: 32768 }
 #   #   medium: "4cpu-8gb"           # aliases to built-in Boat-size mappings also work
 
+# Optional: MULTI-ENVIRONMENT HUB — one Sentinel process, one wildcard tunnel and one control plane
+# hosting isolated T3 environments backed by different sandbox providers. Each key is an environment id.
+# The first entry (or the one marked `default: true`) keeps the root stateDir; every secondary
+# environment automatically gets isolated state under `<stateDir>/environments/<id>`.
+#
+# When `environments:` is enabled, root `provider:` and root `hub.host` are rejected: each environment
+# owns those values. Root `hub:` may remain WITHOUT `host` as shared defaults, for example:
+#   hub:
+#     maxSandboxes: 20
+#     maxParkedSandboxes: 8
+#     preview: { mode: desktop-proxy }
+# Non-default environments automatically use isolated `boat.sandboxPrefix` / `boat.baseSnapshot`
+# namespaces (`t3-<env>-`, `base-t3-<env>`). If two sibling environment IDs on the same provider
+# account share a hyphenated prefix (e.g. `staging` + `staging-eu`), Sentinel adds a deterministic
+# hash suffix; pin `boat.sandboxPrefix` explicitly if you plan to add sibling IDs later so existing
+# prefixes stay stable. If overriding them explicitly on environments sharing one provider account
+# family, choose distinct non-overlapping values (never an empty prefix) so one environment's orphan
+# reaper can never delete another environment's VMs.
+# environments:
+#   boat:
+#     default: true
+#     host: boat.example.com
+#     label: Boat
+#     provider:
+#       type: boat-api
+#       clientId: ${BOAT_OAUTH_CLIENT_ID}
+#       clientSecret: ${BOAT_OAUTH_CLIENT_SECRET}
+#     maxSandboxes: 20
+#   instabox:
+#     host: instabox.example.com
+#     label: InstaBox
+#     provider:
+#       type: instabox
+#       apiKey: ${INSTABOX_API_KEY}
+#     maxSandboxes: 10
+#     # Optional per-environment overrides; omitted values inherit the top-level boat/t3/hub settings.
+#     boat:
+#       defaultSize: medium
+#       # Explicit shared-account isolation example (normally omit and use automatic t3-instabox-):
+#       # sandboxPrefix: t3-instabox-
+#       # baseSnapshot: base-t3-instabox
+#     preview:
+#       mode: desktop-proxy
+
 # Optional: Origin-side link security hardening (in addition to Cloudflare Zero Trust edge policies).
 # Verifies `Cf-Access-Jwt-Assertion` (RS256 JWKS) on `controlHost` (exempts `/internal/watchdog`, `/health`, and loopback CLI).
 # Built-in Better Auth + SQLite dashboard login (`<stateDir>/auth.sqlite`) is enabled by default with a

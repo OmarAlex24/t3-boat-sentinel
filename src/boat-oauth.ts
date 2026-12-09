@@ -169,6 +169,19 @@ export class BoatOAuthManager {
     }
   }
 
+  get clientId(): string {
+    return this.cfg.clientId;
+  }
+
+  get storageStateDir(): string {
+    return this.stateDir;
+  }
+
+  hasPendingState(state: string): boolean {
+    this.prunePending();
+    return this.pending.has(state);
+  }
+
   /** Starts a PKCE S256 authorization flow and returns the Boat authorize URL + CSRF state. */
   createAuthorizeUrl(overrideRedirectUri?: string): { url: string; state: string } {
     this.prunePending();

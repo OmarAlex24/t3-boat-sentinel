@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import YAML from "yaml";
 import { PROVIDER_INSTANCE_ID_RE } from "./provider-sessions.ts";
 import type { SyncDirConfig } from "./sync-dirs.ts";
@@ -522,6 +523,109 @@ export interface AgentConfigSyncConfig {
   checkIntervalMinutes?: number;
 }
 
+export interface T3Config {
+  /** Exact T3 semver to pin (recommended, e.g. "0.0.48") or "latest". */
+  version: string;
+  channel: "stable" | "nightly";
+  /** Default false: update cleanly during bake rather than mutating a live chat VM mid-session. */
+  autoUpdateOnWake: boolean;
+  /** Optional JSON file on sentinel merged into `~/.t3/userdata/settings.json` on every VM boot (inherits providers & preferences). */
+  settingsFile?: string;
+  /** Optional ACP Registry agent IDs to pre-prepare into `baseSnapshot` during `bake base` (e.g. ["devin"]); every bake verifies them. */
+  prepareAcpAgents?: string[];
+  /** Optional managed provider instance IDs to pre-install into `baseSnapshot` during `bake base` (e.g. ["antigravity"]); every bake verifies them. */
+  installProviders?: string[];
+  /** Pre-install T3's pinned server browser into `baseSnapshot` during `bake base` (default false). */
+  preinstallBrowser?: boolean;
+  /**
+   * Optional provider instance IDs whose sign-in is kept across chat VMs (e.g. ["antigravity", "acpRegistry_devin"]).
+   * The credential file is captured from a signed-in VM into `<stateDir>/credentials/<instanceId>/`
+   * (0600) and copied into every new VM; never into snapshots. Supported: driver antigravity, and
+   * driver acpRegistry with agentId devin (see `DRIVER_CREDENTIALS`).
+   */
+  persistProviderSessions?: string[];
+}
+
+export interface BoatConfig {
+  bin?: string;
+  /** Exposure mode for Boat's hosted port 3773: "public" (default, protected by T3 Bearer token) or "private" (Boat token/cookie-gated). */
+  hostVisibility?: "public" | "private";
+  defaultSize: string;
+  baseSnapshot: string;
+  /** Optional starting Boat snapshot when baking `baseSnapshot` (e.g. a Klav template like `klav-sandbox-4ff6ca3a`). */
+  baseFrom?: string;
+  /** Optional shell command run during `bake base` (e.g. install dormant `tailscale`, `northflank` CLI, etc.). */
+  baseBakeCmd?: string;
+  baseBakeHourUtc?: number;
+  sleepAfterSecs: number;
+  archiveGraceSecs: number;
+  /** Trigger cleanup when chats are `archived` or `archived-or-settled`. */
+  deleteWhen: "archived" | "archived-or-settled";
+  /** Action on archive: `delete` immediately (after grace) or `stop` (keeps disk up to 14d). */
+  archiveAction: "delete" | "stop";
+  /**
+   * Hub only, with `deleteWhen: archived-or-settled`: what happens to a chat VM whose chats are all
+   * settled but not all archived or deleted. `park` (default) stops it like an idle sleep and keeps
+   * the chat in the sidebar; it does not count toward `hub.maxSandboxes` and wakes only when the chat
+   * is continued (kept up to `parkedTtlHours` and `hub.maxParkedSandboxes`, then deleted in Boat and
+   * kept read only). `delete` deletes it.
+   */
+  settleAction: "park" | "delete";
+  /**
+   * Hub only: hours to keep a parked (settled) VM stopped before deleting it in Boat and marking its
+   * chat read only (default 48 = 2 days; Boat itself drops stopped VM disks after 14 days / 336h).
+   */
+  parkedTtlHours?: number;
+  reaperIntervalSecs: number;
+  /** Safety cap in hours for sleeping sandboxes (0 = disabled, default 0 to prevent surprise data loss). */
+  maxSleepingHours: number;
+  sandboxPrefix: string;
+  /** Optional files on sentinel uploaded into every spawned VM (never frozen into golden snapshots). */
+  injectFiles: InjectFileConfig[];
+  /**
+   * Content-hashed directories synced from sentinel host (e.g. `~/.claude/skills` -> `~/.claude/skills`).
+   * Baked into `baseSnapshot` with a SHA-256 manifest; new VMs upload ONLY changed/added files (0 bytes when unchanged).
+   */
+  syncDirs?: SyncDirConfig[];
+  /** Global default automatic VM upsizing; undefined/false disables it unless a project overrides it. */
+  autoUpsize?: AutoUpsizeConfig | false;
+  /** Global runaway-command auto-kill settings; enabled with defaults when omitted, false disables it unless a project overrides it. */
+  autoKillRunaway?: AutoKillRunawayConfig | false;
+}
+
+export type VmHealthConfig = Partial<VmHealthThresholds>;
+
+export interface EnvironmentEntryConfig {
+  /** Mark as default environment (inherits root `stateDir` so existing Boat deployments need zero migration). */
+  default?: boolean;
+  /** Public hostname for this environment's T3 Hub (e.g. "instabox.example.com"). */
+  host: string;
+  /** Display label shown in T3 Code & Dashboard (defaults to key). */
+  label?: string;
+  /** Optional explicit state directory. Default env uses root `config.stateDir`; others default to `join(config.stateDir, "environments", id)`. */
+  stateDir?: string;
+  /** Sandbox provider backend for this environment (boat, boat-api, instabox, celesto, sandbox-sdk). */
+  provider: SandboxProviderConfig;
+  /** Optional overrides for Hub settings (inherits top-level `hub` defaults when omitted). */
+  maxSandboxes?: number;
+  maxParkedSandboxes?: number;
+  autoArchiveAfterHours?: number;
+  autoArchiveOnLimit?: boolean;
+  preview?: HubPreviewConfig;
+  vmHealth?: VmHealthConfig;
+  /** Optional per-environment overrides for `boat` (e.g. baseSnapshot, defaultSize, hostVisibility) or `t3`. */
+  boat?: Partial<BoatConfig>;
+  t3?: Partial<T3Config>;
+}
+
+export interface ResolvedEnvironmentConfig {
+  id: string;
+  label: string;
+  host: string | null;
+  isDefault: boolean;
+  config: SentinelConfig;
+}
+
 export interface SentinelConfig {
   domain: string;
   controlHost: string;
@@ -536,74 +640,8 @@ export interface SentinelConfig {
    */
   secretsMode?: SecretsMode;
   notifyUrl?: string;
-  t3: {
-    /** Exact T3 semver to pin (recommended, e.g. "0.0.48") or "latest". */
-    version: string;
-    channel: "stable" | "nightly";
-    /** Default false: update cleanly during bake rather than mutating a live chat VM mid-session. */
-    autoUpdateOnWake: boolean;
-    /** Optional JSON file on sentinel merged into `~/.t3/userdata/settings.json` on every VM boot (inherits providers & preferences). */
-    settingsFile?: string;
-    /** Optional ACP Registry agent IDs to pre-prepare into `baseSnapshot` during `bake base` (e.g. ["devin"]); every bake verifies them. */
-    prepareAcpAgents?: string[];
-    /** Optional managed provider instance IDs to pre-install into `baseSnapshot` during `bake base` (e.g. ["antigravity"]); every bake verifies them. */
-    installProviders?: string[];
-    /** Pre-install T3's pinned server browser into `baseSnapshot` during `bake base` (default false). */
-    preinstallBrowser?: boolean;
-    /**
-     * Optional provider instance IDs whose sign-in is kept across chat VMs (e.g. ["antigravity", "acpRegistry_devin"]).
-     * The credential file is captured from a signed-in VM into `<stateDir>/credentials/<instanceId>/`
-     * (0600) and copied into every new VM; never into snapshots. Supported: driver antigravity, and
-     * driver acpRegistry with agentId devin (see `DRIVER_CREDENTIALS`).
-     */
-    persistProviderSessions?: string[];
-  };
-  boat: {
-    bin?: string;
-    /** Exposure mode for Boat's hosted port 3773: "public" (default, protected by T3 Bearer token) or "private" (Boat token/cookie-gated). */
-    hostVisibility?: "public" | "private";
-    defaultSize: string;
-    baseSnapshot: string;
-    /** Optional starting Boat snapshot when baking `baseSnapshot` (e.g. a Klav template like `klav-sandbox-4ff6ca3a`). */
-    baseFrom?: string;
-    /** Optional shell command run during `bake base` (e.g. install dormant `tailscale`, `northflank` CLI, etc.). */
-    baseBakeCmd?: string;
-    baseBakeHourUtc?: number;
-    sleepAfterSecs: number;
-    archiveGraceSecs: number;
-    /** Trigger cleanup when chats are `archived` or `archived-or-settled`. */
-    deleteWhen: "archived" | "archived-or-settled";
-    /** Action on archive: `delete` immediately (after grace) or `stop` (keeps disk up to 14d). */
-    archiveAction: "delete" | "stop";
-    /**
-     * Hub only, with `deleteWhen: archived-or-settled`: what happens to a chat VM whose chats are all
-     * settled but not all archived or deleted. `park` (default) stops it like an idle sleep and keeps
-     * the chat in the sidebar; it does not count toward `hub.maxSandboxes` and wakes only when the chat
-     * is continued (kept up to `parkedTtlHours` and `hub.maxParkedSandboxes`, then deleted in Boat and
-     * kept read only). `delete` deletes it.
-     */
-    settleAction: "park" | "delete";
-    /**
-     * Hub only: hours to keep a parked (settled) VM stopped before deleting it in Boat and marking its
-     * chat read only (default 48 = 2 days; Boat itself drops stopped VM disks after 14 days / 336h).
-     */
-    parkedTtlHours?: number;
-    reaperIntervalSecs: number;
-    /** Safety cap in hours for sleeping sandboxes (0 = disabled, default 0 to prevent surprise data loss). */
-    maxSleepingHours: number;
-    sandboxPrefix: string;
-    /** Optional files on sentinel uploaded into every spawned VM (never frozen into golden snapshots). */
-    injectFiles: InjectFileConfig[];
-    /**
-     * Content-hashed directories synced from sentinel host (e.g. `~/.claude/skills` -> `~/.claude/skills`).
-     * Baked into `baseSnapshot` with a SHA-256 manifest; new VMs upload ONLY changed/added files (0 bytes when unchanged).
-     */
-    syncDirs?: SyncDirConfig[];
-    /** Global default automatic VM upsizing; undefined/false disables it unless a project overrides it. */
-    autoUpsize?: AutoUpsizeConfig | false;
-    /** Global runaway-command auto-kill settings; enabled with defaults when omitted, false disables it unless a project overrides it. */
-    autoKillRunaway?: AutoKillRunawayConfig | false;
-  };
+  t3: T3Config;
+  boat: BoatConfig;
   klav?: KlavGlobalConfig;
   llmProxy?: LlmProxyConfig;
   /** Additional zero-trust LLM proxy hostnames sharing each sandbox's ephemeral `llmToken` without changing Claude's primary `ANTHROPIC_BASE_URL`. */
@@ -612,6 +650,8 @@ export interface SentinelConfig {
   mcpProxy?: McpProxyConfig;
   /** Optional unified single-environment Hub multiplexer (1 T3 Environment -> N parallel Boat VMs, 1 chat = 1 VM). */
   hub?: HubConfig;
+  /** Optional isolated Hub environments hosted by this one Sentinel process. */
+  environments?: Record<string, EnvironmentEntryConfig>;
   /** Optional modular sandbox provider backend (defaults to native Boat CLI when omitted). */
   provider?: SandboxProviderConfig;
   /** Optional link security hardening (Cloudflare Access JWT verification + rate limiting). */
@@ -633,6 +673,7 @@ export interface SentinelConfig {
 }
 
 const SLOT_NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+const ENVIRONMENT_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const BOAT_ENVIRONMENT_NAME_RE = /^[A-Za-z0-9._-]+$/;
 const BASH_ENV_UNSAFE_RE = /[\s\x00-\x1f\x7f-\x9f"'\\$%=]/;
 const ENV_PLACEHOLDER_RE = /\$\{([A-Z0-9_]+)\}/g;
@@ -747,6 +788,872 @@ function parseLlmProxyEntry(raw: unknown, pathPrefix: string): LlmProxyConfig {
   };
 }
 
+function parseHubPreviewConfig(rawValue: unknown, pathPrefix: string): HubPreviewConfig | undefined {
+  if (rawValue === undefined) return undefined;
+  if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) {
+    throw new Error(`Config "${pathPrefix}" must be an object`);
+  }
+  const raw = rawValue as Partial<HubPreviewConfig>;
+  if (raw.mode !== undefined && raw.mode !== "server" && raw.mode !== "desktop-proxy") {
+    throw new Error(`Invalid ${pathPrefix}.mode ${JSON.stringify(raw.mode)}: expected "server" or "desktop-proxy"`);
+  }
+
+  const hostSet = raw.edgeWorkerHost !== undefined && raw.edgeWorkerHost !== null && String(raw.edgeWorkerHost).trim() !== "";
+  const secretSet = raw.edgeWorkerSecret !== undefined && raw.edgeWorkerSecret !== null && String(raw.edgeWorkerSecret).trim() !== "";
+  if (hostSet !== secretSet) {
+    throw new Error(`Config ${pathPrefix}.edgeWorkerHost and ${pathPrefix}.edgeWorkerSecret must be set together`);
+  }
+  const edgeWorkerHost = hostSet
+    ? requireString(raw.edgeWorkerHost, `${pathPrefix}.edgeWorkerHost`).replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase()
+    : undefined;
+  const edgeWorkerSecret = secretSet ? requireSecret(raw.edgeWorkerSecret, `${pathPrefix}.edgeWorkerSecret`) : undefined;
+  const streamMaxWidth = optionalPositiveInteger(raw.streamMaxWidth, `${pathPrefix}.streamMaxWidth`);
+  const streamMaxHeight = optionalPositiveInteger(raw.streamMaxHeight, `${pathPrefix}.streamMaxHeight`);
+  const streamQuality = optionalStreamQuality(raw.streamQuality);
+
+  if (raw.projectAgentTabs !== undefined && typeof raw.projectAgentTabs !== "boolean") {
+    throw new Error(`Config "${pathPrefix}.projectAgentTabs" must be true or false`);
+  }
+
+  return {
+    mode: raw.mode === "desktop-proxy" ? "desktop-proxy" : "server",
+    ...(edgeWorkerHost ? { edgeWorkerHost } : {}),
+    ...(edgeWorkerSecret ? { edgeWorkerSecret } : {}),
+    ...(streamMaxWidth !== undefined ? { streamMaxWidth } : {}),
+    ...(streamMaxHeight !== undefined ? { streamMaxHeight } : {}),
+    ...(streamQuality !== undefined ? { streamQuality } : {}),
+    ...(raw.coalesceInput === true ? { coalesceInput: true } : {}),
+    ...(raw.projectAgentTabs !== undefined ? { projectAgentTabs: raw.projectAgentTabs } : {}),
+  };
+}
+
+function parseAutoArchiveHours(rawAutoArchiveHours: unknown, pathPrefix: string): number {
+  let autoArchiveAfterHours = 0;
+  if (rawAutoArchiveHours !== undefined && rawAutoArchiveHours !== null && rawAutoArchiveHours !== "") {
+    const n = Number(rawAutoArchiveHours);
+    if (!Number.isFinite(n) || n < 0) {
+      throw new Error(`Invalid ${pathPrefix}: expected a non-negative number, got ${JSON.stringify(rawAutoArchiveHours)}`);
+    }
+    autoArchiveAfterHours = n;
+  }
+  return autoArchiveAfterHours;
+}
+
+/** Parses and validates one modular sandbox provider block (shared by the root provider and every environment). */
+export function parseProviderConfig(rawProvider: unknown, pathPrefix = "provider"): SandboxProviderConfig | undefined {
+  if (rawProvider === undefined || rawProvider === null) return undefined;
+  if (!rawProvider || typeof rawProvider !== "object" || Array.isArray(rawProvider)) {
+    throw new Error(`Config "${pathPrefix}" must be an object`);
+  }
+  const raw = rawProvider as Record<string, unknown>;
+  const validTypes = ["boat", "boat-api", "instabox", "celesto", "sandbox-sdk"] as const;
+  if (raw.type !== undefined && !validTypes.includes(raw.type as (typeof validTypes)[number])) {
+    throw new Error(
+      `Config invalid: ${pathPrefix}.type ${JSON.stringify(raw.type)} is not a supported sandbox provider. Valid provider types: ${validTypes.join(", ")}`,
+    );
+  }
+  if (raw.type === "sandbox-sdk") {
+    return {
+      type: "sandbox-sdk",
+      adapter: requireString(raw.adapter, `${pathPrefix}.adapter`),
+      options: raw.options as Record<string, unknown> | undefined,
+      sizeMap: raw.sizeMap as Record<string, unknown> | undefined,
+      sentinelLabel: typeof raw.sentinelLabel === "string" ? raw.sentinelLabel : undefined,
+    };
+  }
+  if (raw.type === "celesto") {
+    const configured = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
+    // An unset `${VAR}` placeholder stays literal after expansion: treat it as missing
+    // May stay empty: CLI commands that only call the daemon need no key. `serve` and the first
+    // Celesto API call fail clearly without one.
+    const apiKey = configured && !/^\$\{[A-Z0-9_]+\}$/.test(configured) ? configured : (process.env.CELESTO_API_KEY ?? "").trim();
+    const sizeMap =
+      raw.sizeMap && typeof raw.sizeMap === "object"
+        ? Object.fromEntries(Object.entries(raw.sizeMap as Record<string, unknown>).map(([k, v]) => [k, String(v)]))
+        : undefined;
+    return {
+      type: "celesto",
+      apiKey,
+      ...(typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? { baseUrl: raw.baseUrl.trim() } : {}),
+      ...(typeof raw.templateId === "string" && raw.templateId.trim() ? { templateId: raw.templateId.trim() } : {}),
+      ...(typeof raw.user === "string" && raw.user.trim() ? { user: raw.user.trim() } : {}),
+      ...(sizeMap ? { sizeMap } : {}),
+    };
+  }
+  if (raw.type === "instabox") {
+    const configured = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
+    // An unset `${VAR}` placeholder stays literal after expansion: treat it as missing.
+    // May stay empty: CLI commands that only call the daemon need no key. `serve` and the first
+    // InstaBox API call fail clearly without one.
+    const apiKey = configured && !/^\$\{[A-Z0-9_]+\}$/.test(configured) ? configured : (process.env.INSTABOX_API_KEY ?? "").trim();
+    const sizeMap: Record<string, string | { vcpus: number; memMiB: number }> = {};
+    if (raw.sizeMap !== undefined) {
+      if (!raw.sizeMap || typeof raw.sizeMap !== "object" || Array.isArray(raw.sizeMap)) {
+        throw new Error(`Config invalid: ${pathPrefix}.sizeMap must be an object for the instabox provider`);
+      }
+      for (const [size, entry] of Object.entries(raw.sizeMap as Record<string, unknown>)) {
+        if (typeof entry === "string" && entry.trim()) {
+          sizeMap[size] = entry.trim();
+        } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+          const spec = entry as Record<string, unknown>;
+          const vcpus = spec.vcpus;
+          const memMiB = spec.memMiB;
+          if (
+            typeof vcpus !== "number" ||
+            !Number.isFinite(vcpus) ||
+            !Number.isInteger(vcpus) ||
+            vcpus < 1 ||
+            typeof memMiB !== "number" ||
+            !Number.isFinite(memMiB) ||
+            !Number.isInteger(memMiB) ||
+            memMiB < 1
+          ) {
+            throw new Error(`Config invalid: ${pathPrefix}.sizeMap.${size} must contain positive integer vcpus and memMiB`);
+          }
+          sizeMap[size] = { vcpus, memMiB };
+        } else {
+          throw new Error(`Config invalid: ${pathPrefix}.sizeMap.${size} must be a size alias or { vcpus, memMiB }`);
+        }
+      }
+    }
+    const portAccess = raw.portAccess === undefined ? undefined : raw.portAccess;
+    if (portAccess !== undefined && portAccess !== "private" && portAccess !== "public") {
+      throw new Error(`Config invalid: ${pathPrefix}.portAccess must be "private" or "public" for the instabox provider`);
+    }
+    let idleSuspendMinutes: number | undefined;
+    if (raw.idleSuspendMinutes !== undefined) {
+      const rawIdle = raw.idleSuspendMinutes;
+      const n =
+        typeof rawIdle === "number"
+          ? rawIdle
+          : typeof rawIdle === "string" && rawIdle.trim() !== ""
+            ? Number(rawIdle)
+            : Number.NaN;
+      if (!Number.isInteger(n) || (n !== 0 && (n < 5 || n > 30))) {
+        throw new Error(`Config invalid: ${pathPrefix}.idleSuspendMinutes must be 0 or a whole number from 5 through 30`);
+      }
+      idleSuspendMinutes = n;
+    }
+    let baseUrl: string | undefined;
+    if (typeof raw.baseUrl === "string" && raw.baseUrl.trim()) {
+      baseUrl = raw.baseUrl.trim();
+      let parsedBaseUrl: URL;
+      try {
+        parsedBaseUrl = new URL(baseUrl);
+      } catch {
+        throw new Error(`Config invalid: ${pathPrefix}.baseUrl must be a valid URL for the instabox provider`);
+      }
+      const localDev = parsedBaseUrl.protocol === "http:" && (parsedBaseUrl.hostname === "localhost" || parsedBaseUrl.hostname === "127.0.0.1");
+      if (parsedBaseUrl.protocol !== "https:" && !localDev) {
+        throw new Error(`Config invalid: ${pathPrefix}.baseUrl must use https:// (http:// is allowed only for localhost/127.0.0.1)`);
+      }
+    }
+    return {
+      type: "instabox",
+      apiKey,
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(typeof raw.templateId === "string" && raw.templateId.trim() ? { templateId: raw.templateId.trim() } : {}),
+      ...(portAccess ? { portAccess } : {}),
+      ...(Object.keys(sizeMap).length > 0 ? { sizeMap } : {}),
+      ...(idleSuspendMinutes !== undefined ? { idleSuspendMinutes } : {}),
+    };
+  }
+  if (raw.type === "boat-api") {
+    const optEnv = (field: unknown, envKey: string): string | undefined => {
+      const s = typeof field === "string" ? field.trim() : "";
+      const val = s && !/^\$\{[A-Z0-9_]+\}$/.test(s) ? s : (process.env[envKey] ?? "").trim();
+      return val || undefined;
+    };
+    const clientId = optEnv(raw.clientId, "BOAT_OAUTH_CLIENT_ID");
+    const clientSecret = optEnv(raw.clientSecret, "BOAT_OAUTH_CLIENT_SECRET");
+    const apiKey = optEnv(raw.apiKey, "BOAT_API_KEY");
+    return {
+      type: "boat-api",
+      ...(clientId ? { clientId } : {}),
+      ...(clientSecret ? { clientSecret } : {}),
+      ...(typeof raw.redirectUri === "string" && raw.redirectUri.trim() ? { redirectUri: raw.redirectUri.trim() } : {}),
+      ...(Array.isArray(raw.scopes) ? { scopes: raw.scopes.map(String) } : {}),
+      ...(apiKey ? { apiKey } : {}),
+      ...(typeof raw.org === "string" && raw.org.trim() ? { org: raw.org.trim() } : {}),
+      ...(typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? { baseUrl: raw.baseUrl.trim() } : {}),
+      ...(typeof raw.oauthBaseUrl === "string" && raw.oauthBaseUrl.trim() ? { oauthBaseUrl: raw.oauthBaseUrl.trim() } : {}),
+    };
+  }
+  return { type: "boat" };
+}
+
+function normalizeHostName(raw: unknown, pathPrefix: string): string {
+  const host = requireString(raw, pathPrefix).replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase();
+  if (host.includes(":")) {
+    throw new Error(`Config "${pathPrefix}" must be a hostname without a :port suffix`);
+  }
+  return host;
+}
+
+const T3_CONFIG_KEYS = [
+  "version",
+  "channel",
+  "autoUpdateOnWake",
+  "settingsFile",
+  "prepareAcpAgents",
+  "installProviders",
+  "preinstallBrowser",
+  "persistProviderSessions",
+] as const;
+
+const BOAT_CONFIG_KEYS = [
+  "bin",
+  "hostVisibility",
+  "defaultSize",
+  "baseSnapshot",
+  "baseFrom",
+  "baseBakeCmd",
+  "baseBakeHourUtc",
+  "sleepAfterSecs",
+  "archiveGraceSecs",
+  "deleteWhen",
+  "archiveAction",
+  "settleAction",
+  "parkedTtlHours",
+  "reaperIntervalSecs",
+  "maxSleepingHours",
+  "sandboxPrefix",
+  "injectFiles",
+  "syncDirs",
+  "autoUpsize",
+  "autoKillRunaway",
+] as const;
+
+function configObject(rawValue: unknown, pathPrefix: string): Record<string, unknown> {
+  if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) {
+    throw new Error(`Config "${pathPrefix}" must be an object`);
+  }
+  return rawValue as Record<string, unknown>;
+}
+
+function rejectUnknownConfigKeys(raw: Record<string, unknown>, keys: readonly string[], pathPrefix: string): void {
+  for (const key of Object.keys(raw)) {
+    if (!keys.includes(key)) {
+      throw new Error(`Config "${pathPrefix}.${key}" is not a known setting`);
+    }
+  }
+}
+
+function stringish(val: unknown, name: string): string {
+  if (typeof val === "string" && val.trim()) return val.trim();
+  if (typeof val === "number" && Number.isFinite(val)) return String(val);
+  throw new Error(`Config "${name}" must be a non-empty string`);
+}
+
+function optionalString(val: unknown, name: string): string | undefined {
+  if (val === undefined) return undefined;
+  return stringish(val, name);
+}
+
+function booleanField(val: unknown, name: string, fallback: boolean): boolean {
+  if (val === undefined) return fallback;
+  if (typeof val !== "boolean") throw new Error(`Config "${name}" must be true or false`);
+  return val;
+}
+
+function numericField(
+  val: unknown,
+  name: string,
+  fallback: number,
+  opts: { min?: number; integer?: boolean } = {},
+): number {
+  if (val === undefined) return fallback;
+  const n = typeof val === "number" ? val : typeof val === "string" && val.trim() !== "" ? Number(val) : NaN;
+  if (!Number.isFinite(n) || (opts.integer === true && !Number.isInteger(n)) || (opts.min !== undefined && n < opts.min)) {
+    const qualifiers = [opts.integer ? "an integer" : "a finite number", opts.min !== undefined ? `at least ${opts.min}` : null]
+      .filter(Boolean)
+      .join(" ");
+    throw new Error(`Config "${name}" must be ${qualifiers}`);
+  }
+  return n;
+}
+
+function optionalIntegerInRange(val: unknown, name: string, min: number, max: number): number | undefined {
+  if (val === undefined) return undefined;
+  const n = numericField(val, name, NaN, { integer: true });
+  if (n < min || n > max) throw new Error(`Config "${name}" must be an integer from ${min} to ${max}`);
+  return n;
+}
+
+function enumField<T extends string>(val: unknown, name: string, valid: readonly T[], fallback: T): T {
+  if (val === undefined) return fallback;
+  if (typeof val !== "string" || !valid.includes(val as T)) {
+    throw new Error(`Config "${name}" must be one of: ${valid.join(", ")}`);
+  }
+  return val as T;
+}
+
+function stringArrayField(
+  val: unknown,
+  name: string,
+  validate?: (entry: string, path: string) => string,
+): string[] | undefined {
+  if (val === undefined) return undefined;
+  if (!Array.isArray(val)) throw new Error(`Config "${name}" must be an array of strings`);
+  return val.map((entry, i) => {
+    const s = stringish(entry, `${name}[${i}]`);
+    return validate ? validate(s, `${name}[${i}]`) : s;
+  });
+}
+
+function validateProviderInstanceId(id: string, path: string): string {
+  if (!PROVIDER_INSTANCE_ID_RE.test(id)) {
+    throw new Error(`Invalid provider instance ID "${id}" in ${path}`);
+  }
+  return id;
+}
+
+function parseT3Config(rawValue: unknown, pathPrefix: string, base?: T3Config): T3Config {
+  if (rawValue === undefined && base) return { ...base };
+  const raw = configObject(rawValue ?? {}, pathPrefix);
+  rejectUnknownConfigKeys(raw, T3_CONFIG_KEYS, pathPrefix);
+  const channel = enumField(raw.channel, `${pathPrefix}.channel`, ["stable", "nightly"] as const, base?.channel ?? "stable");
+  return {
+    version: raw.version !== undefined ? stringish(raw.version, `${pathPrefix}.version`) : (base?.version ?? "latest"),
+    channel,
+    autoUpdateOnWake: booleanField(raw.autoUpdateOnWake, `${pathPrefix}.autoUpdateOnWake`, base?.autoUpdateOnWake ?? false),
+    settingsFile:
+      raw.settingsFile !== undefined
+        ? resolve(optionalString(raw.settingsFile, `${pathPrefix}.settingsFile`)!)
+        : base?.settingsFile,
+    prepareAcpAgents:
+      raw.prepareAcpAgents !== undefined
+        ? stringArrayField(raw.prepareAcpAgents, `${pathPrefix}.prepareAcpAgents`)
+        : base?.prepareAcpAgents,
+    installProviders:
+      raw.installProviders !== undefined
+        ? stringArrayField(raw.installProviders, `${pathPrefix}.installProviders`)
+        : base?.installProviders,
+    preinstallBrowser: booleanField(raw.preinstallBrowser, `${pathPrefix}.preinstallBrowser`, base?.preinstallBrowser ?? false),
+    persistProviderSessions:
+      raw.persistProviderSessions !== undefined
+        ? stringArrayField(raw.persistProviderSessions, `${pathPrefix}.persistProviderSessions`, validateProviderInstanceId)
+        : base?.persistProviderSessions,
+  };
+}
+
+function isSshPrivateKeyPath(path: string): boolean {
+  const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
+  return /(?:^|\/)\.ssh\/(?:id_ed25519|id_rsa|id_ecdsa|id_dsa)(?:\.pem)?$/i.test(normalized);
+}
+
+function parseInjectFiles(val: unknown, pathPrefix: string): InjectFileConfig[] {
+  if (val === undefined) return [];
+  if (!Array.isArray(val)) throw new Error(`Config "${pathPrefix}" must be an array`);
+  return val.map((entry, i) => {
+    const raw = configObject(entry, `${pathPrefix}[${i}]`);
+    rejectUnknownConfigKeys(raw, ["from", "to", "mode"], `${pathPrefix}[${i}]`);
+    const fromInput = requireString(raw.from, `${pathPrefix}[${i}].from`);
+    const to = requireString(raw.to, `${pathPrefix}[${i}].to`);
+    const from = resolve(expandLocalHome(fromInput));
+    if (isSshPrivateKeyPath(from) || isSshPrivateKeyPath(to)) {
+      throw new Error(
+        `Config "${pathPrefix}[${i}]" must not copy SSH private keys (for example ~/.ssh/id_ed25519). Use a deploy key or another scoped credential instead.`,
+      );
+    }
+    const rawMode = raw.mode ?? "600";
+    const mode = typeof rawMode === "number" ? String(rawMode) : rawMode;
+    if (typeof mode !== "string" || !/^[0-7]{3,4}$/.test(mode)) {
+      throw new Error(`Config "${pathPrefix}[${i}].mode" must be an octal permission string such as "600"`);
+    }
+    return { from, to, mode };
+  });
+}
+
+function parseSyncDirs(val: unknown, pathPrefix: string): SyncDirConfig[] {
+  if (val === undefined) return [];
+  if (!Array.isArray(val)) throw new Error(`Config "${pathPrefix}" must be an array`);
+  return val.map((entry, i) => {
+    const raw = configObject(entry, `${pathPrefix}[${i}]`);
+    rejectUnknownConfigKeys(raw, ["from", "to"], `${pathPrefix}[${i}]`);
+    return {
+      from: resolve(expandLocalHome(requireString(raw.from, `${pathPrefix}[${i}].from`))),
+      to: requireString(raw.to, `${pathPrefix}[${i}].to`),
+    };
+  });
+}
+
+function parseBoatConfig(rawValue: unknown, pathPrefix: string, base?: BoatConfig): BoatConfig {
+  if (rawValue === undefined && base) {
+    return {
+      ...base,
+      injectFiles: [...base.injectFiles],
+      ...(base.syncDirs ? { syncDirs: [...base.syncDirs] } : {}),
+    };
+  }
+  const raw = configObject(rawValue ?? {}, pathPrefix);
+  rejectUnknownConfigKeys(raw, BOAT_CONFIG_KEYS, pathPrefix);
+
+  if (raw.autoUpsize !== undefined) validateAutoUpsizeConfig(raw.autoUpsize, `${pathPrefix}.autoUpsize`);
+  if (raw.autoKillRunaway !== undefined) validateAutoKillRunawayConfig(raw.autoKillRunaway, `${pathPrefix}.autoKillRunaway`);
+  const autoUpsize =
+    raw.autoUpsize !== undefined
+      ? raw.autoUpsize === false
+        ? false
+        : ({ ...(raw.autoUpsize as Record<string, unknown>) } as unknown as AutoUpsizeConfig)
+      : base?.autoUpsize;
+  const autoKillRunaway =
+    raw.autoKillRunaway !== undefined
+      ? raw.autoKillRunaway === false
+        ? false
+        : ({ ...(raw.autoKillRunaway as Record<string, unknown>) } as AutoKillRunawayConfig)
+      : base?.autoKillRunaway;
+
+  const sleepAfterSecs = numericField(raw.sleepAfterSecs, `${pathPrefix}.sleepAfterSecs`, base?.sleepAfterSecs ?? 600, { min: 1 });
+  const archiveGraceSecs = numericField(raw.archiveGraceSecs, `${pathPrefix}.archiveGraceSecs`, base?.archiveGraceSecs ?? 20, { min: 0 });
+  const reaperIntervalSecs = numericField(raw.reaperIntervalSecs, `${pathPrefix}.reaperIntervalSecs`, base?.reaperIntervalSecs ?? 300, { min: 1 });
+  const maxSleepingHours = numericField(raw.maxSleepingHours, `${pathPrefix}.maxSleepingHours`, base?.maxSleepingHours ?? 0, { min: 0 });
+  const parkedTtlHours = parsePositiveHours(raw.parkedTtlHours, `${pathPrefix}.parkedTtlHours`, base?.parkedTtlHours ?? DEFAULT_PARKED_TTL_HOURS);
+  const baseBakeHourUtc =
+    raw.baseBakeHourUtc !== undefined
+      ? optionalIntegerInRange(raw.baseBakeHourUtc, `${pathPrefix}.baseBakeHourUtc`, 0, 23)
+      : base?.baseBakeHourUtc;
+  const sandboxPrefix = raw.sandboxPrefix !== undefined ? stringish(raw.sandboxPrefix, `${pathPrefix}.sandboxPrefix`) : (base?.sandboxPrefix ?? "t3s-");
+  const baseSnapshot = raw.baseSnapshot !== undefined ? stringish(raw.baseSnapshot, `${pathPrefix}.baseSnapshot`) : (base?.baseSnapshot ?? "base-t3");
+
+  return {
+    bin: raw.bin !== undefined ? optionalString(raw.bin, `${pathPrefix}.bin`) : base?.bin,
+    hostVisibility: enumField(raw.hostVisibility, `${pathPrefix}.hostVisibility`, ["public", "private"] as const, base?.hostVisibility ?? "private"),
+    defaultSize: raw.defaultSize !== undefined ? stringish(raw.defaultSize, `${pathPrefix}.defaultSize`) : (base?.defaultSize ?? "default"),
+    baseSnapshot,
+    baseFrom: raw.baseFrom !== undefined ? optionalString(raw.baseFrom, `${pathPrefix}.baseFrom`) : base?.baseFrom,
+    baseBakeCmd: raw.baseBakeCmd !== undefined ? optionalString(raw.baseBakeCmd, `${pathPrefix}.baseBakeCmd`) : base?.baseBakeCmd,
+    baseBakeHourUtc,
+    sleepAfterSecs,
+    archiveGraceSecs,
+    deleteWhen: enumField(raw.deleteWhen, `${pathPrefix}.deleteWhen`, ["archived", "archived-or-settled"] as const, base?.deleteWhen ?? "archived"),
+    archiveAction: enumField(raw.archiveAction, `${pathPrefix}.archiveAction`, ["delete", "stop"] as const, base?.archiveAction ?? "delete"),
+    settleAction: enumField(raw.settleAction, `${pathPrefix}.settleAction`, ["park", "delete"] as const, base?.settleAction ?? "park"),
+    parkedTtlHours,
+    reaperIntervalSecs,
+    maxSleepingHours,
+    sandboxPrefix,
+    injectFiles:
+      raw.injectFiles !== undefined ? parseInjectFiles(raw.injectFiles, `${pathPrefix}.injectFiles`) : [...(base?.injectFiles ?? [])],
+    syncDirs: raw.syncDirs !== undefined ? parseSyncDirs(raw.syncDirs, `${pathPrefix}.syncDirs`) : [...(base?.syncDirs ?? [])],
+    ...(autoUpsize !== undefined ? { autoUpsize } : {}),
+    ...(autoKillRunaway !== undefined ? { autoKillRunaway } : {}),
+  };
+}
+
+function pickExplicitConfig<T extends object>(full: T, rawValue: unknown, keys: readonly string[]): Partial<T> {
+  const raw = rawValue as Record<string, unknown>;
+  const out: Partial<T> = {};
+  for (const key of keys) {
+    if (raw[key] !== undefined && key in full) {
+      (out as Record<string, unknown>)[key] = (full as Record<string, unknown>)[key];
+    }
+  }
+  return out;
+}
+
+function parseT3Override(raw: unknown, pathPrefix: string, base: T3Config): Partial<T3Config> | undefined {
+  if (raw === undefined) return undefined;
+  return pickExplicitConfig(parseT3Config(raw, pathPrefix, base), raw, T3_CONFIG_KEYS);
+}
+
+function parseBoatOverride(raw: unknown, pathPrefix: string, base: BoatConfig): Partial<BoatConfig> | undefined {
+  if (raw === undefined) return undefined;
+  return pickExplicitConfig(parseBoatConfig(raw, pathPrefix, base), raw, BOAT_CONFIG_KEYS);
+}
+
+function parseEnvironmentsConfig(
+  rawValue: unknown,
+  ctx: {
+    stateDir: string;
+    controlHost: string;
+    llmProxy?: LlmProxyConfig;
+    extraLlmProxies?: LlmProxyConfig[];
+    mcpProxy?: McpProxyConfig;
+    rootT3: T3Config;
+    rootBoat: BoatConfig;
+  },
+): Record<string, EnvironmentEntryConfig> | undefined {
+  if (rawValue === undefined) return undefined;
+  if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) {
+    throw new Error('Config "environments" must be an object keyed by environment id');
+  }
+  const entries = Object.entries(rawValue as Record<string, unknown>);
+  if (entries.length === 0) {
+    throw new Error('Config "environments" must contain at least one environment');
+  }
+
+  for (const [id] of entries) {
+    if (!ENVIRONMENT_ID_RE.test(id)) {
+      throw new Error(
+        `Invalid environment id "${id}": use lowercase alphanumeric characters and hyphens, starting with alphanumeric (1-32 chars)`,
+      );
+    }
+  }
+  const explicitDefaults = entries.filter(([, raw]) =>
+    Boolean(raw && typeof raw === "object" && !Array.isArray(raw) && (raw as Record<string, unknown>).default === true),
+  );
+  if (explicitDefaults.length > 1) {
+    throw new Error('Config invalid: at most one environment may set default: true');
+  }
+  const defaultId = explicitDefaults[0]?.[0] ?? entries[0][0];
+
+  const reservedHosts = new Map<string, string>();
+  reservedHosts.set(ctx.controlHost.replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase(), "controlHost");
+  if (ctx.mcpProxy) reservedHosts.set(ctx.mcpProxy.host, "mcpProxy.host");
+  if (ctx.llmProxy) reservedHosts.set(ctx.llmProxy.host, "llmProxy.host");
+  ctx.extraLlmProxies?.forEach((proxy, i) => reservedHosts.set(proxy.host, `extraLlmProxies[${i}].host`));
+
+  const hosts = new Map<string, string>();
+  const stateDirs = new Map<string, string>();
+  const out: Record<string, EnvironmentEntryConfig> = {};
+  for (const [id, rawEntry] of entries) {
+    const path = `environments.${id}`;
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+      throw new Error(`Config "${path}" must be an object`);
+    }
+    const raw = rawEntry as Record<string, unknown>;
+    if (raw.default !== undefined && typeof raw.default !== "boolean") {
+      throw new Error(`Config "${path}.default" must be true or false`);
+    }
+    const host = normalizeHostName(raw.host, `${path}.host`);
+    const hostOwner = hosts.get(host);
+    if (hostOwner) {
+      throw new Error(`Config invalid: ${path}.host "${host}" duplicates ${hostOwner}. Environment hostnames must be unique.`);
+    }
+    const reservedOwner = reservedHosts.get(host);
+    if (reservedOwner) {
+      throw new Error(`Config invalid: ${path}.host "${host}" collides with ${reservedOwner}. Choose a unique hostname.`);
+    }
+    hosts.set(host, `${path}.host`);
+
+    const provider = parseProviderConfig(raw.provider, `${path}.provider`);
+    if (!provider) {
+      throw new Error(`Config is missing required object "${path}.provider"`);
+    }
+
+    let label: string | undefined;
+    if (raw.label !== undefined) {
+      label = requireString(raw.label, `${path}.label`);
+    }
+    let stateDir: string | undefined;
+    if (raw.stateDir !== undefined) {
+      stateDir = resolve(expandLocalHome(requireString(raw.stateDir, `${path}.stateDir`)));
+    }
+
+    let maxSandboxes: number | undefined;
+    if (raw.maxSandboxes !== undefined) {
+      const n = Number(raw.maxSandboxes);
+      if (!Number.isFinite(n) || n < 1) {
+        throw new Error(`Invalid ${path}.maxSandboxes: expected a number >= 1, got ${JSON.stringify(raw.maxSandboxes)}`);
+      }
+      maxSandboxes = Math.max(1, n);
+    }
+    const maxParkedSandboxes =
+      raw.maxParkedSandboxes !== undefined
+        ? parseNonNegativeInteger(raw.maxParkedSandboxes, `${path}.maxParkedSandboxes`, DEFAULT_MAX_PARKED_SANDBOXES)
+        : undefined;
+    const autoArchiveAfterHours =
+      raw.autoArchiveAfterHours !== undefined ? parseAutoArchiveHours(raw.autoArchiveAfterHours, `${path}.autoArchiveAfterHours`) : undefined;
+    if (raw.autoArchiveOnLimit !== undefined && typeof raw.autoArchiveOnLimit !== "boolean") {
+      throw new Error(`Config "${path}.autoArchiveOnLimit" must be true or false`);
+    }
+
+    const entry: EnvironmentEntryConfig = {
+      ...(raw.default === true ? { default: true } : {}),
+      host,
+      ...(label ? { label } : {}),
+      ...(stateDir ? { stateDir } : {}),
+      provider,
+      ...(maxSandboxes !== undefined ? { maxSandboxes } : {}),
+      ...(maxParkedSandboxes !== undefined ? { maxParkedSandboxes } : {}),
+      ...(autoArchiveAfterHours !== undefined ? { autoArchiveAfterHours } : {}),
+      ...(raw.autoArchiveOnLimit !== undefined ? { autoArchiveOnLimit: raw.autoArchiveOnLimit === true } : {}),
+      ...(raw.preview !== undefined ? { preview: parseHubPreviewConfig(raw.preview, `${path}.preview`)! } : {}),
+      ...(raw.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(raw.vmHealth) } : {}),
+      ...(raw.boat !== undefined ? { boat: parseBoatOverride(raw.boat, `${path}.boat`, ctx.rootBoat)! } : {}),
+      ...(raw.t3 !== undefined ? { t3: parseT3Override(raw.t3, `${path}.t3`, ctx.rootT3)! } : {}),
+    };
+
+    const resolvedStateDir = entry.stateDir ?? (id === defaultId ? ctx.stateDir : join(ctx.stateDir, "environments", id));
+    const stateOwner = stateDirs.get(resolvedStateDir);
+    if (stateOwner) {
+      throw new Error(`Config invalid: ${path} resolves stateDir "${resolvedStateDir}" duplicating ${stateOwner}`);
+    }
+    stateDirs.set(resolvedStateDir, path);
+    out[id] = entry;
+  }
+  return out;
+}
+
+function mergeDefined<T extends object>(base: T, override: Partial<T> | undefined): T {
+  if (!override) return { ...base };
+  const merged: Record<string, unknown> = { ...(base as Record<string, unknown>) };
+  for (const [key, value] of Object.entries(override)) {
+    if (value !== undefined) merged[key] = value;
+  }
+  return merged as T;
+}
+
+function providerFamily(provider: SandboxProviderConfig | undefined): string {
+  if (!provider) return "boat";
+  if (provider.type === "boat" || provider.type === "boat-api") return "boat";
+  if (provider.type === "sandbox-sdk") return `sandbox-sdk:${provider.adapter}`;
+  return provider.type;
+}
+
+function shortHexHash(input: string, length: number): string {
+  return createHash("sha256").update(input).digest("hex").slice(0, length);
+}
+
+/**
+ * Longest logical snapshot name accepted by every snapshot-capable provider currently implemented.
+ * InstaBox appends an atomic `--<version>` suffix inside its 128-character API limit, leaving 113.
+ */
+export const PROJECT_SNAPSHOT_MAX_LENGTH = 113;
+const PROJECT_SNAPSHOT_ENV_HASH_LENGTH = 4;
+const PROJECT_SNAPSHOT_CONTENT_HASH_LENGTH = 8;
+
+function snapshotSlug(input: string, fallback: string): string {
+  return (
+    input
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-+|-+$/g, "") || fallback
+  );
+}
+
+/**
+ * Environment-owning prefix for a non-default environment's project snapshots.
+ * The fixed-width decimal length makes the environment portion unambiguous even when one
+ * environment id is a hyphenated prefix of another (`staging` vs `staging-eu`). The prefix
+ * deliberately starts with `senv-`, never `env-`, so it cannot collide with legacy default-env names.
+ */
+export function projectSnapshotNamespacePrefix(envId: string): string {
+  const length = String(envId.length).padStart(2, "0");
+  return `senv-${length}-${envId}-${shortHexHash(`env:${envId}`, PROJECT_SNAPSHOT_ENV_HASH_LENGTH)}-`;
+}
+
+/**
+ * Resolve a project snapshot owned by a non-default environment. The content hash preserves
+ * uniqueness when a long configured snapshot slug has to be truncated to provider limits.
+ */
+export function namespacedProjectSnapshotName(envId: string, projectName: string, configuredSnapshot: string): string {
+  const prefix = projectSnapshotNamespacePrefix(envId);
+  if (configuredSnapshot.startsWith(prefix)) return configuredSnapshot;
+  const base = configuredSnapshot === `env-${projectName}` ? projectName : configuredSnapshot;
+  const contentHash = shortHexHash(`project-snapshot:${configuredSnapshot}`, PROJECT_SNAPSHOT_CONTENT_HASH_LENGTH);
+  const slug = snapshotSlug(base, "project");
+  const budget = Math.max(8, PROJECT_SNAPSHOT_MAX_LENGTH - prefix.length - contentHash.length - 1);
+  const trimmed = slug.slice(0, budget).replace(/-+$/g, "") || "project";
+  return `${prefix}${contentHash}-${trimmed}`;
+}
+
+function namespaceProjectsForEnvironment(
+  projects: Record<string, ProjectConfig>,
+  envId: string,
+  isDefault: boolean,
+  rootBaseSnapshot: string,
+  envBaseSnapshot: string,
+): Record<string, ProjectConfig> {
+  if (isDefault) return projects;
+  return Object.fromEntries(
+    Object.entries(projects).map(([name, project]) => [
+      name,
+      {
+        ...project,
+        snapshot:
+          project.snapshot === rootBaseSnapshot || project.snapshot === envBaseSnapshot
+            ? envBaseSnapshot
+            : namespacedProjectSnapshotName(envId, name, project.snapshot),
+      },
+    ]),
+  );
+}
+
+function projectSnapshotNames(env: ResolvedEnvironmentConfig): Map<string, string> {
+  return new Map(Object.entries(env.config.projects).map(([name, project]) => [project.snapshot, name]));
+}
+
+function validateEnvironmentAccountIsolation(resolved: ResolvedEnvironmentConfig[]): void {
+  const byFamily = new Map<string, ResolvedEnvironmentConfig[]>();
+  for (const env of resolved) {
+    const family = providerFamily(env.config.provider);
+    const list = byFamily.get(family) ?? [];
+    list.push(env);
+    byFamily.set(family, list);
+  }
+  for (const [family, envs] of byFamily) {
+    if (envs.length < 2) continue;
+    for (let i = 0; i < envs.length; i++) {
+      for (let j = i + 1; j < envs.length; j++) {
+        const a = envs[i];
+        const b = envs[j];
+        const ap = a.config.boat.sandboxPrefix;
+        const bp = b.config.boat.sandboxPrefix;
+        if (!ap || !bp) {
+          throw new Error(`Config invalid: boat.sandboxPrefix must be non-empty for environments "${a.id}" and "${b.id}"`);
+        }
+        if (ap.startsWith(bp) || bp.startsWith(ap)) {
+          throw new Error(
+            `Config invalid: environments "${a.id}" (sandboxPrefix "${ap}") and "${b.id}" (sandboxPrefix "${bp}") share the ${family} provider account family with overlapping sandbox prefixes. Choose non-overlapping prefixes (for example "t3a-" and "t3b-") so one environment's orphan reaper can never delete the other's sandboxes.`,
+          );
+        }
+        if (a.config.boat.baseSnapshot === b.config.boat.baseSnapshot) {
+          throw new Error(
+            `Config invalid: environments "${a.id}" and "${b.id}" share the ${family} provider account family but both use baseSnapshot "${a.config.boat.baseSnapshot}". Give each environment a distinct baseSnapshot (for example "base-t3-${a.id}" and "base-t3-${b.id}").`,
+          );
+        }
+
+        const aProjects = projectSnapshotNames(a);
+        const bProjects = projectSnapshotNames(b);
+        for (const [snapshot, projectName] of aProjects) {
+          if (snapshot === b.config.boat.baseSnapshot) {
+            throw new Error(
+              `Config invalid: project "${projectName}" in environment "${a.id}" resolves to snapshot "${snapshot}", which is environment "${b.id}"'s baseSnapshot on the shared ${family} provider account family.`,
+            );
+          }
+          if (bProjects.has(snapshot)) {
+            throw new Error(
+              `Config invalid: environments "${a.id}" and "${b.id}" share the ${family} provider account family but projects "${projectName}" and "${bProjects.get(snapshot)}" both resolve to snapshot "${snapshot}".`,
+            );
+          }
+        }
+        for (const [snapshot, projectName] of bProjects) {
+          if (snapshot === a.config.boat.baseSnapshot) {
+            throw new Error(
+              `Config invalid: project "${projectName}" in environment "${b.id}" resolves to snapshot "${snapshot}", which is environment "${a.id}"'s baseSnapshot on the shared ${family} provider account family.`,
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
+function disambiguateAutoSandboxPrefixes(
+  resolved: ResolvedEnvironmentConfig[],
+  entries: Array<readonly [string, EnvironmentEntryConfig]>,
+): void {
+  const explicitDefaultId = entries.find(([, entry]) => entry.default === true)?.[0] ?? entries[0]?.[0];
+  const autoPrefix = new Map(
+    entries
+      .filter(([id, entry]) => id !== explicitDefaultId && entry.boat?.sandboxPrefix === undefined)
+      .map(([id]) => [id, resolved.find((env) => env.id === id)!]),
+  );
+  if (autoPrefix.size === 0) return;
+
+  const byFamily = new Map<string, ResolvedEnvironmentConfig[]>();
+  for (const env of resolved) {
+    const family = providerFamily(env.config.provider);
+    const list = byFamily.get(family) ?? [];
+    list.push(env);
+    byFamily.set(family, list);
+  }
+  const needsHash = new Set<string>();
+  for (const envs of byFamily.values()) {
+    for (let i = 0; i < envs.length; i++) {
+      for (let j = i + 1; j < envs.length; j++) {
+        const a = envs[i];
+        const b = envs[j];
+        const ap = a.config.boat.sandboxPrefix;
+        const bp = b.config.boat.sandboxPrefix;
+        if (!ap || !bp || !(ap.startsWith(bp) || bp.startsWith(ap))) continue;
+        const aAuto = autoPrefix.has(a.id);
+        const bAuto = autoPrefix.has(b.id);
+        if (aAuto) needsHash.add(a.id);
+        if (bAuto) needsHash.add(b.id);
+      }
+    }
+  }
+  for (const id of needsHash) {
+    const env = autoPrefix.get(id);
+    if (!env) continue;
+    env.config.boat.sandboxPrefix = `t3-${id}-${shortHexHash(`sandbox-prefix:${id}`, 4)}-`;
+  }
+}
+
+/**
+ * Resolves the isolated environment configs hosted by one Sentinel process.
+ * Without `environments`, the single returned environment is exactly the legacy root config.
+ */
+export function resolveEnvironmentConfigs(config: SentinelConfig): ResolvedEnvironmentConfig[] {
+  if (!config.environments) {
+    return [
+      {
+        id: "default",
+        label: config.hub?.label ?? "Boat",
+        host: config.hub?.host ?? null,
+        isDefault: true,
+        config,
+      },
+    ];
+  }
+
+  const entries = Object.entries(config.environments);
+  const defaultId = entries.find(([, entry]) => entry.default === true)?.[0] ?? entries[0]?.[0] ?? "default";
+  const resolved = entries.map(([id, entry]) => {
+    const isDefault = id === defaultId;
+    const stateDir = entry.stateDir ?? (isDefault ? config.stateDir : join(config.stateDir, "environments", id));
+    const rootHub = config.hub;
+    const autoArchiveAfterHours = entry.autoArchiveAfterHours ?? rootHub?.autoArchiveAfterHours ?? 0;
+    const vmHealth = {
+      ...(rootHub?.vmHealth ?? {}),
+      ...(entry.vmHealth ?? {}),
+    };
+    const hub: HubConfig = {
+      host: entry.host,
+      label: entry.label ?? id,
+      maxSandboxes: entry.maxSandboxes ?? rootHub?.maxSandboxes ?? 10,
+      maxParkedSandboxes: entry.maxParkedSandboxes ?? rootHub?.maxParkedSandboxes ?? DEFAULT_MAX_PARKED_SANDBOXES,
+      ...(autoArchiveAfterHours > 0 ? { autoArchiveAfterHours } : {}),
+      ...(entry.autoArchiveOnLimit ?? rootHub?.autoArchiveOnLimit ? { autoArchiveOnLimit: true } : {}),
+      ...(entry.preview ?? rootHub?.preview ? { preview: entry.preview ?? rootHub!.preview! } : {}),
+      ...(Object.keys(vmHealth).length > 0 ? { vmHealth } : {}),
+    };
+    const {
+      environments: _environments,
+      hub: _rootHubConfig,
+      provider: _rootProvider,
+      stateDir: _rootStateDir,
+      boat: rootBoat,
+      t3: rootT3,
+      projects: rootProjects,
+      slots: rootSlots,
+      ...inherited
+    } = config;
+    const boat = mergeDefined(rootBoat, entry.boat);
+    if (!isDefault) {
+      // Shared provider accounts make prefix inheritance actively dangerous: even "t3s-<env>-" still
+      // starts with the legacy default "t3s-". Non-default environments therefore get independent
+      // namespaces unless the operator explicitly overrides them (validated for overlap below).
+      if (entry.boat?.sandboxPrefix === undefined) boat.sandboxPrefix = `t3-${id}-`;
+      if (entry.boat?.baseSnapshot === undefined) boat.baseSnapshot = `base-t3-${id}`;
+    }
+    const envConfig: SentinelConfig = {
+      ...inherited,
+      stateDir,
+      t3: mergeDefined(rootT3, entry.t3),
+      boat,
+      hub,
+      provider: entry.provider,
+      slots: isDefault ? rootSlots : [],
+      projects: namespaceProjectsForEnvironment(rootProjects, id, isDefault, rootBoat.baseSnapshot, boat.baseSnapshot),
+    };
+    return {
+      id,
+      label: hub.label,
+      host: hub.host,
+      isDefault,
+      config: envConfig,
+    } satisfies ResolvedEnvironmentConfig;
+  });
+  disambiguateAutoSandboxPrefixes(resolved, entries);
+  validateEnvironmentAccountIsolation(resolved);
+  return resolved;
+}
+
 export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentinel.yaml"): SentinelConfig {
   const abs = resolve(configPath);
   const raw = expandEnvPlaceholders(readFileSync(abs, "utf8"));
@@ -768,63 +1675,22 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
   const listenPort = Number(parsed.listenPort ?? 8080);
   const stateDir = resolve(parsed.stateDir ?? "./data");
   const controlSecret = requireSecret(parsed.controlSecret, "controlSecret");
+  const hasEnvironments = (parsed as Record<string, unknown>).environments !== undefined;
+  if (hasEnvironments && (parsed as Record<string, unknown>).provider !== undefined) {
+    throw new Error('Config invalid: root "provider" is not allowed when "environments" is configured; move provider under each environments.<id> entry.');
+  }
+  if (
+    hasEnvironments &&
+    parsed.hub &&
+    typeof parsed.hub === "object" &&
+    !Array.isArray(parsed.hub) &&
+    ((parsed.hub as unknown) as Record<string, unknown>).host !== undefined
+  ) {
+    throw new Error('Config invalid: root "hub.host" is not allowed when "environments" is configured; each environment owns its host. Keep root "hub" only for shared defaults such as maxSandboxes or preview.');
+  }
 
-  const t3 = {
-    version: String(parsed.t3?.version ?? "latest"),
-    channel: (parsed.t3?.channel === "nightly" ? "nightly" : "stable") as "stable" | "nightly",
-    autoUpdateOnWake: parsed.t3?.autoUpdateOnWake ?? false,
-    settingsFile: parsed.t3?.settingsFile ? resolve(parsed.t3.settingsFile) : undefined,
-    prepareAcpAgents: Array.isArray(parsed.t3?.prepareAcpAgents) ? parsed.t3.prepareAcpAgents.map(String) : undefined,
-    installProviders: Array.isArray(parsed.t3?.installProviders) ? parsed.t3.installProviders.map(String) : undefined,
-    preinstallBrowser: parsed.t3?.preinstallBrowser === true,
-    persistProviderSessions: Array.isArray(parsed.t3?.persistProviderSessions)
-      ? parsed.t3.persistProviderSessions.map((id) => {
-          const s = String(id).trim();
-          if (!PROVIDER_INSTANCE_ID_RE.test(s)) {
-            throw new Error(`Invalid provider instance ID "${s}" in t3.persistProviderSessions`);
-          }
-          return s;
-        })
-      : undefined,
-  };
-
-  validateAutoUpsizeConfig(parsed.boat?.autoUpsize, "boat.autoUpsize");
-  validateAutoKillRunawayConfig(parsed.boat?.autoKillRunaway, "boat.autoKillRunaway");
-  const boat = {
-    bin: parsed.boat?.bin,
-    hostVisibility: (parsed.boat?.hostVisibility === "public" ? "public" : "private") as "public" | "private",
-    defaultSize: parsed.boat?.defaultSize ?? "default",
-    baseSnapshot: parsed.boat?.baseSnapshot ?? "base-t3",
-    baseFrom: parsed.boat?.baseFrom ? String(parsed.boat.baseFrom).trim() : undefined,
-    baseBakeCmd: parsed.boat?.baseBakeCmd ? String(parsed.boat.baseBakeCmd) : undefined,
-    baseBakeHourUtc: parsed.boat?.baseBakeHourUtc,
-    sleepAfterSecs: Number(parsed.boat?.sleepAfterSecs ?? 600),
-    archiveGraceSecs: Number(parsed.boat?.archiveGraceSecs ?? 20),
-    deleteWhen: (parsed.boat?.deleteWhen === "archived-or-settled" ? "archived-or-settled" : "archived") as
-      | "archived"
-      | "archived-or-settled",
-    archiveAction: (parsed.boat?.archiveAction === "stop" ? "stop" : "delete") as "delete" | "stop",
-    settleAction: (parsed.boat?.settleAction === "delete" ? "delete" : "park") as "park" | "delete",
-    parkedTtlHours: parsePositiveHours(parsed.boat?.parkedTtlHours, "boat.parkedTtlHours", DEFAULT_PARKED_TTL_HOURS),
-    reaperIntervalSecs: Number(parsed.boat?.reaperIntervalSecs ?? 300),
-    maxSleepingHours: Number(parsed.boat?.maxSleepingHours ?? 0),
-    sandboxPrefix: parsed.boat?.sandboxPrefix ?? "t3s-",
-    injectFiles: Array.isArray(parsed.boat?.injectFiles)
-      ? parsed.boat.injectFiles.map((f) => ({
-          from: resolve(expandLocalHome(requireString(f.from, "boat.injectFiles[].from"))),
-          to: requireString(f.to, "boat.injectFiles[].to"),
-          mode: f.mode ?? "600",
-        }))
-      : [],
-    syncDirs: Array.isArray(parsed.boat?.syncDirs)
-      ? parsed.boat.syncDirs.map((d) => ({
-          from: resolve(expandLocalHome(requireString(d.from, "boat.syncDirs[].from"))),
-          to: requireString(d.to, "boat.syncDirs[].to"),
-        }))
-      : [],
-    ...(parsed.boat?.autoUpsize !== undefined ? { autoUpsize: parsed.boat.autoUpsize } : {}),
-    ...(parsed.boat?.autoKillRunaway !== undefined ? { autoKillRunaway: parsed.boat.autoKillRunaway } : {}),
-  };
+  const t3 = parseT3Config(parsed.t3, "t3");
+  const boat = parseBoatConfig(parsed.boat, "boat");
 
   let klav: KlavGlobalConfig | undefined;
   if (parsed.klav) {
@@ -921,55 +1787,13 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
 
   let hub: HubConfig | undefined;
   if (parsed.hub) {
-    let preview: HubPreviewConfig | undefined;
-    if (parsed.hub.preview !== undefined) {
-      if (!parsed.hub.preview || typeof parsed.hub.preview !== "object") {
-        throw new Error(`Config "hub.preview" must be an object`);
-      }
-      const raw = parsed.hub.preview as Partial<HubPreviewConfig>;
-      if (raw.mode !== undefined && raw.mode !== "server" && raw.mode !== "desktop-proxy") {
-        throw new Error(`Invalid hub.preview.mode ${JSON.stringify(raw.mode)}: expected "server" or "desktop-proxy"`);
-      }
-
-      const hostSet = raw.edgeWorkerHost !== undefined && raw.edgeWorkerHost !== null && String(raw.edgeWorkerHost).trim() !== "";
-      const secretSet = raw.edgeWorkerSecret !== undefined && raw.edgeWorkerSecret !== null && String(raw.edgeWorkerSecret).trim() !== "";
-      if (hostSet !== secretSet) {
-        throw new Error(`Config hub.preview.edgeWorkerHost and hub.preview.edgeWorkerSecret must be set together`);
-      }
-      const edgeWorkerHost = hostSet
-        ? requireString(raw.edgeWorkerHost, "hub.preview.edgeWorkerHost").replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase()
-        : undefined;
-      const edgeWorkerSecret = secretSet ? requireSecret(raw.edgeWorkerSecret, "hub.preview.edgeWorkerSecret") : undefined;
-      const streamMaxWidth = optionalPositiveInteger(raw.streamMaxWidth, "hub.preview.streamMaxWidth");
-      const streamMaxHeight = optionalPositiveInteger(raw.streamMaxHeight, "hub.preview.streamMaxHeight");
-      const streamQuality = optionalStreamQuality(raw.streamQuality);
-
-      if (raw.projectAgentTabs !== undefined && typeof raw.projectAgentTabs !== "boolean") {
-        throw new Error(`Config "hub.preview.projectAgentTabs" must be true or false`);
-      }
-
-      preview = {
-        mode: raw.mode === "desktop-proxy" ? "desktop-proxy" : "server",
-        ...(edgeWorkerHost ? { edgeWorkerHost } : {}),
-        ...(edgeWorkerSecret ? { edgeWorkerSecret } : {}),
-        ...(streamMaxWidth !== undefined ? { streamMaxWidth } : {}),
-        ...(streamMaxHeight !== undefined ? { streamMaxHeight } : {}),
-        ...(streamQuality !== undefined ? { streamQuality } : {}),
-        ...(raw.coalesceInput === true ? { coalesceInput: true } : {}),
-        ...(raw.projectAgentTabs !== undefined ? { projectAgentTabs: raw.projectAgentTabs } : {}),
-      };
-    }
-    const rawAutoArchiveHours: unknown = parsed.hub.autoArchiveAfterHours;
-    let autoArchiveAfterHours = 0;
-    if (rawAutoArchiveHours !== undefined && rawAutoArchiveHours !== null && rawAutoArchiveHours !== "") {
-      const n = Number(rawAutoArchiveHours);
-      if (!Number.isFinite(n) || n < 0) {
-        throw new Error(`Invalid hub.autoArchiveAfterHours: expected a non-negative number, got ${JSON.stringify(rawAutoArchiveHours)}`);
-      }
-      autoArchiveAfterHours = n;
-    }
+    if (typeof parsed.hub !== "object" || Array.isArray(parsed.hub)) throw new Error('Config "hub" must be an object');
+    const preview = parseHubPreviewConfig(parsed.hub.preview, "hub.preview");
+    const autoArchiveAfterHours = parseAutoArchiveHours(parsed.hub.autoArchiveAfterHours, "hub.autoArchiveAfterHours");
+    const host = parsed.hub.host !== undefined ? normalizeHostName(parsed.hub.host, "hub.host") : undefined;
+    if (!hasEnvironments && !host) requireString(parsed.hub.host, "hub.host");
     hub = {
-      host: requireString(parsed.hub.host, "hub.host").replace(/^https?:\/\//, "").replace(/\/+$/, "").toLowerCase(),
+      ...(host ? { host } : {}),
       label: parsed.hub.label ? String(parsed.hub.label).trim() : "Boat",
       maxSandboxes: Math.max(1, Number(parsed.hub.maxSandboxes ?? 10)),
       maxParkedSandboxes: parseNonNegativeInteger(
@@ -981,7 +1805,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       ...(parsed.hub.autoArchiveOnLimit === true ? { autoArchiveOnLimit: true } : {}),
       ...(preview ? { preview } : {}),
       ...(parsed.hub.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(parsed.hub.vmHealth) } : {}),
-    };
+    } as HubConfig;
   }
 
   const llmProxyHostOwners = new Map<string, string>();
@@ -1007,138 +1831,16 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     }
   }
 
-  let provider: SandboxProviderConfig | undefined;
-  if (parsed.provider) {
-    if (parsed.provider.type === "sandbox-sdk") {
-      provider = {
-        type: "sandbox-sdk",
-        adapter: requireString(parsed.provider.adapter, "provider.adapter"),
-        options: parsed.provider.options,
-        sizeMap: parsed.provider.sizeMap,
-        sentinelLabel: parsed.provider.sentinelLabel,
-      };
-    } else if (parsed.provider.type === "celesto") {
-      const raw = parsed.provider as Record<string, unknown>;
-      const configured = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
-      // An unset `${VAR}` placeholder stays literal after expansion: treat it as missing
-      // May stay empty: CLI commands that only call the daemon need no key. `serve` and the first
-      // Celesto API call fail clearly without one.
-      const apiKey = configured && !/^\$\{[A-Z0-9_]+\}$/.test(configured) ? configured : (process.env.CELESTO_API_KEY ?? "").trim();
-      const sizeMap =
-        raw.sizeMap && typeof raw.sizeMap === "object"
-          ? Object.fromEntries(Object.entries(raw.sizeMap as Record<string, unknown>).map(([k, v]) => [k, String(v)]))
-          : undefined;
-      provider = {
-        type: "celesto",
-        apiKey,
-        ...(typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? { baseUrl: raw.baseUrl.trim() } : {}),
-        ...(typeof raw.templateId === "string" && raw.templateId.trim() ? { templateId: raw.templateId.trim() } : {}),
-        ...(typeof raw.user === "string" && raw.user.trim() ? { user: raw.user.trim() } : {}),
-        ...(sizeMap ? { sizeMap } : {}),
-      };
-    } else if (parsed.provider.type === "instabox") {
-      const raw = parsed.provider as Record<string, unknown>;
-      const configured = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
-      // An unset `${VAR}` placeholder stays literal after expansion: treat it as missing.
-      // May stay empty: CLI commands that only call the daemon need no key. `serve` and the first
-      // InstaBox API call fail clearly without one.
-      const apiKey = configured && !/^\$\{[A-Z0-9_]+\}$/.test(configured) ? configured : (process.env.INSTABOX_API_KEY ?? "").trim();
-      const sizeMap: Record<string, string | { vcpus: number; memMiB: number }> = {};
-      if (raw.sizeMap !== undefined) {
-        if (!raw.sizeMap || typeof raw.sizeMap !== "object" || Array.isArray(raw.sizeMap)) {
-          throw new Error("Config invalid: provider.sizeMap must be an object for the instabox provider");
-        }
-        for (const [size, entry] of Object.entries(raw.sizeMap as Record<string, unknown>)) {
-          if (typeof entry === "string" && entry.trim()) {
-            sizeMap[size] = entry.trim();
-          } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-            const spec = entry as Record<string, unknown>;
-            const vcpus = spec.vcpus;
-            const memMiB = spec.memMiB;
-            if (
-              typeof vcpus !== "number" ||
-              !Number.isFinite(vcpus) ||
-              !Number.isInteger(vcpus) ||
-              vcpus < 1 ||
-              typeof memMiB !== "number" ||
-              !Number.isFinite(memMiB) ||
-              !Number.isInteger(memMiB) ||
-              memMiB < 1
-            ) {
-              throw new Error(`Config invalid: provider.sizeMap.${size} must contain positive integer vcpus and memMiB`);
-            }
-            sizeMap[size] = { vcpus, memMiB };
-          } else {
-            throw new Error(`Config invalid: provider.sizeMap.${size} must be a size alias or { vcpus, memMiB }`);
-          }
-        }
-      }
-      const portAccess = raw.portAccess === undefined ? undefined : raw.portAccess;
-      if (portAccess !== undefined && portAccess !== "private" && portAccess !== "public") {
-        throw new Error('Config invalid: provider.portAccess must be "private" or "public" for the instabox provider');
-      }
-      let idleSuspendMinutes: number | undefined;
-      if (raw.idleSuspendMinutes !== undefined) {
-        const rawIdle = raw.idleSuspendMinutes;
-        const n =
-          typeof rawIdle === "number"
-            ? rawIdle
-            : typeof rawIdle === "string" && rawIdle.trim() !== ""
-              ? Number(rawIdle)
-              : Number.NaN;
-        if (!Number.isInteger(n) || (n !== 0 && (n < 5 || n > 30))) {
-          throw new Error("Config invalid: provider.idleSuspendMinutes must be 0 or a whole number from 5 through 30");
-        }
-        idleSuspendMinutes = n;
-      }
-      let baseUrl: string | undefined;
-      if (typeof raw.baseUrl === "string" && raw.baseUrl.trim()) {
-        baseUrl = raw.baseUrl.trim();
-        let parsedBaseUrl: URL;
-        try {
-          parsedBaseUrl = new URL(baseUrl);
-        } catch {
-          throw new Error("Config invalid: provider.baseUrl must be a valid URL for the instabox provider");
-        }
-        const localDev = parsedBaseUrl.protocol === "http:" && (parsedBaseUrl.hostname === "localhost" || parsedBaseUrl.hostname === "127.0.0.1");
-        if (parsedBaseUrl.protocol !== "https:" && !localDev) {
-          throw new Error("Config invalid: provider.baseUrl must use https:// (http:// is allowed only for localhost/127.0.0.1)");
-        }
-      }
-      provider = {
-        type: "instabox",
-        apiKey,
-        ...(baseUrl ? { baseUrl } : {}),
-        ...(typeof raw.templateId === "string" && raw.templateId.trim() ? { templateId: raw.templateId.trim() } : {}),
-        ...(portAccess ? { portAccess } : {}),
-        ...(Object.keys(sizeMap).length > 0 ? { sizeMap } : {}),
-        ...(idleSuspendMinutes !== undefined ? { idleSuspendMinutes } : {}),
-      };
-    } else if (parsed.provider.type === "boat-api") {
-      const raw = parsed.provider as Record<string, unknown>;
-      const optEnv = (field: unknown, envKey: string): string | undefined => {
-        const s = typeof field === "string" ? field.trim() : "";
-        const val = s && !/^\$\{[A-Z0-9_]+\}$/.test(s) ? s : (process.env[envKey] ?? "").trim();
-        return val || undefined;
-      };
-      const clientId = optEnv(raw.clientId, "BOAT_OAUTH_CLIENT_ID");
-      const clientSecret = optEnv(raw.clientSecret, "BOAT_OAUTH_CLIENT_SECRET");
-      const apiKey = optEnv(raw.apiKey, "BOAT_API_KEY");
-      provider = {
-        type: "boat-api",
-        ...(clientId ? { clientId } : {}),
-        ...(clientSecret ? { clientSecret } : {}),
-        ...(typeof raw.redirectUri === "string" && raw.redirectUri.trim() ? { redirectUri: raw.redirectUri.trim() } : {}),
-        ...(Array.isArray(raw.scopes) ? { scopes: raw.scopes.map(String) } : {}),
-        ...(apiKey ? { apiKey } : {}),
-        ...(typeof raw.org === "string" && raw.org.trim() ? { org: raw.org.trim() } : {}),
-        ...(typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? { baseUrl: raw.baseUrl.trim() } : {}),
-        ...(typeof raw.oauthBaseUrl === "string" && raw.oauthBaseUrl.trim() ? { oauthBaseUrl: raw.oauthBaseUrl.trim() } : {}),
-      };
-    } else {
-      provider = { type: "boat" };
-    }
-  }
+  const provider = parseProviderConfig(parsed.provider, "provider");
+  const environments = parseEnvironmentsConfig((parsed as Record<string, unknown>).environments, {
+    stateDir,
+    controlHost,
+    llmProxy,
+    extraLlmProxies,
+    mcpProxy,
+    rootT3: t3,
+    rootBoat: boat,
+  });
 
   let selfUpdate: SelfUpdateConfig | undefined;
   if (parsed.selfUpdate && typeof parsed.selfUpdate === "object") {
@@ -1216,11 +1918,13 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
   const git = parseGitIdentityConfig(parsed.git, "git");
 
   const slots = Array.isArray(parsed.slots) ? parsed.slots : [];
-  if (slots.length === 0 && !hub) {
-    throw new Error("Config must define at least one slot in `slots` or configure `hub`");
+  if (slots.length === 0 && !hub && !environments) {
+    throw new Error("Config must define at least one slot in `slots` or configure `hub`/`environments`");
   }
   const seen = new Set<string>();
-  const desktopProxyEnabled = hub?.preview?.mode === "desktop-proxy";
+  const desktopProxyEnabled =
+    hub?.preview?.mode === "desktop-proxy" ||
+    Object.values(environments ?? {}).some((env) => env.preview?.mode === "desktop-proxy");
   for (const s of slots) {
     if (!s?.name || !SLOT_NAME_RE.test(s.name)) {
       throw new Error(`Invalid slot name "${s?.name}". Use lowercase alphanumeric + hyphens.`);
@@ -1294,7 +1998,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     }
   }
 
-  return {
+  const resolvedConfig: SentinelConfig = {
     domain,
     controlHost,
     listenHost,
@@ -1310,6 +2014,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     extraLlmProxies,
     mcpProxy,
     hub,
+    ...(environments ? { environments } : {}),
     provider,
     selfUpdate,
     agentConfig,
@@ -1319,6 +2024,9 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     slots,
     projects,
   };
+  // Resolving applies per-environment isolation defaults and rejects shared-account prefix/snapshot collisions.
+  if (environments) resolveEnvironmentConfigs(resolvedConfig);
+  return resolvedConfig;
 }
 
 function parseTcpPort(val: unknown, name: string): number {
@@ -1413,6 +2121,10 @@ function validateAutoUpsizeConfig(raw: unknown, name: string): void {
     throw new Error(`Config "${name}" must be an object or false`);
   }
   const cfg = raw as Record<string, unknown>;
+  const allowed = new Set(["to", "minAvailableMemPct", "minLoadPerCpu", "highLoadPerCpu", "sustainSecs", "onOomKill", "autoContinue"]);
+  for (const key of Object.keys(cfg)) {
+    if (!allowed.has(key)) throw new Error(`Config "${name}.${key}" is not a known autoUpsize setting`);
+  }
   requireString(cfg.to, `${name}.to`);
 
   const numberField = (key: "minAvailableMemPct" | "minLoadPerCpu" | "highLoadPerCpu" | "sustainSecs"): number | undefined => {

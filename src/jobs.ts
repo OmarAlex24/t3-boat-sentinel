@@ -7,6 +7,8 @@ export interface JobRecord {
   kind: "spawn" | "bake" | "wake" | "reset";
   status: JobStatus;
   idempotencyKey?: string;
+  /** Owning environment in multi-environment Sentinel processes. */
+  envId?: string;
   createdAt: string;
   finishedAt?: string;
   result?: unknown;
@@ -26,9 +28,11 @@ export class JobManager {
     kind: JobRecord["kind"],
     fn: () => Promise<unknown>,
     idempotencyKey?: string,
+    envId?: string,
   ): JobRecord {
+    const scope = `${envId ?? "default"}:${kind}:${idempotencyKey ?? ""}`;
     if (idempotencyKey) {
-      const existingId = this.byIdempotencyKey.get(`${kind}:${idempotencyKey}`);
+      const existingId = this.byIdempotencyKey.get(scope);
       const existing = existingId ? this.jobs.get(existingId) : undefined;
       if (existing && existing.status !== "failed") {
         return existing;
@@ -41,11 +45,12 @@ export class JobManager {
       kind,
       status: "running",
       idempotencyKey,
+      ...(envId ? { envId } : {}),
       createdAt: new Date().toISOString(),
     };
     this.jobs.set(id, record);
     if (idempotencyKey) {
-      this.byIdempotencyKey.set(`${kind}:${idempotencyKey}`, id);
+      this.byIdempotencyKey.set(scope, id);
     }
     this.prune();
 
@@ -90,7 +95,7 @@ export class JobManager {
       if (job.status !== "running") {
         this.jobs.delete(id);
         if (job.idempotencyKey) {
-          this.byIdempotencyKey.delete(`${job.kind}:${job.idempotencyKey}`);
+          this.byIdempotencyKey.delete(`${job.envId ?? "default"}:${job.kind}:${job.idempotencyKey}`);
         }
       }
     }

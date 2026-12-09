@@ -1,0 +1,1149 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadConfig, namespacedProjectSnapshotName, resolveEnvironmentConfigs, type SentinelConfig } from "./config.ts";
+import { createSentinelServer, controlPathWithEnv, hubT3VersionWarning, parseControlCliArgs, type SentinelServerHandle } from "./index.ts";
+import { INSTABOX_MISSING_KEY_MESSAGE } from "./providers/instabox.ts";
+import type { CreateSandboxOptions, ExecResult, SandboxInfo, SandboxProvider } from "./providers/types.ts";
+import { REPO_SYNC_MARKER } from "./repo-sync.ts";
+import { HubPortGateway } from "./hub-port-gateway.ts";
+import { handleMcpRequest } from "./mcp.ts";
+import { JobManager } from "./jobs.ts";
+import { StateStore } from "./state.ts";
+
+const RUN_PROVISION = "bash ~/.t3-sentinel/provision-base.sh";
+const tempDirs: string[] = [];
+const cleanups: Array<() => void> = [];
+
+afterEach(() => {
+  while (cleanups.length) cleanups.pop()!();
+  while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+function tempDir(prefix = "t3-multi-env-test-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeYaml(text: string): string {
+  const path = join(tempDir("t3-multi-env-yaml-"), "sentinel.yaml");
+  writeFileSync(path, text);
+  return path;
+}
+
+function baseYaml(environments: string): string {
+  const hasEnvironments = environments.trimStart().startsWith("environments:");
+  return `domain: example.com
+controlHost: ctrl.example.com
+listenPort: 0
+stateDir: ${join(tempDir(), "state")}
+controlSecret: secret
+t3: { version: 0.1.0, channel: stable }
+boat:
+  defaultSize: default
+  baseSnapshot: base-t3
+  sleepAfterSecs: 600
+  archiveGraceSecs: 20
+  deleteWhen: archived
+  archiveAction: delete
+  settleAction: park
+  reaperIntervalSecs: 300
+  maxSleepingHours: 0
+  sandboxPrefix: t3s-
+slots: []
+projects: {}
+hub: ${hasEnvironments ? "{ label: Defaults, maxSandboxes: 7 }" : "{ host: hub-defaults.example.com, label: Defaults, maxSandboxes: 7 }"}
+${environments}`;
+}
+
+
+async function until(cond: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const started = Date.now();
+  while (!cond()) {
+    if (Date.now() - started > timeoutMs) throw new Error("condition not met in time");
+    await Bun.sleep(20);
+  }
+}
+
+function authSession() {
+  return {
+    authenticated: true,
+    auth: {
+      policy: "remote-reachable",
+      bootstrapMethods: ["one-time-token"],
+      sessionMethods: ["bearer-access-token"],
+      sessionCookieName: "t3_session",
+    },
+    scopes: ["orchestration:read", "orchestration:operate"],
+    permissions: ["orchestration:read", "orchestration:operate"],
+  };
+}
+
+class MiniProvider implements SandboxProvider {
+  readonly capabilities = new Set(["pause", "snapshots"] as const);
+  readonly creates: CreateSandboxOptions[] = [];
+  readonly deleted: string[] = [];
+  readonly savedSnapshots: Array<{ id: string; name: string }> = [];
+  private next = 0;
+  private sandboxes = new Map<string, SandboxInfo>();
+  saveGate: Promise<void> | null = null;
+
+  constructor(
+    readonly name: string,
+    private readonly upstreamUrl: string,
+  ) {}
+
+  async create(opts: CreateSandboxOptions): Promise<string> {
+    this.creates.push({ ...opts });
+    const id = `${this.name}-sb-${++this.next}`;
+    this.sandboxes.set(id, { id, name: opts.name, state: "running" });
+    return id;
+  }
+  async info(id: string): Promise<SandboxInfo> {
+    return this.sandboxes.get(id) ?? { id, state: "deleted" };
+  }
+  async list(): Promise<SandboxInfo[]> {
+    return Array.from(this.sandboxes.values());
+  }
+  async delete(id: string): Promise<void> {
+    this.deleted.push(id);
+    this.sandboxes.delete(id);
+  }
+  async exposePort(): Promise<{ url: string }> {
+    return { url: this.upstreamUrl };
+  }
+  async exec(_id: string, script: string): Promise<ExecResult> {
+    if (script.includes(REPO_SYNC_MARKER)) {
+      return { exitCode: 0, stdout: JSON.stringify({ status: "skipped", reason: "not-a-repository" }), stderr: "" };
+    }
+    if (script.includes(RUN_PROVISION)) {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          environmentId: `${this.name}-written-env`,
+          descriptor: {
+            environmentId: `${this.name}-written-env`,
+            label: this.name,
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.1.0",
+            orchestrationProtocolVersion: 2,
+            capabilities: { repositoryIdentity: true },
+          },
+          authSession: authSession(),
+          upstreamToken: `${this.name}-upstream-token`,
+          t3Version: "t3 v0.1.0",
+        }),
+        stderr: "",
+      };
+    }
+    if (script.includes("BAKE_CLEAN=1")) {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          t3Version: "t3 v0.1.0",
+          descriptor: {
+            environmentId: `${this.name}-template-env`,
+            label: this.name,
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.1.0",
+            orchestrationProtocolVersion: 2,
+            capabilities: { repositoryIdentity: true },
+          },
+          authSession: authSession(),
+          cleaned: true,
+        }),
+        stderr: "",
+      };
+    }
+    return { exitCode: 0, stdout: "", stderr: "" };
+  }
+  async execOk(id: string, script: string): Promise<string> {
+    const result = await this.exec(id, script);
+    if (result.exitCode !== 0) throw new Error(result.stderr);
+    return result.stdout;
+  }
+  async upload(): Promise<void> {}
+  async pause(id: string): Promise<void> {
+    const sb = this.sandboxes.get(id);
+    if (sb) sb.state = "stopped";
+  }
+  async resume(id: string): Promise<"resumed"> {
+    const sb = this.sandboxes.get(id);
+    if (sb) sb.state = "running";
+    return "resumed";
+  }
+  async saveSnapshot(id: string, name: string): Promise<void> {
+    if (this.saveGate) await this.saveGate;
+    this.savedSnapshots.push({ id, name });
+  }
+  async listSnapshots(): Promise<string[]> {
+    return this.name.includes("instabox") ? ["base-t3-instabox", namespacedProjectSnapshotName("instabox", "my-app", "env-my-app")] : ["base-t3", "env-my-app"];
+  }
+}
+
+function startFakeVm(tag: string) {
+  const seenMethods: Array<{ tag: string; payload: unknown }> = [];
+  const projectId = `vm-project-${tag}`;
+  const projectRow = {
+    id: projectId,
+    title: "my-app",
+    workspaceRoot: "/home/user/my-app",
+    defaultModelSelection: null,
+    scripts: [],
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    deletedAt: null,
+  };
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req, srv) {
+      const url = new URL(req.url);
+      if (url.pathname === "/ws" && req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+        srv.upgrade(req);
+        return undefined;
+      }
+      if (url.pathname === "/api/orchestration/shell") {
+        return Response.json({ projects: [projectRow], threads: [] });
+      }
+      if (url.pathname === "/api/projects/mutate" && req.method === "POST") return Response.json({ ok: true });
+      return Response.json({ ok: true, tag });
+    },
+    websocket: {
+      message(ws, raw) {
+        const frame = JSON.parse(String(raw)) as { _tag?: string; id?: string; tag?: string; payload?: Record<string, unknown> };
+        if (frame._tag === "Ping") return void ws.send(JSON.stringify({ _tag: "Pong" }));
+        if (frame._tag !== "Request" || !frame.id || !frame.tag) return;
+        seenMethods.push({ tag: frame.tag, payload: frame.payload });
+        if (frame.tag === "orchestration.subscribeShell") {
+          ws.send(JSON.stringify({
+            _tag: "Chunk",
+            requestId: frame.id,
+            values: [{ kind: "snapshot", snapshot: { schemaVersion: 2, snapshotSequence: 1, projects: [projectRow], threads: [], archivedThreads: [] } }],
+          }));
+          return;
+        }
+        if (frame.tag === "subscribeServerConfig") {
+          ws.send(JSON.stringify({
+            _tag: "Chunk",
+            requestId: frame.id,
+            values: [{ version: 1, type: "snapshot", config: { providers: [], settings: {} } }],
+          }));
+          return;
+        }
+        if (frame.tag === "subscribeServerLifecycle") {
+          ws.send(JSON.stringify({ _tag: "Chunk", requestId: frame.id, values: [{ version: 1, sequence: 1, type: "ready", payload: {} }] }));
+          return;
+        }
+        if (frame.tag === "server.getConfig") {
+          ws.send(JSON.stringify({ _tag: "Exit", requestId: frame.id, exit: { _tag: "Success", value: { providers: [], settings: {} } } }));
+          return;
+        }
+        if (frame.tag === "orchestration.launchThread") {
+          const threadId = String(frame.payload?.threadId);
+          const thread = { id: threadId, projectId, title: String(frame.payload?.title ?? "Chat"), status: "running", worktreePath: `/tmp/${tag}-${threadId}` };
+          ws.send(JSON.stringify({
+            _tag: "Exit",
+            requestId: frame.id,
+            exit: { _tag: "Success", value: { threadId, projection: { thread }, resumed: false, sequence: 2 } },
+          }));
+          ws.send(JSON.stringify({ _tag: "Chunk", requestId: "hub-shell", values: [{ kind: "thread.updated", sequence: 2, location: "active", thread }] }));
+          return;
+        }
+      },
+    },
+  });
+  cleanups.push(() => server.stop(true));
+  return { url: `http://127.0.0.1:${server.port}`, seenMethods, projectId, stop: () => server.stop(true) };
+}
+
+function multiConfig(stateDir: string): SentinelConfig {
+  return {
+    domain: "example.com",
+    controlHost: "ctrl.example.com",
+    listenHost: "127.0.0.1",
+    listenPort: 0,
+    stateDir,
+    controlSecret: "ctrl-secret",
+    t3: { version: "0.1.0", channel: "stable", autoUpdateOnWake: false },
+    boat: {
+      defaultSize: "default",
+      baseSnapshot: "base-t3",
+      sleepAfterSecs: 600,
+      archiveGraceSecs: 20,
+      deleteWhen: "archived",
+      archiveAction: "delete",
+      settleAction: "park",
+      reaperIntervalSecs: 300,
+      maxSleepingHours: 0,
+      sandboxPrefix: "t3s-",
+      injectFiles: [],
+    },
+    wakePolicy: "manual",
+    slots: [],
+    projects: {
+      "my-app": {
+        snapshot: "env-my-app",
+        workdir: "/home/user/my-app",
+        bakeCmd: "true",
+      },
+    },
+    environments: {
+      boat: {
+        default: true,
+        host: "boat.test.local",
+        label: "Boat Env",
+        provider: { type: "boat" },
+        maxSandboxes: 3,
+      },
+      instabox: {
+        host: "instabox.test.local",
+        label: "InstaBox Env",
+        provider: { type: "instabox", apiKey: "test-key" },
+        maxSandboxes: 2,
+      },
+    },
+  } as SentinelConfig;
+}
+
+async function pairAndConnect(handle: SentinelServerHandle, controlHost: string, host: string, env?: string) {
+  const base = `http://127.0.0.1:${handle.server.port}`;
+  const pair = await fetch(`${base}/api/pair${env ? `?env=${env}` : ""}`, {
+    method: "POST",
+    headers: { host: controlHost, authorization: "Bearer ctrl-secret", "content-type": "application/json" },
+    body: JSON.stringify({ slot: "hub" }),
+  });
+  expect(pair.status).toBe(200);
+  const { code } = (await pair.json()) as { code: string };
+  const token = await fetch(`${base}/oauth/token`, {
+    method: "POST",
+    headers: { host, "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ subject_token: code, client_label: `client-${host}` }),
+  });
+  expect(token.status).toBe(200);
+  const { access_token: bearer } = (await token.json()) as { access_token: string };
+  const ticketRes = await fetch(`${base}/api/auth/websocket-ticket/rpc`, {
+    method: "POST",
+    headers: { host, authorization: `Bearer ${bearer}` },
+  });
+  const { ticket } = (await ticketRes.json()) as { ticket: string };
+  const ws = new WebSocket(`ws://127.0.0.1:${handle.server.port}/ws?wsTicket=${ticket}&orchestrationProtocol=2`, {
+    headers: { host },
+  } as unknown as string[]);
+  cleanups.push(() => ws.close());
+  const inbox: Array<Record<string, unknown>> = [];
+  const waiters: Array<() => void> = [];
+  await new Promise<void>((resolve, reject) => {
+    ws.addEventListener("open", () => resolve());
+    ws.addEventListener("error", () => reject(new Error(`ws ${host} failed`)));
+    ws.addEventListener("message", (event) => {
+      inbox.push(JSON.parse(String(event.data)) as Record<string, unknown>);
+      for (const wake of waiters.splice(0)) wake();
+    });
+  });
+  const waitForFrame = async (pred: (frame: Record<string, unknown>) => boolean): Promise<Record<string, unknown>> => {
+    const started = Date.now();
+    while (Date.now() - started < 5_000) {
+      const index = inbox.findIndex(pred);
+      if (index >= 0) return inbox.splice(index, 1)[0];
+      await new Promise<void>((resolve) => {
+        waiters.push(resolve);
+        setTimeout(resolve, 30);
+      });
+    }
+    throw new Error(`timed out waiting for frame on ${host}`);
+  };
+  const request = (id: string, tag: string, payload: unknown = {}) =>
+    ws.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
+  return { ws, bearer, waitForFrame, request };
+}
+
+async function shellProjectId(client: Awaited<ReturnType<typeof pairAndConnect>>): Promise<string> {
+  client.request("shell", "orchestration.subscribeShell");
+  const frame = await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "shell");
+  const values = frame.values as Array<Record<string, unknown>>;
+  const snapshot = values[0].snapshot as Record<string, unknown>;
+  return String((snapshot.projects as Array<Record<string, unknown>>)[0].id);
+}
+
+function launchPayload(threadId: string, projectId: string) {
+  return {
+    commandId: `cmd-${threadId}`,
+    threadId,
+    projectId,
+    title: `Chat ${threadId}`,
+    generateTitle: true,
+    modelSelection: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    workspaceStrategy: { type: "root" },
+    initialMessage: { messageId: `msg-${threadId}`, text: "hello", attachments: [] },
+  };
+}
+
+describe("multi-environment config", () => {
+  const validEnvironments = `environments:
+  boat:
+    default: true
+    host: BOAT.example.com
+    label: Boat
+    provider: { type: boat }
+  instabox:
+    host: instabox.example.com
+    provider: { type: instabox, apiKey: test-key }
+`;
+
+  test("parses Boat + InstaBox environments, resolves isolated state dirs, and inherits hub defaults", () => {
+    const config = loadConfig(writeYaml(baseYaml(validEnvironments)));
+    expect(config.environments?.boat.host).toBe("boat.example.com");
+    const resolved = resolveEnvironmentConfigs(config);
+    expect(resolved).toHaveLength(2);
+    expect(resolved[0]).toMatchObject({ id: "boat", label: "Boat", host: "boat.example.com", isDefault: true });
+    expect(resolved[0].config.stateDir).toBe(config.stateDir);
+    expect(resolved[0].config.provider).toEqual({ type: "boat" });
+    expect(resolved[1]).toMatchObject({ id: "instabox", host: "instabox.example.com", isDefault: false });
+    expect(resolved[1].config.stateDir).toBe(join(config.stateDir, "environments", "instabox"));
+    expect(resolved[1].config.provider?.type).toBe("instabox");
+    expect(resolved[1].config.hub?.maxSandboxes).toBe(7);
+  });
+
+  test("a singleton config resolves as exactly the legacy root environment", () => {
+    const config = loadConfig(writeYaml(baseYaml("provider: { type: boat }\n")));
+    const resolved = resolveEnvironmentConfigs(config);
+    expect(resolved).toHaveLength(1);
+    expect(resolved[0].config).toBe(config);
+    expect(resolved[0]).toMatchObject({ id: "default", isDefault: true, host: "hub-defaults.example.com" });
+  });
+
+  test("rejects duplicate hosts, invalid ids, multiple defaults, duplicate stateDirs, and host collisions", () => {
+    expect(() => loadConfig(writeYaml(baseYaml(validEnvironments.replace("instabox.example.com", "boat.example.com"))))).toThrow(/duplicates/);
+    expect(() => loadConfig(writeYaml(baseYaml(validEnvironments.replace("environments:\n  boat:", "environments:\n  Bad_Id:"))))).toThrow(/Invalid environment id/);
+    expect(() => loadConfig(writeYaml(baseYaml(validEnvironments.replace("host: instabox.example.com", "default: true\n    host: instabox.example.com"))))).toThrow(/at most one environment/);
+    expect(() => loadConfig(writeYaml(baseYaml(validEnvironments.replace("host: instabox.example.com", "host: instabox.example.com\n    stateDir: /same\n").replace("host: BOAT.example.com", "host: BOAT.example.com\n    stateDir: /same"))))).toThrow(/stateDir/);
+    expect(() => loadConfig(writeYaml(baseYaml(validEnvironments.replace("instabox.example.com", "ctrl.example.com"))))).toThrow(/collides/);
+  });
+
+  test("serve startup rejects a missing InstaBox key on a secondary environment before listening", async () => {
+    const cfgPath = writeYaml(baseYaml(validEnvironments.replace("apiKey: test-key", "apiKey: \"\"")));
+    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "index.ts"), "serve"], {
+      cwd: tmpdir(),
+      env: { ...process.env, SENTINEL_CONFIG: cfgPath, INSTABOX_API_KEY: "" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    await Promise.race([proc.exited, Bun.sleep(1_500)]);
+    if (proc.exitCode === null) proc.kill();
+    const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect(proc.exitCode).not.toBe(0);
+    expect(stderr).toContain(INSTABOX_MISSING_KEY_MESSAGE);
+    expect(stdout).not.toContain("listening on");
+  });
+});
+
+describe("multi-environment Sentinel runtime", () => {
+  test("routes HTTP, WebSocket RPC, watchdog, control API, and busy detection by owning environment", async () => {
+    const boatVm = startFakeVm("boatvm");
+    const instaVm = startFakeVm("instavm");
+    const boatProvider = new MiniProvider("boat-mock", boatVm.url);
+    const instaProvider = new MiniProvider("instabox-mock", instaVm.url);
+    const cfg = multiConfig(tempDir());
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: { boat: boatProvider, instabox: instaProvider },
+    });
+    cleanups.push(() => handle.stop());
+    expect(handle.defaultEnvironmentId).toBe("boat");
+    expect(handle.environments.size).toBe(2);
+    expect(handle.state).toBe(handle.environments.get("boat")!.state);
+
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const boatDesc = (await (await fetch(`${base}/.well-known/t3/environment`, { headers: { host: "boat.test.local" } })).json()) as Record<string, unknown>;
+    const instaDesc = (await (await fetch(`${base}/.well-known/t3/environment`, { headers: { host: "instabox.test.local" } })).json()) as Record<string, unknown>;
+    expect(boatDesc.label).toBe("Boat Env");
+    expect(instaDesc.label).toBe("InstaBox Env");
+    expect(boatDesc.environmentId).not.toBe(instaDesc.environmentId);
+
+    const boat = await pairAndConnect(handle, cfg.controlHost, "boat.test.local");
+    const insta = await pairAndConnect(handle, cfg.controlHost, "instabox.test.local", "instabox");
+
+    boat.request("cfg-boat", "server.getConfig");
+    insta.request("cfg-insta", "server.getConfig");
+    expect(((await boat.waitForFrame((f) => f._tag === "Exit" && f.requestId === "cfg-boat")).exit as Record<string, unknown>)._tag).toBe("Success");
+    expect(((await insta.waitForFrame((f) => f._tag === "Exit" && f.requestId === "cfg-insta")).exit as Record<string, unknown>)._tag).toBe("Success");
+
+    const boatProject = await shellProjectId(boat);
+    boat.request("launch-boat", "orchestration.launchThread", launchPayload("thread-boat", boatProject));
+    expect(((await boat.waitForFrame((f) => f._tag === "Exit" && f.requestId === "launch-boat")).exit as Record<string, unknown>)._tag).toBe("Success");
+    await until(() => boatProvider.creates.length === 1 && boatVm.seenMethods.some((m) => m.tag === "orchestration.launchThread"));
+    expect(instaProvider.creates).toHaveLength(0);
+    expect(instaVm.seenMethods.some((m) => m.tag === "orchestration.launchThread")).toBe(false);
+
+    const instaProject = await shellProjectId(insta);
+    insta.request("launch-insta", "orchestration.launchThread", launchPayload("thread-insta", instaProject));
+    expect(((await insta.waitForFrame((f) => f._tag === "Exit" && f.requestId === "launch-insta")).exit as Record<string, unknown>)._tag).toBe("Success");
+    await until(() => instaProvider.creates.length === 1 && instaVm.seenMethods.some((m) => m.tag === "orchestration.launchThread"));
+    expect(boatProvider.creates).toHaveLength(1);
+    expect(boatVm.seenMethods.filter((m) => m.tag === "orchestration.launchThread")).toHaveLength(1);
+    expect(instaVm.seenMethods.filter((m) => m.tag === "orchestration.launchThread")).toHaveLength(1);
+
+    const shellBoat = await fetch(`${base}/api/orchestration/shell`, { headers: { host: "boat.test.local", authorization: `Bearer ${boat.bearer}` } });
+    const shellInsta = await fetch(`${base}/api/orchestration/shell`, { headers: { host: "instabox.test.local", authorization: `Bearer ${insta.bearer}` } });
+    expect(shellBoat.status).toBe(200);
+    expect(shellInsta.status).toBe(200);
+    expect(JSON.stringify(await shellBoat.json())).toContain("thread-boat");
+    expect(JSON.stringify(await shellInsta.json())).toContain("thread-insta");
+
+    const authHeaders = { host: cfg.controlHost, authorization: "Bearer ctrl-secret" };
+    const statusDefault = (await (await fetch(`${base}/api/status`, { headers: authHeaders })).json()) as Record<string, unknown>;
+    expect(statusDefault.activeEnvironmentId).toBe("boat");
+    expect((statusDefault.environments as unknown[]).length).toBe(2);
+    const statusInsta = (await (await fetch(`${base}/api/status?env=instabox`, { headers: authHeaders })).json()) as Record<string, unknown>;
+    expect(statusInsta.activeEnvironmentId).toBe("instabox");
+    expect((statusInsta.hub as Record<string, unknown>).label).toBe("InstaBox Env");
+    const unknown = await fetch(`${base}/api/status?env=nope`, { headers: authHeaders });
+    expect(unknown.status).toBe(400);
+    expect(((await unknown.json()) as { error: string }).error).toContain("Unknown environment: nope");
+    const health = (await (await fetch(`${base}/health`, { headers: { host: cfg.controlHost } })).json()) as Record<string, unknown>;
+    expect(health).toEqual({ ok: true, secretsMode: "standalone" });
+
+    const boatSb = handle.environments.get("boat")!.state.listHubSandboxes()[0];
+    const instaSb = handle.environments.get("instabox")!.state.listHubSandboxes()[0];
+    const wrongWatchdog = await fetch(`${base}/internal/watchdog`, {
+      method: "POST",
+      headers: { host: cfg.controlHost, authorization: `Bearer ${instaSb.watchdogSecret}`, "content-type": "application/json" },
+      body: JSON.stringify({ slot: `hub:${boatSb.sandboxId}`, sandboxId: boatSb.sandboxId, event: "heartbeat" }),
+    });
+    expect(wrongWatchdog.status).toBe(401);
+    const rightWatchdog = await fetch(`${base}/internal/watchdog`, {
+      method: "POST",
+      headers: { host: cfg.controlHost, authorization: `Bearer ${boatSb.watchdogSecret}`, "content-type": "application/json" },
+      body: JSON.stringify({ slot: `hub:${boatSb.sandboxId}`, sandboxId: boatSb.sandboxId, event: "heartbeat" }),
+    });
+    expect(rightWatchdog.status).toBe(200);
+    expect(((await rightWatchdog.json()) as { accepted?: boolean }).accepted).toBe(true);
+
+    let releaseSave!: () => void;
+    instaProvider.saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    const bake = handle.environments.get("instabox")!.lifecycle.bake("base");
+    const started = Date.now();
+    while (!instaProvider.creates.some((c) => c.name.includes("t3-instabox-bake-base")) && Date.now() - started < 3_000) await Bun.sleep(10);
+    expect(instaProvider.creates.some((c) => c.name.includes("t3-instabox-bake-base"))).toBe(true);
+    while (!instaProvider.savedSnapshots.length && Date.now() - started < 3_000) await Bun.sleep(10);
+    releaseSave();
+    await bake;
+    expect(instaProvider.savedSnapshots.some((snap) => snap.name === "base-t3-instabox")).toBe(true);
+  }, 20_000);
+});
+
+
+describe("adversarial review regression coverage", () => {
+  const envs = `environments:
+  boat:
+    default: true
+    host: boat.example.com
+    provider: { type: boat }
+  instabox:
+    host: instabox.example.com
+    provider: { type: instabox, apiKey: test-key }
+`;
+  const envsBothBoat = envs.replace("type: instabox, apiKey: test-key", "type: boat");
+
+  test("L1 rejects root provider/hub.host with environments while hostless root hub supplies shared defaults", () => {
+    expect(() => loadConfig(writeYaml(baseYaml(envs) + "\nprovider: { type: boat }\n"))).toThrow(/root "provider"/);
+    const rootedHub = baseYaml(envs).replace("hub: { label: Defaults, maxSandboxes: 7 }", "hub: { host: dummy.example.com, maxSandboxes: 7 }");
+    expect(() => loadConfig(writeYaml(rootedHub))).toThrow(/root "hub.host"/);
+    const cfg = loadConfig(writeYaml(baseYaml(envs)));
+    expect(cfg.hub?.host).toBeUndefined();
+    const resolved = resolveEnvironmentConfigs(cfg);
+    expect(resolved.map((env) => env.config.hub?.maxSandboxes)).toEqual([7, 7]);
+  });
+
+  test("L4 rejects host ports and unknown provider types; hubT3VersionWarning inspects every environment", () => {
+    expect(() => loadConfig(writeYaml(baseYaml(envs.replace("host: instabox.example.com", "host: instabox.example.com:443"))))).toThrow(/without a :port/);
+    expect(() => loadConfig(writeYaml(baseYaml(envs.replace("type: instabox", "type: mystery"))))).toThrow(/Valid provider types/);
+    expect(() => loadConfig(writeYaml(baseYaml("provider: { type: mystery }\n")))).toThrow(/Valid provider types/);
+    const warned = loadConfig(writeYaml(baseYaml(envs.replace("provider: { type: instabox, apiKey: test-key }", "provider: { type: instabox, apiKey: test-key }\n    t3: { version: latest }"))));
+    expect(hubT3VersionWarning(warned)).toContain("instabox");
+  });
+
+  test("M4 runs per-environment boat and t3 overrides through full validation", () => {
+    const withOverride = (override: string) => baseYaml(envs.replace("provider: { type: instabox, apiKey: test-key }", `provider: { type: instabox, apiKey: test-key }\n    ${override}`));
+    expect(() => loadConfig(writeYaml(withOverride("t3: { persistProviderSessions: ['../../escape'] }")))).toThrow(/Invalid provider instance ID/);
+    expect(() => loadConfig(writeYaml(withOverride("boat: { sandboxPrefix: '' }")))).toThrow(/sandboxPrefix/);
+    expect(() => loadConfig(writeYaml(withOverride("boat: { injectFiles: [{ from: '~/.ssh/id_ed25519', to: '/tmp/key' }] }")))).toThrow(/SSH private keys/);
+    expect(() => loadConfig(writeYaml(withOverride("t3: { channel: bogus }")))).toThrow(/channel/);
+    expect(() => loadConfig(writeYaml(withOverride("boat: { sleepAfterSecs: nope }")))).toThrow(/sleepAfterSecs/);
+    expect(() => loadConfig(writeYaml(withOverride("boat: { hostVisibility: sideways }")))).toThrow(/hostVisibility/);
+    expect(() => loadConfig(writeYaml(withOverride("boat: { autoUpsize: { to: large, wat: 1 } }")))).toThrow(/autoUpsize\.wat/);
+  });
+
+  test("H1 derives isolated non-default namespaces and rejects empty, overlapping prefixes and duplicate snapshots", () => {
+    const cfg = loadConfig(writeYaml(baseYaml(envsBothBoat)));
+    const resolved = resolveEnvironmentConfigs(cfg);
+    expect(resolved[0].config.boat.sandboxPrefix).toBe("t3s-");
+    expect(resolved[0].config.boat.baseSnapshot).toBe("base-t3");
+    expect(resolved[1].config.boat.sandboxPrefix).toBe("t3-instabox-");
+    expect(resolved[1].config.boat.baseSnapshot).toBe("base-t3-instabox");
+
+    const explicit = (text: string) => envsBothBoat.replace("host: instabox.example.com\n    provider: { type: boat }", `host: instabox.example.com\n    provider: { type: boat }\n    boat: { ${text} }`);
+    expect(() => loadConfig(writeYaml(baseYaml(explicit("sandboxPrefix: t3s-"))))).toThrow(/overlapping sandbox prefixes/);
+    expect(() => loadConfig(writeYaml(baseYaml(explicit("sandboxPrefix: ''"))))).toThrow(/sandboxPrefix/);
+    expect(() => loadConfig(writeYaml(baseYaml(explicit("baseSnapshot: base-t3"))))).toThrow(/baseSnapshot/);
+
+    const withProject = baseYaml(envsBothBoat).replace(
+      "projects: {}",
+      "projects:\n  my-app:\n    snapshot: env-my-app\n    workdir: /home/user/my-app\n  custom:\n    snapshot: custom-golden\n    workdir: /home/user/custom\n  scratch:\n    snapshot: base-t3\n    workdir: /home/user\n",
+    );
+    const projectResolved = resolveEnvironmentConfigs(loadConfig(writeYaml(withProject)));
+    expect(projectResolved[0].config.projects["my-app"].snapshot).toBe("env-my-app");
+    expect(projectResolved[0].config.projects.custom.snapshot).toBe("custom-golden");
+    expect(projectResolved[0].config.projects.scratch.snapshot).toBe("base-t3");
+    for (const projectName of ["my-app", "custom"] as const) {
+      const snapshot = projectResolved[1].config.projects[projectName].snapshot;
+      expect(snapshot).toMatch(/^senv-\d{2}-instabox-[0-9a-f]{4}-[0-9a-f]{8}-[a-z0-9-]+$/);
+      expect(snapshot.length).toBeLessThanOrEqual(113);
+      expect(snapshot.startsWith("env-")).toBe(false);
+      expect(projectResolved[0].config.projects[projectName].snapshot).not.toBe(snapshot);
+    }
+    expect(projectResolved[1].config.projects["my-app"].snapshot).toContain("-my-app");
+    expect(projectResolved[1].config.projects.custom.snapshot).toContain("-custom-golden");
+    expect(projectResolved[1].config.projects.scratch.snapshot).toBe("base-t3-instabox");
+
+    const dynamicState = new StateStore(tempDir(), projectResolved[1].config, { projectSnapshotNamespace: "instabox" });
+    const stored = dynamicState.addDynamicProject("dynamic-app", { snapshot: "env-dynamic-app", workdir: "/home/user/dynamic-app" });
+    expect(stored.snapshot).toBe(namespacedProjectSnapshotName("instabox", "dynamic-app", "env-dynamic-app"));
+    expect(dynamicState.getAllProjects(projectResolved[1].config)["dynamic-app"].snapshot).toBe(stored.snapshot);
+    expect(stored.snapshot).not.toBe("env-instabox-dynamic-app");
+  });
+
+  test("N1 rejects cross-environment project snapshots colliding with each other or another environment's base snapshot", () => {
+    const collisions = `environments:
+  boat:
+    default: true
+    host: boat.example.com
+    provider: { type: boat }
+  dev:
+    host: dev.example.com
+    provider: { type: boat }
+`;
+    const projects = `projects:
+  app:
+    snapshot: env-app
+    workdir: /home/user/app
+  dev-app:
+    snapshot: env-dev-app
+    workdir: /home/user/dev-app
+`;
+    const resolved = resolveEnvironmentConfigs(loadConfig(writeYaml(baseYaml(collisions).replace("projects: {}", projects))));
+    expect(resolved[0].config.projects["dev-app"].snapshot).toBe("env-dev-app");
+    expect(resolved[1].config.projects.app.snapshot).not.toBe("env-dev-app");
+    expect(resolved[1].config.projects.app.snapshot).toMatch(/^senv-/);
+
+    const baseCollision = baseYaml(collisions).replace("projects: {}", "projects:\n  bad:\n    snapshot: base-t3-dev\n    workdir: /home/user/bad\n");
+    expect(() => loadConfig(writeYaml(baseCollision))).toThrow(/baseSnapshot/);
+
+    const crafted = namespacedProjectSnapshotName("dev", "app", "env-app");
+    const projectCollision = baseYaml(collisions).replace("projects: {}", `projects:\n  bad:\n    snapshot: ${crafted}\n    workdir: /home/user/bad\n`);
+    expect(() => loadConfig(writeYaml(projectCollision))).toThrow(/both resolve to snapshot/);
+  });
+
+  test("N4 auto-derives non-overlapping hashed sandbox prefixes for staging and staging-eu", () => {
+    const stagingEnvs = `environments:
+  boat:
+    default: true
+    host: boat.example.com
+    provider: { type: boat }
+  staging:
+    host: staging.example.com
+    provider: { type: boat }
+  staging-eu:
+    host: staging-eu.example.com
+    provider: { type: boat }
+`;
+    const resolved = resolveEnvironmentConfigs(loadConfig(writeYaml(baseYaml(stagingEnvs))));
+    const staging = resolved.find((env) => env.id === "staging")!.config.boat.sandboxPrefix;
+    const stagingEu = resolved.find((env) => env.id === "staging-eu")!.config.boat.sandboxPrefix;
+    expect(staging).toMatch(/^t3-staging-[0-9a-f]{4}-$/);
+    expect(stagingEu).toMatch(/^t3-staging-eu-[0-9a-f]{4}-$/);
+    expect(staging.startsWith(stagingEu) || stagingEu.startsWith(staging)).toBe(false);
+
+    const explicitOverlap = stagingEnvs.replace(
+      "host: staging.example.com\n    provider: { type: boat }",
+      "host: staging.example.com\n    provider: { type: boat }\n    boat: { sandboxPrefix: t3-staging- }",
+    ).replace(
+      "host: staging-eu.example.com\n    provider: { type: boat }",
+      "host: staging-eu.example.com\n    provider: { type: boat }\n    boat: { sandboxPrefix: t3-staging-eu-x- }",
+    );
+    expect(() => loadConfig(writeYaml(baseYaml(explicitOverlap)))).toThrow(/t3a-.*t3b-/);
+  });
+
+  test("H2 keeps slots only on the explicit default environment even when it is not first", () => {
+    const reordered = `environments:
+  instabox:
+    host: instabox.example.com
+    provider: { type: instabox, apiKey: test-key }
+  boat:
+    default: true
+    host: boat.example.com
+    provider: { type: boat }
+`;
+    const yaml = baseYaml(reordered).replace("slots: []", "slots:\n  - name: boat-1\n    label: Boat One\n");
+    const resolved = resolveEnvironmentConfigs(loadConfig(writeYaml(yaml)));
+    const boat = resolved.find((env) => env.id === "boat")!;
+    const instabox = resolved.find((env) => env.id === "instabox")!;
+    expect(boat.isDefault).toBe(true);
+    expect(boat.config.slots).toHaveLength(1);
+    expect(instabox.config.slots).toEqual([]);
+  });
+
+  test("M5 parses CLI --env forms, rejects missing values and unknown flags, and MCP forwards env", async () => {
+    expect(parseControlCliArgs("token", ["hub", "--env", "instabox"])).toMatchObject({ args: ["hub"], env: "instabox" });
+    expect(parseControlCliArgs("token", ["hub", "--env=instabox"])).toMatchObject({ args: ["hub"], env: "instabox" });
+    expect(() => parseControlCliArgs("token", ["--env"])).toThrow(/Missing value/);
+    expect(() => parseControlCliArgs("token", ["--bogus"])).toThrow(/Unknown flag/);
+    expect(() => parseControlCliArgs("serve", ["--env", "instabox"])).toThrow(/--env is not supported/);
+    expect(() => parseControlCliArgs("self-update", ["--env=instabox"])).toThrow(/--env is not supported/);
+    expect(controlPathWithEnv("/api/status", "instabox")).toBe("/api/status?env=instabox");
+
+    const calls: Array<{ path: string; body?: Record<string, unknown> }> = [];
+    const api = {
+      async call(path: string, body?: Record<string, unknown>) {
+        calls.push({ path, ...(body ? { body } : {}) });
+        return { ok: true };
+      },
+    };
+    await handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "sentinel_status", arguments: { env: "instabox" } } }, api);
+    await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "sentinel_spawn", arguments: { project: "my-app", env: "instabox" } } }, api);
+    expect(calls[0].path).toBe("/api/status?env=instabox");
+    expect(calls[1].path).toBe("/api/spawn?env=instabox");
+    expect(calls[1].body?.env).toBe("instabox");
+  });
+
+  test("M2 scopes idempotency keys and job records by environment", async () => {
+    const jobs = new JobManager();
+    const a = jobs.start("bake", async () => "a", "same-key", "boat");
+    const b = jobs.start("bake", async () => "b", "same-key", "instabox");
+    const again = jobs.start("bake", async () => "again", "same-key", "boat");
+    expect(a.id).not.toBe(b.id);
+    expect(again.id).toBe(a.id);
+    await Bun.sleep(5);
+    const listed = jobs.list();
+    expect(listed.find((job) => job.id === a.id)?.envId).toBe("boat");
+    expect(listed.find((job) => job.id === b.id)?.envId).toBe("instabox");
+  });
+
+  test("L2 isolates preview bootstrap/session tokens and WebSocket upgrades across colliding sandbox ids", async () => {
+    const exposePort = async () => ({ url: "http://127.0.0.1:3000/" });
+    const upgradeCalls: unknown[] = [];
+    const upgradeServer = {
+      upgrade: (_req: Request, options: { data: unknown }) => {
+        upgradeCalls.push(options.data);
+        return true;
+      },
+    };
+    const opts = {
+      domain: "example.com",
+      signingSecret: "secret",
+      exposePort,
+      isSandboxRunning: () => true,
+      secureCookies: false,
+    };
+    const a = new HubPortGateway({ ...opts, envId: "boat" });
+    const b = new HubPortGateway({ ...opts, envId: "instabox" });
+    const aUrl = new URL(a.buildPreviewUrl("same-sandbox", 3000, "/app"));
+    b.buildPreviewUrl("same-sandbox", 3000, "/app"); // same sandbox slug mapping without slug salts: the HMAC key must be the isolation boundary
+
+    const cross = await b.handleHttp(new Request(aUrl, { headers: { host: aUrl.host } }), upgradeServer);
+    expect(cross?.status).toBe(401);
+
+    const valid = await a.handleHttp(new Request(aUrl, { headers: { host: aUrl.host } }), upgradeServer);
+    expect(valid?.status).toBe(302);
+    const cookie = valid?.headers.get("set-cookie")?.split(";")[0];
+    expect(cookie).toBeTruthy();
+    const wsReq = new Request(`${aUrl.origin}/socket`, {
+      headers: { host: aUrl.host, cookie: cookie!, upgrade: "websocket", connection: "Upgrade" },
+    });
+    const wsResponse = await a.handleHttp(wsReq, upgradeServer);
+    expect(wsResponse).toBeUndefined();
+    expect(upgradeCalls).toHaveLength(1);
+
+    const crossWs = await b.handleHttp(wsReq, upgradeServer);
+    expect(crossWs?.status).toBe(401);
+    expect(upgradeCalls).toHaveLength(1);
+  });
+});
+
+describe("multi-environment runtime adversarial regressions", () => {
+  test("H1 reaper never deletes another environment's sandbox on a shared provider account", async () => {
+    const vm = startFakeVm("shared-reaper");
+    const sharedProvider = new MiniProvider("shared", vm.url);
+    const cfg = multiConfig(tempDir());
+    cfg.environments!.instabox.provider = { type: "boat" };
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: { boat: sharedProvider, instabox: sharedProvider },
+    });
+    cleanups.push(() => handle.stop());
+
+    const victimId = await sharedProvider.create({ name: "t3s-victim", size: "default", fromSnapshot: "base-t3" });
+    const orphanId = await sharedProvider.create({ name: "t3s-orphan", size: "default", fromSnapshot: "base-t3" });
+    handle.environments.get("instabox")!.state.setHubSandbox({
+      sandboxId: victimId,
+      project: "my-app",
+      hubProjectId: "hub-project",
+      vmProjectId: "vm-project",
+      snapshot: "env-instabox-my-app",
+      size: "default",
+      upstreamUrl: vm.url,
+      upstreamToken: "token",
+      watchdogSecret: "watchdog",
+      llmToken: null,
+      klavAgentName: null,
+      threadIds: [],
+      worktreePaths: [],
+      phase: "running",
+      createdAt: new Date().toISOString(),
+      lastActiveAt: new Date().toISOString(),
+      lastHeartbeatAt: null,
+      sleepingSince: null,
+    });
+
+    await handle.environments.get("boat")!.lifecycle.reaperTick();
+    expect(sharedProvider.deleted).toContain(orphanId);
+    expect(sharedProvider.deleted).not.toContain(victimId);
+  });
+
+  test("H2 pairs slots through the explicit default environment while the non-default environment owns none", async () => {
+    const cfg = multiConfig(tempDir());
+    cfg.slots = [{ name: "boat-1", label: "Boat One" }];
+    cfg.environments = {
+      instabox: cfg.environments!.instabox,
+      boat: { ...cfg.environments!.boat, default: true },
+    };
+    const vm = startFakeVm("slots-default");
+    const provider = new MiniProvider("slots-provider", vm.url);
+    const handle = createSentinelServer(cfg, provider, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const headers = { host: cfg.controlHost, authorization: "Bearer ctrl-secret", "content-type": "application/json" };
+    const pairDefault = await fetch(`${base}/api/pair`, { method: "POST", headers, body: JSON.stringify({ slot: "boat-1" }) });
+    expect(pairDefault.status).toBe(200);
+    const pairSecondary = await fetch(`${base}/api/pair?env=instabox`, { method: "POST", headers, body: JSON.stringify({ slot: "boat-1" }) });
+    expect(pairSecondary.status).toBe(400);
+    expect(handle.environments.get("instabox")!.state.listSlots()).toEqual([]);
+  });
+
+  test("M1 and L3 enable dashboard Boat OAuth and use isolated per-environment OAuth managers", async () => {
+    const cfg = multiConfig(tempDir());
+    cfg.environments!.boat.provider = { type: "boat-api", clientId: "boatapp_default" };
+    cfg.environments!.instabox.provider = { type: "boat-api", clientId: "boatapp_secondary" };
+    const handle = createSentinelServer(cfg, undefined, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const managers = handle.boatOAuthByEnv!;
+    expect(managers.get("boat")?.clientId).toBe("boatapp_default");
+    expect(managers.get("instabox")?.clientId).toBe("boatapp_secondary");
+    expect(managers.get("boat")).not.toBe(managers.get("instabox"));
+    expect(managers.get("boat")?.storageStateDir).not.toBe(managers.get("instabox")?.storageStateDir);
+
+    const res = await fetch(`http://127.0.0.1:${handle.server.port}/api/dashboard-auth`, { headers: { host: cfg.controlHost } });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { boatOAuthEnabled: boolean }).boatOAuthEnabled).toBe(true);
+  });
+
+  test("M2 control-plane jobs carry envId and same idempotency keys do not collide across environments", async () => {
+    const vm = startFakeVm("jobs-env");
+    const provider = new MiniProvider("jobs-provider", vm.url);
+    const cfg = multiConfig(tempDir());
+    const handle = createSentinelServer(cfg, provider, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    for (const env of handle.environments.values()) {
+      (env.lifecycle as unknown as { bake: (target: string) => Promise<unknown> }).bake = async (target) => ({ target, snapshot: "fake" });
+    }
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const headers = { host: cfg.controlHost, authorization: "Bearer ctrl-secret", "content-type": "application/json" };
+    const post = (env: string) => fetch(`${base}/api/bake?env=${env}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ target: "base", async: true, idempotencyKey: "same" }),
+    });
+    const [ra, rb] = await Promise.all([post("boat"), post("instabox")]);
+    expect(ra.status).toBe(202);
+    expect(rb.status).toBe(202);
+    const [ja, jb] = [((await ra.json()) as { jobId: string }).jobId, ((await rb.json()) as { jobId: string }).jobId];
+    expect(ja).not.toBe(jb);
+    const list = (await (await fetch(`${base}/api/jobs`, { headers })).json()) as { jobs: Array<{ id: string; envId?: string }> };
+    expect(list.jobs.find((job) => job.id === ja)?.envId).toBe("boat");
+    expect(list.jobs.find((job) => job.id === jb)?.envId).toBe("instabox");
+  });
+
+  test("N1 runtime project registration returns and stores collision-proof resolved snapshots per environment", async () => {
+    const vm = startFakeVm("runtime-projects");
+    const provider = new MiniProvider("runtime-provider", vm.url);
+    const cfg = multiConfig(tempDir());
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: { boat: provider, instabox: provider },
+    });
+    cleanups.push(() => handle.stop());
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const headers = { host: cfg.controlHost, authorization: "Bearer ctrl-secret", "content-type": "application/json" };
+    const post = (body: Record<string, unknown>) => fetch(`${base}/api/projects`, { method: "POST", headers, body: JSON.stringify(body) });
+
+    const secondaryRes = await post({ repo: "owner/runtime-app", name: "runtime-app", bake: false, env: "instabox" });
+    expect(secondaryRes.status).toBe(200);
+    const secondary = (await secondaryRes.json()) as { project: { snapshot: string } };
+    expect(secondary.project.snapshot).toMatch(/^senv-08-instabox-[0-9a-f]{4}-[0-9a-f]{8}-runtime-app$/);
+    expect(secondary.project.snapshot).toBe(handle.environments.get("instabox")!.state.getAllProjects(handle.environments.get("instabox")!.config)["runtime-app"].snapshot);
+
+    const defaultRes = await post({ repo: "owner/default-app", name: "default-app", bake: false });
+    expect(defaultRes.status).toBe(200);
+    const def = (await defaultRes.json()) as { project: { snapshot: string } };
+    expect(def.project.snapshot).toBe("env-default-app");
+    expect(def.project.snapshot).not.toBe(secondary.project.snapshot);
+  });
+
+  test("N2 honors body.env on project deletion and resize, and rejects env on process-wide routes", async () => {
+    const vm = startFakeVm("body-env");
+    const provider = new MiniProvider("body-env-provider", vm.url);
+    const cfg = multiConfig(tempDir());
+    const handle = createSentinelServer(cfg, provider, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const headers = { host: cfg.controlHost, authorization: "Bearer ctrl-secret", "content-type": "application/json" };
+    const project = { snapshot: "env-dynamic-x", workdir: "/home/user/dynamic-x" };
+    handle.environments.get("boat")!.state.addDynamicProject("dynamic-x", project);
+    handle.environments.get("instabox")!.state.addDynamicProject("dynamic-x", project);
+
+    const unknown = await fetch(`${base}/api/projects/dynamic-x`, { method: "DELETE", headers, body: JSON.stringify({ env: "missing" }) });
+    expect(unknown.status).toBe(400);
+    expect(((await unknown.json()) as { error: string }).error).toContain("Unknown environment: missing");
+    const del = await fetch(`${base}/api/projects/dynamic-x`, { method: "DELETE", headers, body: JSON.stringify({ env: "instabox" }) });
+    expect(del.status).toBe(200);
+    expect(handle.environments.get("instabox")!.state.getAllProjects(handle.environments.get("instabox")!.config)["dynamic-x"]).toBeUndefined();
+    expect(handle.environments.get("boat")!.state.getAllProjects(handle.environments.get("boat")!.config)["dynamic-x"]).toBeDefined();
+
+    const now = new Date().toISOString();
+    handle.environments.get("instabox")!.state.setHubSandbox({
+      sandboxId: "secondary-sb",
+      project: "my-app",
+      hubProjectId: "hub-project",
+      vmProjectId: "vm-project",
+      snapshot: "snapshot",
+      size: "default",
+      upstreamUrl: vm.url,
+      upstreamToken: "token",
+      watchdogSecret: "watchdog",
+      llmToken: null,
+      klavAgentName: null,
+      threadIds: [],
+      worktreePaths: [],
+      phase: "sleeping",
+      createdAt: now,
+      lastActiveAt: now,
+      lastHeartbeatAt: null,
+      sleepingSince: now,
+    });
+    const calls: string[] = [];
+    for (const [id, env] of handle.environments) {
+      env.hub!.upsizeHubSandbox = async (sandboxId, targetSize) => {
+        calls.push(`${id}:${sandboxId}:${targetSize}`);
+        return { ok: true, sandboxId, previousSize: "default", targetSize, upsizedAt: now, continuedThreadIds: [], continueErrors: {} };
+      };
+    }
+    const resize = await fetch(`${base}/api/hub/sandboxes/secondary-sb/resize`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ size: "large", env: "instabox" }),
+    });
+    expect(resize.status).toBe(200);
+    expect(calls).toEqual(["instabox:secondary-sb:large"]);
+
+    const rejected = await fetch(`${base}/api/self-update/apply`, { method: "POST", headers, body: JSON.stringify({ env: "instabox" }) });
+    expect(rejected.status).toBe(400);
+    expect(((await rejected.json()) as { error: string }).error).toContain("does not accept an environment target");
+
+    const rejectedQuery = await fetch(`${base}/api/self-update/apply?env=instabox`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ force: false }),
+    });
+    expect(rejectedQuery.status).toBe(400);
+    expect(((await rejectedQuery.json()) as { error: string }).error).toContain("does not accept an environment target");
+  });
+
+  test("N3 Boat OAuth control routes never borrow another environment's manager", async () => {
+    const cfg = multiConfig(tempDir());
+    cfg.environments!.instabox.provider = { type: "boat-api", clientId: "boatapp_secondary" };
+    const handle = createSentinelServer(cfg, undefined, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const secondary = handle.boatOAuthByEnv!.get("instabox")!;
+    let disconnects = 0;
+    secondary.disconnect = async () => {
+      disconnects += 1;
+    };
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const headers = { host: cfg.controlHost, authorization: "Bearer ctrl-secret", "content-type": "application/json" };
+
+    const status = (await (await fetch(`${base}/api/status`, { headers })).json()) as { boatOAuth: { configured: boolean } };
+    expect(status.boatOAuth.configured).toBe(false);
+    const wrong = await fetch(`${base}/api/boat/oauth/disconnect`, { method: "POST", headers, body: "{}" });
+    expect(wrong.status).toBe(400);
+    expect(disconnects).toBe(0);
+    const right = await fetch(`${base}/api/boat/oauth/disconnect`, { method: "POST", headers, body: JSON.stringify({ env: "instabox" }) });
+    expect(right.status).toBe(200);
+    expect(disconnects).toBe(1);
+  });
+
+  test("N5 self-update defers for a secondary environment's real active bake through the HTTP update path", async () => {
+    const vm = startFakeVm("self-update-busy");
+    const boatProvider = new MiniProvider("boat-self-update", vm.url);
+    const instaProvider = new MiniProvider("instabox-self-update", vm.url);
+    let releaseSave!: () => void;
+    instaProvider.saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    const runCmd = async (cmd: string[]) => {
+      const line = cmd.join(" ");
+      if (line === "git rev-parse --is-inside-work-tree") return { exitCode: 0, stdout: "true\n", stderr: "" };
+      if (line === "git rev-parse --abbrev-ref HEAD") return { exitCode: 0, stdout: "main\n", stderr: "" };
+      if (line === "git rev-parse --short HEAD") return { exitCode: 0, stdout: "abc1234\n", stderr: "" };
+      if (line === "git status --porcelain --untracked-files=no") return { exitCode: 0, stdout: "", stderr: "" };
+      if (line === "git fetch --quiet origin main") return { exitCode: 0, stdout: "", stderr: "" };
+      if (line === "git rev-parse --short origin/main") return { exitCode: 0, stdout: "def5678\n", stderr: "" };
+      if (line === "git rev-list --count HEAD..origin/main") return { exitCode: 0, stdout: "2\n", stderr: "" };
+      if (line === "git merge-base --is-ancestor HEAD origin/main") return { exitCode: 0, stdout: "", stderr: "" };
+      return { exitCode: 1, stdout: "", stderr: `unexpected cmd: ${line}` };
+    };
+    const cfg = multiConfig(tempDir());
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: { boat: boatProvider, instabox: instaProvider },
+      selfUpdateRunCmd: runCmd,
+      selfUpdateRepoDir: "/tmp/fake-repo",
+    });
+    cleanups.push(() => handle.stop());
+
+    const bake = handle.environments.get("instabox")!.lifecycle.bake("base");
+    await until(() => instaProvider.creates.some((c) => c.name.includes("bake-base")));
+    const res = await fetch(`http://127.0.0.1:${handle.server.port}/api/self-update/apply`, {
+      method: "POST",
+      headers: { host: cfg.controlHost, authorization: "Bearer ctrl-secret", "content-type": "application/json" },
+      body: JSON.stringify({ force: false }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { deferred?: boolean; reason?: string };
+    expect(body.deferred).toBe(true);
+    expect(body.reason).toContain("[instabox] 1 active bake(s)");
+    releaseSave();
+    await bake;
+  }, 20_000);
+
+  test("N5 slot host routing redeems a pairing code when the default environment is not first", async () => {
+    const cfg = multiConfig(tempDir());
+    cfg.slots = [{ name: "boat-1", label: "Boat One" }];
+    cfg.environments = {
+      instabox: cfg.environments!.instabox,
+      boat: { ...cfg.environments!.boat, default: true },
+    };
+    const vm = startFakeVm("slot-route");
+    const provider = new MiniProvider("slot-route-provider", vm.url);
+    const handle = createSentinelServer(cfg, provider, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const headers = { host: cfg.controlHost, authorization: "Bearer ctrl-secret", "content-type": "application/json" };
+    const pair = await fetch(`http://127.0.0.1:${handle.server.port}/api/pair`, { method: "POST", headers, body: JSON.stringify({ slot: "boat-1" }) });
+    expect(pair.status).toBe(200);
+    const { code } = (await pair.json()) as { code: string };
+    const token = await fetch(`http://127.0.0.1:${handle.server.port}/oauth/token`, {
+      method: "POST",
+      headers: { host: "boat-1.example.com", "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ subject_token: code, client_label: "slot-route" }),
+    });
+    expect(token.status).toBe(200);
+    expect(((await token.json()) as { access_token?: string }).access_token).toBeTruthy();
+  });
+
+  test("N1 preserves baseSnapshot for inherited scratch projects and hub MCP t3_project_create in non-default environments", async () => {
+    const vm = startFakeVm("base-snap-preserve");
+    const boatProvider = new MiniProvider("boat-base-preserve", vm.url);
+    const instaProvider = new MiniProvider("instabox-base-preserve", vm.url);
+    const cfg = multiConfig(tempDir());
+    cfg.projects = {
+      scratch: { snapshot: cfg.boat.baseSnapshot, workdir: "/home/user/scratch" },
+    };
+
+    const resolved = resolveEnvironmentConfigs(cfg);
+    const boatEnvCfg = resolved.find((e) => e.id === "boat")!;
+    const instaEnvCfg = resolved.find((e) => e.id === "instabox")!;
+    expect(boatEnvCfg.config.projects.scratch.snapshot).toBe("base-t3");
+    expect(instaEnvCfg.config.projects.scratch.snapshot).toBe("base-t3-instabox");
+
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: { boat: boatProvider, instabox: instaProvider },
+    });
+    cleanups.push(() => handle.stop());
+
+    const instaEnv = handle.environments.get("instabox")!;
+    // selfUpdateProjectTargets skips projects pointing at the env's baseSnapshot.
+    const projectTargets = (instaEnv.hub as unknown as { selfUpdateProjectTargets: () => string[] }).selfUpdateProjectTargets();
+    expect(projectTargets).toEqual([]);
+
+    // Dynamic project created via t3_project_create (stores env baseSnapshot) or root base-t3 stays on base-t3-instabox.
+    const baseUrl = `http://127.0.0.1:${handle.server.port}`;
+    const ctrlHeaders = { host: cfg.controlHost, authorization: "Bearer ctrl-secret", "content-type": "application/json" };
+    const tokRes = await fetch(`${baseUrl}/api/token`, {
+      method: "POST",
+      headers: ctrlHeaders,
+      body: JSON.stringify({ slot: "hub", label: "mcp-test", env: "instabox" }),
+    });
+    expect(tokRes.status).toBe(200);
+    const { token: accessToken } = (await tokRes.json()) as { token: string };
+
+    const mcpRes = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        host: cfg.environments!.instabox.host,
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "t3_project_create",
+          arguments: { title: "scratch-pad", workspaceRoot: "/home/user/scratch-pad" },
+        },
+      }),
+    });
+    expect(mcpRes.status).toBe(200);
+    const createdProject = instaEnv.state.getAllProjects(instaEnv.config)["scratch-pad"];
+    expect(createdProject?.snapshot).toBe("base-t3-instabox");
+
+    // Root base snapshot passed directly to addDynamicProject also maps to the env's baseSnapshot.
+    const rootMapped = instaEnv.state.addDynamicProject("root-base-scratch", {
+      snapshot: "base-t3",
+      workdir: "/home/user/root-base-scratch",
+    });
+    expect(rootMapped.snapshot).toBe("base-t3-instabox");
+
+    // Spawning against both the t3_project_create project and inherited scratch project gets past
+    // the golden snapshot check and boots directly from base-t3-instabox.
+    const spawnHub = (instaEnv.hub as unknown as {
+      doSpawnSandboxForThread: (projectKey: string, threadId: string) => Promise<{ snapshot: string }>;
+    }).doSpawnSandboxForThread.bind(instaEnv.hub);
+    const createdSpawn = await spawnHub("scratch-pad", "thread-scratch-pad");
+    expect(createdSpawn.snapshot).toBe("base-t3-instabox");
+    expect(instaProvider.creates.at(-1)?.fromSnapshot).toBe("base-t3-instabox");
+
+    const inheritedSpawn = await spawnHub("scratch", "thread-inherited-scratch");
+    expect(inheritedSpawn.snapshot).toBe("base-t3-instabox");
+    expect(instaProvider.creates.at(-1)?.fromSnapshot).toBe("base-t3-instabox");
+  });
+
+});

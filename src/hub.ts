@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { ServerWebSocket } from "bun";
+import type { WebSocketUpgradeServer } from "./ws-upgrade.ts";
 import {
   CLIENT_TOKEN_TTL_SECS,
   DEFAULT_T3_PERMISSIONS,
@@ -226,6 +227,8 @@ import { ensureT3Project } from "./t3rpc.ts";
 import { compareT3Versions, normalizeT3Version, sameT3Version } from "./t3-release.ts";
 
 export interface HubWsData {
+  /** Owning environment id in a multi-environment Sentinel process. */
+  envId?: string;
   kind: "hub";
   clientId: string;
   /** Client opted into T3's `frameParts=1` chunking protocol for large RPC frames. */
@@ -1327,6 +1330,7 @@ export class HubServer {
     private readonly lifecycle: LifecycleManager,
     private readonly klav?: KlavClient,
     private readonly rateLimiter?: AuthRateLimiter,
+    opts: { previewSlugSalt?: string; envId?: string } = {},
   ) {
     this.boat = asSandboxProvider(provider);
     this.devinAuthCallbacks = new DevinAuthCallbackBook((instanceId) => this.lifecycle.providerSessions.isDevinAcpInstance(instanceId));
@@ -1357,6 +1361,8 @@ export class HubServer {
         bootstrapHost: this.config.hub?.host,
         edgeWorkerHost: previewCfg.edgeWorkerHost,
         edgeWorkerSecret: previewCfg.edgeWorkerSecret,
+        slugSalt: opts.previewSlugSalt,
+        envId: opts.envId,
       });
     }
     this.shellStore = new HubShellStore(config.stateDir, (threadId) => this.keepsStoredShell(threadId));
@@ -2478,7 +2484,7 @@ export class HubServer {
     };
   }
 
-  async handleHttp(req: Request, server: Bun.Server<HubSocketData>): Promise<Response | undefined> {
+  async handleHttp(req: Request, server: WebSocketUpgradeServer<HubSocketData>): Promise<Response | undefined> {
     if (req.method === "OPTIONS") {
       return withCors(new Response(null, { status: 204 }));
     }
@@ -9014,12 +9020,12 @@ export class HubServer {
       }
 
       const isNew = !this.state.getAllProjects(this.config)[name];
-      this.state.addDynamicProject(name, project, projectId);
+      const storedProject = this.state.addDynamicProject(name, project, projectId);
       if (isNew && !this.state.getBake(name)) this.projectsRegisteredByClone.add(projectId);
       this.notifyProjectAdded(name);
-      this.startBackgroundProjectBake(projectId, name, project.repo ?? repoInput, project.workdir);
+      this.startBackgroundProjectBake(projectId, name, storedProject.repo ?? repoInput, storedProject.workdir);
 
-      console.log(`[hub] auto-registered repo "${name}" (${project.repo}) via T3 projectClone.start -> baking ${project.snapshot}`);
+      console.log(`[hub] auto-registered repo "${name}" (${storedProject.repo}) via T3 projectClone.start -> baking ${storedProject.snapshot}`);
       sendRpcExitSuccess(ws, reqId, {
         projectId,
         cwd: project.workdir,
@@ -9125,7 +9131,7 @@ export class HubServer {
       phase: "running",
       stage: "connecting",
       percent: 0,
-      detail: `Preparing Boat snapshot env-${projectKey}`.slice(0, PROJECT_CLONE_DETAIL_MAX),
+      detail: `Preparing Boat snapshot ${this.state.getAllProjects(this.config)[projectKey]?.snapshot ?? projectKey}`.slice(0, PROJECT_CLONE_DETAIL_MAX),
       error: null,
       endedAt: null,
     });

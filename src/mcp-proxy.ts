@@ -7,7 +7,7 @@ import {
   rateLimitedResponse,
   type AuthRateLimiter,
 } from "./security.ts";
-import type { StateStore } from "./state.ts";
+import type { SandboxTokenState } from "./llm-proxy.ts";
 
 const STRIP_REQ_HEADERS = new Set([
   "host",
@@ -63,7 +63,7 @@ export function buildVmMcpServersManifest(cfg: McpProxyConfig, mcpToken: string)
 export class UpstreamMcpProxy {
   constructor(
     private readonly cfg: McpProxyConfig,
-    private readonly state: StateStore,
+    private readonly state: SandboxTokenState,
     private readonly rateLimiter?: AuthRateLimiter,
     private readonly fetchImpl: (input: string | URL, init?: RequestInit) => Promise<Response> = (i, init) => fetch(i, init),
   ) {}
