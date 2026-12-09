@@ -3,10 +3,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, resolveEnvironmentConfigs, type SentinelConfig } from "./config.ts";
-import { createSentinelServer, type SentinelServerHandle } from "./index.ts";
+import { createSentinelServer, controlPathWithEnv, hubT3VersionWarning, parseControlCliArgs, type SentinelServerHandle } from "./index.ts";
 import { INSTABOX_MISSING_KEY_MESSAGE } from "./providers/instabox.ts";
 import type { CreateSandboxOptions, ExecResult, SandboxInfo, SandboxProvider } from "./providers/types.ts";
 import { REPO_SYNC_MARKER } from "./repo-sync.ts";
+import { HubPortGateway } from "./hub-port-gateway.ts";
+import { handleMcpRequest } from "./mcp.ts";
+import { JobManager } from "./jobs.ts";
+import { StateStore } from "./state.ts";
 
 const RUN_PROVISION = "bash ~/.t3-sentinel/provision-base.sh";
 const tempDirs: string[] = [];
@@ -30,6 +34,7 @@ function writeYaml(text: string): string {
 }
 
 function baseYaml(environments: string): string {
+  const hasEnvironments = environments.trimStart().startsWith("environments:");
   return `domain: example.com
 controlHost: ctrl.example.com
 listenPort: 0
@@ -49,7 +54,7 @@ boat:
   sandboxPrefix: t3s-
 slots: []
 projects: {}
-hub: { host: hub-defaults.example.com, label: Defaults, maxSandboxes: 7 }
+hub: ${hasEnvironments ? "{ label: Defaults, maxSandboxes: 7 }" : "{ host: hub-defaults.example.com, label: Defaults, maxSandboxes: 7 }"}
 ${environments}`;
 }
 
@@ -174,7 +179,7 @@ class MiniProvider implements SandboxProvider {
     this.savedSnapshots.push({ id, name });
   }
   async listSnapshots(): Promise<string[]> {
-    return ["base-t3", "env-my-app"];
+    return this.name.includes("instabox") ? ["base-t3-instabox", "env-instabox-my-app"] : ["base-t3", "env-my-app"];
   }
 }
 
@@ -501,8 +506,7 @@ describe("multi-environment Sentinel runtime", () => {
     expect(unknown.status).toBe(400);
     expect(((await unknown.json()) as { error: string }).error).toContain("Unknown environment: nope");
     const health = (await (await fetch(`${base}/health`, { headers: { host: cfg.controlHost } })).json()) as Record<string, unknown>;
-    expect(health.ok).toBe(true);
-    expect((health.environments as Array<Record<string, unknown>>).map((e) => e.id).sort()).toEqual(["boat", "instabox"]);
+    expect(health).toEqual({ ok: true, secretsMode: "standalone" });
 
     const boatSb = handle.environments.get("boat")!.state.listHubSandboxes()[0];
     const instaSb = handle.environments.get("instabox")!.state.listHubSandboxes()[0];
@@ -526,11 +530,274 @@ describe("multi-environment Sentinel runtime", () => {
     });
     const bake = handle.environments.get("instabox")!.lifecycle.bake("base");
     const started = Date.now();
-    while (!instaProvider.creates.some((c) => c.name.includes("t3s-bake-base")) && Date.now() - started < 3_000) await Bun.sleep(10);
-    expect(instaProvider.creates.some((c) => c.name.includes("t3s-bake-base"))).toBe(true);
+    while (!instaProvider.creates.some((c) => c.name.includes("t3-instabox-bake-base")) && Date.now() - started < 3_000) await Bun.sleep(10);
+    expect(instaProvider.creates.some((c) => c.name.includes("t3-instabox-bake-base"))).toBe(true);
     while (!instaProvider.savedSnapshots.length && Date.now() - started < 3_000) await Bun.sleep(10);
-    expect(handle.selfUpdater!.busyReason()).toContain("[instabox]");
     releaseSave();
     await bake;
+    expect(instaProvider.savedSnapshots.some((snap) => snap.name === "base-t3-instabox")).toBe(true);
   }, 20_000);
+});
+
+
+describe("adversarial review regression coverage", () => {
+  const envs = `environments:
+  boat:
+    default: true
+    host: boat.example.com
+    provider: { type: boat }
+  instabox:
+    host: instabox.example.com
+    provider: { type: instabox, apiKey: test-key }
+`;
+  const envsBothBoat = envs.replace("type: instabox, apiKey: test-key", "type: boat");
+
+  test("L1 rejects root provider/hub.host with environments while hostless root hub supplies shared defaults", () => {
+    expect(() => loadConfig(writeYaml(baseYaml(envs) + "\nprovider: { type: boat }\n"))).toThrow(/root "provider"/);
+    const rootedHub = baseYaml(envs).replace("hub: { label: Defaults, maxSandboxes: 7 }", "hub: { host: dummy.example.com, maxSandboxes: 7 }");
+    expect(() => loadConfig(writeYaml(rootedHub))).toThrow(/root "hub.host"/);
+    const cfg = loadConfig(writeYaml(baseYaml(envs)));
+    expect(cfg.hub?.host).toBeUndefined();
+    const resolved = resolveEnvironmentConfigs(cfg);
+    expect(resolved.map((env) => env.config.hub?.maxSandboxes)).toEqual([7, 7]);
+  });
+
+  test("L4 rejects host ports and unknown provider types; hubT3VersionWarning inspects every environment", () => {
+    expect(() => loadConfig(writeYaml(baseYaml(envs.replace("host: instabox.example.com", "host: instabox.example.com:443"))))).toThrow(/without a :port/);
+    expect(() => loadConfig(writeYaml(baseYaml(envs.replace("type: instabox", "type: mystery"))))).toThrow(/Valid provider types/);
+    expect(() => loadConfig(writeYaml(baseYaml("provider: { type: mystery }\n")))).toThrow(/Valid provider types/);
+    const warned = loadConfig(writeYaml(baseYaml(envs.replace("provider: { type: instabox, apiKey: test-key }", "provider: { type: instabox, apiKey: test-key }\n    t3: { version: latest }"))));
+    expect(hubT3VersionWarning(warned)).toContain("instabox");
+  });
+
+  test("M4 runs per-environment boat and t3 overrides through full validation", () => {
+    const withOverride = (override: string) => baseYaml(envs.replace("provider: { type: instabox, apiKey: test-key }", `provider: { type: instabox, apiKey: test-key }\n    ${override}`));
+    expect(() => loadConfig(writeYaml(withOverride("t3: { persistProviderSessions: ['../../escape'] }")))).toThrow(/Invalid provider instance ID/);
+    expect(() => loadConfig(writeYaml(withOverride("boat: { sandboxPrefix: '' }")))).toThrow(/sandboxPrefix/);
+    expect(() => loadConfig(writeYaml(withOverride("boat: { injectFiles: [{ from: '~/.ssh/id_ed25519', to: '/tmp/key' }] }")))).toThrow(/SSH private keys/);
+    expect(() => loadConfig(writeYaml(withOverride("t3: { channel: bogus }")))).toThrow(/channel/);
+    expect(() => loadConfig(writeYaml(withOverride("boat: { sleepAfterSecs: nope }")))).toThrow(/sleepAfterSecs/);
+    expect(() => loadConfig(writeYaml(withOverride("boat: { hostVisibility: sideways }")))).toThrow(/hostVisibility/);
+    expect(() => loadConfig(writeYaml(withOverride("boat: { autoUpsize: { to: large, wat: 1 } }")))).toThrow(/autoUpsize\.wat/);
+  });
+
+  test("H1 derives isolated non-default namespaces and rejects empty, overlapping prefixes and duplicate snapshots", () => {
+    const cfg = loadConfig(writeYaml(baseYaml(envsBothBoat)));
+    const resolved = resolveEnvironmentConfigs(cfg);
+    expect(resolved[0].config.boat.sandboxPrefix).toBe("t3s-");
+    expect(resolved[0].config.boat.baseSnapshot).toBe("base-t3");
+    expect(resolved[1].config.boat.sandboxPrefix).toBe("t3-instabox-");
+    expect(resolved[1].config.boat.baseSnapshot).toBe("base-t3-instabox");
+
+    const explicit = (text: string) => envsBothBoat.replace("host: instabox.example.com\n    provider: { type: boat }", `host: instabox.example.com\n    provider: { type: boat }\n    boat: { ${text} }`);
+    expect(() => loadConfig(writeYaml(baseYaml(explicit("sandboxPrefix: t3s-"))))).toThrow(/overlapping sandbox prefixes/);
+    expect(() => loadConfig(writeYaml(baseYaml(explicit("sandboxPrefix: ''"))))).toThrow(/sandboxPrefix/);
+    expect(() => loadConfig(writeYaml(baseYaml(explicit("baseSnapshot: base-t3"))))).toThrow(/baseSnapshot/);
+
+    const withProject = baseYaml(envsBothBoat).replace("projects: {}", "projects:\n  my-app:\n    snapshot: env-my-app\n    workdir: /home/user/my-app\n");
+    const projectResolved = resolveEnvironmentConfigs(loadConfig(writeYaml(withProject)));
+    expect(projectResolved[0].config.projects["my-app"].snapshot).toBe("env-my-app");
+    expect(projectResolved[1].config.projects["my-app"].snapshot).toBe("env-instabox-my-app");
+
+    const dynamicState = new StateStore(tempDir(), projectResolved[1].config, { projectSnapshotNamespace: "instabox" });
+    dynamicState.addDynamicProject("dynamic-app", { snapshot: "env-dynamic-app", workdir: "/home/user/dynamic-app" });
+    expect(dynamicState.getAllProjects(projectResolved[1].config)["dynamic-app"].snapshot).toBe("env-instabox-dynamic-app");
+  });
+
+  test("H2 keeps slots only on the explicit default environment even when it is not first", () => {
+    const reordered = `environments:
+  instabox:
+    host: instabox.example.com
+    provider: { type: instabox, apiKey: test-key }
+  boat:
+    default: true
+    host: boat.example.com
+    provider: { type: boat }
+`;
+    const yaml = baseYaml(reordered).replace("slots: []", "slots:\n  - name: boat-1\n    label: Boat One\n");
+    const resolved = resolveEnvironmentConfigs(loadConfig(writeYaml(yaml)));
+    const boat = resolved.find((env) => env.id === "boat")!;
+    const instabox = resolved.find((env) => env.id === "instabox")!;
+    expect(boat.isDefault).toBe(true);
+    expect(boat.config.slots).toHaveLength(1);
+    expect(instabox.config.slots).toEqual([]);
+  });
+
+  test("M5 parses CLI --env forms, rejects missing values and unknown flags, and MCP forwards env", async () => {
+    expect(parseControlCliArgs("token", ["hub", "--env", "instabox"])).toMatchObject({ args: ["hub"], env: "instabox" });
+    expect(parseControlCliArgs("token", ["hub", "--env=instabox"])).toMatchObject({ args: ["hub"], env: "instabox" });
+    expect(() => parseControlCliArgs("token", ["--env"])).toThrow(/Missing value/);
+    expect(() => parseControlCliArgs("token", ["--bogus"])).toThrow(/Unknown flag/);
+    expect(controlPathWithEnv("/api/status", "instabox")).toBe("/api/status?env=instabox");
+
+    const calls: Array<{ path: string; body?: Record<string, unknown> }> = [];
+    const api = {
+      async call(path: string, body?: Record<string, unknown>) {
+        calls.push({ path, ...(body ? { body } : {}) });
+        return { ok: true };
+      },
+    };
+    await handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "sentinel_status", arguments: { env: "instabox" } } }, api);
+    await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "sentinel_spawn", arguments: { project: "my-app", env: "instabox" } } }, api);
+    expect(calls[0].path).toBe("/api/status?env=instabox");
+    expect(calls[1].path).toBe("/api/spawn?env=instabox");
+    expect(calls[1].body?.env).toBe("instabox");
+  });
+
+  test("M2 scopes idempotency keys and job records by environment", async () => {
+    const jobs = new JobManager();
+    const a = jobs.start("bake", async () => "a", "same-key", "boat");
+    const b = jobs.start("bake", async () => "b", "same-key", "instabox");
+    const again = jobs.start("bake", async () => "again", "same-key", "boat");
+    expect(a.id).not.toBe(b.id);
+    expect(again.id).toBe(a.id);
+    await Bun.sleep(5);
+    const listed = jobs.list();
+    expect(listed.find((job) => job.id === a.id)?.envId).toBe("boat");
+    expect(listed.find((job) => job.id === b.id)?.envId).toBe("instabox");
+  });
+
+  test("L2 isolates preview bootstrap/session tokens and WebSocket upgrades across colliding sandbox ids", async () => {
+    const exposePort = async () => ({ url: "http://127.0.0.1:3000/" });
+    const upgradeCalls: unknown[] = [];
+    const upgradeServer = {
+      upgrade: (_req: Request, options: { data: unknown }) => {
+        upgradeCalls.push(options.data);
+        return true;
+      },
+    };
+    const opts = {
+      domain: "example.com",
+      signingSecret: "secret",
+      exposePort,
+      isSandboxRunning: () => true,
+      secureCookies: false,
+    };
+    const a = new HubPortGateway({ ...opts, envId: "boat" });
+    const b = new HubPortGateway({ ...opts, envId: "instabox" });
+    const aUrl = new URL(a.buildPreviewUrl("same-sandbox", 3000, "/app"));
+    b.buildPreviewUrl("same-sandbox", 3000, "/app"); // same sandbox slug mapping without slug salts: the HMAC key must be the isolation boundary
+
+    const cross = await b.handleHttp(new Request(aUrl, { headers: { host: aUrl.host } }), upgradeServer);
+    expect(cross?.status).toBe(401);
+
+    const valid = await a.handleHttp(new Request(aUrl, { headers: { host: aUrl.host } }), upgradeServer);
+    expect(valid?.status).toBe(302);
+    const cookie = valid?.headers.get("set-cookie")?.split(";")[0];
+    expect(cookie).toBeTruthy();
+    const wsReq = new Request(`${aUrl.origin}/socket`, {
+      headers: { host: aUrl.host, cookie: cookie!, upgrade: "websocket", connection: "Upgrade" },
+    });
+    const wsResponse = await a.handleHttp(wsReq, upgradeServer);
+    expect(wsResponse).toBeUndefined();
+    expect(upgradeCalls).toHaveLength(1);
+
+    const crossWs = await b.handleHttp(wsReq, upgradeServer);
+    expect(crossWs?.status).toBe(401);
+    expect(upgradeCalls).toHaveLength(1);
+  });
+});
+
+describe("multi-environment runtime adversarial regressions", () => {
+  test("H1 reaper never deletes another environment's sandbox on a shared provider account", async () => {
+    const vm = startFakeVm("shared-reaper");
+    const sharedProvider = new MiniProvider("shared", vm.url);
+    const cfg = multiConfig(tempDir());
+    cfg.environments!.instabox.provider = { type: "boat" };
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: { boat: sharedProvider, instabox: sharedProvider },
+    });
+    cleanups.push(() => handle.stop());
+
+    const victimId = await sharedProvider.create({ name: "t3s-victim", size: "default", fromSnapshot: "base-t3" });
+    const orphanId = await sharedProvider.create({ name: "t3s-orphan", size: "default", fromSnapshot: "base-t3" });
+    handle.environments.get("instabox")!.state.setHubSandbox({
+      sandboxId: victimId,
+      project: "my-app",
+      hubProjectId: "hub-project",
+      vmProjectId: "vm-project",
+      snapshot: "env-instabox-my-app",
+      size: "default",
+      upstreamUrl: vm.url,
+      upstreamToken: "token",
+      watchdogSecret: "watchdog",
+      llmToken: null,
+      klavAgentName: null,
+      threadIds: [],
+      worktreePaths: [],
+      phase: "running",
+      createdAt: new Date().toISOString(),
+      lastActiveAt: new Date().toISOString(),
+      lastHeartbeatAt: null,
+      sleepingSince: null,
+    });
+
+    await handle.environments.get("boat")!.lifecycle.reaperTick();
+    expect(sharedProvider.deleted).toContain(orphanId);
+    expect(sharedProvider.deleted).not.toContain(victimId);
+  });
+
+  test("H2 pairs slots through the explicit default environment while the non-default environment owns none", async () => {
+    const cfg = multiConfig(tempDir());
+    cfg.slots = [{ name: "boat-1", label: "Boat One" }];
+    cfg.environments = {
+      instabox: cfg.environments!.instabox,
+      boat: { ...cfg.environments!.boat, default: true },
+    };
+    const vm = startFakeVm("slots-default");
+    const provider = new MiniProvider("slots-provider", vm.url);
+    const handle = createSentinelServer(cfg, provider, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const headers = { host: cfg.controlHost, authorization: "Bearer ctrl-secret", "content-type": "application/json" };
+    const pairDefault = await fetch(`${base}/api/pair`, { method: "POST", headers, body: JSON.stringify({ slot: "boat-1" }) });
+    expect(pairDefault.status).toBe(200);
+    const pairSecondary = await fetch(`${base}/api/pair?env=instabox`, { method: "POST", headers, body: JSON.stringify({ slot: "boat-1" }) });
+    expect(pairSecondary.status).toBe(400);
+    expect(handle.environments.get("instabox")!.state.listSlots()).toEqual([]);
+  });
+
+  test("M1 and L3 enable dashboard Boat OAuth and use isolated per-environment OAuth managers", async () => {
+    const cfg = multiConfig(tempDir());
+    cfg.environments!.boat.provider = { type: "boat-api", clientId: "boatapp_default" };
+    cfg.environments!.instabox.provider = { type: "boat-api", clientId: "boatapp_secondary" };
+    const handle = createSentinelServer(cfg, undefined, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const managers = handle.boatOAuthByEnv!;
+    expect(managers.get("boat")?.clientId).toBe("boatapp_default");
+    expect(managers.get("instabox")?.clientId).toBe("boatapp_secondary");
+    expect(managers.get("boat")).not.toBe(managers.get("instabox"));
+    expect(managers.get("boat")?.storageStateDir).not.toBe(managers.get("instabox")?.storageStateDir);
+
+    const res = await fetch(`http://127.0.0.1:${handle.server.port}/api/dashboard-auth`, { headers: { host: cfg.controlHost } });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { boatOAuthEnabled: boolean }).boatOAuthEnabled).toBe(true);
+  });
+
+  test("M2 control-plane jobs carry envId and same idempotency keys do not collide across environments", async () => {
+    const vm = startFakeVm("jobs-env");
+    const provider = new MiniProvider("jobs-provider", vm.url);
+    const cfg = multiConfig(tempDir());
+    const handle = createSentinelServer(cfg, provider, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    for (const env of handle.environments.values()) {
+      (env.lifecycle as unknown as { bake: (target: string) => Promise<unknown> }).bake = async (target) => ({ target, snapshot: "fake" });
+    }
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const headers = { host: cfg.controlHost, authorization: "Bearer ctrl-secret", "content-type": "application/json" };
+    const post = (env: string) => fetch(`${base}/api/bake?env=${env}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ target: "base", async: true, idempotencyKey: "same" }),
+    });
+    const [ra, rb] = await Promise.all([post("boat"), post("instabox")]);
+    expect(ra.status).toBe(202);
+    expect(rb.status).toBe(202);
+    const [ja, jb] = [((await ra.json()) as { jobId: string }).jobId, ((await rb.json()) as { jobId: string }).jobId];
+    expect(ja).not.toBe(jb);
+    const list = (await (await fetch(`${base}/api/jobs`, { headers })).json()) as { jobs: Array<{ id: string; envId?: string }> };
+    expect(list.jobs.find((job) => job.id === ja)?.envId).toBe("boat");
+    expect(list.jobs.find((job) => job.id === jb)?.envId).toBe("instabox");
+  });
 });

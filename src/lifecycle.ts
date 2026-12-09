@@ -177,6 +177,7 @@ export class LifecycleManager {
   private scheduledBakeAttempted = new Map<string, string>();
 
   private readonly boat: SandboxProvider;
+  private readonly isExternalSandboxOwner?: (sandbox: { id: string; name?: string }) => boolean;
   /** Provider sign-ins synced across chat VMs (`t3.persistProviderSessions`). */
   readonly providerSessions: ProviderSessionStore;
   /** Exact T3 versions for providers without snapshots (`t3.version: latest`). */
@@ -187,8 +188,13 @@ export class LifecycleManager {
     private readonly state: StateStore,
     provider: SandboxProvider | LegacyBoatClient,
     private readonly klav?: KlavClient,
-    opts: { t3Releases?: T3ReleaseResolver } = {},
+    opts: {
+      t3Releases?: T3ReleaseResolver;
+      /** Multi-environment guard: true for a sandbox owned by (or named for) another environment in this process. */
+      isExternalSandboxOwner?: (sandbox: { id: string; name?: string }) => boolean;
+    } = {},
   ) {
+    this.isExternalSandboxOwner = opts.isExternalSandboxOwner;
     this.boat = asSandboxProvider(provider);
     this.providerSessions = new ProviderSessionStore(config, this.boat);
     this.t3Releases = opts.t3Releases ?? new T3ReleaseResolver();
@@ -232,6 +238,11 @@ export class LifecycleManager {
 
   untrackInFlightSandbox(sandboxId: string): void {
     this.inFlightSpawns.delete(sandboxId);
+  }
+
+  /** True while this environment is actively creating or baking the sandbox (used by cross-environment reaper guards). */
+  ownsInFlightSandbox(sandboxId: string): boolean {
+    return this.inFlightSpawns.has(sandboxId) || this.inFlightBakes.has(sandboxId);
   }
 
   startBackgroundLoops(): void {
@@ -1261,6 +1272,7 @@ export class LifecycleManager {
     // 3. Kill orphan sandboxes matching our prefix (never touch in-flight bakes, in-flight Hub spawns, or active slots)
     for (const sb of liveList) {
       if (!sb.name?.startsWith(this.config.boat.sandboxPrefix)) continue;
+      if (this.isExternalSandboxOwner?.({ id: sb.id, ...(sb.name ? { name: sb.name } : {}) })) continue;
       if (activeIds.has(sb.id) || this.inFlightBakes.has(sb.id) || this.inFlightSpawns.has(sb.id)) continue;
       if (this.state.listPendingDeletes().some((d) => d.sandboxId === sb.id)) continue;
       if (this.locks.size > 0 || this.reservedSlots.size > 0 || this.inFlightSpawns.size > 0) continue;

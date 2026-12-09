@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { ServerWebSocket } from "bun";
+import type { WebSocketUpgradeServer } from "./ws-upgrade.ts";
 import type { ExposedEndpoint } from "./providers/types.ts";
 import { safeCloseCode } from "./proxy.ts";
 import { ROBOTS_TXT, applySecurityHeaders } from "./security.ts";
@@ -52,6 +53,8 @@ export interface HubPortGatewayOptions {
   secureCookies?: boolean;
   /** Optional environment namespace for preview slugs in multi-environment Sentinel processes. */
   slugSalt?: string;
+  /** Owning environment id mixed into the preview token signing key. */
+  envId?: string;
 }
 
 export interface PortGatewayWsData {
@@ -171,7 +174,9 @@ export class HubPortGateway {
   constructor(options: HubPortGatewayOptions) {
     this.domain = options.domain;
     // Derive a dedicated preview HMAC subkey rather than reusing raw controlSecret directly.
-    this.hmacKey = createHmac("sha256", options.signingSecret).update("t3-preview-gateway-v1").digest();
+    this.hmacKey = createHmac("sha256", options.signingSecret)
+      .update(options.envId ? `t3-preview-gateway-v1\0${options.envId}` : "t3-preview-gateway-v1")
+      .digest();
     this.exposePort = options.exposePort;
     this.isSandboxRunning = options.isSandboxRunning;
     this.bootstrapHost = options.bootstrapHost?.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase();
@@ -320,7 +325,7 @@ export class HubPortGateway {
     return host && this.slugToSandbox.has(host.slug) ? host : null;
   }
 
-  async handleHttp(req: Request, server: Bun.Server<any>): Promise<Response | undefined> {
+  async handleHttp(req: Request, server: WebSocketUpgradeServer<PortGatewayWsData>): Promise<Response | undefined> {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/robots.txt") {
       return applySecurityHeaders(
@@ -471,7 +476,7 @@ export class HubPortGateway {
   private upgradeWebSocket(
     req: Request,
     url: URL,
-    server: Bun.Server<any>,
+    server: WebSocketUpgradeServer<PortGatewayWsData>,
     endpoint: ExposedEndpoint,
     sandboxId: string,
     gatewayHost: { port: number; slug: string; hostname: string },
@@ -481,7 +486,7 @@ export class HubPortGateway {
     const wsBase = endpoint.url.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
     const pathAndQuery = stripGatewayParams(url, false);
     const protocols = parseWebSocketProtocols(req.headers.get("sec-websocket-protocol"));
-    const upgraded = (server as unknown as Bun.Server<PortGatewayWsData>).upgrade(req, {
+    const upgraded = server.upgrade(req, {
       ...(protocols.length > 0 ? { headers: { "sec-websocket-protocol": protocols[0] } } : {}),
       data: {
         kind: "port-gateway",

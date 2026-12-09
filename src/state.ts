@@ -279,7 +279,11 @@ export class StateStore {
   private readonly filePath: string;
   private data: PersistedState;
 
-  constructor(stateDir: string, config: SentinelConfig) {
+  constructor(
+    stateDir: string,
+    config: SentinelConfig,
+    private readonly opts: { projectSnapshotNamespace?: string } = {},
+  ) {
     mkdirSync(stateDir, { recursive: true });
     this.filePath = join(stateDir, "state.json");
     this.data = this.load(config);
@@ -535,7 +539,9 @@ export class StateStore {
 
   addDynamicProject(name: string, project: ProjectConfig, hubProjectId?: string): void {
     this.data.dynamicProjects ??= {};
-    this.data.dynamicProjects[name] = project;
+    const ns = this.opts.projectSnapshotNamespace;
+    const stored = ns && project.snapshot === `env-${name}` ? { ...project, snapshot: `env-${ns}-${name}` } : project;
+    this.data.dynamicProjects[name] = stored;
     if (this.data.hub) {
       this.data.hub.projectIds[name] = hubProjectId ?? this.data.hub.projectIds[name] ?? randomUUID();
     }

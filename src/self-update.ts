@@ -125,9 +125,7 @@ export class SelfUpdater {
   }
 
   /** Current in-flight Sentinel work reported by the injected busy probe (multi-environment aware in serve). */
-  busyReason(): string | null {
-    return this.isBusy();
-  }
+
 
   getStatus(): SelfUpdateStatus {
     return {

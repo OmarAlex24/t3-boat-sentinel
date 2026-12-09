@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { ServerWebSocket } from "bun";
+import type { WebSocketUpgradeServer } from "./ws-upgrade.ts";
 import {
   CLIENT_TOKEN_TTL_SECS,
   DEFAULT_T3_PERMISSIONS,
@@ -1329,7 +1330,7 @@ export class HubServer {
     private readonly lifecycle: LifecycleManager,
     private readonly klav?: KlavClient,
     private readonly rateLimiter?: AuthRateLimiter,
-    opts: { previewSlugSalt?: string } = {},
+    opts: { previewSlugSalt?: string; envId?: string } = {},
   ) {
     this.boat = asSandboxProvider(provider);
     this.devinAuthCallbacks = new DevinAuthCallbackBook((instanceId) => this.lifecycle.providerSessions.isDevinAcpInstance(instanceId));
@@ -1361,6 +1362,7 @@ export class HubServer {
         edgeWorkerHost: previewCfg.edgeWorkerHost,
         edgeWorkerSecret: previewCfg.edgeWorkerSecret,
         slugSalt: opts.previewSlugSalt,
+        envId: opts.envId,
       });
     }
     this.shellStore = new HubShellStore(config.stateDir, (threadId) => this.keepsStoredShell(threadId));
@@ -2482,7 +2484,7 @@ export class HubServer {
     };
   }
 
-  async handleHttp(req: Request, server: Bun.Server<HubSocketData>): Promise<Response | undefined> {
+  async handleHttp(req: Request, server: WebSocketUpgradeServer<HubSocketData>): Promise<Response | undefined> {
     if (req.method === "OPTIONS") {
       return withCors(new Response(null, { status: 204 }));
     }

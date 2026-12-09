@@ -3,6 +3,7 @@ import { extractBearer, safeEqual } from "./auth.ts";
 import type { BoatOAuthManager } from "./boat-oauth.ts";
 import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, effectiveSecretsMode, secretsModeStatus, type SentinelConfig } from "./config.ts";
 import type { DashboardAuth } from "./dashboard-auth.ts";
+import type { EnvironmentRuntime } from "./environment.ts";
 import type { HubServer } from "./hub.ts";
 import type { JobManager } from "./jobs.ts";
 import type { LifecycleManager, WatchdogEventPayload } from "./lifecycle.ts";
@@ -19,18 +20,7 @@ import {
 import { buildAutoProjectConfig, type StateStore } from "./state.ts";
 import type { SelfUpdater } from "./self-update.ts";
 
-export interface ControlEnvironment {
-  id: string;
-  label: string;
-  host: string | null;
-  isDefault: boolean;
-  config: SentinelConfig;
-  state: StateStore;
-  lifecycle: LifecycleManager;
-  proxy: SlotProxy;
-  hub?: HubServer;
-  provider?: { readonly name: string };
-}
+export type ControlEnvironment = EnvironmentRuntime;
 
 /**
  * Control plane served on `https://ctrl.<domain>`:
@@ -39,25 +29,67 @@ export interface ControlEnvironment {
  * - `/api/jobs/:id`: poll async spawn/bake/wake/reset jobs without hitting HTTP timeouts
  * - `/`: mobile-first dashboard
  */
+export interface ControlPlaneOptions {
+  config: SentinelConfig;
+  state: StateStore;
+  lifecycle: LifecycleManager;
+  proxy: SlotProxy;
+  jobs: JobManager;
+  hub?: HubServer;
+  rateLimiter?: AuthRateLimiter;
+  boatOAuth?: BoatOAuthManager;
+  dashboardAuth?: DashboardAuth;
+  selfUpdater?: SelfUpdater;
+  agentConfigSync?: AgentConfigSync;
+  environments?: Map<string, ControlEnvironment>;
+  boatOAuthByEnv?: Map<string, BoatOAuthManager>;
+}
+
 export class ControlPlane {
   private readonly cfAccess?: CloudflareAccessVerifier;
   private readonly environments: Map<string, ControlEnvironment>;
   private readonly defaultEnvironmentId: string;
+  private readonly config: SentinelConfig;
+  private readonly state: StateStore;
+  private readonly lifecycle: LifecycleManager;
+  private readonly proxy: SlotProxy;
+  private readonly jobs: JobManager;
+  private readonly hub?: HubServer;
+  private readonly rateLimiter?: AuthRateLimiter;
+  private readonly boatOAuth?: BoatOAuthManager;
+  private readonly dashboardAuth?: DashboardAuth;
+  private readonly selfUpdater?: SelfUpdater;
+  private readonly agentConfigSync?: AgentConfigSync;
+  private readonly boatOAuthByEnv?: Map<string, BoatOAuthManager>;
 
-  constructor(
-    private readonly config: SentinelConfig,
-    private readonly state: StateStore,
-    private readonly lifecycle: LifecycleManager,
-    private readonly proxy: SlotProxy,
-    private readonly jobs: JobManager,
-    private readonly hub?: HubServer,
-    private readonly rateLimiter?: AuthRateLimiter,
-    private readonly boatOAuth?: BoatOAuthManager,
-    private readonly dashboardAuth?: DashboardAuth,
-    private readonly selfUpdater?: SelfUpdater,
-    private readonly agentConfigSync?: AgentConfigSync,
-    environments?: Map<string, ControlEnvironment>,
-  ) {
+  constructor(options: ControlPlaneOptions) {
+    const {
+      config,
+      state,
+      lifecycle,
+      proxy,
+      jobs,
+      hub,
+      rateLimiter,
+      boatOAuth,
+      dashboardAuth,
+      selfUpdater,
+      agentConfigSync,
+      environments,
+      boatOAuthByEnv,
+    } = options;
+    this.config = config;
+    this.state = state;
+    this.lifecycle = lifecycle;
+    this.proxy = proxy;
+    this.jobs = jobs;
+    this.hub = hub;
+    this.rateLimiter = rateLimiter;
+    this.boatOAuth = boatOAuth;
+    this.dashboardAuth = dashboardAuth;
+    this.selfUpdater = selfUpdater;
+    this.agentConfigSync = agentConfigSync;
+    this.boatOAuthByEnv = boatOAuthByEnv;
     this.environments =
       environments ??
       new Map([
@@ -72,6 +104,7 @@ export class ControlPlane {
             state,
             lifecycle,
             proxy,
+            provider: lifecycle.getProvider(),
             hub,
           },
         ],
@@ -92,7 +125,7 @@ export class ControlPlane {
     }
 
     if (req.method === "GET" && path === "/health") {
-      return applySecurityHeaders(Response.json({ ok: true, secretsMode: effectiveSecretsMode(this.config), environments: this.environmentSummary() }));
+      return applySecurityHeaders(Response.json({ ok: true, secretsMode: effectiveSecretsMode(this.config) }));
     }
 
     // Per-sandbox watchdog callback (validates against THAT slot or hub sandbox's unique secret!)
@@ -154,11 +187,15 @@ export class ControlPlane {
     }
 
     if (req.method === "GET" && path === "/auth/boat/callback") {
-      if (!this.boatOAuth) {
+      const oauthState = url.searchParams.get("state");
+      const callbackOAuth =
+        (oauthState ? Array.from(this.boatOAuthByEnv?.values() ?? []).find((manager) => manager.hasPendingState(oauthState)) : undefined) ??
+        this.boatOAuth;
+      if (!callbackOAuth) {
         return applySecurityHeaders(new Response("Sign in with Boat is not configured on this Sentinel.", { status: 400 }));
       }
       try {
-        await this.boatOAuth.completeCallback({
+        await callbackOAuth.completeCallback({
           code: url.searchParams.get("code"),
           state: url.searchParams.get("state"),
           error: url.searchParams.get("error"),
@@ -230,6 +267,7 @@ export class ControlPlane {
       const lifecycle = env.lifecycle;
       const proxy = env.proxy;
       const hub = env.hub;
+      const envBoatOAuth = this.boatOAuthFor(env);
       if (req.method === "GET" && path === "/api/status") {
         const slots = state.listSlots().map((s) => ({
           name: s.name,
@@ -308,7 +346,7 @@ export class ControlPlane {
             syncHash: baseBake?.syncManifest?.rootHash ? baseBake.syncManifest.rootHash.slice(0, 12) : null,
             syncedFileCount: baseBake?.syncManifest ? Object.keys(baseBake.syncManifest.files).length : 0,
           },
-          boatOAuth: this.boatOAuth ? this.boatOAuth.getStatus() : { configured: false, connected: false },
+          boatOAuth: this.boatOAuthFor(env)?.getStatus() ?? { configured: false, connected: false },
           mcpProxy: config.mcpProxy
             ? { host: config.mcpProxy.host, servers: Object.keys(config.mcpProxy.servers).sort() }
             : null,
@@ -387,7 +425,7 @@ export class ControlPlane {
 
         const isAsync = body.async === true || url.searchParams.get("async") === "1";
         if (isAsync) {
-          const job = this.jobs.start("spawn", runSpawn, body.idempotencyKey);
+          const job = this.jobs.start("spawn", runSpawn, body.idempotencyKey, env.id);
           return Response.json({ ok: true, jobId: job.id, status: job.status }, { status: 202 });
         }
         return Response.json(await runSpawn());
@@ -397,7 +435,7 @@ export class ControlPlane {
         const body = (await req.json()) as { target: string; async?: boolean; idempotencyKey?: string };
         const isAsync = body.async === true || url.searchParams.get("async") === "1";
         if (isAsync) {
-          const job = this.jobs.start("bake", () => lifecycle.bake(body.target), body.idempotencyKey);
+          const job = this.jobs.start("bake", () => lifecycle.bake(body.target), body.idempotencyKey, env.id);
           return Response.json({ ok: true, jobId: job.id, status: job.status }, { status: 202 });
         }
         const result = await lifecycle.bake(body.target);
@@ -410,7 +448,7 @@ export class ControlPlane {
           const job = this.jobs.start("wake", async () => {
             const slot = await lifecycle.wake(body.slot);
             return { ok: true, slot: slot.name, phase: slot.phase };
-          });
+          }, undefined, env.id);
           return Response.json({ ok: true, jobId: job.id, status: job.status }, { status: 202 });
         }
         const slot = await lifecycle.wake(body.slot);
@@ -519,7 +557,7 @@ export class ControlPlane {
         state.addDynamicProject(name, project);
         hub?.notifyProjectAdded(name);
         if (body.bake !== false) {
-          const job = this.jobs.start("bake", () => lifecycle.bake(name));
+          const job = this.jobs.start("bake", () => lifecycle.bake(name), undefined, env.id);
           return Response.json(
             { ok: true, name, project, jobId: job.id, status: job.status },
             { status: 202 },
@@ -548,31 +586,31 @@ export class ControlPlane {
       }
 
       if (req.method === "GET" && path === "/api/boat/oauth/status") {
-        return Response.json(this.boatOAuth ? this.boatOAuth.getStatus() : { configured: false, connected: false });
+        return Response.json(envBoatOAuth ? envBoatOAuth.getStatus() : { configured: false, connected: false });
       }
 
       if (req.method === "POST" && path === "/api/boat/oauth/start") {
-        if (!this.boatOAuth) {
+        if (!envBoatOAuth) {
           return Response.json(
             { ok: false, error: "Sign in with Boat is not configured (set provider.type: boat-api and clientId)" },
             { status: 400 },
           );
         }
-        const { url: authorizeUrl, state } = this.boatOAuth.createAuthorizeUrl();
+        const { url: authorizeUrl, state } = envBoatOAuth.createAuthorizeUrl();
         return Response.json({ ok: true, url: authorizeUrl, state });
       }
 
       if (req.method === "POST" && path === "/api/boat/oauth/org") {
-        if (!this.boatOAuth) return Response.json({ ok: false, error: "Sign in with Boat is not configured" }, { status: 400 });
+        if (!envBoatOAuth) return Response.json({ ok: false, error: "Sign in with Boat is not configured" }, { status: 400 });
         const body = (await req.json()) as { org?: string | null };
-        const status = this.boatOAuth.setActiveOrg(typeof body.org === "string" ? body.org : null);
+        const status = envBoatOAuth.setActiveOrg(typeof body.org === "string" ? body.org : null);
         return Response.json({ ok: true, boatOAuth: status });
       }
 
       if (req.method === "POST" && path === "/api/boat/oauth/disconnect") {
-        if (!this.boatOAuth) return Response.json({ ok: false, error: "Sign in with Boat is not configured" }, { status: 400 });
-        await this.boatOAuth.disconnect();
-        return Response.json({ ok: true, boatOAuth: this.boatOAuth.getStatus() });
+        if (!envBoatOAuth) return Response.json({ ok: false, error: "Sign in with Boat is not configured" }, { status: 400 });
+        await envBoatOAuth.disconnect();
+        return Response.json({ ok: true, boatOAuth: envBoatOAuth.getStatus() });
       }
 
       if (req.method === "POST" && path === "/api/forget-session") {
@@ -608,7 +646,21 @@ export class ControlPlane {
 
   private async selectEnvironment(req: Request, url: URL): Promise<{ env: ControlEnvironment } | { response: Response }> {
     let requested = url.searchParams.get("env")?.trim() || null;
-    if (!requested && req.method !== "GET" && req.method !== "HEAD") {
+    // Body targeting is endpoint-specific. In particular, self-update and Boat OAuth routes are never
+    // consumed/cloned here merely to look for an environment field.
+    const ENV_BODY_ENDPOINTS = new Set([
+      "/api/spawn",
+      "/api/bake",
+      "/api/wake",
+      "/api/sleep",
+      "/api/reset",
+      "/api/pair",
+      "/api/token",
+      "/api/projects",
+      "/api/revoke",
+      "/api/forget-session",
+    ]);
+    if (!requested && req.method !== "GET" && req.method !== "HEAD" && ENV_BODY_ENDPOINTS.has(url.pathname)) {
       try {
         const body = (await req.clone().json()) as { env?: unknown };
         if (typeof body?.env === "string" && body.env.trim()) requested = body.env.trim();
@@ -622,6 +674,10 @@ export class ControlPlane {
       return { response: Response.json({ error: `Unknown environment: ${id}` }, { status: 400 }) };
     }
     return { env };
+  }
+
+  private boatOAuthFor(env: ControlEnvironment): BoatOAuthManager | undefined {
+    return this.boatOAuthByEnv?.get(env.id) ?? (env.isDefault ? this.boatOAuth : undefined);
   }
 
   private environmentSummary(): Array<{

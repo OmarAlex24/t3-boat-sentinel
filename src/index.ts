@@ -15,6 +15,7 @@ import { createBoatOAuthManagerFromConfig, type BoatOAuthManager } from "./boat-
 import { effectiveSecretsMode, loadConfig, resolveEnvironmentConfigs, type SentinelConfig } from "./config.ts";
 import { ControlPlane } from "./control.ts";
 import { DashboardAuth } from "./dashboard-auth.ts";
+import type { EnvironmentRuntime } from "./environment.ts";
 import { HubServer, type HubMediaWsData, type HubSocketData, type HubTunnelWsData, type HubWsData } from "./hub.ts";
 import type { PortGatewayWsData } from "./hub-port-gateway.ts";
 import { JobManager } from "./jobs.ts";
@@ -26,22 +27,12 @@ import { UpstreamMcpProxy } from "./mcp-proxy.ts";
 import { SlotProxy, type WsData } from "./proxy.ts";
 import { AuthRateLimiter, applySecurityHeaders } from "./security.ts";
 import { SelfUpdater } from "./self-update.ts";
+import type { WebSocketUpgradeServer } from "./ws-upgrade.ts";
 import { StateStore } from "./state.ts";
 
 export type ServerWsData = WsData | HubSocketData | PortGatewayWsData;
 
-export interface EnvironmentRuntime {
-  id: string;
-  label: string;
-  host: string | null;
-  isDefault: boolean;
-  config: SentinelConfig;
-  provider: SandboxProvider;
-  state: StateStore;
-  lifecycle: LifecycleManager;
-  proxy: SlotProxy;
-  hub?: HubServer;
-}
+export type { EnvironmentRuntime } from "./environment.ts";
 
 export interface SentinelServerHandle {
   server: Bun.Server<ServerWsData>;
@@ -54,6 +45,7 @@ export interface SentinelServerHandle {
   control: ControlPlane;
   jobs: JobManager;
   boatOAuth?: BoatOAuthManager;
+  boatOAuthByEnv?: Map<string, BoatOAuthManager>;
   dashboardAuth?: DashboardAuth;
   selfUpdater?: SelfUpdater;
   agentConfigSync?: AgentConfigSync;
@@ -61,10 +53,12 @@ export interface SentinelServerHandle {
 }
 
 export function hubT3VersionWarning(config: SentinelConfig): string | null {
-  if (!config.hub || config.t3.version !== "latest") return null;
+  const offenders = resolveEnvironmentConfigs(config).filter((env) => env.config.hub && env.config.t3.version === "latest");
+  if (offenders.length === 0) return null;
+  const envNote = config.environments ? ` in environment(s) ${offenders.map((env) => env.id).join(", ")}` : "";
   return (
-    "[sentinel] warning: t3.version is \"latest\". Pin an exact T3 version in sentinel.yaml " +
-    "matching your Desktop/Mobile clients; \"latest\" can change under existing Hub chats and makes bakes harder to reproduce."
+    `[sentinel] warning: t3.version is "latest"${envNote}. Pin an exact T3 version in sentinel.yaml ` +
+    'matching your Desktop/Mobile clients; "latest" can change under existing Hub chats and makes bakes harder to reproduce.'
   );
 }
 
@@ -98,29 +92,55 @@ export function createSentinelServer(
   } = {},
 ): SentinelServerHandle {
   const resolved = resolveEnvironmentConfigs(config);
-  const boatApiEnv = resolved.find((env) => env.config.provider?.type === "boat-api");
-  const boatOAuth =
-    opts.boatOAuth ??
-    createBoatOAuthManagerFromConfig(
-      boatApiEnv ? { ...boatApiEnv.config, controlSecret: config.controlSecret } : config,
-    );
+  const boatApiEnvs = resolved.filter((env) => env.config.provider?.type === "boat-api");
+  const primaryBoatApiEnv = boatApiEnvs.find((env) => env.isDefault) ?? boatApiEnvs[0];
+  const boatOAuthByEnv = new Map<string, BoatOAuthManager>();
+  if (opts.boatOAuth && primaryBoatApiEnv) {
+    boatOAuthByEnv.set(primaryBoatApiEnv.id, opts.boatOAuth);
+  } else if (!opts.boatOAuth) {
+    for (const env of boatApiEnvs) {
+      const manager = createBoatOAuthManagerFromConfig(env.config);
+      if (manager) boatOAuthByEnv.set(env.id, manager);
+    }
+  }
+  const boatOAuth = primaryBoatApiEnv ? boatOAuthByEnv.get(primaryBoatApiEnv.id) : undefined;
+  // Dashboard auth storage stays at the root stateDir; only the boat-api provider descriptor is
+  // borrowed from the preferred resolved environment so multi-environment layouts enable Boat OAuth.
+  const dashboardAuthConfig = primaryBoatApiEnv ? { ...config, provider: primaryBoatApiEnv.config.provider } : config;
   const dashboardAuth =
     opts.dashboardAuth ??
-    (config.security?.dashboardAuth?.enabled !== false ? new DashboardAuth(config, { boatOAuth }) : undefined);
+    (config.security?.dashboardAuth?.enabled !== false ? new DashboardAuth(dashboardAuthConfig, { boatOAuth }) : undefined);
   const klav = opts.klav ?? (config.klav ? new KlavCliProvider(config.klav) : undefined);
   const rateLimiter = config.security?.disableRateLimit ? undefined : new AuthRateLimiter();
   const multiEnvironment = resolved.length > 1;
 
   const environments = new Map<string, EnvironmentRuntime>();
+  const externalSandboxOwner = (selfId: string, sandbox: { id: string; name?: string }): boolean => {
+    for (const other of environments.values()) {
+      if (other.id === selfId) continue;
+      if (other.state.getHubSandbox(sandbox.id)) return true;
+      if (other.state.listSlots().some((slot) => slot.sandboxId === sandbox.id)) return true;
+      if (other.state.listPendingDeletes().some((pending) => pending.sandboxId === sandbox.id)) return true;
+      if (other.lifecycle.ownsInFlightSandbox(sandbox.id)) return true;
+      if (sandbox.name && sandbox.name.startsWith(other.config.boat.sandboxPrefix)) return true;
+    }
+    return false;
+  };
   for (const entry of resolved) {
     const override = opts.providers?.[entry.id] ?? (entry.isDefault ? providerOrLegacy : undefined);
-    const provider = override ? asSandboxProvider(override) : createSandboxProvider(entry.config, { boatOAuth });
-    const state = new StateStore(entry.config.stateDir, entry.config);
-    const lifecycle = new LifecycleManager(entry.config, state, provider, klav);
+    const envOAuth = boatOAuthByEnv.get(entry.id);
+    const provider = override ? asSandboxProvider(override) : createSandboxProvider(entry.config, { boatOAuth: envOAuth });
+    const state = new StateStore(entry.config.stateDir, entry.config, {
+      projectSnapshotNamespace: entry.isDefault ? undefined : entry.id,
+    });
+    const lifecycle = new LifecycleManager(entry.config, state, provider, klav, {
+      isExternalSandboxOwner: (sandbox) => externalSandboxOwner(entry.id, sandbox),
+    });
     const proxy = new SlotProxy(entry.config, state, lifecycle, rateLimiter);
     const hub = entry.config.hub
       ? new HubServer(entry.config, state, provider, lifecycle, klav, rateLimiter, {
           previewSlugSalt: multiEnvironment ? entry.id : undefined,
+          envId: multiEnvironment ? entry.id : undefined,
         })
       : undefined;
     environments.set(entry.id, {
@@ -156,23 +176,29 @@ export function createSentinelServer(
         process.exit(0);
       },
     });
+  const allSyncDirs = Array.from(
+    new Map(
+      resolved.flatMap((env) => env.config.boat.syncDirs ?? []).map((dir) => [`${dir.from}\0${dir.to}`, dir]),
+    ).values(),
+  );
   const agentConfigSync =
     opts.agentConfigSync ??
-    new AgentConfigSync(config.agentConfig, { syncDirs: config.boat.syncDirs ?? [] });
-  const control = new ControlPlane(
+    new AgentConfigSync(config.agentConfig, { syncDirs: allSyncDirs });
+  const control = new ControlPlane({
     config,
-    defaultEnv.state,
-    defaultEnv.lifecycle,
-    defaultEnv.proxy,
+    state: defaultEnv.state,
+    lifecycle: defaultEnv.lifecycle,
+    proxy: defaultEnv.proxy,
     jobs,
-    defaultEnv.hub,
+    hub: defaultEnv.hub,
     rateLimiter,
     boatOAuth,
     dashboardAuth,
     selfUpdater,
     agentConfigSync,
     environments,
-  );
+    boatOAuthByEnv,
+  });
 
   // Token-bearing proxy hostnames are shared by the process, while their ephemeral token lookup
   // spans every isolated environment (single-environment behavior is unchanged).
@@ -198,15 +224,23 @@ export function createSentinelServer(
     agentConfigSync.start();
   }
 
-  const scopedUpgradeServer = <T,>(server: Bun.Server<ServerWsData>, envId: string): Bun.Server<T> => {
-    const scoped = Object.create(server) as Bun.Server<T>;
-    scoped.upgrade = ((req: Request, options?: { headers?: HeadersInit; data?: T }) =>
+  let server!: Bun.Server<ServerWsData>;
+  const upgradeServerFor = <T extends object>(envId: string): WebSocketUpgradeServer<T> => ({
+    upgrade: (req, options) =>
       server.upgrade(req, {
-        ...(options ?? {}),
-        data: options?.data && typeof options.data === "object" ? { ...(options.data as object), envId } : options?.data,
-      } as never)) as Bun.Server<T>["upgrade"];
-    return scoped;
-  };
+        ...(options.headers ? { headers: options.headers } : {}),
+        data: { ...options.data, envId } as unknown as ServerWsData,
+      }),
+  });
+  const wsHandlersByEnv = new Map(
+    Array.from(environments.values()).map((env) => [
+      env.id,
+      {
+        proxy: env.proxy.wsHandlers(),
+        portGateway: env.hub?.portGateway?.wsHandlers(),
+      },
+    ]),
+  );
   const environmentForWs = (data: ServerWsData): EnvironmentRuntime => {
     const envId = (data as { envId?: unknown }).envId;
     return typeof envId === "string" ? (environments.get(envId) ?? defaultEnv) : defaultEnv;
@@ -217,12 +251,12 @@ export function createSentinelServer(
     if (env.config.hub?.host) hubByHost.set(env.config.hub.host.toLowerCase(), env);
   }
 
-  const server = Bun.serve<ServerWsData>({
+  server = Bun.serve<ServerWsData>({
     hostname: config.listenHost,
     port: config.listenPort,
     // Bun defaults idleTimeout to 10s, which resets long proxy/control requests. Max is 255s.
     idleTimeout: 255,
-    fetch(req, srv) {
+    fetch(req) {
       const host = (req.headers.get("host") ?? "").split(":")[0].toLowerCase();
       const matchedLlmProxy = llmProxies.get(host);
       if (matchedLlmProxy) {
@@ -233,22 +267,20 @@ export function createSentinelServer(
       }
       const hubEnv = hubByHost.get(host);
       if (hubEnv?.hub) {
-        return hubEnv.hub.handleHttp(req, scopedUpgradeServer<HubSocketData>(srv, hubEnv.id));
+        return hubEnv.hub.handleHttp(req, upgradeServerFor<HubSocketData>(hubEnv.id));
       }
       for (const env of environments.values()) {
         const gateway = env.hub?.portGateway;
         if (gateway?.resolveOwnedHost(req.headers.get("host"))) {
-          return gateway.handleHttp(req, scopedUpgradeServer<PortGatewayWsData>(srv, env.id));
+          return gateway.handleHttp(req, upgradeServerFor<PortGatewayWsData>(env.id));
         }
       }
       if (host === config.controlHost.toLowerCase() || host === "localhost" || host === "127.0.0.1") {
         return control.handle(req);
       }
-      for (const env of environments.values()) {
-        const slotName = env.proxy.resolveSlotFromHost(req.headers.get("host"));
-        if (slotName) {
-          return env.proxy.handleHttp(slotName, req, scopedUpgradeServer<WsData>(srv, env.id));
-        }
+      const slotName = defaultEnv.proxy.resolveSlotFromHost(req.headers.get("host"));
+      if (slotName) {
+        return defaultEnv.proxy.handleHttp(slotName, req, upgradeServerFor<WsData>(defaultEnv.id));
       }
       return applySecurityHeaders(new Response("Not found", { status: 404 }));
     },
@@ -269,9 +301,9 @@ export function createSentinelServer(
         } else if (hub && "kind" in ws.data && ws.data.kind === "hub-tunnel") {
           hub.onTunnelOpen(ws as Bun.ServerWebSocket<HubTunnelWsData>);
         } else if (env.hub?.portGateway && "kind" in ws.data && ws.data.kind === "port-gateway") {
-          env.hub.portGateway.wsHandlers().open?.(ws as Bun.ServerWebSocket<PortGatewayWsData>);
+          wsHandlersByEnv.get(env.id)?.portGateway?.open?.(ws as Bun.ServerWebSocket<PortGatewayWsData>);
         } else {
-          env.proxy.wsHandlers().open?.(ws as Bun.ServerWebSocket<WsData>);
+          wsHandlersByEnv.get(env.id)?.proxy.open?.(ws as Bun.ServerWebSocket<WsData>);
         }
       },
       message(ws, msg) {
@@ -284,9 +316,9 @@ export function createSentinelServer(
         } else if (hub && "kind" in ws.data && ws.data.kind === "hub-tunnel") {
           hub.onTunnelMessage(ws as Bun.ServerWebSocket<HubTunnelWsData>, msg);
         } else if (env.hub?.portGateway && "kind" in ws.data && ws.data.kind === "port-gateway") {
-          env.hub.portGateway.wsHandlers().message?.(ws as Bun.ServerWebSocket<PortGatewayWsData>, msg);
+          wsHandlersByEnv.get(env.id)?.portGateway?.message?.(ws as Bun.ServerWebSocket<PortGatewayWsData>, msg);
         } else {
-          env.proxy.wsHandlers().message?.(ws as Bun.ServerWebSocket<WsData>, msg);
+          wsHandlersByEnv.get(env.id)?.proxy.message?.(ws as Bun.ServerWebSocket<WsData>, msg);
         }
       },
       close(ws, code, reason) {
@@ -299,9 +331,9 @@ export function createSentinelServer(
         } else if (hub && "kind" in ws.data && ws.data.kind === "hub-tunnel") {
           hub.onTunnelClose(ws as Bun.ServerWebSocket<HubTunnelWsData>, code, reason);
         } else if (env.hub?.portGateway && "kind" in ws.data && ws.data.kind === "port-gateway") {
-          env.hub.portGateway.wsHandlers().close?.(ws as Bun.ServerWebSocket<PortGatewayWsData>, code, reason);
+          wsHandlersByEnv.get(env.id)?.portGateway?.close?.(ws as Bun.ServerWebSocket<PortGatewayWsData>, code, reason);
         } else {
-          env.proxy.wsHandlers().close?.(ws as Bun.ServerWebSocket<WsData>, code, reason);
+          wsHandlersByEnv.get(env.id)?.proxy.close?.(ws as Bun.ServerWebSocket<WsData>, code, reason);
         }
       },
     },
@@ -329,6 +361,7 @@ export function createSentinelServer(
     control,
     jobs,
     boatOAuth,
+    boatOAuthByEnv,
     dashboardAuth,
     selfUpdater,
     agentConfigSync,
@@ -347,6 +380,40 @@ function initConfigFile(targetPath = "./sentinel.yaml"): void {
   writeFileSync(abs, content, { mode: 0o600 });
   console.log(`Created ${abs} with generated controlSecret.`);
   console.log("Edit `domain`, `controlHost`, and `projects`, then run `bun run start`.");
+}
+
+export function parseControlCliArgs(command: string, argv: string[]): { args: string[]; env?: string; force: boolean } {
+  const args: string[] = [];
+  let env: string | undefined;
+  let force = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--env") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("--")) throw new Error(`Missing value after --env for command "${command}"`);
+      env = value;
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--env=")) {
+      const value = arg.slice("--env=".length).trim();
+      if (!value) throw new Error(`Missing value after --env= for command "${command}"`);
+      env = value;
+      continue;
+    }
+    if (arg === "--force" && command === "self-update") {
+      force = true;
+      continue;
+    }
+    if (arg.startsWith("--")) throw new Error(`Unknown flag "${arg}" for command "${command}"`);
+    args.push(arg);
+  }
+  return { args, ...(env ? { env } : {}), force };
+}
+
+export function controlPathWithEnv(path: string, env?: string): string {
+  if (!env) return path;
+  return `${path}${path.includes("?") ? "&" : "?"}env=${encodeURIComponent(env)}`;
 }
 
 async function callControlApi(
@@ -407,9 +474,14 @@ async function main(): Promise<void> {
 
   const config = loadConfig();
   const localBase = process.env.SENTINEL_URL ?? `http://${config.listenHost}:${config.listenPort}`;
+  const parsedCli = parseControlCliArgs(cmd, rest);
+  const cliArgs = parsedCli.args;
+  const cliEnv = parsedCli.env;
+  const apiPath = (path: string) => controlPathWithEnv(path, cliEnv);
 
   switch (cmd) {
     case "serve": {
+      if (cliArgs.length > 0) throw new Error(`Unknown arguments for serve: ${cliArgs.join(" ")}`);
       // The daemon reaches every configured provider on its own (reaper, chats), so keys are required from the start.
       for (const env of resolveEnvironmentConfigs(config)) {
         if (env.config.provider?.type === "celesto" && !env.config.provider.apiKey) {
@@ -459,8 +531,8 @@ async function main(): Promise<void> {
 
     // All CLI commands talk to the running daemon (single writer of state.json!)
     case "bake": {
-      const target = rest[0] ?? "base";
-      const started = await callControlApi(localBase, config.controlSecret, "/api/bake", { target, async: true });
+      const target = cliArgs[0] ?? "base";
+      const started = await callControlApi(localBase, config.controlSecret, apiPath("/api/bake"), { target, async: true });
       console.log(`Baking "${target}" (job ${started.jobId})...`);
       const res = await pollControlJob(localBase, config.controlSecret, String(started.jobId));
       console.log(JSON.stringify(res, null, 2));
@@ -468,18 +540,18 @@ async function main(): Promise<void> {
     }
 
     case "pair": {
-      const slotName = rest[0];
+      const slotName = cliArgs[0];
       if (!slotName) throw new Error("Usage: sentinel pair <slot-name>");
-      const res = await callControlApi(localBase, config.controlSecret, "/api/pair", { slot: slotName });
+      const res = await callControlApi(localBase, config.controlSecret, apiPath("/api/pair"), { slot: slotName });
       console.log(`\nPair T3 Mobile / Desktop to slot "${slotName}" (valid 15 min):\n`);
       console.log(`  ${res.url}\n`);
       break;
     }
 
     case "token": {
-      const [slotName = "hub", ...labelParts] = rest;
+      const [slotName = "hub", ...labelParts] = cliArgs;
       const label = labelParts.join(" ").trim() || "machine";
-      const res = await callControlApi(localBase, config.controlSecret, "/api/token", {
+      const res = await callControlApi(localBase, config.controlSecret, apiPath("/api/token"), {
         slot: slotName,
         label,
       });
@@ -488,9 +560,9 @@ async function main(): Promise<void> {
     }
 
     case "revoke": {
-      const [slotName, clientId] = rest;
+      const [slotName, clientId] = cliArgs;
       if (!slotName) throw new Error("Usage: sentinel revoke <slot-name> [client-id]");
-      const res = await callControlApi(localBase, config.controlSecret, "/api/revoke", {
+      const res = await callControlApi(localBase, config.controlSecret, apiPath("/api/revoke"), {
         slot: slotName,
         ...(clientId ? { clientId } : {}),
       });
@@ -499,17 +571,17 @@ async function main(): Promise<void> {
     }
 
     case "forget-session": {
-      const instanceId = rest[0];
+      const instanceId = cliArgs[0];
       if (!instanceId) throw new Error("Usage: sentinel forget-session <instanceId>");
-      const res = await callControlApi(localBase, config.controlSecret, "/api/forget-session", { instanceId });
+      const res = await callControlApi(localBase, config.controlSecret, apiPath("/api/forget-session"), { instanceId });
       console.log(JSON.stringify(res, null, 2));
       break;
     }
 
     case "spawn": {
-      const [project, slot] = rest;
+      const [project, slot] = cliArgs;
       if (!project) throw new Error("Usage: sentinel spawn <project> [slot]");
-      const started = await callControlApi(localBase, config.controlSecret, "/api/spawn", {
+      const started = await callControlApi(localBase, config.controlSecret, apiPath("/api/spawn"), {
         project,
         ...(slot ? { slot } : {}),
         async: true,
@@ -520,45 +592,45 @@ async function main(): Promise<void> {
     }
 
     case "wake": {
-      const slot = rest[0];
+      const slot = cliArgs[0];
       if (!slot) throw new Error("Usage: sentinel wake <slot>");
-      const started = await callControlApi(localBase, config.controlSecret, "/api/wake", { slot, async: true });
+      const started = await callControlApi(localBase, config.controlSecret, apiPath("/api/wake"), { slot, async: true });
       const res = await pollControlJob(localBase, config.controlSecret, String(started.jobId));
       console.log(JSON.stringify(res, null, 2));
       break;
     }
 
     case "sleep": {
-      const slot = rest[0];
+      const slot = cliArgs[0];
       if (!slot) throw new Error("Usage: sentinel sleep <slot>");
-      const res = await callControlApi(localBase, config.controlSecret, "/api/sleep", { slot });
+      const res = await callControlApi(localBase, config.controlSecret, apiPath("/api/sleep"), { slot });
       console.log(JSON.stringify(res, null, 2));
       break;
     }
 
     case "reset": {
-      const slot = rest[0];
+      const slot = cliArgs[0];
       if (!slot) throw new Error("Usage: sentinel reset <slot>");
-      const res = await callControlApi(localBase, config.controlSecret, "/api/reset", { slot });
+      const res = await callControlApi(localBase, config.controlSecret, apiPath("/api/reset"), { slot });
       console.log(JSON.stringify(res, null, 2));
       break;
     }
 
     case "status": {
-      const res = await callControlApi(localBase, config.controlSecret, "/api/status");
+      const res = await callControlApi(localBase, config.controlSecret, apiPath("/api/status"));
       console.log(JSON.stringify(res, null, 2));
       break;
     }
 
     case "boat-login": {
-      const res = await callControlApi(localBase, config.controlSecret, "/api/boat/oauth/start", {});
+      const res = await callControlApi(localBase, config.controlSecret, apiPath("/api/boat/oauth/start"), {});
       console.log(`\nOpen this URL in your browser to Sign in with Boat:\n`);
       console.log(`  ${res.url}\n`);
       break;
     }
 
     case "self-update": {
-      const res = await callControlApi(localBase, config.controlSecret, "/api/self-update/apply", { force: rest.includes("--force") });
+      const res = await callControlApi(localBase, config.controlSecret, apiPath("/api/self-update/apply"), { force: parsedCli.force });
       console.log(JSON.stringify(res, null, 2));
       break;
     }

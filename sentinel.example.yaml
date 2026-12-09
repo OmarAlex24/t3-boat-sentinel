@@ -121,6 +121,17 @@ hub:
 # hosting isolated T3 environments backed by different sandbox providers. Each key is an environment id.
 # The first entry (or the one marked `default: true`) keeps the root stateDir; every secondary
 # environment automatically gets isolated state under `<stateDir>/environments/<id>`.
+#
+# When `environments:` is enabled, root `provider:` and root `hub.host` are rejected: each environment
+# owns those values. Root `hub:` may remain WITHOUT `host` as shared defaults, for example:
+#   hub:
+#     maxSandboxes: 20
+#     maxParkedSandboxes: 8
+#     preview: { mode: desktop-proxy }
+# Non-default environments automatically use isolated `boat.sandboxPrefix` / `boat.baseSnapshot`
+# namespaces (`t3-<env>-`, `base-t3-<env>`). If overriding them explicitly on environments sharing
+# one provider account family, choose distinct non-overlapping values (never an empty prefix) so one
+# environment's orphan reaper can never delete another environment's VMs.
 # environments:
 #   boat:
 #     default: true
@@ -141,6 +152,9 @@ hub:
 #     # Optional per-environment overrides; omitted values inherit the top-level boat/t3/hub settings.
 #     boat:
 #       defaultSize: medium
+#       # Explicit shared-account isolation example (normally omit and use automatic t3-instabox-):
+#       # sandboxPrefix: t3-instabox-
+#       # baseSnapshot: base-t3-instabox
 #     preview:
 #       mode: desktop-proxy
 
