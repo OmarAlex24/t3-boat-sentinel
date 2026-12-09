@@ -1325,7 +1325,12 @@ export class HubMcpHandler {
     return {
       environmentId: hub.environmentId,
       label: typeof desc.label === "string" && desc.label ? desc.label : hub.label,
-      serverVersion: typeof desc.serverVersion === "string" ? desc.serverVersion : "",
+      serverVersion:
+        typeof desc.serverVersion === "string" && desc.serverVersion.trim()
+          ? desc.serverVersion.trim()
+          : this.config.t3.version !== "latest"
+            ? this.config.t3.version
+            : "0.0.0",
       platform: desc.platform && typeof desc.platform === "object" ? desc.platform : { os: process.platform, arch: process.arch },
       preferences: this.environmentPreferences(),
     };
@@ -1336,6 +1341,16 @@ export class HubMcpHandler {
     const invalid = (message: string): never => {
       throw new HubMcpToolError("invalid_request", message);
     };
+    const allowedKeys = new Set([
+      "defaultThreadEnvMode",
+      "newWorktreesStartFromOrigin",
+      "enableProviderUpdateChecks",
+      "backgroundActivity",
+      "sourceControlWritingStyle",
+    ]);
+    for (const key of Object.keys(args)) {
+      if (!allowedKeys.has(key)) invalid(`Unknown environment preference field "${key}".`);
+    }
     if (args.defaultThreadEnvMode !== undefined) {
       const value = args.defaultThreadEnvMode;
       if (value !== null && value !== "local" && value !== "worktree") invalid("`defaultThreadEnvMode` must be \"local\", \"worktree\", or null.");
@@ -1484,7 +1499,7 @@ export class HubMcpHandler {
     }
     return Object.entries(input as Record<string, unknown>).map(([name, value]) => {
       if (!name.trim()) throw new HubMcpToolError("invalid_request", `\`${field}\` contains an empty name.`);
-      if (typeof value === "string") return { name, value, sensitive: /(KEY|TOKEN|SECRET|PASSWORD)/i.test(name) };
+      if (typeof value === "string") return { name, value, sensitive: false };
       if (value && typeof value === "object" && (value as { stored?: unknown }).stored === true) {
         const prior = existingByName.get(name);
         const hasStoredSecret = prior?.sensitive === true && (prior.valueRedacted === true || (typeof prior.value === "string" && prior.value !== ""));

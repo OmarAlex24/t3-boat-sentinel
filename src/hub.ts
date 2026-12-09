@@ -285,7 +285,7 @@ interface PendingUpstreamCall {
   /** Called with the upstream Exit before it is relayed to the client; it may replace a Success `value`. */
   onExit?: (exit: { _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }) => void;
   /** Called instead of failing the client's request when the VM connection is lost before the call ends. */
-  onLost?: () => void;
+  onLost?: (detail: "Sandbox stopped" | "Upstream VM disconnected") => void;
   /** Sees each chunk's values before they are relayed to the client; it may replace entries of `values`. */
   onValues?: (values: unknown[]) => void;
 }
@@ -569,7 +569,7 @@ class HubVmBridge {
         call.resolve({ _tag: "Failure", cause: hubDefectCause("Sandbox stopped") });
       } else if (call.onLost && call.clientWs && call.clientReqId !== undefined) {
         call.clientWs.data.upstreamRequests.delete(String(call.clientReqId));
-        call.onLost();
+        call.onLost("Sandbox stopped");
       } else if (call.clientWs && call.clientReqId !== undefined) {
         sendRpcExitFailure(call.clientWs, call.clientReqId, "Sandbox stopped");
       }
@@ -684,7 +684,7 @@ class HubVmBridge {
           call.resolve({ _tag: "Failure", cause: hubDefectCause("Upstream VM disconnected") });
         } else if (call.onLost && call.clientWs && call.clientReqId !== undefined) {
           call.clientWs.data.upstreamRequests.delete(String(call.clientReqId));
-          call.onLost();
+          call.onLost("Upstream VM disconnected");
         } else if (call.clientWs && call.clientReqId !== undefined) {
           sendRpcExitFailure(call.clientWs, call.clientReqId, "Upstream VM disconnected");
         }
@@ -3425,21 +3425,21 @@ export class HubServer {
     const expired = this.expiredThread(threadId);
     if (expired) return { _tag: "Failure", cause: hubDefectCause(expiredNoticeFor(expired, this.parkedTtlMs)) };
 
-    const asleep = this.parkedSandboxForThread(threadId) ?? this.idleSleepingSandboxForThread(threadId);
-    if (asleep && type === "thread.group.set") {
-      const row = this.threadShells.get(threadId);
-      const refusal = asleepRecordRefusal(row, command, { threadGroupsEnabled: this.threadGroupsEnabled() });
-      if (refusal) return { _tag: "Failure", cause: hubDefectCause(`Not recording ${type} while the VM sleeps: ${refusal}`) };
-      const now = new Date().toISOString();
-      const applied = applyThreadCommandToRow(row!, command, now);
-      this.state.updateHubSandbox(asleep.sandboxId, (s) => {
-        s.queuedCommands = [...(s.queuedCommands ?? []), { threadId, payload: command, queuedAt: now }];
-      });
-      this.setThreadShell(threadId, applied.row);
-      this.patchCachedProjectionThread(threadId, command, now);
-      const sequence = this.state.nextHubSequence();
-      this.broadcastShellItem({ kind: "thread.updated", sequence, location: applied.location, thread: this.servedShellRow(threadId, applied.row) });
-      return { _tag: "Success", value: { sequence } };
+    if (type === "thread.group.set") {
+      const frames: Array<Record<string, unknown>> = [];
+      const responder: RpcFrameTarget = {
+        data: { frameParts: false },
+        sendText: (text) => {
+          frames.push(JSON.parse(String(text)) as Record<string, unknown>);
+        },
+      };
+      if (await this.recordCommandWhileAsleep(responder, "mcp-thread-command", type, command, threadId)) {
+        const exit = frames.find((f) => f._tag === "Exit")?.exit as
+          | { _tag: "Success"; value: unknown }
+          | { _tag: "Failure"; cause: unknown }
+          | undefined;
+        return exit ?? { _tag: "Failure", cause: hubDefectCause("Recorded thread command produced no result") };
+      }
     }
 
     try {
@@ -3952,6 +3952,7 @@ export class HubServer {
     this.forgetPendingLaunch(threadId);
     pending.resolveReady(sb);
     this.handOffLocalThreadSubs(actualThreadId, sb);
+    this.adoptThreadBoundQuietStreams(sb.sandboxId);
   }
 
   /**
@@ -4883,7 +4884,7 @@ export class HubServer {
    * False (the command wakes the VM as before) when the VM is not asleep or T3 might refuse it.
    */
   private async recordCommandWhileAsleep(
-    ws: ServerWebSocket<HubWsData>,
+    ws: RpcFrameTarget,
     reqId: string | number,
     cmdType: string,
     payload: Record<string, unknown>,
@@ -6055,7 +6056,36 @@ export class HubServer {
       ws.data.localStreams.set(String(reqId), { rawId: reqId, tag, payload });
       return;
     }
-    await this.forwardToThreadVm(ws, reqId, tag, payload, headers, threadId);
+    const sb = await this.resolveSandboxForThread(threadId).catch(() => null);
+    const bridge = sb?.phase === "running" ? await this.ensureBridgeOpen(sb).catch(() => null) : null;
+    if (!sb || !bridge) {
+      ws.data.localStreams.set(String(reqId), { rawId: reqId, tag, payload });
+      return;
+    }
+    this.forwardThreadBoundQuietStream(bridge, ws, reqId, tag, payload, headers);
+  }
+
+  /** Forwards one quiet chat-bound stream; a sleep parks it locally again instead of ending it. */
+  private forwardThreadBoundQuietStream(
+    bridge: HubVmBridge,
+    ws: ServerWebSocket<HubWsData>,
+    reqId: string | number,
+    tag: string,
+    payload: unknown,
+    headers: unknown,
+  ): void {
+    const sandboxId = bridge.sandbox.sandboxId;
+    bridge.forwardToClient(ws, reqId, tag, payload, headers, undefined, (detail) => {
+      if (!this.clients.has(ws)) return;
+      const sb = this.state.getHubSandbox(sandboxId);
+      const sleeping =
+        !this.destroyingSandboxes.has(sandboxId) && (this.inFlightSleeps.has(sandboxId) || sb?.phase === "sleeping");
+      if (!sleeping) {
+        sendRpcExitFailure(ws, reqId, detail);
+        return;
+      }
+      ws.data.localStreams.set(String(reqId), { rawId: reqId, tag, payload });
+    });
   }
 
   /** Gives quiet chat-bound streams to the VM of their own chat once that VM opens. */
@@ -6069,7 +6099,7 @@ export class HubServer {
         const threadId = extractThreadId(sub.payload);
         if (!threadId || this.threadToSandbox.get(threadId) !== sandboxId || this.threadStreamWaitsForVm(threadId)) continue;
         client.data.localStreams.delete(key);
-        bridge.forwardToClient(client, sub.rawId, sub.tag, sub.payload ?? {}, []);
+        this.forwardThreadBoundQuietStream(bridge, client, sub.rawId, sub.tag, sub.payload ?? {}, []);
       }
     }
   }
@@ -6094,11 +6124,6 @@ export class HubServer {
       if (tag === "preview.list") {
         // Asked for every open chat, drafts included: a chat with no VM has no previews
         sendRpcExitSuccess(ws, reqId, { sessions: [], serverEpoch: "boat-hub", revision: 0 });
-        return;
-      }
-      if (tag === "orchestration.subscribePromptSuggestion") {
-        // A chat with no VM has nothing to suggest; keep the stream open and quiet
-        ws.data.localStreams.set(String(reqId), { rawId: reqId, tag });
         return;
       }
       // A parked chat's VM is stopped, not gone; the answer is the same shape, with its own text
@@ -6888,6 +6913,8 @@ export class HubServer {
 
     const promise = this.doWakeHubSandbox(sandboxId).finally(() => {
       this.inFlightWakes.delete(sandboxId);
+      const after = this.state.getHubSandbox(sandboxId);
+      if (after?.phase === "running" && !after.parkedAt) this.adoptThreadBoundQuietStreams(sandboxId);
     });
     this.inFlightWakes.set(sandboxId, promise);
     return promise;
