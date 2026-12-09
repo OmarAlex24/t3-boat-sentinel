@@ -263,6 +263,39 @@ export class ProviderSessionStore {
     return commands.length > 0 ? commands.join("; ") : null;
   }
 
+  remoteWakeCleanupScript(instanceId: string): string | null {
+    const spec = this.specFor(instanceId);
+    if (!spec) return null;
+    const files = resolveFiles(spec, instanceId);
+    const credentials = files.filter((file) => !file.spec.companion);
+    if (credentials.length === 0) return null;
+    const commands = ["t3s_valid_session=0"];
+    for (const file of credentials) {
+      const path = `$HOME/${file.homePath}`;
+      commands.push(
+        `if [ -e "${path}" ]; then t3s_valid_session=1; fi`,
+        `if [ -L "${path}" ] && [ ! -e "${path}" ]; then target="$(readlink "${path}" 2>/dev/null || true)"; case "$target" in ${shellQuote(PROVIDER_SESSION_TMPFS_ROOT)}/*) rm -f "${path}" ;; esac; fi`,
+      );
+    }
+    const companions = files.filter((file) => file.spec.companion);
+    if (companions.length > 0) {
+      const removals = companions.map((file) => `rm -f "$HOME/${file.homePath}"`).join("; ");
+      commands.push(`if [ "$t3s_valid_session" != 1 ]; then ${removals}; fi`);
+    }
+    return commands.join("; ");
+  }
+
+  async cleanupDanglingSessionsOnWake(sandboxId: string): Promise<void> {
+    const stored = new Set(this.listStored());
+    const script = this.enabledInstances()
+      .filter((instanceId) => !stored.has(instanceId))
+      .map((instanceId) => this.remoteWakeCleanupScript(instanceId))
+      .filter((script): script is string => script !== null)
+      .join("\n");
+    if (!script) return;
+    await this.boat.execOk(sandboxId, script, 10);
+  }
+
   enabledInstances(): string[] {
     return [...this.enabled];
   }

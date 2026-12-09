@@ -728,11 +728,14 @@ hub:
       // Rows copied forward from an older install are scrubbed once during startup, before the
       // dashboard can use this database. New writes remain covered by the immediate hook above.
       db.run("UPDATE account SET accessToken = 'preexisting_access', refreshToken = 'preexisting_refresh', idToken = 'preexisting_id' WHERE providerId = 'boat'");
+      const legacyTokens = ["preexisting_access", "preexisting_refresh", "preexisting_id"];
+      const beforeRestart = readFileSync(join(dir, "auth.sqlite"));
+      for (const token of legacyTokens) expect(beforeRestart.includes(token)).toBe(true);
       handle.stop();
       const restarted = createSentinelServer(loadConfig(yamlPath), undefined, { startBackgroundLoops: false });
       cleanups.push(() => restarted.stop());
-      const restartedBase = `http://127.0.0.1:${restarted.server.port}`;
-      await fetch(`${restartedBase}/api/dashboard-auth`, { headers: hostHdr });
+      const rawAfterStartup = readFileSync(join(dir, "auth.sqlite"));
+      for (const token of legacyTokens) expect(rawAfterStartup.includes(token)).toBe(false);
       const scrubbed = db
         .query("SELECT accessToken, refreshToken, idToken FROM account WHERE providerId = 'boat'")
         .get() as { accessToken: string | null; refreshToken: string | null; idToken: string | null };

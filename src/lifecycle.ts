@@ -624,6 +624,8 @@ export class LifecycleManager {
           throw new Error("Sandbox disk expired; slot reset to empty");
         }
 
+        await this.providerSessions.cleanupDanglingSessionsOnWake(sandboxId);
+
         const project = current.project ? this.state.getAllProjects(this.config)[current.project] : undefined;
         const syncBaseline = current.syncManifest;
         await this.materializeSyncCacheInSandbox(sandboxId);

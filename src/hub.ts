@@ -7086,6 +7086,10 @@ export class HubServer {
       }
       resumed = true;
 
+      step = "provider-session-cleanup";
+      await this.lifecycle.providerSessions.cleanupDanglingSessionsOnWake(sandboxId);
+      step = "resume";
+
       await this.lifecycle.materializeSyncCacheInSandbox(sandboxId);
       await this.lifecycle.syncAgentFilesToSandbox(sandboxId, sb.syncManifest).catch((err) => {
         console.warn(

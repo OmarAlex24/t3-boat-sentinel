@@ -42,12 +42,20 @@ function fakeHome(opts: { versionExit?: number; updateOk?: boolean } = {}): stri
   return home;
 }
 
+function fakeShm(): string {
+  const shm = mkdtempSync(join(tmpdir(), "t3-provision-test-shm-"));
+  cleanups.push(() => rmSync(shm, { recursive: true, force: true }));
+  return shm;
+}
+
 /** Runs `body` after the real preamble, from a file so `$LINENO` counts lines of that file. */
 function run(home: string, body: string, env: Record<string, string> = {}) {
   const file = join(home, "provision-snippet.sh");
   const source = `${preamble}mkdir -p "$sentinel_dir"\n${body}\n`;
   writeFileSync(file, source);
-  const proc = Bun.spawnSync(["bash", file], { env: { ...process.env, HOME: home, ...env } });
+  const proc = Bun.spawnSync(["bash", file], {
+    env: { ...process.env, HOME: home, T3_SENTINEL_SHM_DIR: fakeShm(), ...env },
+  });
   return { source, exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
 }
 
@@ -184,6 +192,7 @@ describe("provision-base.sh BAKE_FAST=1", () => {
         ...process.env,
         HOME: home,
         T3_SENTINEL_SUPERVISOR: "1",
+        T3_SENTINEL_SHM_DIR: fakeShm(),
         BAKE_CLEAN: "1",
         BAKE_FAST: "1",
         T3_VERSION: "0.1.14",
@@ -300,6 +309,7 @@ Bun.serve({
         HOME: home,
         TEST_BUN: process.execPath,
         T3_SENTINEL_SUPERVISOR: "1",
+        T3_SENTINEL_SHM_DIR: fakeShm(),
         BAKE_CLEAN: "1",
         T3_VERSION: "0.1.16",
         T3_CHANNEL: "stable",
@@ -913,7 +923,7 @@ ${tokenStep}
       env: {
         ...process.env,
         HOME: home,
-        PATH: `${bin}:/usr/bin:/bin`,
+        PATH: `${bin}:${process.env.PATH}`,
         MINT_UPSTREAM_TOKEN: "1",
         UPSTREAM_TOKEN_STDOUT_FALLBACK: fallback,
         T3_SENTINEL_SHM_DIR: shm,

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8540,6 +8540,53 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(purgeScript).toContain(`rm -rf '/dev/shm/.t3-sentinel-auth/${providerSessionTmpfsAuthId(CREDS_VM)}'`);
       expect(purgeScript).toContain(`rm -f "$HOME/${FLAG_VM}"`);
       expect(purgeScript).not.toContain("cog_HUB-SECRET");
+    });
+
+    test("Hub: sleep -> forget() -> wake removes dangling credential symlinks and the companion marker", async () => {
+      const vm = startFakeVmT3Server("vm-devin-forget-wake", {
+        configSnapshot: { providers: devinProviders("authenticated"), settings: {} },
+      });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat, dir } = await startHubWithVm(vm, "t3-sentinel-devin-forget-wake-", {
+        persistProviderSessions: [DEVIN_ID],
+        beforeStart: (d) => {
+          mkdirSync(storedDir(d), { recursive: true, mode: 0o700 });
+          writeFileSync(join(storedDir(d), "credentials.toml"), devinCreds("cog_WAKE-FORGOTTEN"), { mode: 0o600 });
+          writeFileSync(join(storedDir(d), "acp-auth.json"), devinFlag, { mode: 0o600 });
+        },
+      });
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-devin-forget-wake");
+      const sandboxId = handle.state.listHubSandboxes()[0]!.sandboxId;
+      await handle.hub!.sleepHubSandbox(sandboxId);
+      expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("sleeping");
+      expect(handle.lifecycle.providerSessions.forget(DEVIN_ID)).toEqual({ removed: true });
+      expect(existsSync(storedDir(dir))).toBe(false);
+
+      const home = fakeVmHome();
+      boat.vmHome = home;
+      const credPath = join(home, CREDS_VM);
+      mkdirSync(dirname(credPath), { recursive: true });
+      symlinkSync(`${PROVIDER_SESSION_TMPFS_ROOT}/${providerSessionTmpfsAuthId(CREDS_VM)}/credentials.toml`, credPath);
+      const flagPath = join(home, FLAG_VM);
+      mkdirSync(dirname(flagPath), { recursive: true });
+      writeFileSync(flagPath, devinFlag);
+      expect(lstatSync(credPath).isSymbolicLink()).toBe(true);
+      expect(existsSync(credPath)).toBe(false);
+
+      let cleanupRan = false;
+      boat.execHook = (_id, script) => {
+        if (!script.includes("t3s_valid_session")) return undefined;
+        cleanupRan = true;
+        const proc = Bun.spawnSync(["bash", "-c", script], { env: { ...process.env, HOME: home } });
+        return Promise.resolve({ exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() });
+      };
+      await handle.hub!.wakeHubSandbox(sandboxId);
+
+      expect(cleanupRan).toBe(true);
+      expect(() => lstatSync(credPath)).toThrow();
+      expect(existsSync(flagPath)).toBe(false);
+      expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("running");
     });
 
     test("provision-base.sh installs staged files at the same path under $HOME; the bake wipes and refuses Devin sign-ins", () => {

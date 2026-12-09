@@ -409,7 +409,7 @@ Chat VMs are disposable, so providers that need a runtime install or a sign-in m
    bun run sentinel forget-session antigravity
    bun run sentinel forget-session acpRegistry_devin
    ```
-   For currently running Hub VMs, sentinel also runs a bounded, best-effort purge of the provider's credential files (both the expected home paths and their tmpfs backing directories). A VM that is asleep, offline, or whose purge fails keeps its sign-in until it is destroyed; sentinel does not copy it back unless that VM signs in again.
+   For currently running Hub VMs, sentinel also runs a bounded, best-effort purge of the provider's credential files (both the expected home paths and their tmpfs backing directories). A VM that is asleep, offline, or whose purge fails keeps those copies until it wakes; the wake removes dangling provider-session symlinks and their companion T3 sign-in markers for instances with no stored session. Sentinel does not copy a forgotten sign-in back unless that VM signs in again.
 
 ### Settings changed in the app
 
