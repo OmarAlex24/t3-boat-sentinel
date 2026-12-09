@@ -134,6 +134,7 @@ export function createSentinelServer(
     const provider = override ? asSandboxProvider(override) : createSandboxProvider(entry.config, { boatOAuth: envOAuth });
     const state = new StateStore(entry.config.stateDir, entry.config, {
       projectSnapshotNamespace: entry.isDefault ? undefined : entry.id,
+      rootBaseSnapshot: entry.isDefault ? undefined : config.boat.baseSnapshot,
     });
     const lifecycle = new LifecycleManager(entry.config, state, provider, klav, {
       isExternalSandboxOwner: (sandbox) => externalSandboxOwner(entry.id, sandbox),

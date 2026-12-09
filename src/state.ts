@@ -277,15 +277,17 @@ export interface PersistedState {
 
 export class StateStore {
   private readonly filePath: string;
+  private readonly envBaseSnapshot: string;
   private data: PersistedState;
 
   constructor(
     stateDir: string,
     config: SentinelConfig,
-    private readonly opts: { projectSnapshotNamespace?: string } = {},
+    private readonly opts: { projectSnapshotNamespace?: string; rootBaseSnapshot?: string } = {},
   ) {
     mkdirSync(stateDir, { recursive: true });
     this.filePath = join(stateDir, "state.json");
+    this.envBaseSnapshot = config.boat.baseSnapshot;
     this.data = this.load(config);
     this.save();
   }
@@ -543,6 +545,12 @@ export class StateStore {
   private resolveDynamicProjectSnapshot(name: string, project: ProjectConfig): ProjectConfig {
     const envId = this.opts.projectSnapshotNamespace;
     if (!envId) return project;
+    if (
+      project.snapshot === this.envBaseSnapshot ||
+      (this.opts.rootBaseSnapshot && project.snapshot === this.opts.rootBaseSnapshot)
+    ) {
+      return { ...project, snapshot: this.envBaseSnapshot };
+    }
     return { ...project, snapshot: namespacedProjectSnapshotName(envId, name, project.snapshot) };
   }
 

@@ -611,7 +611,7 @@ describe("adversarial review regression coverage", () => {
     }
     expect(projectResolved[1].config.projects["my-app"].snapshot).toContain("-my-app");
     expect(projectResolved[1].config.projects.custom.snapshot).toContain("-custom-golden");
-    expect(projectResolved[1].config.projects.scratch.snapshot).toMatch(/^senv-08-instabox-[0-9a-f]{4}-[0-9a-f]{8}-base-t3$/);
+    expect(projectResolved[1].config.projects.scratch.snapshot).toBe("base-t3-instabox");
 
     const dynamicState = new StateStore(tempDir(), projectResolved[1].config, { projectSnapshotNamespace: "instabox" });
     const stored = dynamicState.addDynamicProject("dynamic-app", { snapshot: "env-dynamic-app", workdir: "/home/user/dynamic-app" });
@@ -965,6 +965,14 @@ describe("multi-environment runtime adversarial regressions", () => {
     const rejected = await fetch(`${base}/api/self-update/apply`, { method: "POST", headers, body: JSON.stringify({ env: "instabox" }) });
     expect(rejected.status).toBe(400);
     expect(((await rejected.json()) as { error: string }).error).toContain("does not accept an environment target");
+
+    const rejectedQuery = await fetch(`${base}/api/self-update/apply?env=instabox`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ force: false }),
+    });
+    expect(rejectedQuery.status).toBe(400);
+    expect(((await rejectedQuery.json()) as { error: string }).error).toContain("does not accept an environment target");
   });
 
   test("N3 Boat OAuth control routes never borrow another environment's manager", async () => {
@@ -1056,6 +1064,86 @@ describe("multi-environment runtime adversarial regressions", () => {
     });
     expect(token.status).toBe(200);
     expect(((await token.json()) as { access_token?: string }).access_token).toBeTruthy();
+  });
+
+  test("N1 preserves baseSnapshot for inherited scratch projects and hub MCP t3_project_create in non-default environments", async () => {
+    const vm = startFakeVm("base-snap-preserve");
+    const boatProvider = new MiniProvider("boat-base-preserve", vm.url);
+    const instaProvider = new MiniProvider("instabox-base-preserve", vm.url);
+    const cfg = multiConfig(tempDir());
+    cfg.projects = {
+      scratch: { snapshot: cfg.boat.baseSnapshot, workdir: "/home/user/scratch" },
+    };
+
+    const resolved = resolveEnvironmentConfigs(cfg);
+    const boatEnvCfg = resolved.find((e) => e.id === "boat")!;
+    const instaEnvCfg = resolved.find((e) => e.id === "instabox")!;
+    expect(boatEnvCfg.config.projects.scratch.snapshot).toBe("base-t3");
+    expect(instaEnvCfg.config.projects.scratch.snapshot).toBe("base-t3-instabox");
+
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: { boat: boatProvider, instabox: instaProvider },
+    });
+    cleanups.push(() => handle.stop());
+
+    const instaEnv = handle.environments.get("instabox")!;
+    // selfUpdateProjectTargets skips projects pointing at the env's baseSnapshot.
+    const projectTargets = (instaEnv.hub as unknown as { selfUpdateProjectTargets: () => string[] }).selfUpdateProjectTargets();
+    expect(projectTargets).toEqual([]);
+
+    // Dynamic project created via t3_project_create (stores env baseSnapshot) or root base-t3 stays on base-t3-instabox.
+    const baseUrl = `http://127.0.0.1:${handle.server.port}`;
+    const ctrlHeaders = { host: cfg.controlHost, authorization: "Bearer ctrl-secret", "content-type": "application/json" };
+    const tokRes = await fetch(`${baseUrl}/api/token`, {
+      method: "POST",
+      headers: ctrlHeaders,
+      body: JSON.stringify({ slot: "hub", label: "mcp-test", env: "instabox" }),
+    });
+    expect(tokRes.status).toBe(200);
+    const { token: accessToken } = (await tokRes.json()) as { token: string };
+
+    const mcpRes = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        host: cfg.environments!.instabox.host,
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "t3_project_create",
+          arguments: { title: "scratch-pad", workspaceRoot: "/home/user/scratch-pad" },
+        },
+      }),
+    });
+    expect(mcpRes.status).toBe(200);
+    const createdProject = instaEnv.state.getAllProjects(instaEnv.config)["scratch-pad"];
+    expect(createdProject?.snapshot).toBe("base-t3-instabox");
+
+    // Root base snapshot passed directly to addDynamicProject also maps to the env's baseSnapshot.
+    const rootMapped = instaEnv.state.addDynamicProject("root-base-scratch", {
+      snapshot: "base-t3",
+      workdir: "/home/user/root-base-scratch",
+    });
+    expect(rootMapped.snapshot).toBe("base-t3-instabox");
+
+    // Spawning against both the t3_project_create project and inherited scratch project gets past
+    // the golden snapshot check and boots directly from base-t3-instabox.
+    const spawnHub = (instaEnv.hub as unknown as {
+      doSpawnSandboxForThread: (projectKey: string, threadId: string) => Promise<{ snapshot: string }>;
+    }).doSpawnSandboxForThread.bind(instaEnv.hub);
+    const createdSpawn = await spawnHub("scratch-pad", "thread-scratch-pad");
+    expect(createdSpawn.snapshot).toBe("base-t3-instabox");
+    expect(instaProvider.creates.at(-1)?.fromSnapshot).toBe("base-t3-instabox");
+
+    const inheritedSpawn = await spawnHub("scratch", "thread-inherited-scratch");
+    expect(inheritedSpawn.snapshot).toBe("base-t3-instabox");
+    expect(instaProvider.creates.at(-1)?.fromSnapshot).toBe("base-t3-instabox");
   });
 
 });

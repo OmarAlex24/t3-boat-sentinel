@@ -129,9 +129,12 @@ hub:
 #     maxParkedSandboxes: 8
 #     preview: { mode: desktop-proxy }
 # Non-default environments automatically use isolated `boat.sandboxPrefix` / `boat.baseSnapshot`
-# namespaces (`t3-<env>-`, `base-t3-<env>`). If overriding them explicitly on environments sharing
-# one provider account family, choose distinct non-overlapping values (never an empty prefix) so one
-# environment's orphan reaper can never delete another environment's VMs.
+# namespaces (`t3-<env>-`, `base-t3-<env>`). If two sibling environment IDs on the same provider
+# account share a hyphenated prefix (e.g. `staging` + `staging-eu`), Sentinel adds a deterministic
+# hash suffix; pin `boat.sandboxPrefix` explicitly if you plan to add sibling IDs later so existing
+# prefixes stay stable. If overriding them explicitly on environments sharing one provider account
+# family, choose distinct non-overlapping values (never an empty prefix) so one environment's orphan
+# reaper can never delete another environment's VMs.
 # environments:
 #   boat:
 #     default: true

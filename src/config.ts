@@ -1454,12 +1454,20 @@ function namespaceProjectsForEnvironment(
   projects: Record<string, ProjectConfig>,
   envId: string,
   isDefault: boolean,
+  rootBaseSnapshot: string,
+  envBaseSnapshot: string,
 ): Record<string, ProjectConfig> {
   if (isDefault) return projects;
   return Object.fromEntries(
     Object.entries(projects).map(([name, project]) => [
       name,
-      { ...project, snapshot: namespacedProjectSnapshotName(envId, name, project.snapshot) },
+      {
+        ...project,
+        snapshot:
+          project.snapshot === rootBaseSnapshot || project.snapshot === envBaseSnapshot
+            ? envBaseSnapshot
+            : namespacedProjectSnapshotName(envId, name, project.snapshot),
+      },
     ]),
   );
 }
@@ -1501,14 +1509,14 @@ function validateEnvironmentAccountIsolation(resolved: ResolvedEnvironmentConfig
         const aProjects = projectSnapshotNames(a);
         const bProjects = projectSnapshotNames(b);
         for (const [snapshot, projectName] of aProjects) {
-          if (bProjects.has(snapshot)) {
-            throw new Error(
-              `Config invalid: environments "${a.id}" and "${b.id}" share the ${family} provider account family but projects "${projectName}" and "${bProjects.get(snapshot)}" both resolve to snapshot "${snapshot}".`,
-            );
-          }
           if (snapshot === b.config.boat.baseSnapshot) {
             throw new Error(
               `Config invalid: project "${projectName}" in environment "${a.id}" resolves to snapshot "${snapshot}", which is environment "${b.id}"'s baseSnapshot on the shared ${family} provider account family.`,
+            );
+          }
+          if (bProjects.has(snapshot)) {
+            throw new Error(
+              `Config invalid: environments "${a.id}" and "${b.id}" share the ${family} provider account family but projects "${projectName}" and "${bProjects.get(snapshot)}" both resolve to snapshot "${snapshot}".`,
             );
           }
         }
@@ -1631,7 +1639,7 @@ export function resolveEnvironmentConfigs(config: SentinelConfig): ResolvedEnvir
       hub,
       provider: entry.provider,
       slots: isDefault ? rootSlots : [],
-      projects: namespaceProjectsForEnvironment(rootProjects, id, isDefault),
+      projects: namespaceProjectsForEnvironment(rootProjects, id, isDefault, rootBoat.baseSnapshot, boat.baseSnapshot),
     };
     return {
       id,

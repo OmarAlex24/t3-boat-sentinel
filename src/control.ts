@@ -669,6 +669,15 @@ export class ControlPlane {
   }
 
   private async selectEnvironment(req: Request, url: URL): Promise<{ env: ControlEnvironment } | { response: Response }> {
+    const isWholeProcessRoute = url.pathname === "/api/self-update" || url.pathname.startsWith("/api/self-update/");
+    if (isWholeProcessRoute && url.searchParams.has("env")) {
+      return {
+        response: Response.json(
+          { error: `Endpoint ${url.pathname} does not accept an environment target; remove the "env" query parameter` },
+          { status: 400 },
+        ),
+      };
+    }
     let requested = url.searchParams.get("env")?.trim() || null;
     let bodyEnv: string | null = null;
     let hasBodyEnv = false;
