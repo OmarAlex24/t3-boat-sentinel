@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { BoatExecResult, BoatSandbox, ResumeResult } from "./boat.ts";
+import { ResumeRejectedError, type BoatExecResult, type BoatSandbox, type ResumeResult } from "./boat.ts";
 import { loadConfig, resolveAutoUpsizeConfig, type ResolvedAutoKillRunawayConfig, type SentinelConfig } from "./config.ts";
 import { createSentinelServer, type SentinelServerHandle } from "./index.ts";
 import { StateStore, type HubSandboxRecord } from "./state.ts";
@@ -547,6 +547,24 @@ const overloaded = (sandboxId = "sb-1") => ({
   detail: { reason: "oom-kill", oomKillsDelta: 1 },
 });
 
+const bootSecrets = (boat: MiniBoatClient) =>
+  boat.uploads
+    .filter((u) => u.remotePath === "~/.t3-sentinel/boot-secrets.json" && u.content)
+    .map((u) => JSON.parse(u.content!) as Record<string, unknown>);
+
+function markUpsizedSleeping(
+  handle: SentinelServerHandle,
+  opts: { size?: string; upsizedFrom?: string; upsizedBy?: "auto" | "manual" | null } = {},
+): void {
+  handle.state.updateHubSandbox("sb-1", (s) => {
+    s.phase = "sleeping";
+    s.size = opts.size ?? "xlarge";
+    s.upsizedFrom = opts.upsizedFrom ?? "large";
+    s.upsizedAt = new Date().toISOString();
+    s.upsizedBy = opts.upsizedBy === undefined ? "auto" : opts.upsizedBy;
+  });
+}
+
 type HubInternals = {
   threadShells: Map<string, Record<string, unknown>>;
   servedShellRow(threadId: string, row: Record<string, unknown>): Record<string, unknown>;
@@ -983,7 +1001,7 @@ describe("Hub automatic sandbox upsize", () => {
     expect(boat.stopped).toEqual(["sb-1"]);
     expect(boat.resumed).toEqual([{ id: "sb-1", size: "xlarge" }]);
     const record = handle.state.getHubSandbox("sb-1")!;
-    expect(record).toMatchObject({ size: "xlarge", upsizedFrom: "large", phase: "running" });
+    expect(record).toMatchObject({ size: "xlarge", upsizedFrom: "large", upsizedBy: "auto", phase: "running" });
     expect(typeof record.upsizedAt).toBe("string");
 
     const continuations = vm.dispatches.filter((d) => d.type === "message.dispatch");
@@ -1002,7 +1020,7 @@ describe("Hub automatic sandbox upsize", () => {
 
     // State normalization after a Hub restart keeps the upsize provenance and guard.
     const reloaded = new StateStore(dir, cfg);
-    expect(reloaded.getHubSandbox("sb-1")).toMatchObject({ size: "xlarge", upsizedFrom: "large", upsizedAt: record.upsizedAt });
+    expect(reloaded.getHubSandbox("sb-1")).toMatchObject({ size: "xlarge", upsizedFrom: "large", upsizedAt: record.upsizedAt, upsizedBy: "auto" });
   });
 
   test("a cancelled chat with orphaned background tasks is not continued after the upsize (2026-11-30)", async () => {
@@ -1079,6 +1097,115 @@ describe("Hub automatic sandbox upsize", () => {
     const third = await handle.hub!.upsizeHubSandbox("sb-1", "xxlarge", { trigger: "test" });
     expect(third).toMatchObject({ ok: false, skipped: "already-upsized" });
     expect(boat.resumed).toEqual([{ id: "sb-1", size: "xlarge" }]);
+  });
+});
+
+describe("automatic upsize revert on wake", () => {
+  test("an auto-upsized sleeping sandbox wakes at its original size and re-arms the watchdog", async () => {
+    const { handle, boat } = await setupHub();
+    markUpsizedSleeping(handle);
+
+    await handle.hub!.wakeHubSandbox("sb-1");
+
+    expect(boat.resumed).toEqual([{ id: "sb-1", size: "large" }]);
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({
+      size: "large",
+      upsizedFrom: null,
+      upsizedAt: null,
+      upsizedBy: null,
+      phase: "running",
+    });
+    expect(bootSecrets(boat).at(-1)?.autoUpsize).toMatchObject({ to: "xlarge" });
+  });
+
+  test("a refused shrink still wakes at the upsized size and keeps the resize metadata", async () => {
+    const { handle, boat } = await setupHub();
+    markUpsizedSleeping(handle);
+    const originalResume = boat.resume.bind(boat);
+    const attempts: string[] = [];
+    boat.resume = async (id, size) => {
+      attempts.push(size);
+      if (size === "large") throw new ResumeRejectedError("boat refused the smaller size");
+      return originalResume(id, size);
+    };
+
+    await handle.hub!.wakeHubSandbox("sb-1");
+
+    expect(attempts).toEqual(["large", "xlarge"]);
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({
+      size: "xlarge",
+      upsizedFrom: "large",
+      upsizedBy: "auto",
+      phase: "running",
+    });
+    expect(typeof handle.state.getHubSandbox("sb-1")!.upsizedAt).toBe("string");
+  });
+
+  test("an HTTP 4xx refusal of the shrink also falls back to the upsized size", async () => {
+    const { handle, boat } = await setupHub();
+    markUpsizedSleeping(handle);
+    const originalResume = boat.resume.bind(boat);
+    const attempts: string[] = [];
+    boat.resume = async (id, size) => {
+      attempts.push(size);
+      if (size === "large") throw Object.assign(new Error("Boat API POST /sandboxes/sb-1/resume failed (422)"), { status: 422 });
+      return originalResume(id, size);
+    };
+
+    await handle.hub!.wakeHubSandbox("sb-1");
+
+    expect(attempts).toEqual(["large", "xlarge"]);
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ size: "xlarge", upsizedFrom: "large", upsizedBy: "auto", phase: "running" });
+  });
+
+  test("a readiness failure after an accepted shrink does not resume a second time at the upsized size", async () => {
+    const { handle, boat } = await setupHub();
+    markUpsizedSleeping(handle);
+    const originalResume = boat.resume.bind(boat);
+    const attempts: string[] = [];
+    boat.resume = async (id, size) => {
+      attempts.push(size);
+      if (size === "large") throw new Error("Timed out waiting for Boat sandbox sb-1 to reach running/idle");
+      return originalResume(id, size);
+    };
+
+    await expect(handle.hub!.wakeHubSandbox("sb-1")).rejects.toThrow("failed at resume");
+
+    expect(attempts).toEqual(["large"]);
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ size: "xlarge", upsizedFrom: "large", upsizedBy: "auto" });
+  });
+
+  test("a legacy record at the resolved automatic target size counts as automatic", async () => {
+    const { handle, boat } = await setupHub();
+    markUpsizedSleeping(handle, { upsizedBy: null });
+
+    await handle.hub!.wakeHubSandbox("sb-1");
+
+    expect(boat.resumed).toEqual([{ id: "sb-1", size: "large" }]);
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ size: "large", upsizedFrom: null, upsizedAt: null, upsizedBy: null });
+  });
+
+  test("a legacy record away from the resolved automatic target size is left alone", async () => {
+    const { handle, boat } = await setupHub((cfg) => {
+      cfg.boat.autoUpsize = { to: "xxlarge", sustainSecs: 5 };
+    });
+    markUpsizedSleeping(handle, { upsizedBy: null });
+
+    await handle.hub!.wakeHubSandbox("sb-1");
+
+    expect(boat.resumed).toEqual([{ id: "sb-1", size: "xlarge" }]);
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ size: "xlarge", upsizedFrom: "large", upsizedBy: null });
+  });
+
+  test("a provider whose resume ignores size does not revert", async () => {
+    const { handle, boat } = await setupHub();
+    markUpsizedSleeping(handle);
+    (handle.hub as unknown as { boat: { appliesSizeOnResume?: boolean } }).boat.appliesSizeOnResume = false;
+
+    await handle.hub!.wakeHubSandbox("sb-1");
+
+    expect(boat.resumed).toEqual([{ id: "sb-1", size: "xlarge" }]);
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ size: "xlarge", upsizedFrom: "large", upsizedBy: "auto" });
   });
 });
 
@@ -1226,7 +1353,16 @@ describe("manual Control API resize", () => {
       { id: "sb-1", size: "xlarge" },
       { id: "sb-1", size: "xxlarge" },
     ]);
-    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ size: "xxlarge", upsizedFrom: "xlarge" });
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ size: "xxlarge", upsizedFrom: "xlarge", upsizedBy: "manual" });
+
+    await handle.hub!.sleepHubSandbox("sb-1");
+    await handle.hub!.wakeHubSandbox("sb-1");
+    expect(boat.resumed).toEqual([
+      { id: "sb-1", size: "xlarge" },
+      { id: "sb-1", size: "xxlarge" },
+      { id: "sb-1", size: "xxlarge" },
+    ]);
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ size: "xxlarge", upsizedFrom: "xlarge", upsizedBy: "manual", phase: "running" });
   });
 });
 

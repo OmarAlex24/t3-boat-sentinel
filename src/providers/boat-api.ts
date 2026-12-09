@@ -10,6 +10,7 @@ import {
   type ExecResult,
   type ExposedEndpoint,
   type ProviderCapability,
+  ResumeRejectedError,
   type ResumeResult,
   type SandboxInfo,
   type SandboxProvider,
@@ -153,6 +154,7 @@ export class BoatApiProvider implements SandboxProvider {
   private readonly defaultOrg?: string;
   readonly oauth?: BoatOAuthManager;
   readonly cliFallback?: { delete(id: string): Promise<void> };
+  readonly appliesSizeOnResume = true;
 
   constructor(opts: BoatApiProviderOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? BOAT_DEFAULT_API_BASE).replace(/\/+$/, "");
@@ -349,7 +351,9 @@ export class BoatApiProvider implements SandboxProvider {
       if (code === "snapshot_data_expired" || msg.includes("snapshot_data_expired")) {
         return "data_expired";
       }
-      throw new Error(`boat-api resume failed (409 ${code}): ${msg}`);
+      const message = `boat-api resume failed (409 ${code}): ${msg}`;
+      if (code === "sandbox_stopping" || msg.includes("sandbox_stopping")) throw new Error(message);
+      throw new ResumeRejectedError(message);
     }
     await this.waitForState(id, LIVE_SANDBOX_STATES, this.readyTimeoutMs);
     return "resumed";

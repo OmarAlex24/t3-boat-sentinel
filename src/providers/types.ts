@@ -27,6 +27,14 @@ export interface ExecResult {
 
 export type ResumeResult = "resumed" | "data_expired";
 
+/** The provider refused the resume request itself (as opposed to failing after accepting it). */
+export class ResumeRejectedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ResumeRejectedError";
+  }
+}
+
 export interface ExposedEndpoint {
   /** Base HTTPS/HTTP URL (no trailing slash) reaching the exposed sandbox port. */
   url: string;
@@ -63,6 +71,8 @@ export interface CreateSandboxOptions {
 export interface SandboxProvider {
   readonly name: string;
   readonly capabilities: ReadonlySet<ProviderCapability>;
+  /** True when `resume(id, size)` applies `size` to the sandbox instead of ignoring it. */
+  readonly appliesSizeOnResume?: boolean;
 
   create(opts: CreateSandboxOptions): Promise<string>;
   info(id: string): Promise<SandboxInfo>;
@@ -130,6 +140,7 @@ export function asSandboxProvider(client: SandboxProvider | LegacyBoatClient): S
   return {
     name: "boat-legacy",
     capabilities: new Set<ProviderCapability>(["pause", "snapshots"]),
+    appliesSizeOnResume: true,
     create: (opts) => client.create(opts.name, opts.size, opts.fromSnapshot),
     info: (id) => client.info(id),
     list: () => client.list(),

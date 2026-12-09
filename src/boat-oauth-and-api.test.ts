@@ -11,7 +11,7 @@ import { UpstreamMcpProxy, buildVmMcpServersManifest } from "./mcp-proxy.ts";
 import { BoatApiProvider } from "./providers/boat-api.ts";
 import { BoatProvider } from "./providers/boat.ts";
 import { createSandboxProvider } from "./providers/index.ts";
-import { asSandboxProvider } from "./providers/types.ts";
+import { asSandboxProvider, ResumeRejectedError } from "./providers/types.ts";
 import { SelfUpdater } from "./self-update.ts";
 import { StateStore } from "./state.ts";
 import { buildRemoveSyncedFilesScript, diffSyncDirs, scanSyncDirs } from "./sync-dirs.ts";
@@ -1223,6 +1223,26 @@ describe("BoatApiProvider treats idle as ready (Boat reports live VMs as idle)",
   test("resume: running is still accepted", async () => {
     const mock = readyMock({ polled: ["stopped", "running"] });
     expect(await provider(mock.fetch).resume(ID, "default")).toBe("resumed");
+  });
+
+  test("resume: a 409 refusal is typed separately from post-acceptance readiness failures", async () => {
+    const refusing = async (input: string | URL): Promise<Response> => {
+      expect(String(input)).toBe(`${BASE}/sandboxes/${ID}/resume`);
+      return Response.json({ code: "size_not_allowed", message: "disk does not fit" }, { status: 409 });
+    };
+    const refusal = await provider(refusing).resume(ID, "small").catch((err: unknown) => err);
+    expect(refusal).toBeInstanceOf(ResumeRejectedError);
+
+    const stopping = async (): Promise<Response> =>
+      Response.json({ code: "sandbox_stopping", message: "sandbox is stopping" }, { status: 409 });
+    const stillStopping = await provider(stopping).resume(ID, "small").catch((err: unknown) => err);
+    expect(stillStopping).toBeInstanceOf(Error);
+    expect(stillStopping).not.toBeInstanceOf(ResumeRejectedError);
+
+    const timeout = readyMock({ polled: ["stopped"] });
+    const readiness = await provider(timeout.fetch, 30).resume(ID, "small").catch((err: unknown) => err);
+    expect(readiness).toBeInstanceOf(Error);
+    expect(readiness).not.toBeInstanceOf(ResumeRejectedError);
   });
 
   test("neither running nor idle -> create and resume still time out", async () => {

@@ -100,6 +100,8 @@ export interface HubSandboxRecord {
   upsizedFrom?: string | null;
   /** When this sandbox was upsized; also the guard allowing at most one automatic upsize. */
   upsizedAt?: string | null;
+  /** Whether the recorded resize came from the watchdog (`auto`) or the Control API (`manual`). Missing on pre-upgrade records. */
+  upsizedBy?: "auto" | "manual" | null;
   /** Runaway auto-kill config last injected into this VM (`false` when explicitly disabled). */
   autoKillRunaway?: ResolvedAutoKillRunawayConfig | false;
   /**
@@ -366,6 +368,7 @@ export class StateStore {
           sleepReason: typeof sb.sleepReason === "string" ? sb.sleepReason : null,
           upsizedFrom: typeof sb.upsizedFrom === "string" ? sb.upsizedFrom : null,
           upsizedAt: typeof sb.upsizedAt === "string" ? sb.upsizedAt : null,
+          upsizedBy: sb.upsizedBy === "auto" || sb.upsizedBy === "manual" ? sb.upsizedBy : null,
         };
       }
       hub = {
