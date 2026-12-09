@@ -175,7 +175,7 @@ function tokenError(
 }
 
 /**
- * Native T3 Code MCP OAuth server (`/.well-known/oauth-*` and `/oauth/mcp/*`) for Boat Sentinel Hub.
+ * Native T3 Code MCP OAuth server (`/.well-known/oauth-*` and `/oauth/mcp/*`) for the t3-sentinel Hub.
  * Allows T3 Code's Linked Environments (`PeerLinks`) to pair directly with the Hub using a one-time
  * pairing code (either minted via `POST /api/auth/pairing-token` or `sentinel pair`).
  */

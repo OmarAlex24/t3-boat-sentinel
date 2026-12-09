@@ -54,7 +54,7 @@ export interface CreateSandboxOptions {
  *
  * Implement this interface to plug any cloud VM / microVM / container platform
  * (Boat, E2B, Daytona, Docker, Freestyle, boxd, Upstash Box, Railway, etc.) into
- * `t3-boat-sentinel` without changing Hub, Proxy, Lifecycle, or Klav orchestration.
+ * `t3-sentinel` without changing Hub, Proxy, Lifecycle, or Klav orchestration.
  *
  * Capability-gated methods (`pause`/`resume`, `saveSnapshot`/`listSnapshots`) are
  * optional and declared in `capabilities` so Sentinel degrades gracefully on providers

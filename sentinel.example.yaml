@@ -1,6 +1,6 @@
-# t3-boat-sentinel configuration
+# t3-sentinel configuration
 # Runs on an always-on sentinel host (Proxmox LXC / Docker / VPS).
-# Zero project code runs on the sentinel host — all agent execution runs inside disposable Boat VMs.
+# Zero project code runs on the sentinel host — all agent execution runs inside disposable sandbox VMs.
 #
 # Tip: Any `${ENV_VAR}` placeholder is expanded from process.env so secrets stay in `.env`.
 
@@ -20,7 +20,7 @@ controlSecret: ${CONTROL_SECRET}
 # secretsMode: standalone
 
 # Optional push notification webhook (e.g., https://ntfy.sh/your-private-topic)
-# notifyUrl: https://ntfy.sh/t3-boat-alerts
+# notifyUrl: https://ntfy.sh/t3-sentinel-alerts
 
 # Automatic Sentinel self-updates (checks origin/main every 60 min; fast-forwards & cleanly
 # restarts only when on a clean `main` checkout and no bakes/spawns are running).
@@ -190,7 +190,7 @@ t3:
   # preinstallBrowser: false
   # Optional JSON file merged into `~/.t3/userdata/settings.json` on every VM boot (providers, defaults, etc.)
   # Start from `t3-settings.example.json`; see "Devin and Antigravity" in README.md. Use an absolute path.
-  # settingsFile: /opt/t3-boat-sentinel/t3-settings.json
+  # settingsFile: /opt/t3-sentinel/t3-settings.json
   # Optional ACP Registry agents & managed provider runtimes to pre-install into `base-t3` during `bake base`.
   # Every bake (base and project) then waits until their provider status caches report installed and
   # fails instead of saving a snapshot that would show them as "Not found".
@@ -280,7 +280,7 @@ boat:
   sandboxPrefix: t3s-
   # Optional files on sentinel uploaded at VM spawn time (never baked into golden snapshots!)
   # injectFiles:
-  #   - from: /opt/t3-boat-sentinel/extra-config.json
+  #   - from: /opt/t3-sentinel/extra-config.json
   #     to: ~/.config/my-tool/config.json
   #     mode: "600"
   # Optional content-hashed directories synced into base-t3 (e.g. your local agent skills).
@@ -342,19 +342,19 @@ boat:
 #   forwarderUrl: https://example.com/klav-forward-linux-x86_64
 #   forwarderSha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 #   # Alternatively install a local Linux x86_64 binary:
-#   # forwardBinaryPath: /opt/t3-boat-sentinel/klav-assets/klav-forward
+#   # forwardBinaryPath: /opt/t3-sentinel/klav-assets/klav-forward
 #   # Optional defaults for LLM clients inside VMs. Project `klav:` entries override them field by field.
 #   # anthropicProfile: cliproxy   # Claude Code gets http://127.0.0.1:8790/cliproxy + klav-placeholder
 #   # openaiProfile: openai        # env.sh/env.systemd get OPENAI_BASE_URL + OPENAI_API_KEY=klav-placeholder
 #   # Self-hosted klav-proxy only: keep proxyPort set. Omitting it lets the klav CLI use its default/routing.
 #   # proxyPort: 8790
 #   # Legacy self-hosted Tailscale transport (not needed for Klav Cloud):
-#   # tailnetUpScriptPath: /opt/t3-boat-sentinel/klav-assets/klav-tailnet-up
-#   # tailscaleOauthFile: /opt/t3-boat-sentinel/secrets/tailscale-oauth.env
+#   # tailnetUpScriptPath: /opt/t3-sentinel/klav-assets/klav-tailnet-up
+#   # tailscaleOauthFile: /opt/t3-sentinel/secrets/tailscale-oauth.env
 #   # Optional legacy Klav skill file. You can instead manage the Klav skill in agent-config and ship it
 #   # through `boat.syncDirs` (for example as `.claude/skills/klav/SKILL.md` in dist/boat/home), leaving
 #   # `skillPath` unset/empty so the same canonical rules reach all four agent runtimes.
-#   # skillPath: /opt/t3-boat-sentinel/klav-assets/SKILL.md
+#   # skillPath: /opt/t3-sentinel/klav-assets/SKILL.md
 
 # Wake behavior when T3 connects to a sleeping legacy slot ("manual" | "on-connect")
 wakePolicy: manual

@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "t3-boat-sentinel",
+      "name": "t3-sentinel",
       "dependencies": {
         "better-auth": "^1.7.29",
         "yaml": "^2.7.0",

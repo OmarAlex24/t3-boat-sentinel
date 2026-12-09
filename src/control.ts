@@ -782,7 +782,7 @@ function renderDashboardHtml(config: SentinelConfig): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>t3-boat-sentinel</title>
+  <title>t3-sentinel</title>
   <style>
     :root { color-scheme: dark; --bg: #0c0d10; --card: #15171d; --border: #262a34; --fg: #eceff4; --muted: #8b93a6; --accent: #f59e0b; --green: #22c55e; --red: #ef4444; --blue: #38bdf8; }
     * { box-sizing: border-box; }
@@ -831,8 +831,8 @@ function renderDashboardHtml(config: SentinelConfig): string {
 <body>
   <div class="row" style="margin-bottom:4px">
     <div>
-      <h1>t3-boat-sentinel</h1>
-      <div class="sub" style="margin-bottom:0">1 chat = 1 disposable Boat VM · immutable golden snapshots · zero-trust proxies</div>
+      <h1>t3-sentinel</h1>
+      <div class="sub" style="margin-bottom:0">1 chat = 1 disposable sandbox VM · immutable golden snapshots · zero-trust proxies</div>
     </div>
     <div id="userBar" class="row-left" style="display:none"></div>
   </div>

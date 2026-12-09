@@ -385,7 +385,7 @@ export class KlavCliProvider implements KlavClient {
       },
       body: JSON.stringify({
         keyType: "auth",
-        description: "t3-boat-sentinel klav sandbox",
+        description: "t3-sentinel klav sandbox",
         expirySeconds: 3600,
         capabilities: {
           devices: {
@@ -543,7 +543,7 @@ export class KlavCliProvider implements KlavClient {
           "--email",
           this.cfg.email!,
           "--note",
-          `t3-boat-sentinel sandbox ${sandboxId} (${projectKlav.project})`,
+          `t3-sentinel sandbox ${sandboxId} (${projectKlav.project})`,
           "--key-store",
           "file",
         ],

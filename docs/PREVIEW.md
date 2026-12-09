@@ -1,6 +1,6 @@
 # Native Desktop Previews
 
-`t3-boat-sentinel` can expose a dev server running inside a disposable chat VM through a per-`(sandbox, port)` HTTPS preview hostname. With `hub.preview.mode: desktop-proxy`, T3 Desktop opens that URL in its native Electron `<webview>` instead of rendering the page inside the VM and streaming JPEG frames back to the desktop.
+`t3-sentinel` can expose a dev server running inside a disposable chat VM through a per-`(sandbox, port)` HTTPS preview hostname. With `hub.preview.mode: desktop-proxy`, T3 Desktop opens that URL in its native Electron `<webview>` instead of rendering the page inside the VM and streaming JPEG frames back to the desktop.
 
 This guide covers:
 

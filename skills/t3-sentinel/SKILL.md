@@ -1,0 +1,79 @@
+---
+name: t3-sentinel
+description: Manage disposable T3 Code sandbox VMs via t3-sentinel across Boat, InstaBox, E2B/sandbox-sdk, Celesto, and other providers. Use when asked to inspect sandboxes or multi-environment Hubs, add a repo, bake snapshots, spawn/wake/reset a sandbox, or target one environment with the MCP `env` parameter or CLI `--env` flag.
+---
+
+# t3-sentinel Skill
+
+Use this skill to orchestrate isolated, disposable sandbox VMs managed by `t3-sentinel`. Sentinel is provider-agnostic: Boat (`boat.dev`) is the default/native provider, and InstaBox, Celesto, E2B, Daytona, Docker, and other `@opencoredev/sandbox-sdk` adapters can be configured per environment.
+
+## Core Model
+- **Hub Mode:** T3 Desktop & Mobile pair to a Sentinel-hosted T3 environment. Every new chat automatically spawns one fresh isolated sandbox VM from that project's immutable golden snapshot (`env-<project>`) when the provider supports snapshots.
+- **Multi-environment:** one Sentinel process can host several isolated environments (for example `boat` and `instabox`), each with its own provider, host, label, capacity, state namespace, and projects. The default environment preserves existing single-environment Boat deployments.
+- **Strictly immutable golden snapshots (`base-t3`, `env-<project>`):** chats never mutate snapshots. Only `sentinel_bake` (or `sentinel_add_project` with `bake: true`) updates them inside a throwaway VM. Providers without snapshots (notably Celesto) install at boot instead.
+- **Auto-cleanup ($0 idle):** settling or archiving a chat destroys or parks only that chat's sandbox according to policy, invalidates its per-VM tokens, and revokes its ephemeral Klav sandbox after `archiveGraceSecs` (default 20s).
+
+## Choosing an Environment
+
+- MCP tools accept an optional top-level `env` string with the environment id, for example `sentinel_status({ env: "instabox" })`.
+- CLI commands accept `--env <id>` after the command, for example `bun run sentinel status --env instabox` or `bun run sentinel bake my-app --env boat`.
+- Omit `env` / `--env` to use the default environment. Do not guess an environment id: call `sentinel_status` or read `environments:` in `sentinel.yaml` first.
+
+## MCP Tools (preferred when the `t3-sentinel` MCP is attached)
+
+Long operations (`sentinel_add_project` with `bake: true`, `sentinel_bake`, `sentinel_spawn`, `sentinel_wake`) return `{ jobId, status: "running" }` immediately so MCP clients never time out. Poll `sentinel_job` until `status` is `"completed"` or `"failed"`.
+
+| Tool | Behavior |
+|---|---|
+| `sentinel_status` | Read-only. Lists the selected Hub environment (live per-chat sandboxes, thread counts, Klav agents, limits), any legacy slots, configured & dynamic projects, and golden snapshot freshness. Call first. Pass `env` for a non-default environment. |
+| `sentinel_add_project` | Registers a GitHub repo (`owner/repo` or git URL) dynamically without editing `sentinel.yaml`, pushes it live into T3 Code Desktop & Mobile, and optionally bakes its immutable `env-<name>` snapshot in an async job. |
+| `sentinel_bake` | Async job. Rebuilds an immutable golden snapshot (`"base"` or a project name) inside a throwaway VM when the selected provider supports snapshots. |
+| `sentinel_job` | Read-only. Returns `{ status, result, error }` for a `jobId`. Pass the same `env` that created the job in a multi-environment deployment. |
+| `sentinel_reset` | **Destructive.** Permanently deletes a sandbox VM and revokes its tokens/Klav sandbox. Pass `slot: "hub:<sandboxId>"` for one Hub VM, `slot: "hub"` for all Hub VMs in the selected environment, or a legacy slot name (`boat-1`). Confirm before deleting a VM with unpushed work. |
+| `sentinel_spawn` | Async job (legacy fixed-slot mode). Spawns a fresh VM into a free fixed slot and optionally launches an initial `prompt`. |
+| `sentinel_wake` / `sentinel_sleep` | Wake or pause a legacy fixed slot. |
+
+## Standard Workflows
+
+### 1. Inspect active sandboxes & projects
+1. Call `sentinel_status` (or `sentinel_status({ env: "<id>" })` for a non-default environment).
+2. Summarize active Hub sandboxes (`hub.sandboxes`: `sandboxId`, `project`, `phase`, `threadIds.length`, `klavAgent`), active/max capacity, provider, and project snapshot freshness.
+
+### 2. Add a new GitHub repo automatically
+1. Call `sentinel_add_project({ repo: "owner/repo", bake: true })` (optionally pass `env`, `size`, or `klavProfiles`).
+2. Poll `sentinel_job({ jobId, env: "<id>" })` until `status === "completed"`.
+3. Confirm the repo is live in T3 Code Desktop & Mobile and its immutable `env-<name>` snapshot is ready when the provider supports snapshots.
+
+### 3. Refresh an immutable golden snapshot
+1. Call `sentinel_bake({ target: "<project>" })` (or `target: "base"` first when updating `t3` / base tooling), passing `env` when needed.
+2. Poll `sentinel_job({ jobId, env: "<id>" })` until `status === "completed"` and report `{ snapshot, t3Version }`.
+3. Existing active chats are unaffected; future chats spawn from the refreshed snapshot.
+
+### 4. CLI fallback (on the sentinel host — all commands talk to the running daemon)
+```bash
+bun run sentinel status
+bun run sentinel pair hub
+bun run sentinel boat-login     # prints Sign in with Boat OAuth 2 + PKCE link (when provider.type: boat-api)
+bun run sentinel bake base
+bun run sentinel bake <project>
+bun run sentinel reset hub:<sandboxId>
+bun run sentinel revoke hub
+
+# Add `--env <environment-id>` after the command to target a non-default environment:
+bun run sentinel status --env instabox
+```
+
+### 5. Sign in with Boat, Skills Sync & MCP Proxy
+- **Sign in with Boat (`provider.type: boat-api`):** Dashboard login (`https://<controlHost>/`) uses **Better Auth + SQLite** (`<stateDir>/auth.sqlite`) with a single-owner lock. Clicking **Sign in with Boat** authenticates the dashboard session AND connects `BoatApiProvider` (OAuth 2 + PKCE, rotating refresh tokens, `sandbox.delete-own`) in 1 click. This is Boat-specific; InstaBox, Celesto, and sandbox-sdk providers use their own API keys.
+- **Content-hashed skills (`boat.syncDirs`):** Skills baked into `base-t3` upload 0 bytes at chat boot when unchanged; local edits upload only the delta automatically.
+- **Zero-trust MCP proxy (`mcpProxy`):** Remote Streamable HTTP MCPs (e.g. Composio Connect `https://connect.composio.dev/mcp`) are proxied through Sentinel with per-VM ephemeral tokens and auto-registered into Claude Code, Codex, and OpenCode.
+
+### 6. Turn on Devin and Antigravity
+Follow "Devin and Antigravity" in the repo's `README.md` and start the settings file from `t3-settings.example.json`. After changing `t3.settingsFile`, `t3.prepareAcpAgents` or `t3.installProviders`, bake `base` first and then every project (`sentinel_bake`) on snapshot-capable providers, or chats show the providers as "Not found". Provider sign-in needs a running chat VM. `bun run sentinel forget-session antigravity` deletes the stored Antigravity sign-in.
+
+### 7. Deploy or reconfigure a user's Sentinel
+Follow `docs/AGENT-DEPLOY.md` in this repo. Steps agents tend to miss:
+- **Provider and environment choice:** confirm whether the user wants Boat, InstaBox, Celesto, or an `@opencoredev/sandbox-sdk` adapter such as E2B. For multiple backends, use `environments:` and give each environment a distinct host and non-overlapping sandbox/snapshot namespace.
+- **Git identity:** ask the user for the name and email to commit with (suggest their GitHub noreply address) and set `git: { userName, userEmail }` in `sentinel.yaml`. Without it, agents in every chat VM ask the user who they are. New chat VMs pick it up at boot; no re-bake is needed.
+- **Switching from the Boat CLI to Sign in with Boat (`provider.type: boat-api`):** follow step 6 of the runbook. Wait for no boot, wake or bake in flight before each restart, run `scripts/boat-api-smoke.ts` right after signing in, and count the switch as done only after one real chat boot and one real wake. Keep the Boat CLI signed in until the VMs it created are gone, since the OAuth app cannot delete them.
+- **Updates:** self-update is on by default and deploys `origin/main` within the hour, so merging to `main` is the deploy. Don't `git pull` on the host.
