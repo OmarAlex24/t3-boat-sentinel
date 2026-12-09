@@ -781,6 +781,36 @@ ${installStep}
   });
 });
 
+describe("provision-base.sh Klav Git proxy cleanup", () => {
+  const wipeStep = SCRIPT.slice(SCRIPT.indexOf("  wipe_userdata() {"), SCRIPT.indexOf("  wipe_and_verify_clean()"));
+
+  test("wipe_userdata removes only the temporary 127.0.0.1:8790 insteadOf entries", () => {
+    const home = fakeHome();
+    const env = { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: "1" };
+    const git = (args: string[]) => Bun.spawnSync(["git", "config", "--global", ...args], { env });
+    expect(git(['url.http://127.0.0.1:8790/github-git/.insteadOf', "https://github.com/"]).exitCode).toBe(0);
+    expect(git(['url.http://127.0.0.1:8790/other-git/.insteadOf', "https://gitee.com/"]).exitCode).toBe(0);
+    expect(git(['url.http://127.0.0.1:9999/other/.insteadOf', "https://example.com/"]).exitCode).toBe(0);
+    expect(git(["user.name", "Bake User"]).exitCode).toBe(0);
+
+    const r = run(home, `bash_env_bashrc_sync() { :; }
+${wipeStep}
+wipe_userdata`, { BAKE_CLEAN: "1" });
+    expect(r.exitCode).toBe(0);
+    const list = Bun.spawnSync(["git", "config", "--global", "--list"], { env }).stdout.toString();
+    expect(list).not.toContain("127.0.0.1:8790");
+    expect(list).toContain("127.0.0.1:9999");
+    expect(list).toContain("user.name=Bake User");
+
+    // No match is not a failure under the script's `set -Eeuo pipefail`.
+    const emptyHome = fakeHome();
+    const empty = run(emptyHome, `bash_env_bashrc_sync() { :; }
+${wipeStep}
+wipe_userdata`, { BAKE_CLEAN: "1" });
+    expect(empty.exitCode).toBe(0);
+  });
+});
+
 describe("provision-base.sh t3 settings merge", () => {
   const settingsMergeStep = SCRIPT.slice(
     SCRIPT.indexOf("# Merge optional T3 settings template"),

@@ -97,7 +97,7 @@ import {
   type VmRunLoad,
 } from "./hub-providers.ts";
 import { repositoryIdentityFor } from "./repository-identity.ts";
-import { defaultBranchOfRefs, fallbackVcsRefs, isVcsRefsResult, templateVcsRefs } from "./vcs-refs.ts";
+import { defaultBranchOfRefs, fallbackVcsRefs, isVcsRefsResult, templateVcsRefs, type SharedProjectTemplateLookup } from "./vcs-refs.ts";
 import {
   ATTACHMENT_UPLOAD_ROUTE_PREFIX,
   ATTACHMENT_UPLOAD_URL_TTL_MS,
@@ -1319,6 +1319,7 @@ export class HubServer {
   private readonly settingsResyncs = new Set<string>();
 
   private readonly boat: SandboxProvider;
+  private readonly findSharedProjectTemplate?: SharedProjectTemplateLookup;
   private readonly mcp: HubMcpHandler;
   private readonly mcpOAuth: HubMcpOAuthHandler;
   private authAccessRevision = 0;
@@ -1330,9 +1331,14 @@ export class HubServer {
     private readonly lifecycle: LifecycleManager,
     private readonly klav?: KlavClient,
     private readonly rateLimiter?: AuthRateLimiter,
-    opts: { previewSlugSalt?: string; envId?: string } = {},
+    opts: {
+      previewSlugSalt?: string;
+      envId?: string;
+      findSharedProjectTemplate?: SharedProjectTemplateLookup;
+    } = {},
   ) {
     this.boat = asSandboxProvider(provider);
+    this.findSharedProjectTemplate = opts.findSharedProjectTemplate;
     this.devinAuthCallbacks = new DevinAuthCallbackBook((instanceId) => this.lifecycle.providerSessions.isDevinAcpInstance(instanceId));
     this.vmHealth = new VmHealthMonitor({ thresholds: resolveVmHealthThresholds(config) });
     this.initialConfigT3Version = config.t3.version;
@@ -6019,7 +6025,13 @@ export class HubServer {
         return;
       }
       const project = projKey ? this.state.getAllProjects(this.config)[projKey] : undefined;
-      sendRpcExitSuccess(ws, reqId, fallbackVcsRefs(template?.defaultBranch ?? null, !!project?.repo));
+      const shared = project?.repo ? this.findSharedProjectTemplate?.(project.repo) : undefined;
+      if (isVcsRefsResult(shared?.vcsRefs)) {
+        sendRpcExitSuccess(ws, reqId, shared.vcsRefs);
+        return;
+      }
+      const fallbackBranch = template?.defaultBranch ?? shared?.defaultBranch ?? (project?.repo ? "main" : null);
+      sendRpcExitSuccess(ws, reqId, fallbackVcsRefs(fallbackBranch, !!project?.repo));
       return;
     }
 

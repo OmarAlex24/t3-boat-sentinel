@@ -655,6 +655,106 @@ describe("multi-environment Sentinel runtime", () => {
 });
 
 
+describe("multi-environment unbaked project refs", () => {
+  test("instabox reuses boat's cached refs for the same normalized repo, then falls back to main when no cache exists", async () => {
+    const cfg = multiConfig(tempDir());
+    cfg.projects["my-app"]!.repo = "https://github.com/Acme/Widget";
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: { boat: new MiniProvider("boat-mock", "http://127.0.0.1:1"), instabox: new MiniProvider("instabox-mock", "http://127.0.0.1:1") },
+    });
+    cleanups.push(() => handle.stop());
+
+    // The same repository written in two common spellings must still share its read-only template cache.
+    handle.environments.get("boat")!.config.projects["my-app"]!.repo = "git@github.com:Acme/Widget.git";
+    handle.environments.get("instabox")!.config.projects["my-app"]!.repo = "https://github.com/acme/widget";
+    const cachedRefs = {
+      isRepo: true,
+      hasPrimaryRemote: true,
+      nextCursor: null,
+      totalCount: 2,
+      refs: [
+        { name: "master", current: true, isDefault: true, isRemote: false, worktreePath: null },
+        { name: "origin/master", current: false, isDefault: true, isRemote: true, remoteName: "origin", worktreePath: null },
+      ],
+    };
+    handle.environments.get("boat")!.state.updateHub((hub) => {
+      hub.projectTemplates["my-app"] = { vcsRefs: cachedRefs };
+    });
+
+    const insta = await pairAndConnect(handle, cfg.controlHost, "instabox.test.local", "instabox");
+    insta.request("refs-shared", "vcs.listRefs", { cwd: "/home/user/my-app" });
+    const shared = await insta.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refs-shared");
+    expect((shared.exit as { value: unknown }).value).toEqual(cachedRefs);
+
+    handle.environments.get("boat")!.state.updateHub((hub) => {
+      delete hub.projectTemplates["my-app"];
+    });
+    insta.request("refs-fallback", "vcs.listRefs", { cwd: "/home/user/my-app" });
+    const fallback = await insta.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refs-fallback");
+    const value = (fallback.exit as { value: { refs: Array<{ name: string; isDefault: boolean }>; hasPrimaryRemote: boolean; totalCount: number } }).value;
+    expect(value.hasPrimaryRemote).toBe(true);
+    expect(value.totalCount).toBe(2);
+    expect(value.refs.map((r) => [r.name, r.isDefault])).toEqual([
+      ["main", true],
+      ["origin/main", true],
+    ]);
+  });
+
+  test("shared lookup prefers a later environment's full refs over an earlier default-branch-only match", async () => {
+    const cfg = multiConfig(tempDir());
+    cfg.projects["my-app"]!.repo = "https://github.com/Acme/Widget";
+    cfg.environments!.third = {
+      host: "third.test.local",
+      label: "Third Env",
+      provider: { type: "instabox", apiKey: "test-key" },
+      maxSandboxes: 2,
+    };
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: {
+        boat: new MiniProvider("boat-mock", "http://127.0.0.1:1"),
+        instabox: new MiniProvider("instabox-mock", "http://127.0.0.1:1"),
+        third: new MiniProvider("third-mock", "http://127.0.0.1:1"),
+      },
+    });
+    cleanups.push(() => handle.stop());
+
+    const fullRefs = {
+      isRepo: true,
+      hasPrimaryRemote: true,
+      nextCursor: null,
+      totalCount: 2,
+      refs: [
+        { name: "trunk", current: true, isDefault: true, isRemote: false, worktreePath: null },
+        { name: "origin/trunk", current: false, isDefault: true, isRemote: true, remoteName: "origin", worktreePath: null },
+      ],
+    };
+    handle.environments.get("instabox")!.state.updateHub((hub) => {
+      hub.projectTemplates["my-app"] = { defaultBranch: "master" };
+    });
+    handle.environments.get("third")!.state.updateHub((hub) => {
+      hub.projectTemplates["my-app"] = { vcsRefs: fullRefs, defaultBranch: "trunk" };
+    });
+
+    const boat = await pairAndConnect(handle, cfg.controlHost, "boat.test.local", "boat");
+    boat.request("refs-prefer-full", "vcs.listRefs", { cwd: "/home/user/my-app" });
+    const preferred = await boat.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refs-prefer-full");
+    expect((preferred.exit as { value: unknown }).value).toEqual(fullRefs);
+
+    handle.environments.get("third")!.state.updateHub((hub) => {
+      delete hub.projectTemplates["my-app"];
+    });
+    boat.request("refs-default-only", "vcs.listRefs", { cwd: "/home/user/my-app" });
+    const fallback = await boat.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refs-default-only");
+    const value = (fallback.exit as { value: { refs: Array<{ name: string; isDefault: boolean }> } }).value;
+    expect(value.refs.map((r) => [r.name, r.isDefault])).toEqual([
+      ["master", true],
+      ["origin/master", true],
+    ]);
+  });
+});
+
 describe("adversarial review regression coverage", () => {
   const envs = `environments:
   boat:

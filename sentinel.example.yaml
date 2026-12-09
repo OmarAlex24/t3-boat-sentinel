@@ -346,6 +346,10 @@ boat:
 #   # Optional defaults for LLM clients inside VMs. Project `klav:` entries override them field by field.
 #   # anthropicProfile: cliproxy   # Claude Code gets http://127.0.0.1:8790/cliproxy + klav-placeholder
 #   # openaiProfile: openai        # env.sh/env.systemd get OPENAI_BASE_URL + OPENAI_API_KEY=klav-placeholder
+#   # Optional zero-trust Git HTTPS routing. The profile is automatically included in `klav sandbox start`;
+#   # VMs rewrite https://<host>/ to the local klav-forward, so clone/fetch/push need no GitHub token inside the VM.
+#   # gitProfile: github-git
+#   # gitHosts: [github.com]         # bare hostnames only; add other Git hosts here when needed
 #   # Self-hosted klav-proxy only: keep proxyPort set. Omitting it lets the klav CLI use its default/routing.
 #   # proxyPort: 8790
 #   # Legacy self-hosted Tailscale transport (not needed for Klav Cloud):
@@ -429,12 +433,13 @@ projects:
     # (lockfiles, stray files). Ignored files (node_modules, build caches) are kept. Resumed VMs are never
     # touched. If the fetch fails or takes over 40s, the chat starts on the snapshot's code.
     # syncToRemoteOnStart: true
-    # Optional Klav proxy profiles granted to this repo's VMs. Effective anthropicProfile/openaiProfile
+    # Optional Klav proxy profiles granted to this repo's VMs. Effective anthropicProfile/openaiProfile/gitProfile
     # names are automatically added to `profiles` passed to `klav sandbox start`.
     # klav:
     #   profiles: [northflank]
     #   anthropicProfile: cliproxy   # overrides klav.anthropicProfile for this repo
     #   openaiProfile: openai        # overrides klav.openaiProfile for this repo
+    #   gitProfile: github-git       # overrides klav.gitProfile for this repo
     #   ttl: 8h
     # Optional git identity for this repo's VMs (overrides the top-level `git:` field by field):
     # git:

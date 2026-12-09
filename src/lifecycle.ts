@@ -15,7 +15,7 @@ import {
   hasAnyLlmProxy,
   resolveAutoKillRunawayConfig,
   resolveGitIdentity,
-  resolveKlavLlmRouting,
+  resolveKlavRouting,
   resolveProjectBashEnv,
   resolveProviderPortVisibility,
   type GitIdentityConfig,
@@ -26,7 +26,7 @@ import {
 } from "./config.ts";
 import { applySettingsOverlay, isFullServerSettings } from "./hub-settings.ts";
 import { parseRunawayKilledDetail } from "./hub-vm-health.ts";
-import { KLAV_FORWARD_PORT, type KlavClient } from "./klav.ts";
+import { KLAV_FORWARD_PORT, buildKlavGitProxyCleanupScript, type KlavClient } from "./klav.ts";
 import {
   ProviderSessionStore,
   STAGED_SESSIONS_DIR,
@@ -924,6 +924,10 @@ export class LifecycleManager {
     if (!isBase && !project) {
       throw new Error(`Unknown bake target "${target}". Use "base" or one of: ${Object.keys(allProjects).join(", ")}`);
     }
+    const bakeKlavProject = !isBase && this.config.klav?.mode === "proxy" && this.klav
+      ? effectiveProjectKlav(this.config.klav, project)
+      : null;
+    const bakeGitProfile = bakeKlavProject ? resolveKlavRouting(this.config.klav, bakeKlavProject).gitProfile : undefined;
 
     const signal = opts?.signal;
     const existingSnapshots = await this.boat.listSnapshots();
@@ -1079,8 +1083,56 @@ export class LifecycleManager {
       }
 
       if (project?.bakeCmd) {
-        console.log(`[bake] running bakeCmd for ${target}...`);
-        await execOk(project.bakeCmd, 900);
+        let bakeKlavSandbox: string | null = null;
+        if (bakeGitProfile && this.klav) {
+          console.log(`[bake] starting ephemeral Klav Git proxy sandbox for ${target} (profile=${bakeGitProfile})...`);
+          const prov = await this.klav.provisionForSandbox(
+            this.boat,
+            tempId,
+            {
+              profiles: [bakeGitProfile],
+              gitProfile: bakeGitProfile,
+            },
+            undefined,
+            { exclusiveProfiles: [bakeGitProfile] },
+          );
+          bakeKlavSandbox = prov.agentName;
+        }
+
+        const cleanupBakeKlav = async (handle: string) => {
+          const failures: string[] = [];
+          try {
+            // Deliberately not abortable: even a cancelled/failed bake must not freeze the proxy into a snapshot.
+            await this.boat.execOk(tempId, buildKlavGitProxyCleanupScript(), 60);
+          } catch (err) {
+            failures.push(`klav-forward/git cleanup: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          try {
+            await this.klav!.revokeForSandbox(handle);
+          } catch (err) {
+            failures.push(`Klav sandbox revoke: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          if (failures.length > 0) throw new Error(`could not fully clean up the ephemeral Klav Git proxy: ${failures.join("; ")}`);
+        };
+
+        let bakeFailure: unknown = null;
+        let bakeFailed = false;
+        try {
+          console.log(`[bake] running bakeCmd for ${target}...`);
+          await execOk(project.bakeCmd, 900);
+        } catch (err) {
+          bakeFailed = true;
+          bakeFailure = err;
+        }
+        if (bakeKlavSandbox) {
+          try {
+            await cleanupBakeKlav(bakeKlavSandbox);
+          } catch (cleanupErr) {
+            if (!bakeFailed) throw cleanupErr;
+            console.warn(`[bake] ${target}: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
+          }
+        }
+        if (bakeFailed) throw bakeFailure;
       }
       if (project?.workdir) {
         // With a repo, a folder is not enough: chats boot from this checkout (and skip it silently without .git)
@@ -1469,7 +1521,7 @@ export class LifecycleManager {
       2,
     );
     const klavProject = this.config.klav?.mode === "proxy" ? effectiveProjectKlav(this.config.klav, project) : null;
-    const klavRouting = klavProject ? resolveKlavLlmRouting(this.config.klav, klavProject) : null;
+    const klavRouting = klavProject ? resolveKlavRouting(this.config.klav, klavProject) : null;
     const llmProxyActive = !!(this.config.llmProxy && llmToken);
     if (llmProxyActive && klavRouting?.anthropicProfile && !this.warnedKlavAnthropicPrecedence) {
       this.warnedKlavAnthropicPrecedence = true;
@@ -1561,6 +1613,19 @@ export class LifecycleManager {
     }
     const uploadMs = Date.now() - uploadStartedAt;
 
+    // Klav (started by the caller alongside the upload) must be in place before anything runs with its env.
+    // With a Git profile it must additionally be in place before `git fetch`/`git clone` in repo sync.
+    let klavWaitMs = 0;
+    let beforeBootSettled = false;
+    const waitForBeforeBoot = async () => {
+      if (!opts.beforeBoot || beforeBootSettled) return;
+      const waitStartedAt = Date.now();
+      await opts.beforeBoot;
+      beforeBootSettled = true;
+      klavWaitMs += Date.now() - waitStartedAt;
+    };
+    if (klavRouting?.gitProfile) await waitForBeforeBoot();
+
     // After `injectFiles` (which may carry git credentials), before the `.env` and `bootCmd` that use the tree
     const repoSyncStartedAt = Date.now();
     const repoSync = runsRepoSync ? await this.syncRepoToRemote(sandboxId, projectName, project!) : undefined;
@@ -1586,13 +1651,7 @@ export class LifecycleManager {
 
     if (placeEnvAfterSync) await placeEnvAfterSync();
 
-    // Klav (started by the caller alongside the upload) must be in place before anything runs with its env
-    let klavWaitMs = 0;
-    if (opts.beforeBoot) {
-      const waitStartedAt = Date.now();
-      await opts.beforeBoot;
-      klavWaitMs = Date.now() - waitStartedAt;
-    }
+    await waitForBeforeBoot();
 
     if (project?.bootCmd && !(repoSync?.status === "synced" && isRedundantAutoGitFetchBootCmd(project.bootCmd, project.workdir))) {
       await this.boat.execOk(sandboxId, project.bootCmd, 180);
