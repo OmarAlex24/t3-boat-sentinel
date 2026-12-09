@@ -71,6 +71,7 @@ export const DEFAULT_T3_SCOPES = [
   "orchestration:read",
   "orchestration:operate",
   "terminal:operate",
+  "review:write",
   "access:read",
   "access:write",
   "relay:read",
@@ -90,10 +91,12 @@ export const DEFAULT_T3_PERMISSIONS = [
   "source-control:write",
   "filesystem:read",
   "filesystem:write",
+  "review:write",
   "access:read",
   "access:write",
   "relay:read",
   "relay:write",
+  "relay:configure",
 ] as const;
 
 export function randomToken(bytes = 32): string {

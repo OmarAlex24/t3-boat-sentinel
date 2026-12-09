@@ -1585,7 +1585,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     const uploads: Array<{ attachmentId: string; payload: Record<string, unknown>; contentType: string | null; bytes: Uint8Array }> = [];
     /** Active threads this VM holds, as rows its shell snapshot lists (like a real VM after a reconnect). */
     const threads = new Map<string, Record<string, unknown>>();
-    let vmSettings = (opts.configSnapshot?.settings ?? null) as Record<string, unknown> | null;
+    let vmSettings = (opts.configSnapshot?.settings ?? (opts.applySettings ? { providerInstances: {} } : null)) as Record<string, unknown> | null;
     const seenMethods: Array<{ tag: string; payload: unknown }> = [];
     /** The `message.dispatch` commands this VM took (each `commandId` once, like T3's receipts). */
     const acceptedMessages: Array<Record<string, unknown>> = [];
@@ -4618,9 +4618,9 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     /** One running chat on a VM that parks settled chats; nothing settled yet. */
     async function chatOnParkingHub(
       prefix: string,
-      opts: { failCommands?: string[]; applyArchive?: boolean; failShellRead?: boolean; archiveAction?: "delete" | "stop" } = {},
+      opts: { failCommands?: string[]; applyArchive?: boolean; failShellRead?: boolean; archiveAction?: "delete" | "stop"; applySettings?: boolean } = {},
     ) {
-      const vm = startFakeVmT3Server(prefix, { failCommands: opts.failCommands, applyArchive: opts.applyArchive, failShellRead: opts.failShellRead });
+      const vm = startFakeVmT3Server(prefix, { failCommands: opts.failCommands, applyArchive: opts.applyArchive, failShellRead: opts.failShellRead, applySettings: opts.applySettings });
       cleanups.push(() => vm.server.stop(true));
       const hub = await startHubWithVm(vm, `t3-sentinel-hub-${prefix}-`, {
         patchConfig: (cfg) => {
@@ -4650,7 +4650,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     }
 
     /** Calls a Hub MCP tool with a token paired under `label`, like an MCP client (T3 Code Desktop, zumith...). */
-    async function mcpTool(handle: SentinelServerHandle, cfg: SentinelConfig, label: string, name: string, args: Record<string, unknown>) {
+    async function mcpTool(handle: SentinelServerHandle, cfg: SentinelConfig, label: string, name: string, args: Record<string, unknown>, tokenOverride?: string) {
       const base = `http://127.0.0.1:${handle.server.port}`;
       const tok = (await (
         await fetch(`${base}/api/token`, {
@@ -4661,7 +4661,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       ).json()) as { token: string };
       const res = await fetch(`${base}/mcp`, {
         method: "POST",
-        headers: { host: "boat.boat.example.com", authorization: `Bearer ${tok.token}`, "content-type": "application/json" },
+        headers: { host: "boat.boat.example.com", authorization: `Bearer ${tokenOverride ?? tok.token}`, "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
       });
       const body = (await res.json()) as { result: { isError?: boolean; structuredContent: Record<string, unknown> } };
@@ -4752,6 +4752,125 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       ).toBe(true);
       expect(logged.find((l) => l.includes("t3_thread_organize by"))).toContain("-> VM parked");
     });
+
+    test("T3 0.1.16 MCP parity tools: environment preferences, MCP server secrets, groups, metadata, force stop and worktree status", async () => {
+      const { vm, handle, cfg, client, sandboxId } = await chatOnParkingHub("mcp-016", { applySettings: true });
+
+      const env0 = await mcpTool(handle, cfg, "parity", "t3_environment_read", {});
+      expect(env0.result.isError).toBeUndefined();
+      expect(env0.result.structuredContent).toMatchObject({
+        environmentId: handle.state.ensureHub().environmentId,
+        label: expect.any(String),
+        serverVersion: expect.any(String),
+        preferences: expect.objectContaining({ newWorktreesStartFromOrigin: true, enableProviderUpdateChecks: true }),
+      });
+
+      const pref = await mcpTool(handle, cfg, "parity", "t3_environment_preferences_update", {
+        newWorktreesStartFromOrigin: false,
+        enableProviderUpdateChecks: false,
+        defaultThreadEnvMode: "worktree",
+        backgroundActivity: { profile: "performance" },
+        sourceControlWritingStyle: { mode: "custom", customInstructions: "Write crisp commits", followChangeRequestTemplates: false },
+      });
+      expect(pref.result.isError).toBeUndefined();
+      expect(pref.result.structuredContent).toMatchObject({
+        defaultThreadEnvMode: "worktree",
+        newWorktreesStartFromOrigin: false,
+        enableProviderUpdateChecks: false,
+        backgroundActivity: { profile: "performance" },
+      });
+
+      const put = await mcpTool(handle, cfg, "parity", "t3_mcp_server_update", {
+        name: "docs",
+        server: {
+          enabled: true,
+          command: "docs-server",
+          args: ["--stdio"],
+          env: { API_KEY: { stored: false } },
+        },
+      });
+      // `{stored:false}` is invalid input: only strings or `{stored:true}` preservations are accepted
+      expect(put.result.isError).toBe(true);
+      const put2 = await mcpTool(handle, cfg, "parity", "t3_mcp_server_update", {
+        name: "docs",
+        server: { enabled: true, command: "docs-server", args: ["--stdio"], env: { PUBLIC: "yes" } },
+      });
+      expect(put2.result.isError).toBeUndefined();
+      const readServers = await mcpTool(handle, cfg, "parity", "t3_mcp_servers_read", {});
+      const docs = (readServers.result.structuredContent.servers as Record<string, any>).docs;
+      expect(docs).toMatchObject({ enabled: true, command: "docs-server", args: ["--stdio"], env: { PUBLIC: "yes" } });
+      expect(JSON.stringify(docs)).not.toContain("secret");
+
+      const configure = await mcpTool(handle, cfg, "parity", "t3_thread_configure", { threadId: "thread-p" });
+      expect(configure.result.isError).toBeUndefined();
+      expect(configure.result.structuredContent).toMatchObject({ threadId: "thread-p", modelSelection: expect.any(Object), runtimeMode: expect.any(String) });
+      const setModel = await mcpTool(handle, cfg, "parity", "t3_thread_configure", {
+        threadId: "thread-p",
+        modelSelection: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
+      });
+      expect(setModel.result.isError).toBeUndefined();
+      expect(vm.seenMethods.some((m) => m.tag === "orchestration.dispatchCommand" && (m.payload as any).type === "thread.model-selection.set")).toBe(true);
+
+      const rename = await mcpTool(handle, cfg, "parity", "t3_thread_update", { threadId: "thread-p", action: "rename", title: "Renamed parity" });
+      expect(rename.result.isError).toBeUndefined();
+      expect(rename.result.structuredContent).toMatchObject({ threadId: "thread-p", action: "rename", title: "Renamed parity" });
+      expect(vm.seenMethods.some((m) => (m.payload as any).type === "thread.metadata.update" && (m.payload as any).title === "Renamed parity")).toBe(true);
+
+      const group = await mcpTool(handle, cfg, "parity", "t3_thread_group", {
+        threadId: "thread-p",
+        action: "group",
+        group: { id: "grp", name: "Important" },
+      });
+      expect(group.result.isError).toBeUndefined();
+      const dispatchedGroup = vm.seenMethods.find((m) => (m.payload as any).type === "thread.group.set");
+      expect(dispatchedGroup).toBeTruthy();
+      expect((dispatchedGroup!.payload as any).expectedGroup).toBeNull();
+
+      const force = await mcpTool(handle, cfg, "parity", "t3_thread_force_stop", { threadId: "thread-p", runId: "run-1" });
+      expect(force.result.isError).toBeUndefined();
+      expect(vm.seenMethods.some((m) => m.tag === "orchestration.forceStopThread" && (m.payload as any).runId === "run-1")).toBe(true);
+
+      const worktree = await mcpTool(handle, cfg, "parity", "t3_worktree_status", { threadId: "thread-p" });
+      expect(worktree.result.isError).toBeUndefined();
+      expect(worktree.result.structuredContent).toMatchObject({
+        attached: true,
+        worktreePath: expect.any(String),
+        projectWorkspaceRoot: expect.any(String),
+        defaultStartFromOrigin: false,
+      });
+
+      // Read-only clients can read but every mutating parity tool is refused before touching settings or the VM.
+      const roProbe = await mcpTool(handle, cfg, "readonly-probe", "t3_environment_read", {});
+      expect(roProbe.result.isError).toBeUndefined();
+      handle.state.updateHub((h) => {
+        const c = h.clients.find((x) => x.label === "readonly-probe");
+        if (c) c.access = "read-only";
+      });
+      const ro = await mcpTool(handle, cfg, "readonly-probe", "t3_environment_preferences_update", { enableProviderUpdateChecks: true }, roProbe.token);
+      expect(ro.result.isError).toBe(true);
+      expect(String((ro.result.structuredContent as any).message ?? "")).toContain("read-only");
+      const roGroup = await mcpTool(handle, cfg, "readonly-probe", "t3_thread_group", {
+        threadId: "thread-p",
+        action: "ungroup",
+      }, roProbe.token);
+      expect(roGroup.result.isError).toBe(true);
+
+      // Sleeping/parked grouping is recorded by the Hub without waking or failing, and appears in shell/MCP list data.
+      vm.pushThreadRow("thread-p", { status: "idle", activeRunId: null, settledAt: new Date().toISOString() });
+      await client.waitForFrame(shellThreadUpdate("thread-p", (t) => typeof t.settledAt === "string"));
+      await handle.hub!.sleepHubSandbox(sandboxId);
+      const parkedGroup = await mcpTool(handle, cfg, "parity", "t3_thread_group", {
+        threadId: "thread-p",
+        action: "group",
+        group: { id: "parked", name: "Parked group" },
+      });
+      expect(parkedGroup.result.isError).toBeUndefined();
+      const queued = handle.state.getHubSandbox(sandboxId)?.queuedCommands?.filter((c) => c.threadId === "thread-p") ?? [];
+      expect(queued.some((c) => c.payload.type === "thread.group.set" && (c.payload as any).group?.id === "parked")).toBe(true);
+      const listed = await mcpTool(handle, cfg, "parity", "t3_thread_list", { allProjects: true });
+      expect((listed.result.structuredContent.threads as Array<any>).find((t) => t.threadId === "thread-p")?.group).toEqual({ id: "parked", name: "Parked group" });
+      expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("sleeping");
+    }, 20_000);
 
     test("watchdog all-archived does not park a VM whose chat runs (fresh VM state), and parks it once it is settled", async () => {
       const { vm, boat, handle, client, sandboxId } = await chatOnParkingHub("park-watchdog-running");

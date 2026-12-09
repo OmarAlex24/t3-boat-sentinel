@@ -150,6 +150,8 @@ export interface HubMcpBridge {
   getCachedProjection?: (threadId: string) => Record<string, unknown> | undefined;
   /** Cached Hub ServerConfig (contains harvested providers/models, works at 0 VMs). */
   getServerConfig?: () => Record<string, unknown>;
+  /** Runs one unary RPC through the Hub's own router (settings updates and thread commands included). */
+  callHubRpc?: (tag: string, payload: unknown) => Promise<{ _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }>;
   /** Build a full T3 Project record for a registered Hub project. */
   buildProjectShell?: (projectKey: string, proj: ProjectConfig) => Record<string, unknown>;
   /** Next monotonic Hub orchestration sequence for `OrchestrationV2DispatchCommandResult`. */
@@ -453,6 +455,92 @@ const MCP_TOOLS = [
       },
       required: ["threadId", "action"],
     },
+  },
+  {
+    name: "t3_environment_read",
+    description: "Read this server's identity and preferences. Providers and models: orchestrator_capabilities.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "t3_environment_preferences_update",
+    description: "Update environment-wide preferences. Omitted fields are unchanged.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        defaultThreadEnvMode: { type: ["string", "null"] },
+        newWorktreesStartFromOrigin: { type: "boolean" },
+        enableProviderUpdateChecks: { type: "boolean" },
+        backgroundActivity: { type: "object" },
+        sourceControlWritingStyle: { type: "object" },
+      },
+    },
+  },
+  {
+    name: "t3_mcp_servers_read",
+    description: "List the MCP servers this environment gives agents, or one project's own entries. Secrets show as { stored: true }.",
+    inputSchema: { type: "object", properties: { projectId: { type: "string" } } },
+  },
+  {
+    name: "t3_mcp_server_update",
+    description: "Add, replace or remove (server: null) an MCP server this environment or project gives agents.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectId: { type: "string" },
+        name: { type: "string" },
+        server: { type: ["object", "null"] },
+      },
+      required: ["name", "server"],
+    },
+  },
+  {
+    name: "t3_thread_group",
+    description: "Put a thread in a group, or take it out. Works for live and sleeping/parked threads.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        threadId: { type: "string" },
+        action: { type: "string", enum: ["group", "ungroup"] },
+        group: { type: "object" },
+      },
+      required: ["threadId", "action"],
+    },
+  },
+  {
+    name: "t3_thread_force_stop",
+    description: "Force stop a thread's run after it ignores Stop.",
+    inputSchema: {
+      type: "object",
+      properties: { threadId: { type: "string" }, runId: { type: "string" } },
+      required: ["threadId"],
+    },
+  },
+  {
+    name: "t3_thread_update",
+    description: "Rename a thread or regenerate its title.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        threadId: { type: "string" },
+        action: { type: "string", enum: ["rename", "regenerate_title"] },
+        title: { type: "string" },
+      },
+      required: ["threadId", "action"],
+    },
+  },
+  {
+    name: "t3_thread_configure",
+    description: "Read a thread's provider, model, and modes, or set its provider/model/options with modelSelection.",
+    inputSchema: {
+      type: "object",
+      properties: { threadId: { type: "string" }, modelSelection: { type: "object" } },
+      required: ["threadId"],
+    },
+  },
+  {
+    name: "t3_worktree_status",
+    description: "Report a thread's worktree attachment, branch, project root, and startFromOrigin default.",
+    inputSchema: { type: "object", properties: { threadId: { type: "string" } }, required: ["threadId"] },
   },
   {
     name: "list_thread_pull_requests",
@@ -1085,6 +1173,24 @@ export class HubMcpHandler {
         return this.toolThreadInterrupt(args, caller);
       case "t3_thread_organize":
         return this.toolThreadOrganize(args, caller);
+      case "t3_environment_read":
+        return this.toolEnvironmentRead();
+      case "t3_environment_preferences_update":
+        return this.toolEnvironmentPreferencesUpdate(args, caller);
+      case "t3_mcp_servers_read":
+        return this.toolMcpServersRead(args);
+      case "t3_mcp_server_update":
+        return this.toolMcpServerUpdate(args, caller);
+      case "t3_thread_group":
+        return this.toolThreadGroup(args, caller);
+      case "t3_thread_force_stop":
+        return this.toolThreadForceStop(args, caller);
+      case "t3_thread_update":
+        return this.toolThreadUpdate(args, caller);
+      case "t3_thread_configure":
+        return this.toolThreadConfigure(args, caller);
+      case "t3_worktree_status":
+        return this.toolWorktreeStatus(args);
       case "list_thread_pull_requests":
         return this.toolListThreadPullRequests(args);
       case "t3_pending_request":
@@ -1155,6 +1261,418 @@ export class HubMcpHandler {
       if (instanceId && firstModel) return { instanceId, model: firstModel };
     }
     return { instanceId: DEFAULT_PROVIDER_INSTANCE_ID, model: DEFAULT_MODEL_SLUG };
+  }
+
+  private serverSettings(): Record<string, unknown> {
+    const cfg = this.bridge.getServerConfig?.() ?? this.state.getHub()?.serverConfig;
+    const settings = cfg && typeof cfg === "object" ? (cfg as { settings?: unknown }).settings : undefined;
+    return settings && typeof settings === "object" && !Array.isArray(settings) ? (settings as Record<string, unknown>) : {};
+  }
+
+  private environmentDescriptor(): Record<string, unknown> {
+    const cfg = this.bridge.getServerConfig?.() ?? this.state.getHub()?.serverConfig;
+    const env = cfg && typeof cfg === "object" ? (cfg as { environment?: unknown }).environment : undefined;
+    return env && typeof env === "object" && !Array.isArray(env) ? (env as Record<string, unknown>) : {};
+  }
+
+  private environmentPreferences(settings: Record<string, unknown> = this.serverSettings()): Record<string, unknown> {
+    const bg = settings.backgroundActivity && typeof settings.backgroundActivity === "object"
+      ? (settings.backgroundActivity as Record<string, unknown>)
+      : {};
+    const style = settings.sourceControlWritingStyle && typeof settings.sourceControlWritingStyle === "object"
+      ? (settings.sourceControlWritingStyle as Record<string, unknown>)
+      : {};
+    const customInstructions = typeof style.customInstructions === "string" ? style.customInstructions : "";
+    return {
+      defaultThreadEnvMode: settings.defaultThreadEnvMode ?? null,
+      newWorktreesStartFromOrigin: typeof settings.newWorktreesStartFromOrigin === "boolean" ? settings.newWorktreesStartFromOrigin : true,
+      enableProviderUpdateChecks: typeof settings.enableProviderUpdateChecks === "boolean" ? settings.enableProviderUpdateChecks : true,
+      backgroundActivity: { profile: typeof bg.profile === "string" ? bg.profile : "balanced" },
+      sourceControlWritingStyle: {
+        mode: typeof style.mode === "string" ? style.mode : "repo_conventions",
+        followChangeRequestTemplates:
+          typeof style.followChangeRequestTemplates === "boolean" ? style.followChangeRequestTemplates : true,
+        customInstructions: Array.from(customInstructions).slice(0, 4000).join(""),
+        truncated: Array.from(customInstructions).length > 4000,
+      },
+    };
+  }
+
+  private async updateSettingsThroughHub(patch: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!this.bridge.callHubRpc) throw new HubMcpToolError("orchestration_error", "This Hub cannot update settings.");
+    const exit = await this.bridge.callHubRpc("server.updateSettings", { patch });
+    if (exit._tag === "Failure") {
+      throw new HubMcpToolError("orchestration_error", `Settings update failed: ${formatRpcFailure(exit.cause)}`);
+    }
+    if (!exit.value || typeof exit.value !== "object" || Array.isArray(exit.value)) {
+      throw new HubMcpToolError("orchestration_error", "Settings update returned no settings.");
+    }
+    return exit.value as Record<string, unknown>;
+  }
+
+  private toolEnvironmentRead(): Record<string, unknown> {
+    const hub = this.state.ensureHub(this.config.hub?.label ?? "Boat", Object.keys(this.state.getAllProjects(this.config)));
+    const desc = this.environmentDescriptor();
+    return {
+      environmentId: hub.environmentId,
+      label: typeof desc.label === "string" && desc.label ? desc.label : hub.label,
+      serverVersion: typeof desc.serverVersion === "string" && desc.serverVersion ? desc.serverVersion : "0.1.16-nightly.20261208.5927",
+      platform: desc.platform && typeof desc.platform === "object" ? desc.platform : { os: process.platform, arch: process.arch },
+      preferences: this.environmentPreferences(),
+    };
+  }
+
+  private async toolEnvironmentPreferencesUpdate(args: Record<string, unknown>, caller: HubMcpCaller): Promise<Record<string, unknown>> {
+    this.assertCanWrite(caller);
+    this.assertNotFencedLink(caller, "change environment settings");
+    const patch: Record<string, unknown> = {};
+    for (const key of ["defaultThreadEnvMode", "newWorktreesStartFromOrigin", "enableProviderUpdateChecks", "backgroundActivity", "sourceControlWritingStyle"] as const) {
+      if (args[key] !== undefined) patch[key] = args[key];
+    }
+    const saved = await this.updateSettingsThroughHub(patch);
+    return this.environmentPreferences(saved);
+  }
+
+  private projectOverrideEntry(settings: Record<string, unknown>, projectId: string): Record<string, unknown> {
+    const overrides = settings.projectSettingsOverrides && typeof settings.projectSettingsOverrides === "object"
+      ? (settings.projectSettingsOverrides as Record<string, unknown>)
+      : {};
+    const entry = overrides[projectId];
+    return entry && typeof entry === "object" && !Array.isArray(entry) ? { ...(entry as Record<string, unknown>) } : {};
+  }
+
+  private mcpServersOf(settings: Record<string, unknown>, projectId?: string): Record<string, unknown> {
+    if (!projectId) {
+      const servers = settings.mcpServers;
+      return servers && typeof servers === "object" && !Array.isArray(servers) ? (servers as Record<string, unknown>) : {};
+    }
+    const entry = this.projectOverrideEntry(settings, projectId);
+    const servers = entry.mcpServers;
+    return servers && typeof servers === "object" && !Array.isArray(servers) ? (servers as Record<string, unknown>) : {};
+  }
+
+  private mcpServersView(servers: Record<string, unknown>): Record<string, unknown> {
+    const viewVariable = (variable: unknown): unknown => {
+      if (!variable || typeof variable !== "object") return variable;
+      const v = variable as Record<string, unknown>;
+      if (v.sensitive === true) return { stored: v.valueRedacted === true || (typeof v.value === "string" && v.value !== "") };
+      return typeof v.value === "string" ? v.value : "";
+    };
+    const values = (input: unknown): Record<string, unknown> => {
+      if (Array.isArray(input)) {
+        return Object.fromEntries(input.flatMap((variable) => {
+          if (!variable || typeof variable !== "object") return [];
+          const v = variable as Record<string, unknown>;
+          return typeof v.name === "string" && v.name ? [[v.name, viewVariable(variable)]] : [];
+        }));
+      }
+      if (input && typeof input === "object") {
+        return Object.fromEntries(Object.entries(input as Record<string, unknown>).map(([name, value]) => [name, viewVariable(typeof value === "object" && value !== null ? { ...(value as Record<string, unknown>), name } : { value })]));
+      }
+      return {};
+    };
+    return {
+      servers: Object.fromEntries(Object.entries(servers).flatMap(([name, raw]) => {
+        if (!raw || typeof raw !== "object") return [];
+        const server = raw as Record<string, unknown>;
+        const transport = server.transport && typeof server.transport === "object" ? (server.transport as Record<string, unknown>) : null;
+        if (!transport) return [[name, { enabled: server.enabled !== false }]];
+        if (transport.type === "stdio") {
+          return [[name, {
+            enabled: server.enabled !== false,
+            command: transport.command ?? "",
+            args: Array.isArray(transport.args) ? transport.args : [],
+            env: values(transport.env),
+          }]];
+        }
+        const oauth = transport.oauth && typeof transport.oauth === "object" ? (transport.oauth as Record<string, unknown>) : null;
+        const secret = oauth?.clientSecret;
+        return [[name, {
+          enabled: server.enabled !== false,
+          url: transport.url ?? "",
+          headers: values(transport.headers),
+          ...(oauth ? {
+            oauth: {
+              ...(typeof oauth.clientId === "string" ? { clientId: oauth.clientId } : {}),
+              ...(secret !== undefined ? { clientSecret: viewVariable(secret) } : {}),
+            },
+          } : {}),
+        }]];
+      })),
+    };
+  }
+
+  private toolMcpServersRead(args: Record<string, unknown>): Record<string, unknown> {
+    const projectId = typeof args.projectId === "string" && args.projectId.trim() ? args.projectId.trim() : undefined;
+    if (projectId && !this.bridge.projectKeyFromHubId(projectId)) {
+      throw new HubMcpToolError("invalid_request", "The project was not found.");
+    }
+    return this.mcpServersView(this.mcpServersOf(this.serverSettings(), projectId));
+  }
+
+  private validateMcpServerName(name: string): void {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(name) || name === "t3-code" || name === "t3-code-direct") {
+      throw new HubMcpToolError("invalid_request", `Invalid MCP server name "${name}".`);
+    }
+  }
+
+  private mcpVariables(input: unknown, existing: unknown, transportKind: "stdio" | "http", field: "env" | "headers"): Array<Record<string, unknown>> {
+    if (input === undefined) return [];
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new HubMcpToolError("invalid_request", `\`${field}\` must be an object mapping names to values.`);
+    }
+    const existingByName = new Map<string, Record<string, unknown>>();
+    if (Array.isArray(existing)) {
+      for (const variable of existing) {
+        if (variable && typeof variable === "object" && typeof (variable as { name?: unknown }).name === "string") {
+          existingByName.set(String((variable as { name?: unknown }).name), variable as Record<string, unknown>);
+        }
+      }
+    }
+    return Object.entries(input as Record<string, unknown>).map(([name, value]) => {
+      if (!name.trim()) throw new HubMcpToolError("invalid_request", `\`${field}\` contains an empty name.`);
+      if (typeof value === "string") return { name, value, sensitive: false };
+      if (value && typeof value === "object" && (value as { stored?: unknown }).stored === true) {
+        const prior = existingByName.get(name);
+        const priorTransportMatches = prior !== undefined;
+        if (!priorTransportMatches || prior.sensitive !== true) {
+          throw new HubMcpToolError("invalid_request", `No secret is stored for ${name}.`);
+        }
+        return { name, value: "", sensitive: true, valueRedacted: true };
+      }
+      if (value && typeof value === "object" && "secretRef" in value) {
+        throw new HubMcpToolError("invalid_request", "secretRef values must be consumed inside the VM that issued them; save this server from that thread.");
+      }
+      throw new HubMcpToolError("invalid_request", `Invalid value for ${name}.`);
+    }).map((entry) => ({ ...entry, transportKind }));
+  }
+
+  private buildMcpServerConfig(
+    server: Record<string, unknown>,
+    existing: Record<string, unknown> | undefined,
+    inherited: Record<string, unknown> | undefined,
+    projectId: string | undefined,
+  ): Record<string, unknown> {
+    const hasCommand = server.command !== undefined;
+    const hasUrl = server.url !== undefined;
+    if (!hasCommand && !hasUrl) {
+      if (projectId && inherited && server.args === undefined && server.env === undefined && server.headers === undefined && server.oauth === undefined) {
+        return { enabled: server.enabled !== false };
+      }
+      throw new HubMcpToolError("invalid_request", projectId ? "Give `command` or `url`, or only `enabled` to switch the environment's." : "Give either `command` or `url`.");
+    }
+    if (hasCommand === hasUrl) throw new HubMcpToolError("invalid_request", "Give either `command` or `url`.");
+    if (hasCommand && server.headers !== undefined) throw new HubMcpToolError("invalid_request", "`headers` go with `url`.");
+    if (hasUrl && (server.args !== undefined || server.env !== undefined)) throw new HubMcpToolError("invalid_request", "`args` and `env` go with `command`.");
+    if (hasCommand && server.oauth !== undefined) throw new HubMcpToolError("invalid_request", "`oauth` goes with `url`.");
+    const existingTransport = existing?.transport && typeof existing.transport === "object" ? (existing.transport as Record<string, unknown>) : undefined;
+    const enabled = server.enabled !== false;
+    if (hasCommand) {
+      if (typeof server.command !== "string" || !server.command.trim()) throw new HubMcpToolError("invalid_request", "`command` must be a non-empty string.");
+      if (server.args !== undefined && (!Array.isArray(server.args) || server.args.some((a) => typeof a !== "string"))) {
+        throw new HubMcpToolError("invalid_request", "`args` must be an array of strings.");
+      }
+      const sameTransport = existingTransport?.type === "stdio";
+      return {
+        enabled,
+        transport: {
+          type: "stdio",
+          command: server.command.trim(),
+          args: Array.isArray(server.args) ? server.args : [],
+          env: this.mcpVariables(server.env, sameTransport ? existingTransport.env : undefined, "stdio", "env").map(({ transportKind: _t, ...v }) => v),
+        },
+      };
+    }
+    if (typeof server.url !== "string" || !server.url.trim()) throw new HubMcpToolError("invalid_request", "`url` must be a non-empty string.");
+    const sameTransport = existingTransport?.type === "http";
+    const headers = this.mcpVariables(server.headers, sameTransport ? existingTransport.headers : undefined, "http", "headers").map(({ transportKind: _t, ...v }) => v);
+    let oauth: Record<string, unknown> | undefined;
+    if (server.oauth !== undefined) {
+      if (!server.oauth || typeof server.oauth !== "object" || Array.isArray(server.oauth)) throw new HubMcpToolError("invalid_request", "`oauth` must be an object.");
+      const raw = server.oauth as Record<string, unknown>;
+      if (typeof raw.clientId !== "string" || !raw.clientId.trim()) throw new HubMcpToolError("invalid_request", "`oauth.clientId` must be a non-empty string.");
+      oauth = { clientId: raw.clientId.trim() };
+      if (raw.clientSecret !== undefined) {
+        if (typeof raw.clientSecret === "string") oauth.clientSecret = { value: raw.clientSecret, sensitive: false };
+        else if (raw.clientSecret && typeof raw.clientSecret === "object" && (raw.clientSecret as { stored?: unknown }).stored === true) {
+          const prior = sameTransport && existingTransport.oauth && typeof existingTransport.oauth === "object"
+            ? ((existingTransport.oauth as Record<string, unknown>).clientSecret as Record<string, unknown> | undefined)
+            : undefined;
+          if (!prior || prior.sensitive !== true) throw new HubMcpToolError("invalid_request", "No OAuth client secret is stored for this server.");
+          oauth.clientSecret = { value: "", sensitive: true, valueRedacted: true };
+        } else {
+          throw new HubMcpToolError("invalid_request", "Invalid OAuth client secret.");
+        }
+      }
+    }
+    return { enabled, transport: { type: "http", url: server.url.trim(), headers, ...(oauth ? { oauth } : {}) } };
+  }
+
+  private async toolMcpServerUpdate(args: Record<string, unknown>, caller: HubMcpCaller): Promise<Record<string, unknown>> {
+    this.assertCanWrite(caller);
+    this.assertNotFencedLink(caller, "change environment settings");
+    const name = requireString(args.name, "name");
+    this.validateMcpServerName(name);
+    const projectId = typeof args.projectId === "string" && args.projectId.trim() ? args.projectId.trim() : undefined;
+    if (projectId && !this.bridge.projectKeyFromHubId(projectId)) throw new HubMcpToolError("invalid_request", "The project was not found.");
+    if (args.server !== null && (typeof args.server !== "object" || Array.isArray(args.server))) {
+      throw new HubMcpToolError("invalid_request", "`server` must be an object or null.");
+    }
+    const settings = this.serverSettings();
+    const existingScope = this.mcpServersOf(settings, projectId);
+    const existing = existingScope[name] && typeof existingScope[name] === "object" ? (existingScope[name] as Record<string, unknown>) : undefined;
+    const inherited = projectId ? (this.mcpServersOf(settings)[name] as Record<string, unknown> | undefined) : undefined;
+    const entry = args.server === null
+      ? null
+      : this.buildMcpServerConfig(args.server as Record<string, unknown>, existing, inherited, projectId);
+    let patch: Record<string, unknown>;
+    if (projectId) {
+      const nextServers = { ...existingScope };
+      if (entry === null) delete nextServers[name];
+      else nextServers[name] = entry;
+      const override = this.projectOverrideEntry(settings, projectId);
+      if (Object.keys(nextServers).length > 0) override.mcpServers = nextServers;
+      else delete override.mcpServers;
+      patch = { projectSettingsOverrides: { [projectId]: override } };
+    } else {
+      patch = { mcpServers: { [name]: entry } };
+    }
+    const saved = await this.updateSettingsThroughHub(patch);
+    return this.mcpServersView(this.mcpServersOf(saved, projectId));
+  }
+
+  private requireThreadForMutation(caller: HubMcpCaller, threadId: string): void {
+    this.assertCanWrite(caller);
+    this.assertSameLink(caller, threadId);
+    this.assertTargetWithinLimits(caller, threadId);
+  }
+
+  private async dispatchThreadCommand(command: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!this.bridge.callHubRpc) throw new HubMcpToolError("orchestration_error", "This Hub cannot dispatch thread commands.");
+    const exit = await this.bridge.callHubRpc("orchestration.dispatchCommand", command);
+    if (exit._tag === "Failure") throw new HubMcpToolError("orchestration_error", `Command failed: ${formatRpcFailure(exit.cause)}`);
+    const value = exit.value && typeof exit.value === "object" ? (exit.value as Record<string, unknown>) : {};
+    return { sequence: typeof value.sequence === "number" ? value.sequence : this.nextSequence() };
+  }
+
+  private async toolThreadGroup(args: Record<string, unknown>, caller: HubMcpCaller): Promise<Record<string, unknown>> {
+    const threadId = requireString(args.threadId, "threadId");
+    const action = requireString(args.action, "action");
+    if (action !== "group" && action !== "ungroup") throw new HubMcpToolError("invalid_request", `Unsupported group action "${action}".`);
+    this.requireThreadForMutation(caller, threadId);
+    const shell = this.bridge.getThreadShell(threadId);
+    if (!shell) throw new HubMcpToolError("thread_not_found", `Thread "${threadId}" was not found.`);
+    const current = shell.group && typeof shell.group === "object" ? (shell.group as Record<string, unknown>) : null;
+    const group = args.group && typeof args.group === "object" && !Array.isArray(args.group) ? (args.group as Record<string, unknown>) : null;
+    if (action === "group") {
+      if (!group || typeof group.id !== "string" || !group.id.trim() || typeof group.name !== "string" || !group.name.trim()) {
+        throw new HubMcpToolError("invalid_request", "group requires `group` with an id and name.");
+      }
+      if (current && current.id !== group.id) {
+        throw new HubMcpToolError("invalid_request", `Thread is already in the group "${String(current.name ?? "")}" (${String(current.id ?? "")}). Use ungroup first to move it.`);
+      }
+    }
+    const commandId = randomUUID();
+    const result = await this.dispatchThreadCommand({
+      type: "thread.group.set",
+      commandId,
+      threadId,
+      group: action === "group" ? { id: String(group!.id).trim(), name: String(group!.name).trim() } : null,
+      ...(action === "group" ? { expectedGroup: current ? { id: current.id, name: current.name } : null } : {}),
+    });
+    return { sequence: result.sequence };
+  }
+
+  private async toolThreadForceStop(args: Record<string, unknown>, caller: HubMcpCaller): Promise<Record<string, unknown>> {
+    const threadId = requireString(args.threadId, "threadId");
+    this.requireThreadForMutation(caller, threadId);
+    const sb = this.bridge.getSandboxForThread(threadId);
+    if (!sb) throw new HubMcpToolError("thread_not_found", `Thread "${threadId}" was not found.`);
+    if (sb.phase !== "running") throw new HubMcpToolError("sandbox_not_running", `This chat's VM is ${sb.phase}; force stop needs a running VM.`);
+    const payload: Record<string, unknown> = { threadId };
+    if (typeof args.runId === "string" && args.runId.trim()) payload.runId = args.runId.trim();
+    const exit = await this.bridge.callVmUnary(sb.sandboxId, "orchestration.forceStopThread", payload, 12_000);
+    if (exit._tag === "Failure") throw new HubMcpToolError("orchestration_error", `Force stop failed: ${formatRpcFailure(exit.cause)}`);
+    return exit.value && typeof exit.value === "object" ? (exit.value as Record<string, unknown>) : { outcome: "released", sharedWithThreadIds: [] };
+  }
+
+  private async toolThreadUpdate(args: Record<string, unknown>, caller: HubMcpCaller): Promise<Record<string, unknown>> {
+    const threadId = requireString(args.threadId, "threadId");
+    const action = requireString(args.action, "action");
+    if (action !== "rename" && action !== "regenerate_title") throw new HubMcpToolError("invalid_request", `Unsupported update action "${action}".`);
+    const title = typeof args.title === "string" && args.title.trim() ? args.title.trim().split(/\r?\n/, 1)[0] : undefined;
+    if ((action === "rename") !== (title !== undefined)) {
+      throw new HubMcpToolError("invalid_request", "rename requires title; regenerate_title does not accept one.");
+    }
+    this.requireThreadForMutation(caller, threadId);
+    if (!this.bridge.getThreadShell(threadId)) throw new HubMcpToolError("thread_not_found", `Thread "${threadId}" was not found.`);
+    const commandId = randomUUID();
+    const result = await this.dispatchThreadCommand({
+      type: "thread.metadata.update",
+      commandId,
+      threadId,
+      ...(action === "rename" ? { title } : { regenerateTitle: true }),
+    });
+    const shell = this.bridge.getThreadShell(threadId) ?? {};
+    const regen = shell.titleRegeneration && typeof shell.titleRegeneration === "object" ? (shell.titleRegeneration as Record<string, unknown>) : null;
+    return {
+      threadId,
+      action,
+      commandId,
+      sequence: result.sequence,
+      title: action === "rename" ? title! : String(shell.title ?? ""),
+      titleRegeneration: regen,
+      linkedPullRequest: shell.linkedPullRequest ?? null,
+      updatedAt: typeof shell.updatedAt === "string" ? shell.updatedAt : new Date().toISOString(),
+    };
+  }
+
+  private async toolThreadConfigure(args: Record<string, unknown>, caller: HubMcpCaller): Promise<Record<string, unknown>> {
+    const threadId = requireString(args.threadId, "threadId");
+    const shell = this.bridge.getThreadShell(threadId);
+    if (!shell) throw new HubMcpToolError("thread_not_found", `Thread "${threadId}" was not found.`);
+    if (args.modelSelection === undefined) {
+      const selection = normalizeModelSelection(shell.modelSelection) ?? {
+        instanceId: validProviderSlug(shell.providerInstanceId) ?? DEFAULT_PROVIDER_INSTANCE_ID,
+        model: typeof shell.model === "string" && shell.model ? shell.model : DEFAULT_MODEL_SLUG,
+      };
+      return {
+        threadId,
+        modelSelection: selection,
+        runtimeMode: isRuntimeMode(shell.runtimeMode) ? shell.runtimeMode : "full-access",
+        interactionMode: isInteractionMode(shell.interactionMode) ? shell.interactionMode : "default",
+      };
+    }
+    this.requireThreadForMutation(caller, threadId);
+    const selection = normalizeModelSelection(args.modelSelection);
+    if (!selection) throw new HubMcpToolError("invalid_request", "modelSelection must include instanceId and model.");
+    const result = await this.dispatchThreadCommand({ type: "thread.model-selection.set", commandId: randomUUID(), threadId, modelSelection: selection });
+    return { sequence: result.sequence };
+  }
+
+  private toolWorktreeStatus(args: Record<string, unknown>): Record<string, unknown> {
+    const threadId = requireString(args.threadId, "threadId");
+    const shell = this.bridge.getThreadShell(threadId);
+    if (!shell) throw new HubMcpToolError("thread_not_found", `Thread "${threadId}" was not found.`);
+    const sb = this.bridge.getSandboxForThread(threadId);
+    const projectKey = sb?.project ?? (typeof shell.projectId === "string" ? this.bridge.projectKeyFromHubId(shell.projectId) : null);
+    const proj = projectKey ? this.state.getAllProjects(this.config)[projectKey] : undefined;
+    if (!proj) throw new HubMcpToolError("invalid_request", "The project was not found.");
+    const settings = this.serverSettings();
+    let defaultStartFromOrigin = typeof settings.newWorktreesStartFromOrigin === "boolean" ? settings.newWorktreesStartFromOrigin : true;
+    const projectId = typeof shell.projectId === "string" ? shell.projectId : sb?.hubProjectId;
+    if (projectId) {
+      const override = this.projectOverrideEntry(settings, projectId);
+      if (typeof override.newWorktreesStartFromOrigin === "boolean") defaultStartFromOrigin = override.newWorktreesStartFromOrigin;
+    }
+    const worktreePath = typeof shell.worktreePath === "string" && shell.worktreePath ? shell.worktreePath : null;
+    return {
+      attached: worktreePath !== null,
+      worktreePath,
+      branch: typeof shell.branch === "string" && shell.branch ? shell.branch : null,
+      projectWorkspaceRoot: proj.workdir,
+      defaultStartFromOrigin,
+    };
   }
 
   private toolCapabilities(args: Record<string, unknown>, caller: HubMcpCaller): Record<string, unknown> {
@@ -1646,6 +2164,7 @@ export class HubMcpHandler {
       pinned: shell.pinnedAt != null,
       blockedOnThreadWait: shell.blockedOnThreadWait === true,
       pendingBackgroundTasks: Array.isArray(shell.pendingBackgroundTasks) ? shell.pendingBackgroundTasks : [],
+      group: shell.group ?? null,
       parentThreadId,
       relationshipToParent,
       ...(delegatedFrom ? { delegatedFrom } : {}),
@@ -1700,6 +2219,7 @@ export class HubMcpHandler {
       pinned: false,
       blockedOnThreadWait: false,
       pendingBackgroundTasks: [],
+      group: null,
       createdAt: launch.createdAt,
       updatedAt: launch.updatedAt,
       sandbox: {

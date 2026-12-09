@@ -68,3 +68,43 @@ describe("archive and settle recorded while a chat's VM sleeps (hub-asleep-comma
     expect(overlayQueuedCommands(idleRow(), [q({ type: "thread.visit", threadId: "thread-a" })])).toEqual(idleRow());
   });
 });
+
+describe("thread.group.set recorded while a chat's VM sleeps (hub-asleep-commands)", () => {
+  const groupA = { id: "group-a", name: "Group A" };
+  const groupSet = { type: "thread.group.set", commandId: "g1", threadId: "thread-a", group: groupA };
+
+  test("grouping and ungrouping update row.group and updatedAt without changing activity fields", () => {
+    const row = idleRow({ title: "Chat", latestRunId: "run-1" });
+    const grouped = applyThreadCommandToRow(row, groupSet, NOW);
+    expect(grouped.location).toBe("active");
+    expect(grouped.row).toMatchObject({ group: groupA, updatedAt: NOW, title: "Chat", latestRunId: "run-1" });
+    const ungrouped = applyThreadCommandToRow(grouped.row, { ...groupSet, commandId: "g2", group: null }, "2026-11-29T04:04:00.000Z");
+    expect(ungrouped.row.group).toBeNull();
+    expect(ungrouped.row.updatedAt).toBe("2026-11-29T04:04:00.000Z");
+  });
+
+  test("recording is allowed even for settled, live, child, or busy rows, but not missing or closed rows", () => {
+    expect(asleepRecordRefusal(idleRow({ settledOverride: "settled", settledAt: NOW, pinnedAt: null }), groupSet)).toBeNull();
+    expect(asleepRecordRefusal(idleRow({ status: "running", activeRunId: "run-2" }), groupSet)).toBeNull();
+    expect(asleepRecordRefusal(idleRow({ lineage: { relationshipToParent: "subagent" } }), groupSet)).toBeNull();
+    expect(asleepRecordRefusal(idleRow({ pendingRuntimeRequest: { kind: "user_input" } }), groupSet)).toBeNull();
+    expect(asleepRecordRefusal(undefined, groupSet)).not.toBeNull();
+    expect(asleepRecordRefusal(idleRow({ archivedAt: NOW }), groupSet)).not.toBeNull();
+    expect(asleepRecordRefusal(idleRow({ deletedAt: NOW }), groupSet)).not.toBeNull();
+  });
+
+  test("expectedGroup refuses recording only when both id and name do not match the current group", () => {
+    expect(asleepRecordRefusal(idleRow(), { ...groupSet, expectedGroup: null })).toBeNull();
+    expect(asleepRecordRefusal(idleRow({ group: groupA }), { ...groupSet, expectedGroup: groupA })).toBeNull();
+    expect(asleepRecordRefusal(idleRow({ group: groupA }), { ...groupSet, expectedGroup: null })).not.toBeNull();
+    expect(asleepRecordRefusal(idleRow({ group: groupA }), { ...groupSet, expectedGroup: { id: "group-a", name: "Renamed" } })).not.toBeNull();
+    expect(asleepRecordRefusal(idleRow({ group: groupA }), { ...groupSet, expectedGroup: { id: "other", name: "Group A" } })).not.toBeNull();
+  });
+
+  test("queued group commands overlay shell rows in order", () => {
+    const q = (payload: Record<string, unknown>): HubQueuedCommand => ({ threadId: "thread-a", payload, queuedAt: NOW });
+    expect(overlayQueuedCommands(idleRow(), [q(groupSet)])).toMatchObject({ group: groupA, updatedAt: NOW });
+    expect(overlayQueuedCommands(idleRow({ group: groupA }), [q({ ...groupSet, commandId: "g2", group: null })])).toMatchObject({ group: null });
+    expect(overlayQueuedCommands(idleRow(), [q(groupSet), q(archive)])).toBeNull();
+  });
+});

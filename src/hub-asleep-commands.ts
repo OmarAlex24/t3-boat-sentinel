@@ -13,7 +13,7 @@
 import { isChildThreadRow, isLiveThreadRow, pendingBackgroundTasks } from "./hub-park-guard.ts";
 
 /** The commands the Hub records for a sleeping chat instead of waking its VM. */
-export const ASLEEP_RECORDED_COMMANDS = new Set(["thread.archive", "thread.settle"]);
+export const ASLEEP_RECORDED_COMMANDS = new Set(["thread.archive", "thread.settle", "thread.group.set"]);
 
 /** A command recorded for a sleeping VM, delivered to it on its next wake (oldest first). */
 export interface HubQueuedCommand {
@@ -29,8 +29,15 @@ export interface HubQueuedCommand {
  */
 export function asleepRecordRefusal(row: Record<string, unknown> | undefined, payload: Record<string, unknown>): string | null {
   if (!row) return "the Hub has no row for the chat";
-  if (isChildThreadRow(row)) return "it is a delegated chat";
   if (row.archivedAt != null || row.deletedAt != null) return "the chat is not open";
+  if (payload.type === "thread.group.set") {
+    if (payload.expectedGroup !== undefined && !sameThreadGroup(row.group ?? null, payload.expectedGroup)) {
+      return "the chat's group differs from the one the command expects";
+    }
+    // Sidebar organization only: unlike archive/settle it does not depend on live work or settlement.
+    return null;
+  }
+  if (isChildThreadRow(row)) return "it is a delegated chat";
   if (isLiveThreadRow(row)) return "the chat has a live run";
   if (row.pendingRuntimeRequest != null) return "the chat waits on a request";
   if (pendingBackgroundTasks(row).length > 0) return "the chat has background work";
@@ -38,6 +45,16 @@ export function asleepRecordRefusal(row: Record<string, unknown> | undefined, pa
     return "the chat's latest run differs from the one the settle expects";
   }
   return null;
+}
+
+/** Two thread groups are the same only when both their id and display name match; absent reads as null. */
+function sameThreadGroup(a: unknown, b: unknown): boolean {
+  const group = (value: unknown): { id?: unknown; name?: unknown } | null =>
+    value && typeof value === "object" ? (value as { id?: unknown; name?: unknown }) : null;
+  const ga = group(a);
+  const gb = group(b);
+  if (ga === null || gb === null) return ga === gb;
+  return ga.id === gb.id && ga.name === gb.name;
 }
 
 /** Sets only the fields the row already has (an older T3's row keeps its shape). */
@@ -60,6 +77,12 @@ export function applyThreadCommandToRow(
     return {
       row: { ...setPresent(row, { titleRegeneration: null, guestShare: null }), archivedAt: now, updatedAt: now },
       location: "archive",
+    };
+  }
+  if (payload.type === "thread.group.set") {
+    return {
+      row: { ...row, group: payload.group ?? null, updatedAt: now },
+      location: row.archivedAt != null ? "archive" : "active",
     };
   }
   if (payload.type === "thread.settle") {
