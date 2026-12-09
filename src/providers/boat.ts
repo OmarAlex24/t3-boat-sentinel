@@ -1,16 +1,17 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type {
-  CommandOptions,
-  CreateSandboxOptions,
-  ExecResult,
-  ExposedEndpoint,
-  LegacyBoatClient,
-  ProviderCapability,
-  ResumeResult,
-  SandboxInfo,
-  SandboxProvider,
+import {
+  ResumeRejectedError,
+  type CommandOptions,
+  type CreateSandboxOptions,
+  type ExecResult,
+  type ExposedEndpoint,
+  type LegacyBoatClient,
+  type ProviderCapability,
+  type ResumeResult,
+  type SandboxInfo,
+  type SandboxProvider,
 } from "./types.ts";
 
 export interface BoatProviderOptions {
@@ -33,6 +34,7 @@ export class BoatProvider implements SandboxProvider, LegacyBoatClient {
   ]);
   readonly bin: string;
   readonly hostVisibility: "public" | "private";
+  readonly appliesSizeOnResume = true;
   /** TTL for caching `boat snapshots` (avoids re-downloading ~80KB snapshot lists on every chat spawn). */
   snapshotCacheTtlMs = 60_000;
   private snapshotCache: { names: string[]; at: number } | null = null;
@@ -158,7 +160,9 @@ export class BoatProvider implements SandboxProvider, LegacyBoatClient {
     const detail = (res.stderr.trim() || res.stdout.trim()).slice(0, 600);
     // Callers retry this one once the stop finishes; keep the code even when it sits outside `detail`
     const code = combined.includes("sandbox_stopping") && !detail.includes("sandbox_stopping") ? "sandbox_stopping: " : "";
-    throw new Error(`boat resume failed: ${code}${detail}`);
+    const message = `boat resume failed: ${code}${detail}`;
+    if (combined.includes("sandbox_stopping")) throw new Error(message);
+    throw new ResumeRejectedError(message);
   }
 
   async pause(id: string): Promise<void> {
