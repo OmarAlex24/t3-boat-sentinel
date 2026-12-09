@@ -1151,6 +1151,8 @@ export class LifecycleManager {
   }
 
   async reaperTick(): Promise<void> {
+    const externalCleanup = this.config.gatewayPolicy?.runtime?.externalCleanup === true;
+    if (externalCleanup && !this.state.listPendingDeletes().some((pending) => pending.reason !== "orphan")) return;
     let liveList;
     // A Hub VM recorded after this moment may be missing from the list below without being gone
     const listedAt = Date.now();
@@ -1166,6 +1168,7 @@ export class LifecycleManager {
 
     // 1. Drain pending delete queue (skip anything still actively baking!)
     for (const pending of this.state.listPendingDeletes()) {
+      if (externalCleanup && pending.reason === "orphan") continue;
       if (this.inFlightBakes.has(pending.sandboxId)) continue;
       if (!liveIds.has(pending.sandboxId)) {
         this.state.removePendingDelete(pending.sandboxId);
@@ -1178,6 +1181,7 @@ export class LifecycleManager {
         await this.boat.delete(pending.sandboxId).catch((e) => console.warn(`[reaper] delete retry failed:`, e));
       }
     }
+    if (externalCleanup) return;
 
     // 2. Reconcile slot states in BOTH directions & enforce optional maxSleepingHours
     const activeIds = new Set<string>();
@@ -1395,22 +1399,25 @@ export class LifecycleManager {
     }
     const staged = opts.injectProviderSessions && canStageSessions ? this.providerSessions.stagedCredentials() : [];
     const callbackOrigin = (watchdogSlotKey.startsWith("hub:") ? this.watchdogCallbackOrigin : undefined) ?? `https://${this.config.controlHost}`;
-    const bootSecrets = JSON.stringify(
-      {
-        slot: watchdogSlotKey,
-        sandboxId,
-        callbackUrl: `${callbackOrigin}/internal/watchdog`,
-        watchdogSecret,
-        sleepAfterSecs: this.config.boat.sleepAfterSecs,
-        archiveGraceSecs: this.config.boat.archiveGraceSecs,
-        deleteWhen: this.config.boat.deleteWhen,
-        projectWorkdir: project?.workdir ?? null,
-        ...(opts.autoUpsize ? { autoUpsize: opts.autoUpsize } : {}),
-        ...(opts.autoKillRunaway !== undefined && opts.autoKillRunaway !== null ? { autoKillRunaway: opts.autoKillRunaway } : {}),
-      },
-      null,
-      2,
-    );
+    const watchdogEnabled = this.config.gatewayPolicy?.runtime?.watchdog !== false;
+    const bootSecrets = watchdogEnabled
+      ? JSON.stringify(
+          {
+            slot: watchdogSlotKey,
+            sandboxId,
+            callbackUrl: `${callbackOrigin}/internal/watchdog`,
+            watchdogSecret,
+            sleepAfterSecs: this.config.boat.sleepAfterSecs,
+            archiveGraceSecs: this.config.boat.archiveGraceSecs,
+            deleteWhen: this.config.boat.deleteWhen,
+            projectWorkdir: project?.workdir ?? null,
+            ...(opts.autoUpsize ? { autoUpsize: opts.autoUpsize } : {}),
+            ...(opts.autoKillRunaway !== undefined && opts.autoKillRunaway !== null ? { autoKillRunaway: opts.autoKillRunaway } : {}),
+          },
+          null,
+          2,
+        )
+      : null;
     const klavProject = this.config.klav?.mode === "proxy" ? effectiveProjectKlav(this.config.klav, project) : null;
     const klavRouting = klavProject ? resolveKlavLlmRouting(this.config.klav, klavProject) : null;
     const llmProxyActive = !!(this.config.llmProxy && llmToken);
@@ -1556,6 +1563,7 @@ export class LifecycleManager {
     if (mintToken && upstreamSessionTtlSecs !== undefined) {
       envVars.push(`T3_UPSTREAM_SESSION_TTL=${shellQuote(`${upstreamSessionTtlSecs}s`)}`);
     }
+    if (!watchdogEnabled) envVars.push("T3_NO_WATCHDOG=1");
     if (supportsSnapshots && resolvedT3Version === "latest" && !this.config.t3.autoUpdateOnWake) {
       envVars.push(`T3_SKIP_LATEST_UPDATE=1`);
     }
@@ -1565,7 +1573,7 @@ export class LifecycleManager {
     if (bootProviders.length > 0) envVars.push(`T3_INSTALL_PROVIDERS=${shellQuote(bootProviders.join(","))}`);
     if (project && project.registerProject !== false) {
       envVars.push(`PROJECT_WORKDIR=${shellQuote(project.workdir)}`);
-      envVars.push(`PROJECT_TITLE=${shellQuote(projectName)}`);
+      envVars.push(`PROJECT_TITLE=${shellQuote(project.title ?? projectName)}`);
     }
     const bashEnv = resolveProjectBashEnv(project);
     if (bashEnv) {
@@ -1715,7 +1723,7 @@ export class LifecycleManager {
     input: {
       installDevinAuthOpener: boolean;
       staged: StagedCredential[];
-      bootSecrets: string;
+      bootSecrets: string | null;
       claudeSettings: string | null;
       mcpServersManifest: string | null;
       extraFiles: BundleFile[];
@@ -1750,7 +1758,9 @@ export class LifecycleManager {
     }
     files.push(...credFiles);
 
-    files.push({ source: encode(input.bootSecrets), dest: "~/.t3-sentinel/boot-secrets.json", mode: "600" });
+    if (input.bootSecrets !== null) {
+      files.push({ source: encode(input.bootSecrets), dest: "~/.t3-sentinel/boot-secrets.json", mode: "600" });
+    }
     if (input.claudeSettings !== null) {
       files.push({ source: encode(input.claudeSettings), dest: "~/.claude/settings.json", mode: "600", forceMode: "600" });
     }
@@ -1819,7 +1829,7 @@ export class LifecycleManager {
     sandboxId: string,
     input: {
       installDevinAuthOpener: boolean;
-      bootSecrets: string;
+      bootSecrets: string | null;
       claudeSettings: string | null;
       mcpServersManifest: string | null;
       extraFiles: BundleFile[];
@@ -1859,9 +1869,11 @@ export class LifecycleManager {
         if (mode) await this.boat.execOk(sandboxId, `chmod ${mode} ${file.dest}`, 30);
       }
 
-      const bootSecretsPath = join(tmpDir, "boot-secrets.json");
-      writeFileSync(bootSecretsPath, input.bootSecrets, { mode: 0o600 });
-      await this.boat.upload(sandboxId, bootSecretsPath, "~/.t3-sentinel/boot-secrets.json");
+      if (input.bootSecrets !== null) {
+        const bootSecretsPath = join(tmpDir, "boot-secrets.json");
+        writeFileSync(bootSecretsPath, input.bootSecrets, { mode: 0o600 });
+        await this.boat.upload(sandboxId, bootSecretsPath, "~/.t3-sentinel/boot-secrets.json");
+      }
 
       if (input.claudeSettings !== null) {
         const claudeSettingsPath = join(tmpDir, "claude-settings.json");

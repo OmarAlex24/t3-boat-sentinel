@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -46,6 +46,9 @@ import {
   type ProjectKlavConfig,
   type SentinelConfig,
 } from "./config.ts";
+import type {
+  GatewayGuestConnection, GatewayGuestReads, GatewayThreadMaintenance, GatewayThreadSandbox,
+} from "./gateway-policy.ts";
 import {
   DEFAULT_DISPATCH_TIMEOUT_MS,
   HubMcpHandler,
@@ -502,6 +505,12 @@ class HubVmBridge {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private reqCounter = 0;
+  private idleRevision = 0;
+  private shellSequence: number | null = null;
+  private shellRevision = 0;
+  private deletionFence = false;
+  private sendingMaintenanceDelete = false;
+  private readonly idleWrites = new Set<string>();
   private readonly pending = new Map<string, PendingUpstreamCall>();
   private readonly openWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   private readonly shellReqId = "hub-shell";
@@ -525,6 +534,8 @@ class HubVmBridge {
       reconnectMs?: () => number;
       /** A connection attempt closed before it opened; `failures` counts them since the last open. */
       onConnectFailure?: (sandboxId: string, failures: number) => void;
+      isMutation?: (tag: string, payload: unknown) => boolean;
+      deletionInProgressMessage?: string;
     } = {},
   ) {}
 
@@ -633,6 +644,9 @@ class HubVmBridge {
     ws.addEventListener("open", () => {
       if (this.ws !== ws) return;
       opened = true;
+      this.idleRevision += 1;
+      this.shellSequence = null;
+      this.idleWrites.clear();
       this.connectFailures = 0;
       for (const waiter of this.openWaiters.splice(0)) {
         waiter.resolve();
@@ -642,6 +656,17 @@ class HubVmBridge {
       this.pending.set(this.shellReqId, {
         onChunk: (values) => {
           this.sendRaw({ _tag: "Ack", requestId: this.shellReqId });
+          if (this.opts.isMutation) {
+            for (const raw of values) {
+              const item = recordValue(raw);
+              if (!item || item.kind === "synchronized" || "resolvedRepositoryIdentityRoots" in item) continue;
+              this.shellRevision++;
+              const sequence = item.kind === "snapshot" ? recordValue(item.snapshot)?.snapshotSequence : item.sequence;
+              if (typeof sequence === "number" && Number.isSafeInteger(sequence)) {
+                this.shellSequence = Math.max(this.shellSequence ?? 0, sequence);
+              }
+            }
+          }
           this.onShellItems(this.sandbox.sandboxId, values);
         },
       });
@@ -796,7 +821,7 @@ class HubVmBridge {
     }
   }
 
-  private captureFirstChunk(tag: string, payload: unknown): Promise<unknown[] | null> {
+  captureFirstChunk(tag: string, payload: unknown, timeoutMs = 10_000): Promise<unknown[] | null> {
     return new Promise((resolve) => {
       if (!this.isOpen()) return resolve(null);
       const upReqId = `hub-cap-${++this.reqCounter}`;
@@ -804,7 +829,7 @@ class HubVmBridge {
         this.pending.delete(upReqId);
         this.sendRaw({ _tag: "Interrupt", requestId: upReqId });
         resolve(null);
-      }, 10_000);
+      }, timeoutMs);
       this.pending.set(upReqId, {
         onChunk: (values) => {
           clearTimeout(timer);
@@ -932,8 +957,45 @@ class HubVmBridge {
     return upReqId;
   }
 
+  idleStamp(): number | null {
+    return this.isOpen() && !this.idleWrites.size ? this.idleRevision : null;
+  }
+
+  shellStamp(sequence?: number): string | null {
+    const idle = this.idleStamp();
+    const shell = this.shellSequence;
+    return idle === null || shell === null || (sequence !== undefined && shell > sequence)
+      ? null : `${idle}/${this.shellRevision}`;
+  }
+
+  setDeletionFence(enabled: boolean): void {
+    this.deletionFence = enabled;
+  }
+
+  deleteThreadForMaintenance(threadId: string, commandId: string, timeout: number) {
+    this.sendingMaintenanceDelete = true;
+    try {
+      return this.callUnary("orchestration.dispatchCommand", { type: "thread.delete", threadId, commandId }, timeout);
+    } finally {
+      this.sendingMaintenanceDelete = false;
+    }
+  }
+
   private sendRaw(frame: Record<string, unknown>): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      if (this.opts.isMutation && frame._tag === "Request" && typeof frame.tag === "string" &&
+          this.opts.isMutation(frame.tag, frame.payload)) {
+        if (this.deletionFence && !this.sendingMaintenanceDelete) {
+          queueMicrotask(() => this.handleServerFrame({
+            _tag: "Exit", requestId: String(frame.id),
+            exit: { _tag: "Failure", cause: hubDefectCause(this.opts.deletionInProgressMessage ?? "Thread deletion is in progress") },
+          }));
+          return;
+        }
+        this.idleWrites.add(String(frame.id));
+        this.idleRevision += 1;
+      }
+      if (frame._tag === "Interrupt") this.idleWrites.delete(String(frame.requestId));
       try {
         this.ws.send(JSON.stringify(frame));
       } catch {
@@ -978,6 +1040,7 @@ class HubVmBridge {
 
     if (frame._tag === "Exit" && frame.exit) {
       this.pending.delete(reqId);
+      this.idleWrites.delete(reqId);
       if (call.resolve) {
         call.resolve(frame.exit);
         return;
@@ -1116,6 +1179,12 @@ export class HubServer {
   private readonly worktreeToSandbox = new Map<string, string>();
   /** Each active chat's sidebar row; stored on disk (`shellStore`) while the chat has a sandbox. */
   private readonly threadShells = new Map<string, Record<string, unknown>>();
+  private readonly sandboxViews = new WeakMap<HubSandboxRecord, GatewayThreadSandbox>();
+  private readonly guestConnections = new WeakMap<HubVmBridge, GatewayGuestConnection>();
+  private readonly activityRevisions = new WeakMap<HubSandboxRecord, number>();
+  private readonly readProviderProbes = new Map<string, ReturnType<SandboxProvider["info"]>>();
+  private readonly writeProviderProbes = new Map<string, ReturnType<SandboxProvider["info"]>>();
+  private readonly threadDeletionFences = new Set<string>();
   /** Each VM's latest provider report; keeps a less informed VM from erasing another's confirmed status. */
   private readonly providerBook = new ProviderStatusBook();
   /** The VM each client's provider setup flow runs on, per instance. */
@@ -1130,6 +1199,10 @@ export class HubServer {
   private readonly capturedSignIns = new Set<string>();
   private readonly shellStore: HubShellStore;
   private readonly inFlightSpawns = new Map<string, Promise<HubSandboxRecord>>();
+  private readonly managedWrites = new Map<string, number>();
+  private readonly managedIdleChecks = new Set<string>();
+  private readonly managedIdle = new Map<string, { bridge: HubVmBridge; stamp: number; sequence: number; since: number; checked: number }>();
+  private managedIdleTimer: ReturnType<typeof setInterval> | undefined;
   private readonly inFlightWakes = new Map<string, Promise<HubSandboxRecord>>();
   private readonly inFlightSleeps = new Map<string, Promise<void>>();
   private readonly inFlightUpsizes = new Map<string, Promise<UpsizeResult>>();
@@ -1351,7 +1424,7 @@ export class HubServer {
     this.initialConfigT3Version = config.t3.version;
     const persistedUpdate = this.state.getHub()?.selfUpdate;
     if (
-      persistedUpdate &&
+      config.gatewayPolicy?.runtime?.restoreServerUpdate !== false && persistedUpdate &&
       (this.config.t3.version === "latest" || persistedUpdate.fromConfigVersion === this.config.t3.version)
     ) {
       this.config.t3.version = persistedUpdate.version;
@@ -1390,8 +1463,17 @@ export class HubServer {
           if (!sb || sb.phase !== "running") {
             return { _tag: "Failure", cause: hubDefectCause(`Sandbox ${sandboxId} is not running`) };
           }
-          const bridge = await this.ensureBridgeOpen(sb);
-          return bridge.callUnary(tag, payload, timeoutMs);
+          const mutation = this.isMutation(tag, payload);
+          if (mutation && this.threadDeletionFences.has(sandboxId)) {
+            return { _tag: "Failure", cause: hubDefectCause(this.deletionInProgressMessage) };
+          }
+          const finish = mutation ? this.beginManagedWrite(sandboxId) : undefined;
+          try {
+            const bridge = await this.ensureBridgeOpen(sb, undefined, !this.isMutation(tag, payload));
+            return await bridge.callUnary(tag, payload, timeoutMs);
+          } finally {
+            finish?.();
+          }
         },
         getThreadShell: (threadId) => {
           const row = this.threadShells.get(threadId);
@@ -1416,7 +1498,7 @@ export class HubServer {
         readVmThreads: async (sandboxId) => {
           const sb = this.state.getHubSandbox(sandboxId);
           if (!sb || sb.phase !== "running") return null;
-          const bridge = await this.ensureBridgeOpen(sb, this.parkCheckTimeoutMs).catch(() => null);
+          const bridge = await this.ensureBridgeOpen(sb, this.parkCheckTimeoutMs, true).catch(() => null);
           return bridge ? bridge.readShellThreads(this.parkCheckTimeoutMs) : null;
         },
         projectKeyFromHubId: (hubProjectId) => this.projectKeyFromHubId(hubProjectId),
@@ -1440,6 +1522,10 @@ export class HubServer {
         failPendingLaunch: (threadId, message, sb) => this.failExternalPendingLaunch(threadId, message, sb),
         cancelPendingLaunch: (threadId, command) => this.cancelExternalPendingLaunch(threadId, command),
         ensureCapacity: () => this.ensureHubCapacityForLaunch(),
+        ...(this.allocationPolicy ? {
+          admitManagedLaunch: (key, threadId, payload) => this.admitManagedLaunch(key, threadId, payload),
+        } : {}),
+        ...(this.runtimePolicy?.isMutation ? { beginManagedWrite: (id) => this.beginManagedWrite(id) } : {}),
         notifyProjectAdded: (projectKey) => this.notifyProjectAdded(projectKey),
         startProjectBake: (projectKey) => {
           void this.lifecycle.bake(projectKey).catch((err) => {
@@ -1491,7 +1577,7 @@ export class HubServer {
 
   /** Turns parked VMs past `parkedTtlMs` into read-only chats and auto-archives old idle sandboxes; runs with the reaper's period. */
   startBackgroundLoops(): void {
-    if (this.parkedSweepTimer || !this.config.hub) return;
+    if (this.parkedSweepTimer || !this.config.hub || this.runtimePolicy?.externalCleanup) return;
     const tick = () => {
       void this.expireParkedSandboxes().catch((e) => console.error("[hub] parked sweep failed:", e));
       void this.autoArchiveSleepingSandboxes().catch((e) => console.error("[hub] idle auto-archive sweep failed:", e));
@@ -1502,6 +1588,307 @@ export class HubServer {
     // No heartbeat arrives to report a VM whose heartbeat stopped: a sweep does
     this.vmHealthTimer = setInterval(() => this.sweepVmHealth(), 60_000);
     (this.vmHealthTimer as { unref?: () => void }).unref?.();
+  }
+
+  private get allocationPolicy() {
+    return this.config.gatewayPolicy?.catalog?.allocation;
+  }
+
+  private get accessPolicy() {
+    return this.config.gatewayPolicy?.access;
+  }
+
+  private get runtimePolicy() {
+    return this.config.gatewayPolicy?.runtime;
+  }
+
+  private isMutation(tag: string, payload: unknown): boolean {
+    return this.runtimePolicy?.isMutation?.(tag, payload) ?? true;
+  }
+
+  private get deletionInProgressMessage(): string {
+    return this.runtimePolicy?.deletionInProgressMessage ?? "Thread deletion is in progress";
+  }
+
+  startConfiguredIdleSweep(): void {
+    const policy = this.runtimePolicy?.idle;
+    if (!policy || this.managedIdleTimer) return;
+    if (!Number.isSafeInteger(policy.sampleIntervalMs) || policy.sampleIntervalMs <= 0) {
+      throw new Error("The idle sample interval must be a positive integer");
+    }
+    this.managedIdleTimer = setInterval(() => {
+      void this.sweepConfiguredIdle().catch((error) => console.warn(`[hub] managed idle sweep failed: ${redactForLog(error)}`));
+    }, policy.sampleIntervalMs);
+    this.managedIdleTimer.unref?.();
+  }
+
+  async sweepConfiguredIdle(sampleTime?: number): Promise<void> {
+    const policy = this.runtimePolicy?.idle;
+    if (!policy) return;
+    const sandboxes = this.state.listHubSandboxes();
+    const running = new Set(sandboxes.filter((sb) => sb.phase === "running").map((sb) => sb.sandboxId));
+    for (const id of this.managedIdle.keys()) {
+      if (!running.has(id)) this.managedIdle.delete(id);
+    }
+    await Promise.all(sandboxes.map(async (sb) => {
+      const id = sb.sandboxId;
+      if (!running.has(id) || this.managedIdleChecks.has(id)) return;
+      this.managedIdleChecks.add(id);
+      try {
+        const bridge = this.bridges.get(id);
+        const stamp = bridge?.idleStamp();
+        const activity = this.activityRevisions.get(sb);
+        if (!bridge || stamp == null || this.managedIdleBlocked(sb)) {
+          this.managedIdle.delete(id);
+          return;
+        }
+        const before = this.managedIdle.get(id);
+        const sequence = await this.readManagedIdleSequence(sb, bridge);
+        if (sequence === null || this.managedIdleBlocked(sb) || this.bridges.get(id) !== bridge || bridge.idleStamp() !== stamp ||
+            this.managedIdle.get(id) !== before || this.activityRevisions.get(sb) !== activity) {
+          this.managedIdle.delete(id);
+          return;
+        }
+        const now = sampleTime ?? performance.now();
+        const continuous = before && before.bridge === bridge && before.stamp === stamp && before.sequence === sequence &&
+          now >= before.checked && now - before.checked <= 2 * policy.sampleIntervalMs;
+        const since = continuous ? before.since : now;
+        if (now - since < this.config.boat.sleepAfterSecs * 1000) {
+          this.managedIdle.set(id, { bridge, stamp, sequence, since, checked: now });
+          return;
+        }
+        this.managedIdle.delete(id);
+        await this.sleepHubSandbox(id, {
+          confirmIdle: async () => this.state.getHubSandbox(id)?.phase === "running" &&
+            this.bridges.get(id) === bridge && bridge.idleStamp() === stamp &&
+            this.activityRevisions.get(sb) === activity &&
+            await this.readManagedIdleSequence(sb, bridge) === sequence &&
+            this.bridges.get(id) === bridge && bridge.idleStamp() === stamp &&
+            this.activityRevisions.get(sb) === activity && !this.destroyingSandboxes.has(id),
+        });
+      } catch (error) {
+        this.managedIdle.delete(id);
+        console.warn(`[hub] managed idle check failed for ${id}: ${redactForLog(error)}`);
+      } finally {
+        this.managedIdleChecks.delete(id);
+      }
+    }));
+  }
+
+  private managedIdleBlocked(sb: HubSandboxRecord, ownControllerFence = false): boolean {
+    const id = sb.sandboxId;
+    const current = this.state.getHubSandbox(id);
+    return !current || current.phase !== "running" || (!current.threadIds.length && !current.reapedThreads) ||
+      this.inFlightSleeps.has(id) || this.inFlightWakes.has(id) || this.destroyingSandboxes.has(id) ||
+      (!ownControllerFence && this.threadDeletionFences.has(id)) ||
+      this.managedWrites.has(id) || !!current.queuedCommands?.length || current.threadIds.some((tid) =>
+        this.pendingThreads.get(tid)?.record.phase === "booting" || this.inFlightSpawns.has(tid) ||
+        this.heldTurns.has(tid) || this.heldTurnRunners.has(tid));
+  }
+
+  private async readManagedActiveShell(sb: HubSandboxRecord, timeout: number): Promise<unknown> {
+    const response = await fetch(`${sb.upstreamUrl}/api/orchestration/shell`, {
+      headers: { ...sb.upstreamHeaders, authorization: `Bearer ${sb.upstreamToken}`, "x-t3-orchestration-protocol": "2" },
+      redirect: "error", signal: AbortSignal.timeout(timeout),
+    });
+    if (response.ok) return response.json();
+    await response.body?.cancel();
+    return null;
+  }
+
+  private async readManagedIdleSequence(
+    sb: HubSandboxRecord, bridge: HubVmBridge,
+  ): Promise<number | null> {
+    const policy = this.runtimePolicy?.idle;
+    if (!policy) return null;
+    return withGatewayDeadline(this.parkCheckTimeoutMs, "Idle inspection timed out", (signal) => policy.readSequence(
+      this.sandboxView(sb), this.guestReads(this.guestConnection(bridge), signal),
+    )).catch(() => null);
+  }
+
+  private beginManagedWrite(id: string | undefined): (() => void) | undefined {
+    if (!this.runtimePolicy?.isMutation || !id) return;
+    this.managedIdle.delete(id);
+    const sb = this.state.getHubSandbox(id);
+    if (sb) this.activityRevisions.set(sb, (this.activityRevisions.get(sb) ?? 0) + 1);
+    this.managedWrites.set(id, (this.managedWrites.get(id) ?? 0) + 1);
+    return () => {
+      const writes = this.managedWrites.get(id)! - 1;
+      if (writes) this.managedWrites.set(id, writes);
+      else this.managedWrites.delete(id);
+    };
+  }
+
+  private sandboxView(sb: HubSandboxRecord): GatewayThreadSandbox {
+    let view = this.sandboxViews.get(sb);
+    if (!view) {
+      view = Object.freeze({
+        sandboxId: sb.sandboxId,
+        project: sb.project,
+        hubProjectId: sb.hubProjectId,
+        vmProjectId: sb.vmProjectId,
+        get phase() { return sb.phase; },
+        get threadIds() { return [...sb.threadIds]; },
+        get hasQueuedCommands() { return !!sb.queuedCommands?.length; },
+        get pendingThreadDeletes() { return [...(sb.pendingThreadDeletes ?? [])]; },
+      });
+      this.sandboxViews.set(sb, view);
+    }
+    return view;
+  }
+
+  private guestConnection(bridge: HubVmBridge): GatewayGuestConnection {
+    let connection = this.guestConnections.get(bridge);
+    if (!connection) {
+      connection = Object.freeze({
+        sandboxId: bridge.sandbox.sandboxId,
+        idleStamp: () => bridge.idleStamp(),
+        shellStamp: (sequence?: number) => bridge.shellStamp(sequence),
+      });
+      this.guestConnections.set(bridge, connection);
+    }
+    return connection;
+  }
+
+  private liveGuestBridge(connection: GatewayGuestConnection): HubVmBridge | undefined {
+    const bridge = this.bridges.get(connection.sandboxId);
+    return bridge?.isOpen() && this.guestConnections.get(bridge) === connection ? bridge : undefined;
+  }
+
+  private guestReads(connection: GatewayGuestConnection, signal?: AbortSignal): GatewayGuestReads {
+    const timeout = this.parkCheckTimeoutMs;
+    const bridge = () => signal?.aborted ? undefined : this.liveGuestBridge(connection);
+    const unary = async (tag: string, payload: Record<string, unknown>) => {
+      const result = await bridge()?.callUnary(tag, payload, timeout);
+      return result?._tag === "Success" ? result.value : null;
+    };
+    const first = async (tag: string) => (await bridge()?.captureFirstChunk(tag, {}, timeout))?.[0] ?? null;
+    return {
+      activeShell: async () => {
+        const active = bridge()?.sandbox;
+        return active ? this.readManagedActiveShell(active, timeout) : null;
+      },
+      archivedShell: () => unary("orchestration.getArchivedShellSnapshot", {}),
+      projection: (threadId, fields) => unary("orchestration.getThreadProjection", { threadId, ...(fields ? { fields } : {}) }),
+      schedules: () => first("scheduledTasks.subscribe"),
+      terminals: () => first("subscribeTerminalMetadata"),
+      settings: async () => {
+        const settings = recordValue(await unary("server.getSettings", {}));
+        if (!settings) return null;
+        const instances = recordValue(settings.providerInstances);
+        return {
+          idleCompaction: settings.idleCompaction,
+          compactIdleThreads: settings.compactIdleThreads,
+          providerInstances: instances && Object.fromEntries(Object.entries(instances).map(([id, value]) => {
+            const instance = recordValue(value);
+            return [id, instance && { driver: instance.driver, config: { idleCompaction: recordValue(instance.config)?.idleCompaction } }];
+          })),
+        };
+      },
+    };
+  }
+
+  threadMaintenance(): GatewayThreadMaintenance {
+    if (!this.runtimePolicy?.threadMaintenance || !this.runtimePolicy.isMutation) {
+      throw new Error("Thread maintenance requires a configured mutation policy");
+    }
+    return {
+      listSandboxes: () => this.state.listHubSandboxes().map((sb) => this.sandboxView(sb)),
+      sandbox: (id) => {
+        const sb = this.state.getHubSandbox(id);
+        return sb ? this.sandboxView(sb) : undefined;
+      },
+      ownsProject: (sb) => this.projectKeyFromHubId(sb.hubProjectId) === sb.project,
+      ownsThread: (id, threadId) => this.threadToSandbox.get(threadId) === id,
+      changingPhase: (id) => this.inFlightSleeps.has(id) || this.inFlightWakes.has(id),
+      hasActiveWrites: (id) => this.managedWrites.has(id),
+      threadShell: (threadId) => structuredClone(this.threadShells.get(threadId)),
+      cachedProjection: (threadId) => structuredClone(this.readProjectionCache(threadId)),
+      wakeRefused: (view) => {
+        const sb = this.state.getHubSandbox(view.sandboxId);
+        return !sb || this.sandboxView(sb) !== view || this.wakeRefusal(sb) !== null;
+      },
+      wake: async (id) => this.sandboxView(await this.wakeHubSandbox(id)),
+      sleep: (id, confirmIdle) => this.sleepHubSandbox(id, { confirmIdle }),
+      connection: (id) => {
+        const bridge = this.bridges.get(id);
+        return bridge?.isOpen() ? this.guestConnection(bridge) : undefined;
+      },
+      idleBlocked: (view) => {
+        const sb = this.state.getHubSandbox(view.sandboxId);
+        return !sb || this.sandboxView(sb) !== view || this.managedIdleBlocked(sb);
+      },
+      guestReads: (connection) => this.guestReads(connection),
+      deletionStamp: (connection, sequence) => this.maintenanceStamp(connection, sequence),
+      reconcileAbsentThreads: (connection, sequence, stamp, ids) => this.reconcileAbsentThreads(connection, sequence, stamp, ids),
+      deleteIdleThread: (connection, threadId, stamp, confirm) => this.deleteIdleThread(connection, threadId, stamp, confirm),
+    };
+  }
+
+  private maintenanceStamp(connection: GatewayGuestConnection, sequence?: number): string | null {
+    const bridge = this.liveGuestBridge(connection);
+    const stamp = bridge?.shellStamp(sequence);
+    const sb = this.state.getHubSandbox(connection.sandboxId);
+    return sb && stamp != null ? `${stamp}/${this.activityRevisions.get(sb) ?? 0}` : null;
+  }
+
+  private reconcileAbsentThreads(
+    connection: GatewayGuestConnection, sequence: number, stamp: string, observedIds: readonly string[],
+  ): void {
+    const sb = this.state.getHubSandbox(connection.sandboxId);
+    if (!sb || this.projectKeyFromHubId(sb.hubProjectId) !== sb.project ||
+        this.managedIdleBlocked(sb) || this.maintenanceStamp(connection, sequence) !== stamp) return;
+    const observed = new Set(observedIds);
+    const pending = new Set(sb.pendingThreadDeletes);
+    for (const id of sb.threadIds) {
+      if (this.threadToSandbox.get(id) !== sb.sandboxId || observed.has(id)) continue;
+      if (!pending.has(id) && this.threadShells.has(id)) continue;
+      if (!pending.has(id)) this.stageMaintenanceDelete(sb, id);
+      this.finishMaintenanceDelete(sb.sandboxId, id);
+    }
+  }
+
+  private stageMaintenanceDelete(sb: HubSandboxRecord, threadId: string): void {
+    if (sb.pendingThreadDeletes?.includes(threadId)) return;
+    const previous = sb.pendingThreadDeletes;
+    try {
+      this.state.updateHubSandbox(sb.sandboxId, (current) => {
+        current.pendingThreadDeletes = [...(previous ?? []), threadId];
+      });
+    } catch (error) {
+      sb.pendingThreadDeletes = previous;
+      throw error;
+    }
+  }
+
+  private async deleteIdleThread(
+    connection: GatewayGuestConnection, threadId: string, stamp: string,
+    confirm: (signal: AbortSignal) => Promise<number | null>,
+  ): Promise<boolean> {
+    const id = connection.sandboxId;
+    const sb = this.state.getHubSandbox(id);
+    const bridge = this.liveGuestBridge(connection);
+    const ownsThread = () => sb?.threadIds.includes(threadId) && this.threadToSandbox.get(threadId) === id;
+    if (!sb || !bridge || this.projectKeyFromHubId(sb.hubProjectId) !== sb.project || !ownsThread() ||
+        this.managedIdleBlocked(sb) || this.maintenanceStamp(connection) !== stamp) return false;
+    this.threadDeletionFences.add(id);
+    bridge.setDeletionFence(true);
+    this.managedIdle.delete(id);
+    try {
+      const sequence = await withGatewayDeadline(this.parkCheckTimeoutMs, "Thread deletion confirmation timed out", confirm)
+        .catch(() => null);
+      if (sequence === null || !Number.isSafeInteger(sequence) || this.state.getHubSandbox(id) !== sb ||
+          !ownsThread() || this.managedIdleBlocked(sb, true) || this.maintenanceStamp(connection, sequence) !== stamp) return false;
+      this.stageMaintenanceDelete(sb, threadId);
+      const commandId = "sentinel-thread-delete-" + createHash("sha256").update(JSON.stringify([id, threadId])).digest("hex");
+      const result = await bridge.deleteThreadForMaintenance(threadId, commandId, this.parkCheckTimeoutMs);
+      if (result._tag !== "Success" || !ownsThread()) return false;
+      this.finishMaintenanceDelete(id, threadId);
+      return true;
+    } finally {
+      bridge.setDeletionFence(false);
+      this.threadDeletionFences.delete(id);
+    }
   }
 
   /** Runs the VM health sweep: `silent` VMs, reminders, forgetting VMs that left running. Never throws. */
@@ -1647,6 +2034,9 @@ export class HubServer {
   stop(): void {
     for (const timer of this.clientSockets.values()) clearTimeout(timer);
     this.clientSockets.clear();
+    clearInterval(this.managedIdleTimer);
+    this.managedIdleTimer = undefined;
+    this.managedIdle.clear();
     this.cancelSelfUpdateProjectBakes();
     if (this.selfUpdateClientCycleTimer) clearTimeout(this.selfUpdateClientCycleTimer);
     this.selfUpdateClientCycleTimer = null;
@@ -1795,7 +2185,7 @@ export class HubServer {
         void (async () => {
           let reopened: HubVmBridge | null = null;
           try {
-            reopened = await this.ensureBridgeOpen(sb, 10_000);
+            reopened = await this.ensureBridgeOpen(sb, 10_000, true);
           } catch {
             reopened = null;
           }
@@ -2020,7 +2410,7 @@ export class HubServer {
     const sb = this.state.getHubSandbox(route.sandboxId);
     let bridge: HubVmBridge | null = null;
     try {
-      if (sb) bridge = await this.ensureBridgeOpen(sb);
+      if (sb) bridge = await this.ensureBridgeOpen(sb, undefined, isStream);
     } catch {
       bridge = null;
     }
@@ -2252,6 +2642,7 @@ export class HubServer {
     // Sentinel Hub has no offline staging slot: base-t3 is the live snapshot. Never invite the
     // desktop's two-phase staging flow, which would overwrite it and hide the real update progress.
     delete caps.serverUpdateStaging;
+    for (const capability of this.config.gatewayPolicy?.presentation?.hideCapabilities ?? []) delete caps[capability];
     if (this.config.hub?.preview?.mode === "desktop-proxy") delete caps.serverBrowser;
     return {
       ...base,
@@ -2364,6 +2755,7 @@ export class HubServer {
     const hub = this.state.ensureHub(this.config.hub?.label ?? "Boat", Object.keys(this.state.getAllProjects(this.config)));
     const desc = this.buildDescriptor();
     const cached = hub.serverConfig;
+    const configured = this.config.gatewayPolicy?.presentation?.serverConfig?.();
     if (cached && typeof cached === "object") {
       const cachedAuth =
         cached.auth && typeof cached.auth === "object"
@@ -2382,6 +2774,14 @@ export class HubServer {
         ...cached,
         environment: desc,
         auth: cachedAuth,
+        ...(configured ? {
+          settings: isFullServerSettings(cached.settings) ? cached.settings : configured.settings,
+          providers: [
+            ...(Array.isArray(cached.providers) ? cached.providers : []),
+            ...configured.providers.filter((candidate) => !Array.isArray(cached.providers) ||
+              !cached.providers.some((provider) => provider?.instanceId === candidate.instanceId)),
+          ],
+        } : {}),
       };
     }
     // Fallback before first VM/bake harvests the real ServerConfig
@@ -2397,7 +2797,7 @@ export class HubServer {
       keybindingsConfigPath: "/home/user/.t3/userdata/keybindings.json",
       keybindings: [],
       issues: [],
-      providers: [
+      providers: configured?.providers ?? [
         {
           instanceId: "claudeAgent",
           driver: "claudeAgent",
@@ -2425,7 +2825,7 @@ export class HubServer {
         otlpLogsEnabled: false,
       },
       // Every ServerSettings key has a decoding default; a VM's real settings replace these
-      settings: {},
+      settings: configured?.settings ?? {},
     };
   }
 
@@ -2447,17 +2847,20 @@ export class HubServer {
       return {
         ...cached,
         id: projectId,
-        title: key,
+        title: proj.title ?? key,
         workspaceRoot: proj.workdir,
+        ...(this.config.gatewayPolicy?.presentation?.showProjectModelDefaults ? { defaultModelSelection: { instanceId: proj.defaultProvider, model: proj.defaultModel } } : {}),
         ...(!captured && derivedIdentity ? { repositoryIdentity: derivedIdentity } : {}),
       };
     }
     return {
       id: projectId,
-      title: key,
+      title: proj.title ?? key,
       workspaceRoot: proj.workdir,
       ...(derivedIdentity ? { repositoryIdentity: derivedIdentity } : {}),
-      defaultModelSelection: null,
+      defaultModelSelection: this.config.gatewayPolicy?.presentation?.showProjectModelDefaults
+        ? { instanceId: proj.defaultProvider, model: proj.defaultModel }
+        : null,
       scripts: [],
       createdAt: now,
       updatedAt: now,
@@ -2496,6 +2899,31 @@ export class HubServer {
     });
   }
 
+  private finishMaintenanceDelete(sandboxId: string, threadId: string): void {
+    const sandbox = this.state.getHubSandbox(sandboxId);
+    if (!sandbox?.pendingThreadDeletes?.includes(threadId)) return;
+    this.dropProjectionCache(threadId);
+    this.shellStore.remove(threadId, true);
+    const { threadIds, pendingThreadDeletes, reapedThreads } = sandbox;
+    try {
+      this.state.updateHubSandbox(sandboxId, (current) => {
+        current.threadIds = threadIds.filter((id) => id !== threadId);
+        const pending = pendingThreadDeletes.filter((id) => id !== threadId);
+        if (pending.length) current.pendingThreadDeletes = pending;
+        else delete current.pendingThreadDeletes;
+        current.reapedThreads = true;
+      });
+    } catch (error) {
+      Object.assign(sandbox, { threadIds, pendingThreadDeletes, reapedThreads });
+      throw error;
+    }
+    this.threadToSandbox.delete(threadId);
+    this.mcp.notifyThreadChanged(threadId);
+    if (this.threadShells.delete(threadId)) {
+      this.broadcastShellItem({ kind: "thread.removed", sequence: this.state.nextHubSequence(), location: "active", threadId });
+    }
+  }
+
   private buildMergedShellSnapshot(): Record<string, unknown> {
     const hub = this.state.ensureHub(this.config.hub?.label ?? "Boat", Object.keys(this.state.getAllProjects(this.config)));
     return {
@@ -2508,12 +2936,15 @@ export class HubServer {
   }
 
   async handleHttp(req: Request, server: WebSocketUpgradeServer<HubSocketData>, origin?: string): Promise<Response | undefined> {
+    const url = new URL(req.url);
+    const path = url.pathname;
+    if (this.accessPolicy?.httpAllowed?.(req.method, path) === false) {
+      return withCors(new Response("Not Found", { status: 404 }));
+    }
     if (req.method === "OPTIONS") {
       return withCors(new Response(null, { status: 204 }));
     }
 
-    const url = new URL(req.url);
-    const path = url.pathname;
     if (req.method === "GET" && path === "/robots.txt") {
       return applySecurityHeaders(new Response(ROBOTS_TXT, { headers: { "content-type": "text/plain; charset=utf-8" } }));
     }
@@ -2789,7 +3220,8 @@ export class HubServer {
         return withCors(new Response(req.method === "HEAD" ? null : Bun.file(cached.path), { headers: stagedAssetHeaders(cached.asset) }));
       }
       const sandboxId = this.urlTokenToSandbox.get(token);
-      const sb = sandboxId ? this.state.getHubSandbox(sandboxId) : this.anyRunningSandbox();
+      const sb = sandboxId ? this.state.getHubSandbox(sandboxId)
+        : this.accessPolicy?.allowFallback?.("asset", path) === false ? undefined : this.anyRunningSandbox();
       if (sb && sb.phase === "running") {
         return this.proxyHttpToSandbox(sb, req, url, true);
       }
@@ -2837,6 +3269,9 @@ export class HubServer {
 
     // 10. WebSocket upgrade
     if (isUpgrade) {
+      if (this.accessPolicy?.requireThreadOwnership && path !== "/ws") {
+        return withCors(new Response("Not Found", { status: 404 }));
+      }
       const wsTicket = url.searchParams.get("wsTicket");
       const ticketClientId = wsTicket ? this.checkClientTicket(wsTicket, "rpc") : null;
       const bearerClient = ticketClientId ? null : authenticateClient(hub.clients, req.headers);
@@ -2863,9 +3298,16 @@ export class HubServer {
     }
     // Thread snapshots go to the thread's own VM. Another VM answers 404, and the client then treats
     // the thread as deleted; a 503 makes it fall back to the socket, which the Hub serves while booting.
-    const threadRoute = /^\/api\/orchestration\/threads\/([^/]+)/.exec(path);
+    const threadRoute = this.accessPolicy?.requireThreadOwnership
+      ? (req.method === "GET" ? /^\/api\/orchestration\/threads\/([^/]+)(?:\/(?:bounded|history|transcript))?$/.exec(path) : null)
+      : /^\/api\/orchestration\/threads\/([^/]+)/.exec(path);
     if (threadRoute) {
-      const tid = decodeURIComponent(threadRoute[1]);
+      let tid: string;
+      try {
+        tid = decodeURIComponent(threadRoute[1]);
+      } catch {
+        return withCors(new Response("Not Found", { status: 404 }));
+      }
       const ownerId = this.pendingThreads.has(tid) ? undefined : this.threadToSandbox.get(tid);
       const owner = ownerId ? this.state.getHubSandbox(ownerId) : undefined;
       if (owner?.phase === "running") return this.proxyHttpToSandbox(owner, req, url, false);
@@ -2873,7 +3315,7 @@ export class HubServer {
         return withCors(Response.json({ error: "thread_starting" }, { status: 503 }));
       }
     }
-    const fallback = this.anyRunningSandbox();
+    const fallback = this.accessPolicy?.allowFallback?.("http", path) === false ? undefined : this.anyRunningSandbox();
     if (fallback) {
       return this.proxyHttpToSandbox(fallback, req, url, false);
     }
@@ -2989,9 +3431,38 @@ export class HubServer {
       if (frame._tag === "Request") {
         console.log(`[hub-ws] req id=${JSON.stringify(frame.id)} (${typeof frame.id}) tag=${frame.tag}`);
       }
+      if ((this.allocationPolicy || this.accessPolicy?.rpcDenied) && frame._tag === "Request" && frame.id !== undefined && frame.tag) {
+        const payload = recordValue(frame.payload);
+        const dispatch = frame.tag === "orchestration.dispatchCommand";
+        if (this.allocationPolicy && dispatch && typeof payload?.type !== "string") {
+          this.sendTypedFailure(ws, frame.id, frame.tag, frame.payload, "Invalid orchestration command");
+          continue;
+        }
+        const admitsThread = frame.tag === "orchestration.launchThread" || (dispatch && payload?.type === "thread.create");
+        const id = payload?.threadId;
+        if (this.allocationPolicy && admitsThread && id !== undefined && (typeof id !== "string" || !id.trim())) {
+          this.sendTypedFailure(ws, frame.id, frame.tag, frame.payload, "threadId must be a non-empty string");
+          continue;
+        }
+      }
+      let finish: (() => void) | undefined;
+      if (this.runtimePolicy?.isMutation && frame._tag === "Request" && frame.tag && this.isMutation(frame.tag, frame.payload)) {
+        const tid = chatThreadIdOf(frame.tag, frame.payload);
+        const payload = recordValue(frame.payload);
+        const cwd = payload?.cwd ?? payload?.workspaceRoot;
+        const key = typeof payload?.projectId === "string" ? this.projectKeyFromHubId(payload.projectId) : null;
+        const id = tid ? this.threadToSandbox.get(tid) :
+          ((typeof cwd === "string" ? this.findSandboxByCwd(cwd) : undefined) ??
+            (key ? this.anyRunningSandboxForProject(key) : undefined))?.sandboxId;
+        if (id && this.threadDeletionFences.has(id) && frame.id !== undefined) {
+          this.sendTypedFailure(ws, frame.id, frame.tag, frame.payload, this.deletionInProgressMessage);
+          continue;
+        }
+        finish = this.beginManagedWrite(id);
+      }
       void this.handleClientFrame(ws, frame).catch((err) => {
         console.error("[hub] client frame error:", err);
-      });
+      }).finally(finish);
     }
   }
 
@@ -3039,6 +3510,24 @@ export class HubServer {
     const tag = frame.tag;
     const payload = frame.payload;
     const headers = frame.headers ?? [];
+
+    const allocationCommand = this.allocationPolicy && (tag === "orchestration.launchThread" || tag === "orchestration.dispatchCommand");
+    if (this.config.gatewayPolicy?.catalog?.workspaceAllowed && !allocationCommand &&
+        !this.managedWorkspaceAllowed(payload)) {
+      this.sendTypedFailure(ws, reqId, tag, payload, "Workspace is outside a managed project");
+      return;
+    }
+
+    let denied: string | undefined;
+    try {
+      denied = this.accessPolicy?.rpcDenied?.(tag, payload);
+    } catch {
+      denied = "Request denied by gateway policy";
+    }
+    if (denied) {
+      this.sendTypedFailure(ws, reqId, tag, payload, denied);
+      return;
+    }
 
     // 1. Environment-level Hub RPCs
     if (tag === "server.getConfig") {
@@ -3364,7 +3853,8 @@ export class HubServer {
         this.serveParkedThreadRpc(ws, reqId, tag, payload, tid);
         return;
       }
-      if (this.idleSleepingSandboxForThread(tid)) {
+      const passive = !this.runtimePolicy?.reconcileProviderState || !this.isMutation(tag, payload);
+      if (passive && this.idleSleepingSandboxForThread(tid)) {
         // Nor does reading a chat whose VM sleeps: only sending it a message wakes it
         this.serveParkedThreadRpc(ws, reqId, tag, payload, tid, SLEEPING_RPC_DETAIL);
         return;
@@ -3384,13 +3874,17 @@ export class HubServer {
         }
       }
       try {
-        const sb = await this.resolveSandboxForThread(tid);
-        const bridge = await this.ensureBridgeOpen(sb);
+        const sb = await this.resolveSandboxForThread(tid, passive);
+        const bridge = await this.ensureBridgeOpen(sb, undefined, passive);
         // The Hub's placeholder snapshot is sequence 0: a VM must answer such a client with a full snapshot
         const forwarded = tag === "orchestration.subscribeThread" ? withoutZeroCursor(payload) : payload;
         const { onExit, onValues } = this.delegatedFromHooks(tag, tid);
         bridge.forwardToClient(ws, reqId, tag, forwarded, headers, onExit, undefined, onValues);
       } catch (err) {
+        if (this.runtimePolicy?.reconcileProviderState && passive && this.idleSleepingSandboxForThread(tid)) {
+          this.serveParkedThreadRpc(ws, reqId, tag, payload, tid, SLEEPING_RPC_DETAIL);
+          return;
+        }
         this.sendTypedFailure(ws, reqId, tag, payload, err instanceof Error ? err.message : String(err));
       }
       return;
@@ -3429,10 +3923,12 @@ export class HubServer {
 
     // 10. Generic fallback -> forward to any running VM if available, else return clean empty/error.
     // Provider setup never uses this fallback: its no-VM answer must not bypass sleep/resize filtering.
-    const live = providerSetupRpc ? undefined : this.anyRunningSandbox();
+    const live = providerSetupRpc || this.accessPolicy?.allowFallback?.("rpc", tag) === false
+      ? undefined
+      : this.anyRunningSandbox();
     if (live) {
       try {
-        const bridge = await this.ensureBridgeOpen(live);
+        const bridge = await this.ensureBridgeOpen(live, undefined, !this.isMutation(tag, payload));
         bridge.forwardToClient(ws, reqId, tag, payload, headers, this.signOutHook(tag, payload));
         return;
       } catch {
@@ -3529,13 +4025,42 @@ export class HubServer {
       const hubProjectId = String(payload.projectId ?? "");
       const threadId = typeof payload.threadId === "string" && payload.threadId ? payload.threadId : randomUUID();
       const reuse = payload.reuseExistingThread === true;
-
+      let existingAllocation = this.allocationPolicy && this.threadToSandbox.has(threadId);
       const expired = this.expiredThread(threadId);
       if (expired) {
         this.sendTypedFailure(ws, reqId, "orchestration.launchThread", payload, expiredNoticeFor(expired, this.parkedTtlMs));
         return;
       }
-      const pending = this.pendingThreads.get(threadId);
+      let pending = this.pendingThreads.get(threadId);
+      if (this.allocationPolicy) {
+        const key = this.managedProjectKey(hubProjectId, threadId);
+        if (!key || (reuse && !existingAllocation)) throw new Error("Unknown managed project or thread");
+        if (existingAllocation && !pending) {
+          const sandboxId = this.threadToSandbox.get(threadId)!;
+          this.allocationPolicy.checkWorkspace(this.allocationPolicy.projectForSandbox(sandboxId), payload);
+        } else if (pending?.record.phase === "booting") {
+          await this.admitManagedLaunch(key, threadId, payload);
+          if (this.managedProjectKey(hubProjectId, threadId) !== key) throw new Error("Thread belongs to a different project");
+          pending = this.pendingThreads.get(threadId);
+        } else {
+          const input = placeholderInputFrom("launch", payload, threadId, hubProjectId);
+          if (!input) throw new Error("Managed launch requires the original thread parameters");
+          const project = await this.admitManagedLaunch(key, threadId, payload);
+          if (this.managedProjectKey(hubProjectId, threadId) !== key) throw new Error("Thread belongs to a different project");
+          this.allocationPolicy.checkWorkspace(project, payload);
+          payload = { ...payload, workspaceStrategy: { type: "root" } };
+          pending = this.pendingThreads.get(threadId);
+          const retry = pending?.record.phase === "failed" && !pending.record.driver;
+          if (retry) this.forgetPendingLaunch(threadId);
+          existingAllocation = this.threadToSandbox.has(threadId);
+          if (!this.pendingThreads.has(threadId) && (!existingAllocation || retry)) {
+            pending = this.startPendingLaunch("launch", key, { ...payload, threadId }, input).pending;
+          } else {
+            pending = this.pendingThreads.get(threadId);
+          }
+        }
+        payload = { ...payload, workspaceStrategy: { type: "root" } };
+      }
       if (pending && !reuse) {
         // The client re-sends a launch after a socket loss: answer with the thread the Hub shows
         sendRpcExitSuccess(ws, reqId, { threadId, projection: pending.record.projection, resumed: false });
@@ -3566,7 +4091,9 @@ export class HubServer {
       if (reuse && (this.threadToSandbox.has(threadId) || this.pendingThreads.has(threadId))) {
         sb = await this.resolveSandboxForThread(threadId);
       } else {
-        const projectKey = this.projectKeyFromHubId(hubProjectId);
+        const projectKey = this.allocationPolicy
+          ? this.managedProjectKey(hubProjectId, threadId)
+          : this.projectKeyFromHubId(hubProjectId);
         if (!projectKey) {
           sendRpcExitFailure(ws, reqId, `Unknown projectId "${hubProjectId}"`);
           return;
@@ -3575,6 +4102,14 @@ export class HubServer {
       }
 
       const bridge = await this.ensureBridgeOpen(sb);
+      if (existingAllocation && !reuse) {
+        const projection = await bridge.callUnary("orchestration.getThreadProjection", { threadId }, 10_000);
+        if (projection._tag !== "Success") throw new Error("Cannot verify the original thread");
+        sendRpcExitSuccess(ws, reqId, {
+          threadId, projection: rewriteProjectIds(projection.value, sb.vmProjectId, sb.hubProjectId), resumed: false,
+        });
+        return;
+      }
       const nextPayload = await this.replayStagedAttachmentsInPayload(sb, bridge, {
         ...payload,
         threadId,
@@ -3608,12 +4143,39 @@ export class HubServer {
   ): Promise<void> {
     /** A chat whose failed held messages this command cleared: its views move to the VM after it. */
     let handOffAfter: string | null = null;
+    const tid = extractThreadId(payload);
+    const passive = !!this.runtimePolicy?.reconcileProviderState && !this.isMutation("orchestration.dispatchCommand", payload);
     try {
       const cmdType = String(payload.type ?? "");
       if (cmdType === "thread.create") {
         const hubProjectId = String(payload.projectId ?? "");
         const threadId = String(payload.threadId ?? randomUUID());
-        const projectKey = this.projectKeyFromHubId(hubProjectId);
+        const projectKey = this.allocationPolicy
+          ? this.managedProjectKey(hubProjectId, threadId)
+          : this.projectKeyFromHubId(hubProjectId);
+        if (this.allocationPolicy && projectKey) {
+          const sequence = () => this.state.ensureHub().sequence;
+          let pending = this.pendingThreads.get(threadId);
+          const sandboxId = this.threadToSandbox.get(threadId);
+          if (!pending && sandboxId) {
+            this.allocationPolicy.checkWorkspace(this.allocationPolicy.projectForSandbox(sandboxId), payload);
+            sendRpcExitSuccess(ws, reqId, { sequence: sequence() });
+            return;
+          }
+          payload = { ...payload, threadId };
+          const input = placeholderInputFrom("create", payload, threadId, hubProjectId);
+          if (!input) throw new Error("Managed thread creation requires the original thread parameters");
+          await this.admitManagedLaunch(projectKey, threadId, payload);
+          if (this.managedProjectKey(hubProjectId, threadId) !== projectKey) throw new Error("Thread belongs to a different project");
+          pending = this.pendingThreads.get(threadId);
+          const retry = pending?.record.phase === "failed" && !pending.record.driver;
+          if (retry) this.forgetPendingLaunch(threadId);
+          const started = !this.pendingThreads.has(threadId) && (!this.threadToSandbox.has(threadId) || retry)
+            ? this.startPendingLaunch("create", projectKey, { ...payload, branch: null, worktreePath: null }, input)
+            : null;
+          sendRpcExitSuccess(ws, reqId, { sequence: started?.sequence ?? sequence() });
+          return;
+        }
         if (!projectKey) {
           sendRpcExitFailure(ws, reqId, `Unknown projectId "${hubProjectId}"`);
           return;
@@ -3651,10 +4213,23 @@ export class HubServer {
         return;
       }
 
-      const tid = extractThreadId(payload);
       if (!tid) {
         sendRpcExitFailure(ws, reqId, `Missing threadId for command "${cmdType}"`);
         return;
+      }
+      if (this.allocationPolicy) {
+        if (!this.managedWorkspaceAllowed(payload)) throw new Error("Workspace is outside a managed project");
+        const dispatch = payload.dispatchMode as Record<string, unknown> | undefined;
+        if (payload.workspaceStrategy != null || dispatch?.workspaceStrategy != null || payload.worktreePath != null) {
+          const sandboxId = this.threadToSandbox.get(tid);
+          const pending = this.pendingThreads.get(tid)?.record;
+          const projectKey = pending?.projectKey ?? this.state.getHubSandbox(sandboxId ?? "")?.project;
+          if (!projectKey) throw new Error("Unknown managed thread");
+          const strategy = payload.workspaceStrategy ?? dispatch?.workspaceStrategy;
+          await this.admitManagedLaunch(projectKey, tid, { ...payload, workspaceStrategy: strategy });
+          if (payload.workspaceStrategy != null) payload = { ...payload, workspaceStrategy: { type: "root" } };
+          if (dispatch?.workspaceStrategy != null) payload = { ...payload, dispatchMode: { ...dispatch, workspaceStrategy: { type: "root" } } };
+        }
       }
       const pending = this.pendingThreads.get(tid);
       if (pending && CLOSING_COMMANDS.has(cmdType)) {
@@ -3704,8 +4279,8 @@ export class HubServer {
         return;
       }
       // Other commands for a booting chat wait for its VM (resolveSandboxForThread)
-      const sb = await this.resolveSandboxForThread(tid);
-      let bridge = closes ? await this.bridgeForClose(sb) : await this.ensureBridgeOpen(sb);
+      const sb = await this.resolveSandboxForThread(tid, passive);
+      let bridge = closes ? await this.bridgeForClose(sb) : await this.ensureBridgeOpen(sb, undefined, passive);
       // An agent may still work behind a lost relay: once repaired, the VM applies the close itself
       if (!bridge && (await this.repairLocalhostRelay(sb.sandboxId, "close"))) bridge = await this.bridgeForClose(sb);
       if (!bridge) {
@@ -3724,6 +4299,11 @@ export class HubServer {
         sendRpcFrame(ws, { _tag: "Exit", requestId: reqId, exit });
       }
     } catch (err) {
+      if (passive && tid && this.idleSleepingSandboxForThread(tid)) {
+        this.holdBookkeeping(tid, payload);
+        sendRpcExitSuccess(ws, reqId, { sequence: this.state.ensureHub().sequence });
+        return;
+      }
       this.sendTypedFailure(ws, reqId, "orchestration.dispatchCommand", payload, err instanceof Error ? err.message : String(err));
     } finally {
       if (handOffAfter) this.leaveHeldView(handOffAfter);
@@ -3896,6 +4476,7 @@ export class HubServer {
    * automatically archives the oldest unpinned sleeping sandbox(es) to make room instead of failing.
    */
   async ensureHubCapacityForLaunch(excludeSandboxId?: string): Promise<string | null> {
+    if (this.allocationPolicy) return null;
     const initialErr = this.capacityError();
     if (!initialErr || !this.autoArchiveOnLimit) return initialErr;
     const max = this.config.hub?.maxSandboxes ?? 10;
@@ -4026,7 +4607,11 @@ export class HubServer {
    * serving and lifecycle bookkeeping here: `HubMcpHandler.runAsyncLaunch` remains the launch driver.
    */
   private registerExternalPendingLaunch(input: HubExternalPendingLaunchInput): void {
-    if (this.pendingThreads.has(input.threadId) || this.threadToSandbox.has(input.threadId)) return;
+    const previous = this.pendingThreads.get(input.threadId)?.record;
+    const retry = this.allocationPolicy && previous?.driver === "mcp" && previous.phase === "failed" &&
+      previous.projectKey === input.projectKey;
+    if (retry) this.forgetPendingLaunch(input.threadId);
+    else if (previous || this.threadToSandbox.has(input.threadId)) return;
     const placeholderInput = placeholderInputFrom("launch", input.payload, input.threadId, input.hubProjectId);
     if (!placeholderInput) throw new Error(`MCP launch ${input.threadId} does not have enough thread data for its placeholder`);
     const placeholder = buildPlaceholderThread(placeholderInput);
@@ -4140,6 +4725,7 @@ export class HubServer {
     this.pushLocalThreadSnapshot(threadId, failed.projection);
     pending.rejectReady(new Error(message));
     this.emitHubEvent({ type: "launch-failed", projectKey: pending.record.projectKey, threadId });
+    if (this.allocationPolicy) return;
 
     // Unbind first: destroying a VM removes the threads bound to it, and this chat must stay
     this.threadToSandbox.delete(threadId);
@@ -4318,9 +4904,10 @@ export class HubServer {
 
   /** Sends a command the Hub already answered once the thread's VM is up; dropped if it never comes up. */
   private async forwardWhenUp(threadId: string, payload: Record<string, unknown>): Promise<void> {
+    const passive = !!this.runtimePolicy?.reconcileProviderState && !this.isMutation("orchestration.dispatchCommand", payload);
     try {
-      const sb = await this.resolveSandboxForThread(threadId);
-      const bridge = await this.ensureBridgeOpen(sb);
+      const sb = await this.resolveSandboxForThread(threadId, passive);
+      const bridge = await this.ensureBridgeOpen(sb, undefined, passive);
       const exit = await bridge.callUnary(
         "orchestration.dispatchCommand",
         rewriteProjectIds(payload, sb.hubProjectId, sb.vmProjectId),
@@ -4328,6 +4915,7 @@ export class HubServer {
       );
       if (exit._tag !== "Success") console.warn(`[hub] deferred ${String(payload.type)} for ${threadId} failed: ${formatRpcFailure(exit.cause)}`);
     } catch {
+      if (passive && this.idleSleepingSandboxForThread(threadId)) this.holdBookkeeping(threadId, payload);
       // The chat failed, was closed, or its VM could not wake; the user sees that in the chat
     }
   }
@@ -4927,7 +5515,7 @@ export class HubServer {
     }
     const sb = this.parkedSandboxForThread(threadId);
     if (!sb) return false;
-    if (closes) {
+    if (closes && !this.runtimePolicy?.externalCleanup) {
       // Another chat on this VM stays in the list: the VM must apply the command itself
       if (this.openTopLevelThreads(sb, threadId).length > 0) return false;
       console.log(`[hub] chat ${threadId} closed (${cmdType}) while parked; deleting ${sb.sandboxId} without waking it`);
@@ -5087,16 +5675,18 @@ export class HubServer {
    * already took from its receipt); the rest stay queued if it never gets through. A command the VM
    * refuses is dropped and logged, and the VM's own rows then replace what the Hub recorded.
    */
-  private deliverQueuedCommands(sandboxId: string): Promise<void> {
+  private deliverQueuedCommands(sandboxId: string, readyBridge?: HubVmBridge): Promise<void> {
     const running = this.queuedDeliveries.get(sandboxId);
-    if (running) return running;
+    if (running) {
+      return readyBridge ? running.then(() => this.deliverQueuedCommands(sandboxId, readyBridge)) : running;
+    }
     if (!this.state.getHubSandbox(sandboxId)?.queuedCommands?.length) return Promise.resolve();
-    const promise = this.doDeliverQueuedCommands(sandboxId).finally(() => this.queuedDeliveries.delete(sandboxId));
+    const promise = this.doDeliverQueuedCommands(sandboxId, readyBridge).finally(() => this.queuedDeliveries.delete(sandboxId));
     this.queuedDeliveries.set(sandboxId, promise);
     return promise;
   }
 
-  private async doDeliverQueuedCommands(sandboxId: string): Promise<void> {
+  private async doDeliverQueuedCommands(sandboxId: string, readyBridge?: HubVmBridge): Promise<void> {
     let delivered = 0;
     let refused = 0;
     for (;;) {
@@ -5108,7 +5698,8 @@ export class HubServer {
       for (let attempt = 0; attempt <= this.heldTurnSendRetries; attempt++) {
         if (attempt > 0) await Bun.sleep(this.heldTurnRetryMs * 2 ** (attempt - 1));
         try {
-          const bridge = await this.ensureBridgeOpen(sb, this.wakeBridgeTimeoutMs);
+          const bridge = readyBridge ?? await this.ensureBridgeOpen(sb, this.wakeBridgeTimeoutMs);
+          if (readyBridge) await readyBridge.waitUntilOpen(this.wakeBridgeTimeoutMs);
           const exit = await bridge.callUnary(
             "orchestration.dispatchCommand",
             rewriteProjectIds(next.payload, sb.hubProjectId, sb.vmProjectId),
@@ -5166,7 +5757,13 @@ export class HubServer {
       if (count === 0) continue;
       if (sb.phase === "running") {
         console.log(`[hub] resuming the delivery of ${count} queued command(s) to ${sb.sandboxId}, interrupted by a Hub restart`);
-        void this.deliverQueuedCommands(sb.sandboxId);
+        if (this.runtimePolicy?.reconcileProviderState) {
+          void this.ensureBridgeOpen(sb, this.wakeBridgeTimeoutMs)
+            .then((bridge) => this.deliverQueuedCommands(sb.sandboxId, bridge))
+            .catch((err) => console.warn(`[hub] could not restore queued command delivery to ${sb.sandboxId}: ${redactForLog(err)}`));
+        } else {
+          void this.deliverQueuedCommands(sb.sandboxId);
+        }
       } else if (sb.phase === "sleeping") {
         void this.closeSleepingSandboxIfDone(sb.sandboxId, "Hub restart with commands queued while asleep").catch((err) => {
           console.warn(`[hub] could not apply the close policy to ${sb.sandboxId}: ${redactForLog(err)}`);
@@ -6011,20 +6608,35 @@ export class HubServer {
     const tid = extractThreadId(obj);
     const cwd = typeof obj.cwd === "string" ? obj.cwd : typeof obj.workspaceRoot === "string" ? obj.workspaceRoot : null;
     const hubProjId = typeof obj.projectId === "string" ? obj.projectId : null;
+    const managedThread = this.accessPolicy?.requireThreadOwnership ? tid : null;
+    const passive = !this.runtimePolicy?.reconcileProviderState || !this.isMutation(tag, payload);
+    if (this.config.gatewayPolicy?.catalog?.configuredOnly && tag === "vcs.listRefs" && !tid) {
+      const key = (hubProjId ? this.projectKeyFromHubId(hubProjId) : null) ?? (cwd ? this.projectKeyFromWorkdir(cwd) : null);
+      const project = key ? this.config.projects[key] : undefined;
+      sendRpcExitSuccess(ws, reqId, fallbackVcsRefs(project?.branch ?? null, !!project?.repo));
+      return;
+    }
 
     let sb: HubSandboxRecord | undefined;
     // A parked, sleeping or read-only chat gets the Hub's own answer: no wake, and never another chat's VM
     const parked =
       (tid !== null &&
         (this.parkedSandboxForThread(tid) !== undefined ||
-          this.idleSleepingSandboxForThread(tid) !== undefined ||
+          (passive && this.idleSleepingSandboxForThread(tid) !== undefined) ||
           this.expiredThread(tid) !== undefined)) ||
-      (cwd !== null && this.isAsleepWorkspace(cwd));
-    if (!parked && tid && this.threadToSandbox.has(tid) && !this.pendingThreads.has(tid)) {
+      (!managedThread && cwd !== null && this.isAsleepWorkspace(cwd));
+    if (managedThread && parked) {
+      this.sendTypedFailure(ws, reqId, tag, payload, "Managed thread VM is unavailable");
+      return;
+    }
+    if (!parked && tid && (managedThread || (this.threadToSandbox.has(tid) && !this.pendingThreads.has(tid)))) {
       try {
-        sb = await this.resolveSandboxForThread(tid);
-      } catch {
-        sb = undefined;
+        sb = await this.resolveSandboxForThread(tid, passive);
+      } catch (err) {
+        if (managedThread) {
+          this.sendTypedFailure(ws, reqId, tag, payload, err instanceof Error ? err.message : String(err));
+          return;
+        }
       }
     }
     if (!parked && !sb && cwd) {
@@ -6037,13 +6649,17 @@ export class HubServer {
 
     if (sb) {
       try {
-        const bridge = await this.ensureBridgeOpen(sb);
+        const bridge = await this.ensureBridgeOpen(sb, undefined, passive);
         bridge.forwardToClient(ws, reqId, tag, payload, headers);
         // Asked again when this chat's VM next sleeps, so its panels can be shown while it sleeps
         const chat = this.threadForWorkspaceRpc(tid, cwd);
         if (chat && this.threadToSandbox.get(chat) === sb.sandboxId) this.recordRead(chat, tag, payload);
         return;
-      } catch {
+      } catch (err) {
+        if (managedThread) {
+          this.sendTypedFailure(ws, reqId, tag, payload, err instanceof Error ? err.message : String(err));
+          return;
+        }
         // fall through to cached fallback
       }
     }
@@ -6186,7 +6802,8 @@ export class HubServer {
   ): Promise<void> {
     const parked = this.parkedSandboxForThread(threadId) !== undefined || this.expiredThread(threadId) !== undefined;
     // Answering a request the agent made (a secret, feedback) needs the VM; anything else waits for a message
-    const asleep = !parked && !tag.endsWith(".answerRequest") && this.idleSleepingSandboxForThread(threadId) !== undefined;
+    const passive = !tag.endsWith(".answerRequest") && (!this.runtimePolicy?.reconcileProviderState || !this.isMutation(tag, payload));
+    const asleep = !parked && passive && this.idleSleepingSandboxForThread(threadId) !== undefined;
     if (parked || asleep || !this.threadHasVm(threadId)) {
       if (tag === "preview.list") {
         // Asked for every open chat, drafts included: a chat with no VM has no previews
@@ -6208,9 +6825,9 @@ export class HubServer {
       return;
     }
     try {
-      const sb = await this.resolveSandboxForThread(threadId);
+      const sb = await this.resolveSandboxForThread(threadId, passive);
       this.lastActiveSandboxByClient.set(ws.data.clientId, sb.sandboxId);
-      const bridge = await this.ensureBridgeOpen(sb);
+      const bridge = await this.ensureBridgeOpen(sb, undefined, passive);
       if (tag === "preview.list" && this.shouldProjectAgentTabs()) {
         const exit = await bridge.callUnary("preview.list", payload, 15_000);
         if (exit._tag === "Success") {
@@ -6267,10 +6884,14 @@ export class HubServer {
       const sb = this.findSandboxByCwd(res.cwd);
       if (!sb) return false;
       try {
-        const bridge = await this.ensureBridgeOpen(sb);
+        const bridge = await this.ensureBridgeOpen(sb, undefined, true);
         bridge.forwardToClient(ws, reqId, "assets.createUrl", payload, headers);
       } catch (err) {
-        sendRpcExitFailure(ws, reqId, err instanceof Error ? err.message : String(err));
+        if (this.runtimePolicy?.reconcileProviderState && err instanceof Error && err.message === SLEEPING_RPC_DETAIL) {
+          sendRpcExitFail(ws, reqId, { _tag: "AssetWorkspaceContextNotFoundError", resource: res });
+        } else {
+          sendRpcExitFailure(ws, reqId, err instanceof Error ? err.message : String(err));
+        }
       }
       return true;
     }
@@ -6313,7 +6934,7 @@ export class HubServer {
         return;
       }
       try {
-        const bridge = await this.ensureBridgeOpen(await waking);
+        const bridge = await this.ensureBridgeOpen(await waking, undefined, true);
         bridge.forwardToClient(ws, reqId, "assets.createUrl", payload, headers);
       } catch (err) {
         sendRpcExitFailure(ws, reqId, err instanceof Error ? err.message : String(err));
@@ -6330,10 +6951,14 @@ export class HubServer {
     }
     if (candidates.length === 1) {
       try {
-        const bridge = await this.ensureBridgeOpen(candidates[0]);
+        const bridge = await this.ensureBridgeOpen(candidates[0], undefined, true);
         bridge.forwardToClient(ws, reqId, "assets.createUrl", payload, headers);
       } catch (err) {
-        sendRpcExitFailure(ws, reqId, err instanceof Error ? err.message : String(err));
+        if (this.runtimePolicy?.reconcileProviderState && err instanceof Error && err.message === SLEEPING_RPC_DETAIL) {
+          sendRpcExitFail(ws, reqId, notFound);
+        } else {
+          sendRpcExitFailure(ws, reqId, err instanceof Error ? err.message : String(err));
+        }
       }
       return;
     }
@@ -6539,11 +7164,20 @@ export class HubServer {
     onProgress?: (update: { sandboxId?: string | null; phase?: HubSandboxPhase; step: string }) => void,
   ): Promise<HubSandboxRecord> {
     const existingPromise = this.inFlightSpawns.get(threadId);
-    if (existingPromise) return existingPromise;
+    if (existingPromise) {
+      const existing = await existingPromise;
+      if (this.allocationPolicy && existing.project !== projectKey) throw new Error("Thread belongs to a different project");
+      return existing;
+    }
 
     const existingSbId = this.threadToSandbox.get(threadId);
     if (existingSbId) {
       const sb = this.state.getHubSandbox(existingSbId);
+      if (this.allocationPolicy) {
+        if (!sb || sb.project !== projectKey) throw new Error("Cannot recover the registered sandbox");
+        return this.inFlightWakes.get(existingSbId) ??
+          (sb.phase === "sleeping" || this.inFlightSleeps.has(existingSbId) ? this.wakeHubSandbox(existingSbId) : sb);
+      }
       if (sb && sb.phase === "running") return sb;
     }
 
@@ -6560,7 +7194,10 @@ export class HubServer {
     onProgress?: (update: { sandboxId?: string | null; phase?: HubSandboxPhase; step: string }) => void,
   ): Promise<HubSandboxRecord> {
     const allProjects = this.state.getAllProjects(this.config);
-    const project = allProjects[projectKey];
+    const managed = this.allocationPolicy;
+    const project = managed
+      ? await this.reserveManagedAllocation(projectKey, threadId)
+      : allProjects[projectKey];
     if (!project) throw new Error(`Unknown project "${projectKey}"`);
     const limitErr = await this.ensureHubCapacityForLaunch();
     if (limitErr) {
@@ -6588,7 +7225,7 @@ export class HubServer {
     let snapshotToUse: string | undefined = supportsSnapshots ? project.snapshot : undefined;
     let effectiveProject: ProjectConfig = project;
     let fallbackCloning = false;
-    if (supportsSnapshots) {
+    if (supportsSnapshots && !managed) {
       let snapshots = await this.boat.listSnapshots!();
       if (
         !snapshots.includes(project.snapshot) &&
@@ -6622,7 +7259,9 @@ export class HubServer {
     const hubProjectId = hub.projectIds[projectKey] ?? randomUUID();
     const size = project.size ?? this.config.boat.defaultSize;
     const shortThread = threadId.replace(/[^a-z0-9]/gi, "").slice(0, 6).toLowerCase() || "chat";
-    const sandboxName = `${this.config.boat.sandboxPrefix}hub-${shortThread}-${Date.now().toString(36)}`;
+    const sandboxName = managed
+      ? this.managedSandboxName(projectKey, threadId)
+      : `${this.config.boat.sandboxPrefix}hub-${shortThread}-${Date.now().toString(36)}`;
     const watchdogSecret = randomToken(32);
     const llmToken = hasAnyLlmProxy(this.config) ? `t3llm_${randomToken(24)}` : null;
     const mcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
@@ -6829,7 +7468,7 @@ export class HubServer {
       const vmProjectId = await ensureT3Project(
         endpoint.url,
         provisioned.upstreamToken,
-        projectKey,
+        effectiveProject.title ?? projectKey,
         effectiveProject.workdir,
         endpoint.headers,
       );
@@ -6894,7 +7533,7 @@ export class HubServer {
       emitStage("failed", `Boat VM boot failed`, 100, msg);
       // Klav may still be running (the upload failed first): let it settle so the agent it made is revoked
       if (klavTask) await klavTask.catch(() => {});
-      if (sandboxId) {
+      if (sandboxId && !this.allocationPolicy) {
         this.state.removeHubSandbox(sandboxId);
         this.state.queueDelete(sandboxId, "hub-failed-spawn", klavAgentName);
         void this.lifecycle.reaperTick();
@@ -6909,7 +7548,7 @@ export class HubServer {
     }
   }
 
-  private async resolveSandboxForThread(threadId: string): Promise<HubSandboxRecord> {
+  private async resolveSandboxForThread(threadId: string, passive = false): Promise<HubSandboxRecord> {
     // A chat answered before its VM was ready: wait until the thread exists there (or fail with its error)
     const pending = this.pendingThreads.get(threadId);
     if (pending) await pending.ready;
@@ -6926,8 +7565,11 @@ export class HubServer {
       this.threadToSandbox.delete(threadId);
       throw new Error(`Sandbox "${sandboxId}" no longer exists`);
     }
+    const waking = this.runtimePolicy?.reconcileProviderState && this.inFlightWakes.get(sandboxId);
+    if (waking) return waking;
     // Mid-sleep the record still says running, but its bridge and Klav sandbox are gone: wake it again
     if (sb.phase === "sleeping" || this.inFlightSleeps.has(sandboxId)) {
+      if (this.runtimePolicy?.reconcileProviderState && passive) throw new Error(SLEEPING_RPC_DETAIL);
       return this.wakeHubSandbox(sandboxId);
     }
     if (sb.phase !== "running") {
@@ -6971,7 +7613,8 @@ export class HubServer {
 
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb) throw new Error(`Unknown hub sandbox "${sandboxId}"`);
-    if (sb.phase === "running") return sb;
+    if (sb.phase === "running" && !(this.runtimePolicy?.reconcileProviderState && this.inFlightSleeps.has(sandboxId))) return sb;
+    this.managedIdle.delete(sandboxId);
     if (sb.parkedAt && this.autoArchiveOnLimit) {
       await this.ensureHubCapacityForLaunch(sandboxId);
     }
@@ -7085,7 +7728,9 @@ export class HubServer {
       });
       let nextSyncManifest = this.state.getHubSandbox(sandboxId)?.syncManifest ?? sb.syncManifest;
 
-      const project = this.state.getAllProjects(this.config)[sb.project];
+      const project = this.allocationPolicy
+        ? this.allocationPolicy.projectForSandbox(sandboxId)
+        : this.state.getAllProjects(this.config)[sb.project];
       const klavProject = this.klavProxyProject(sb.project);
       let nextKlavAgent = sb.klavAgentName;
       if (klavProject && this.klav) {
@@ -7121,7 +7766,8 @@ export class HubServer {
       const previousAutoKillRunaway = sb.autoKillRunaway ?? DEFAULT_AUTO_KILL_RUNAWAY;
       const autoKillRunawayChanged = JSON.stringify(previousAutoKillRunaway) !== JSON.stringify(resolvedAutoKillRunaway);
       const renewUpstreamSession = this.config.t3.upstreamSessionTtlSecs !== undefined;
-      const needsVmProvision = !!(renewUpstreamSession || llmToken || mcpToken || resolvedAutoUpsize || autoKillRunawayChanged);
+      const needsVmProvision = !!(renewUpstreamSession || this.runtimePolicy?.watchdog === false ||
+        llmToken || mcpToken || resolvedAutoUpsize || autoKillRunawayChanged);
       let renewedToken: string | undefined;
       if (needsVmProvision) {
         step = "provision-vm";
@@ -7178,12 +7824,13 @@ export class HubServer {
 
       step = "bridge";
       this.attachBridge(updated);
-      await this.bridges.get(sandboxId)!.waitUntilOpen(this.wakeBridgeTimeoutMs);
+      const bridge = this.bridges.get(sandboxId)!;
+      await bridge.waitUntilOpen(this.wakeBridgeTimeoutMs);
       step = "settings-replay";
       await this.settingsReplayDone(sandboxId);
       // Before anything else reaches the VM (held visits, held messages): what was recorded while it slept
       step = "queued-commands";
-      await this.deliverQueuedCommands(sandboxId);
+      await this.deliverQueuedCommands(sandboxId, this.runtimePolicy?.reconcileProviderState ? bridge : undefined);
       if (this.state.getHubSandbox(sandboxId)?.parkedAt) {
         // Only a whole wake unparks: a failed one rolls the VM back to parked
         this.state.updateHubSandbox(sandboxId, (s) => {
@@ -7326,7 +7973,7 @@ export class HubServer {
     confirmIdle?: (signal: AbortSignal) => Promise<boolean>;
   } = {}): Promise<void> {
     const sb = this.state.getHubSandbox(sandboxId);
-    if (!sb) return;
+    if (!sb || this.threadDeletionFences.has(sandboxId)) return;
     if (sb.phase === "sleeping" && sb.wakeFailure?.vmPaused === false) {
       return this.retryPauseAfterFailedWake(sandboxId);
     }
@@ -7343,6 +7990,7 @@ export class HubServer {
       this.guardedSleeps.delete(sandboxId);
       const after = this.state.getHubSandbox(sandboxId);
       if (after?.phase === "running") {
+        if (opts.confirmIdle && !this.bridges.has(sandboxId) && this.managedIdleTimer) this.attachBridge(after);
         // It did not go to sleep (a park put off, a pause that failed): the VM still answers
         for (const threadId of after.threadIds) this.discardReadCache(threadId);
         this.handOffLocalVcsStreams(sandboxId);
@@ -7461,6 +8109,9 @@ export class HubServer {
   async destroyHubSandbox(sandboxId: string, reason: string, opts: { pull?: boolean } = {}): Promise<void> {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb || this.destroyingSandboxes.has(sandboxId)) return;
+    const action = this.runtimePolicy?.destroyAction?.(reason) ?? "delete";
+    if (action === "pause") return this.sleepHubSandbox(sandboxId, { reason });
+    if (action === "retain") return;
     this.destroyingSandboxes.add(sandboxId);
     try {
       await this.doDestroyHubSandbox(sb, reason, opts.pull !== false);
@@ -7813,6 +8464,7 @@ export class HubServer {
       }
 
       case "all-archived":
+        if (this.runtimePolicy?.externalCleanup) break;
         if (this.parksSettledChats() && this.openTopLevelThreads(sb).length > 0) {
           // Settled, not archived or deleted: keep the chat, stop its VM. Right after an unpark the
           // VM's watchdog may still report its pre-park state; the user's unsettle has not landed yet
@@ -7827,6 +8479,7 @@ export class HubServer {
         break;
 
       case "idle":
+        if (this.runtimePolicy?.externalCleanup) break;
         if (this.devinAuthCallbacks.holdsSandbox(sb.sandboxId, Date.now())) {
           console.log(`[hub] not pausing idle sandbox ${sb.sandboxId}: a Devin sign-in is still pending`);
           break;
@@ -7968,6 +8621,8 @@ export class HubServer {
       },
       {
         reconnectMs: () => this.bridgeReconnectMs,
+        isMutation: this.runtimePolicy?.isMutation,
+        deletionInProgressMessage: this.runtimePolicy?.deletionInProgressMessage,
         onConnectFailure: (sandboxId, failures) => {
           if (failures >= this.relayRepairAfterFailures) void this.repairLocalhostRelay(sandboxId, "bridge");
         },
@@ -7977,9 +8632,44 @@ export class HubServer {
     bridge.start();
   }
 
-  private async ensureBridgeOpen(sb: HubSandboxRecord, timeoutMs = 20_000): Promise<HubVmBridge> {
-    const id = sb.sandboxId;
-    if (this.guardedSleeps.has(id)) {
+  private async ensureBridgeOpen(sb: HubSandboxRecord, timeoutMs = 20_000, passive = false): Promise<HubVmBridge> {
+    if (this.runtimePolicy?.reconcileProviderState) {
+      const id = sb.sandboxId;
+      const sleeping = this.inFlightSleeps.get(id);
+      const waking = this.inFlightWakes.get(id);
+      if (sleeping) {
+        if (passive) throw new Error(SLEEPING_RPC_DETAIL);
+        sb = await this.wakeHubSandbox(id);
+      } else if (waking) {
+        sb = await waking;
+      } else {
+        const bridgeBeforeProbe = this.bridges.get(id);
+        const remote = await this.probeProviderState(id, passive);
+        const started = this.inFlightWakes.get(id);
+        const current = this.state.getHubSandbox(id);
+        if (started) {
+          sb = await started;
+        } else if (this.inFlightSleeps.has(id) || current?.phase === "sleeping") {
+          if (passive) throw new Error(SLEEPING_RPC_DETAIL);
+          sb = await this.wakeHubSandbox(id);
+        } else if (!current || current.phase !== "running" || this.destroyingSandboxes.has(id)) {
+          throw new Error("Managed VM no longer has a gateway record");
+        } else if (bridgeBeforeProbe === this.bridges.get(id) && remote?.state === "stopped") {
+          if (current.phase === "running") {
+            this.markProviderSuspended(current);
+          }
+          if (passive) throw new Error(SLEEPING_RPC_DETAIL);
+          sb = await this.wakeHubSandbox(id);
+        } else {
+          if (!remote && !passive) throw new Error("Sandbox status unavailable. Retry the request.");
+          if (remote && bridgeBeforeProbe === this.bridges.get(id) && !isLiveSandboxState(remote.state)) {
+            throw new Error("Managed VM is unavailable");
+          }
+          sb = current;
+        }
+      }
+    } else if (this.guardedSleeps.has(sb.sandboxId)) {
+      const id = sb.sandboxId;
       await this.inFlightSleeps.get(id)?.catch(() => {});
       const current = this.state.getHubSandbox(id);
       if (!current || this.destroyingSandboxes.has(id)) throw new Error("Sandbox no longer available");
@@ -7990,8 +8680,59 @@ export class HubServer {
       this.attachBridge(sb);
       bridge = this.bridges.get(sb.sandboxId)!;
     }
-    await bridge.waitUntilOpen(timeoutMs);
-    return bridge;
+    if (!this.runtimePolicy?.reconcileProviderState) {
+      await bridge.waitUntilOpen(timeoutMs);
+      return bridge;
+    }
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const ready: HubVmBridge = bridge;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error("Timed out waiting for the managed VM bridge");
+      await ready.waitUntilOpen(remaining).catch((error) => {
+        if (ready === this.bridges.get(sb.sandboxId)) throw error;
+      });
+      const waking = this.inFlightWakes.get(sb.sandboxId);
+      if (waking) {
+        await waking;
+      } else if (this.inFlightSleeps.has(sb.sandboxId) || this.state.getHubSandbox(sb.sandboxId)?.phase === "sleeping") {
+        if (passive) throw new Error(SLEEPING_RPC_DETAIL);
+        await this.wakeHubSandbox(sb.sandboxId);
+      }
+      bridge = this.bridges.get(sb.sandboxId);
+      if (!bridge) throw new Error("Managed VM bridge closed while routing the request");
+      if (bridge === ready && bridge.isOpen()) return bridge;
+    }
+  }
+
+  isGuestConnected(sandboxId: string): boolean {
+    return this.bridges.get(sandboxId)?.isOpen() === true;
+  }
+
+  private async probeProviderState(id: string, passive: boolean) {
+    const probes = passive ? this.readProviderProbes : this.writeProviderProbes;
+    let pending = this.writeProviderProbes.get(id) ?? probes.get(id);
+    if (!pending) {
+      pending = Promise.resolve().then(() => this.boat.info(id)).finally(() => probes.delete(id));
+      probes.set(id, pending);
+    }
+    return withGatewayDeadline(this.parkCheckTimeoutMs, "Sandbox status check timed out", () => pending).catch(() => null);
+  }
+
+  private markProviderSuspended(sb: HubSandboxRecord): void {
+    const id = sb.sandboxId;
+    this.managedIdle.delete(id);
+    this.bridges.get(id)?.stop();
+    this.bridges.delete(id);
+    this.media.closeSandbox(id, MEDIA_RETRY_CLOSE, "The chat's VM is asleep");
+    this.invalidateSandboxNetworking(id);
+    this.state.updateHubSandbox(id, (current) => {
+      current.phase = "sleeping";
+      current.sleepingSince = new Date().toISOString();
+      current.sleepReason = "Suspended by the sandbox provider";
+      current.llmToken = null;
+      current.mcpToken = null;
+    });
   }
 
   private emitHubEvent(event: HubEvent): void {
@@ -8034,8 +8775,9 @@ export class HubServer {
           let rewritten = rewriteProjectIds(t, sb.vmProjectId, sb.hubProjectId) as Record<string, unknown>;
           const tid = String(rewritten.id ?? "");
           if (!tid) continue;
-          listed.add(tid);
           const owner = this.threadToSandbox.get(tid);
+          if (this.accessPolicy?.requireThreadOwnership && (t.projectId !== sb.vmProjectId || (owner && owner !== sandboxId))) continue;
+          listed.add(tid);
           if (this.skipVmShellItem(tid)) continue;
           // Commands recorded while the VM slept and not delivered yet: the Hub's recorded state wins
           const overlaid = this.withQueuedCommands(sandboxId, tid, rewritten);
@@ -8067,6 +8809,7 @@ export class HubServer {
         const complete = !("olderSettled" in (item.snapshot as Record<string, unknown>));
         for (const tid of complete ? (this.state.getHubSandbox(sandboxId)?.threadIds ?? []) : []) {
           if (listed.has(tid) || this.pendingThreads.has(tid) || !this.threadShells.has(tid)) continue;
+          if (this.accessPolicy?.requireThreadOwnership && this.threadToSandbox.get(tid) !== sandboxId) continue;
           if (this.threadToSandbox.get(tid) === sandboxId) {
             this.emitHubEvent({ type: "thread-removed", sandboxId, projectKey: sb.project, threadId: tid, source: "snapshot" });
           }
@@ -8079,6 +8822,7 @@ export class HubServer {
         if (!tid) continue;
         const row = item.thread as Record<string, unknown>;
         const owner = this.threadToSandbox.get(tid);
+        if (this.accessPolicy?.requireThreadOwnership && (row.projectId !== sb.vmProjectId || (owner && owner !== sandboxId))) continue;
         if (this.skipVmShellItem(tid)) continue;
         if (item.location !== "archive") {
           const overlaid = this.withQueuedCommands(sandboxId, tid, rewritten);
@@ -8102,6 +8846,7 @@ export class HubServer {
           thread: this.servedShellRow(tid, rewritten),
         });
       } else if (item.kind === "thread.removed" && typeof item.threadId === "string") {
+        if (this.accessPolicy?.requireThreadOwnership && this.threadToSandbox.get(item.threadId) !== sandboxId) continue;
         if (this.threadToSandbox.get(item.threadId) === sandboxId) {
           this.emitHubEvent({ type: "thread-removed", sandboxId, projectKey: sb.project, threadId: item.threadId, source: "stream" });
         }
@@ -8697,9 +9442,71 @@ export class HubServer {
     const hub = this.state.getHub();
     if (!hub) return null;
     for (const [k, v] of Object.entries(hub.projectIds)) {
-      if (v === hubProjectId) return k;
+      if (v === hubProjectId && (!this.config.gatewayPolicy?.catalog?.configuredOnly || Object.hasOwn(this.config.projects, k))) return k;
     }
     return null;
+  }
+
+  private managedWorkspaceAllowed(payload: unknown): boolean {
+    const obj = (payload ?? {}) as Record<string, unknown>;
+    const resource = obj.resource as Record<string, unknown> | undefined;
+    const projectId = typeof obj.projectId === "string" ? obj.projectId : null;
+    const threadId = extractThreadId(obj);
+    const sandboxId = threadId ? this.threadToSandbox.get(threadId) : undefined;
+    const sandbox = sandboxId ? this.state.getHubSandbox(sandboxId) : undefined;
+    const pending = threadId ? this.pendingThreads.get(threadId)?.record : undefined;
+    const key = projectId ? this.projectKeyFromHubId(projectId) : null;
+    const threadProjectId = sandbox?.hubProjectId ?? pending?.hubProjectId;
+    if (projectId && (threadProjectId ? projectId !== threadProjectId : !key)) return false;
+    const paths = [obj.cwd, obj.workspaceRoot, resource?.cwd].filter((path) => path != null);
+    if (!paths.length) return true;
+    let roots: string[] | null = null;
+    if (sandbox) {
+      try {
+        roots = [(this.allocationPolicy?.projectForSandbox(sandbox.sandboxId) ?? this.state.getAllProjects(this.config)[sandbox.project])!.workdir, ...sandbox.worktreePaths];
+      } catch {
+        return false;
+      }
+    } else {
+      const projectKey = pending?.projectKey ?? key;
+      if (projectKey) {
+        const project = this.state.getAllProjects(this.config)[projectKey];
+        if (!project) return false;
+        roots = [project.workdir];
+      }
+    }
+    return this.config.gatewayPolicy?.catalog?.workspaceAllowed?.(paths, roots,
+      (path) => !!(this.projectKeyFromWorkdir(path) || this.findSandboxByCwd(path))) ?? true;
+  }
+
+  private managedSandboxName(projectKey: string, threadId: string): string {
+    const { environmentId } = this.state.ensureHub();
+    const digest = createHash("sha256").update(JSON.stringify([environmentId, threadId])).digest("hex").slice(0, 24);
+    const name = `${this.config.boat.sandboxPrefix}${projectKey}-${digest}`;
+    if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(name)) {
+      throw new Error("The project key and sandbox prefix must form a valid allocation name");
+    }
+    return name;
+  }
+
+  private managedProjectKey(projectId: string, threadId: string): string | null {
+    const pending = this.pendingThreads.get(threadId)?.record;
+    const sandboxId = this.threadToSandbox.get(threadId);
+    const sandbox = sandboxId ? this.state.getHubSandbox(sandboxId) : undefined;
+    if (sandbox) return sandbox.hubProjectId === projectId ? sandbox.project : null;
+    if (pending) return this.state.getHub()?.projectIds[pending.projectKey] === projectId ? pending.projectKey : null;
+    return this.projectKeyFromHubId(projectId);
+  }
+
+  private admitManagedLaunch(projectKey: string, threadId: string, payload: Record<string, unknown>): Promise<ProjectConfig> {
+    const allocation = this.allocationPolicy!;
+    return this.reserveManagedAllocation(projectKey, threadId, (project) => allocation.checkWorkspace(project, payload));
+  }
+
+  private reserveManagedAllocation(projectKey: string, threadId: string, validate?: (project: ProjectConfig) => void): Promise<ProjectConfig> {
+    const name = this.managedSandboxName(projectKey, threadId);
+    return withGatewayDeadline(10_000, "Project admission timed out. Retry the request.", (signal) =>
+      this.allocationPolicy!.admit(name, validate, signal));
   }
 
   private projectKeyFromWorkdir(cwd: string): string | null {
@@ -9723,6 +10530,31 @@ export class HubServer {
     url: URL,
     isUrlTokenRoute: boolean,
   ): Promise<Response> {
+    const passive = req.method === "GET" || req.method === "HEAD";
+    if (!passive && this.threadDeletionFences.has(sb.sandboxId)) {
+      return withCors(Response.json({ error: "thread_deletion_in_progress" }, { status: 409 }));
+    }
+    const finish = passive ? undefined : this.beginManagedWrite(sb.sandboxId);
+    try {
+      return await this.doProxyHttpToSandbox(sb, req, url, isUrlTokenRoute, passive);
+    } finally {
+      finish?.();
+    }
+  }
+
+  private async doProxyHttpToSandbox(
+    sb: HubSandboxRecord, req: Request, url: URL, isUrlTokenRoute: boolean, passive: boolean,
+  ): Promise<Response> {
+    if (this.runtimePolicy?.reconcileProviderState) {
+      try {
+        await this.ensureBridgeOpen(sb, undefined, passive);
+        const current = this.state.getHubSandbox(sb.sandboxId);
+        if (!current || current.phase !== "running") throw new Error("Managed VM is unavailable");
+        sb = current;
+      } catch {
+        return withCors(Response.json({ error: "guest_unavailable" }, { status: 503 }));
+      }
+    }
     const upstreamUrl = `${sb.upstreamUrl}${url.pathname}${url.search}`;
     const headers = new Headers();
     for (const [k, v] of req.headers) {
@@ -9817,6 +10649,30 @@ type RpcFrameTarget = {
   data?: { frameParts?: boolean };
   sendText(data: string, compress?: boolean): unknown;
 };
+
+function recordValue(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+async function withGatewayDeadline<T>(
+  timeoutMs: number, message: string, run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(message));
+          controller.abort();
+        }, timeoutMs);
+      }),
+      run(controller.signal),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function sendRpcFrame(ws: RpcFrameTarget, frame: Record<string, unknown>): void {
   try {

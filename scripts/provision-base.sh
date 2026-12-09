@@ -271,6 +271,16 @@ sup_child_alive() {
   [ -n "$child" ] && kill -0 "$child" 2>/dev/null
 }
 
+if [ "${T3_NO_WATCHDOG:-0}" = "1" ]; then
+  rm -f "$sentinel_dir/boot-secrets.json" "$sentinel_dir/watchdog.json"
+  if sup_running watchdog || pid_alive_with "$(cat "$(sup_childfile watchdog)" 2>/dev/null || true)" "$sentinel_dir/watchdog.mjs"; then
+    sup_stop watchdog
+  fi
+  if [ "$supervisor_mode" = "0" ] && [ -f "$units/t3-sentinel-watchdog.service" ]; then
+    systemctl --user disable --now t3-sentinel-watchdog.service >/dev/null
+  fi
+fi
+
 # --- T3 service (systemd unit or supervisor loop) ---
 t3_supervisor_script_changed=0
 t3_service_install() {
@@ -1224,7 +1234,7 @@ if [ -n "${PROJECT_WORKDIR:-}" ] && [ -n "${PROJECT_TITLE:-}" ]; then
 fi
 
 # Configure & start watchdog using secrets uploaded to ~/.t3-sentinel/boot-secrets.json
-if [ -f "$sentinel_dir/boot-secrets.json" ] && [ -f "$sentinel_dir/watchdog.mjs" ]; then
+if [ "${T3_NO_WATCHDOG:-0}" != "1" ] && [ -f "$sentinel_dir/boot-secrets.json" ] && [ -f "$sentinel_dir/watchdog.mjs" ]; then
   watchdog_token="$("$t3" auth session issue --token-only --ttl 3650d --label t3-sentinel-watchdog --scope orchestration:read)"
   TOK="$watchdog_token" node -e '
     const fs = require("fs");

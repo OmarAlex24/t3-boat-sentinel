@@ -293,6 +293,8 @@ export function resolveProjectBashEnv(project: Pick<ProjectConfig, "bashEnv" | "
 }
 
 export interface ProjectConfig {
+  title?: string;
+  branch?: string;
   snapshot: string;
   size?: string;
   /** Named Boat environment used only when creating brand-new chat VMs (not bakes or resumed VMs); it must already exist in Boat. */
@@ -2008,6 +2010,8 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     if (!proj?.workdir) {
       throw new Error(`Project "${key}" is missing required field "workdir"`);
     }
+    if (proj.title !== undefined) proj.title = requireString(proj.title, `projects.${key}.title`);
+    if (proj.branch !== undefined) proj.branch = requireString(proj.branch, `projects.${key}.branch`);
     if (proj.syncToRemoteOnStart !== undefined && typeof proj.syncToRemoteOnStart !== "boolean") {
       throw new Error(`Project "${key}": \`syncToRemoteOnStart\` must be true or false`);
     }

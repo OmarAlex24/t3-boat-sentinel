@@ -355,10 +355,11 @@ describe("provision-base.sh guest options", () => {
   });
 
   test.each([
-    ["604800s", "1", "604800s"],
-    ["", "1", "3650d"],
-    ["604800s", "0", ""],
-  ])("separates the %j upstream lifetime from the watchdog lifetime when minting is %j", (ttl, mint, expectedTtl) => {
+    ["604800s", "1", "604800s", true],
+    ["", "1", "3650d", true],
+    ["604800s", "0", "", true],
+    ["604800s", "1", "604800s", false],
+  ])("sets upstream lifetime %j (mint %j, effective %j) with watchdog enabled %j", (ttl, mint, expectedTtl, watchdog) => {
     const home = fakeHome();
     const t3 = join(home, ".local", "bin", "t3");
     writeFileSync(t3, `#!/bin/bash
@@ -380,8 +381,25 @@ esac
     mkdirSync(sentinelDir);
     writeFileSync(join(sentinelDir, "boot-secrets.json"), "{}");
     writeFileSync(join(sentinelDir, "watchdog.mjs"), "");
-    const sessions = SCRIPT.slice(SCRIPT.indexOf('if [ -f "$sentinel_dir/boot-secrets.json" ]'));
-    const r = run(home, `supervisor_mode=1
+    const watchdogConfig = join(sentinelDir, "watchdog.json");
+    const unitDir = join(home, ".config", "systemd", "user");
+    const enabledWatchdog = join(unitDir, "default.target.wants", "t3-sentinel-watchdog.service");
+    const runningWatchdog = join(sentinelDir, "running-watchdog");
+    if (!watchdog) {
+      mkdirSync(join(unitDir, "default.target.wants"), { recursive: true });
+      writeFileSync(join(unitDir, "t3-sentinel-watchdog.service"), "[Service]\n");
+      writeFileSync(enabledWatchdog, "");
+      writeFileSync(runningWatchdog, "");
+      writeFileSync(watchdogConfig, '{"watchdogSecret":"fixture-old"}');
+    }
+    const supervisor = SCRIPT.slice(SCRIPT.indexOf("# --- Supervisor mode helpers"), SCRIPT.indexOf("# --- T3 service"));
+    const sessions = SCRIPT.slice(SCRIPT.indexOf("# Configure & start watchdog"));
+    const r = run(home, `supervisor_mode=${watchdog ? 1 : 0}
+systemctl() {
+  [ "$#" = 4 ] && [ "$1" = --user ] && [ "$2" = disable ] && [ "$3" = --now ] && [ "$4" = t3-sentinel-watchdog.service ] || return 2
+  rm "$units/default.target.wants/$4" "$sentinel_dir/running-watchdog"
+}
+${supervisor}
 write_supervisor() { :; }
 sup_running() { return 0; }
 sup_kill_child() { :; }
@@ -397,12 +415,18 @@ curl() {
     *) return 2 ;;
   esac
 }
-${sessions}`, { T3_UPSTREAM_SESSION_TTL: ttl, MINT_UPSTREAM_TOKEN: mint });
+${sessions}`, { T3_UPSTREAM_SESSION_TTL: ttl, MINT_UPSTREAM_TOKEN: mint, T3_NO_WATCHDOG: watchdog ? "" : "1" });
     expect(r.exitCode).toBe(0);
     expect(readFileSync(join(home, "auth-args"), "utf8").trim().split("\n")).toEqual([
-      "auth", "session", "issue", "--token-only", "--ttl", "3650d", "--label", "t3-sentinel-watchdog", "--scope", "orchestration:read",
+      ...(watchdog ? ["auth", "session", "issue", "--token-only", "--ttl", "3650d", "--label", "t3-sentinel-watchdog", "--scope", "orchestration:read"] : []),
       ...(expectedTtl ? ["auth", "session", "issue", "--token-only", "--ttl", expectedTtl, "--label", "t3-sentinel"] : []),
     ]);
+    if (!watchdog) {
+      expect(existsSync(enabledWatchdog)).toBe(false);
+      expect(existsSync(runningWatchdog)).toBe(false);
+      expect(existsSync(watchdogConfig)).toBe(false);
+      expect(existsSync(join(sentinelDir, "boot-secrets.json"))).toBe(false);
+    }
     expect(JSON.parse(r.stdout)).toEqual({
       environmentId: "fixture",
       descriptor: { environmentId: "fixture" },

@@ -56,7 +56,12 @@ export class HubShellStore {
     this.schedule();
   }
 
-  remove(threadId: string): void {
+  remove(threadId: string, immediately = false): void {
+    if (immediately) {
+      this.delete(threadId);
+      this.dirty.delete(threadId);
+      return;
+    }
     this.dirty.set(threadId, null);
     this.schedule();
   }

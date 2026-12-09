@@ -80,6 +80,8 @@ export interface HubSandboxRecord {
   /** T3 version provisioning last reported for this exact VM (`t3 v...` as printed by `t3 --version`). */
   t3Version?: string | null;
   threadIds: string[];
+  reapedThreads?: true;
+  pendingThreadDeletes?: string[];
   worktreePaths: string[];
   phase: "provisioning" | "running" | "sleeping" | "destroying";
   createdAt: string;

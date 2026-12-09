@@ -2426,6 +2426,44 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
         headers: { host: cfg.hub!.host, authorization: `Bearer ${client.bearer}` },
       });
 
+    test("a timed-out maintenance confirmation releases the write fence without deleting the thread", async () => {
+      const vm = startFakeVmT3Server("vm-maintenance");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-maintenance-", {
+        patchConfig: (config) => ({
+          ...config,
+          gatewayPolicy: {
+            runtime: { threadMaintenance: true, isMutation: (tag) => tag === "orchestration.dispatchCommand" },
+          },
+        }),
+      });
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "maintained-thread");
+      const hub = handle.hub!;
+      hub.parkCheckTimeoutMs = 100;
+      const operations = hub.threadMaintenance();
+      const connection = operations.connection(operations.listSandboxes()[0].sandboxId)!;
+      const stamp = operations.deletionStamp(connection)!;
+      expect(stamp).not.toBeNull();
+      const entered = Promise.withResolvers<AbortSignal>();
+      const deletion = operations.deleteIdleThread(connection, "maintained-thread", stamp, (signal) => {
+        entered.resolve(signal);
+        return new Promise(() => {});
+      });
+      const signal = await entered.promise;
+      const dispatch = (id: string) => client.request(id, "orchestration.dispatchCommand", {
+        type: "message.dispatch", threadId: "maintained-thread", commandId: id, messageId: id, text: id, attachments: [],
+      });
+      dispatch("fenced");
+      expect(exitOf(await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "fenced"))._tag).toBe("Failure");
+      expect(await deletion).toBe(false);
+      expect(signal.aborted).toBe(true);
+      dispatch("released");
+      expect(exitOf(await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "released"))._tag).toBe("Success");
+      const guestCommands = vm.seenMethods.filter((call) => call.tag === "orchestration.dispatchCommand").map((call) => call.payload);
+      expect(guestCommands).toEqual([expect.objectContaining({ commandId: "released" })]);
+    });
+
     test("a throwing shell observer leaves the authoritative thread update intact", async () => {
       const vm = startFakeVmT3Server("vm-observer");
       cleanups.push(() => vm.server.stop(true));

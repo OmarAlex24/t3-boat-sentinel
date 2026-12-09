@@ -143,6 +143,7 @@ export interface HubMcpBridge {
     payload: unknown,
     timeoutMs?: number,
   ) => Promise<{ _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }>;
+  beginManagedWrite?: (sandboxId: string) => (() => void) | undefined;
   getThreadShell: (threadId: string) => Record<string, unknown> | undefined;
   listThreadShells: () => Array<{ threadId: string; shell: Record<string, unknown>; sandboxId: string | null }>;
   getSandboxForThread: (threadId: string) => HubSandboxRecord | undefined;
@@ -191,6 +192,7 @@ export interface HubMcpBridge {
   cancelPendingLaunch: (threadId: string, command: string) => void;
   /** Checks Hub sandbox capacity (and auto-archives oldest unpinned sleeping VMs when `hub.autoArchiveOnLimit` is true). */
   ensureCapacity?: () => Promise<string | null>;
+  admitManagedLaunch?: (key: string, threadId: string, payload: Record<string, unknown>) => Promise<ProjectConfig>;
   notifyProjectAdded: (projectKey: string) => void;
   startProjectBake: (projectKey: string) => void;
   /** Timeout for `orchestration.dispatchCommand` when sending a message (defaults to `DEFAULT_DISPATCH_TIMEOUT_MS`). */
@@ -679,6 +681,7 @@ export function parseGitHubRepositoryIdentity(repo?: string | null, rootPath?: s
 export class HubMcpHandler {
   private readonly sessions = new Map<string, McpSessionRecord>();
   private readonly pendingLaunches = new Map<string, HubPendingLaunch>();
+  private readonly launchesInFlight = new Map<string, Promise<Record<string, unknown>>>();
   private readonly launchByRequestId = new Map<string, string>(); // scopedKey -> threadId
   private readonly sendByRequestId = new Map<
     string,
@@ -1157,6 +1160,9 @@ export class HubMcpHandler {
     args: Record<string, unknown>,
     caller: HubMcpCaller,
   ): Promise<Record<string, unknown>> {
+    const policy = this.config.gatewayPolicy;
+    const denial = policy?.access?.mcpDenied?.(name, args);
+    if (denial) throw new HubMcpToolError(denial.code, denial.message);
     switch (name) {
       case "orchestrator_capabilities":
         return this.toolCapabilities(args, caller);
@@ -1173,7 +1179,7 @@ export class HubMcpHandler {
       case "t3_thread_read":
         return this.toolThreadRead(args);
       case "t3_thread_launch":
-        return this.toolThreadLaunch(args, caller);
+        return this.launchThread(args, caller);
       case "t3_thread_send":
         return this.toolThreadSend(args, caller);
       case "t3_thread_wait":
@@ -2968,12 +2974,37 @@ export class HubMcpHandler {
     };
   }
 
-  private async toolThreadLaunch(args: Record<string, unknown>, caller: HubMcpCaller): Promise<Record<string, unknown>> {
+  private launchThread(args: Record<string, unknown>, caller: HubMcpCaller): Promise<Record<string, unknown>> {
     this.assertCanWrite(caller);
+    const requestId = typeof args.clientRequestId === "string" ? args.clientRequestId.trim() : "";
+    if (!this.config.gatewayPolicy?.catalog?.allocation || !requestId) return this.toolThreadLaunch(args, caller);
+    const key = JSON.stringify([caller.clientId, requestId]);
+    const prior = this.launchesInFlight.get(key);
+    const run = () => this.toolThreadLaunch(args, caller);
+    const promise = prior ? prior.then(run, run) : run();
+    this.launchesInFlight.set(key, promise);
+    return promise.finally(() => {
+      if (this.launchesInFlight.get(key) === promise) this.launchesInFlight.delete(key);
+    });
+  }
+
+  private async checkAllocatedLaunch(projectKey: string, threadId: string, workspace: Record<string, unknown>): Promise<void> {
+    const allocation = this.config.gatewayPolicy?.catalog?.allocation;
+    if (!allocation || !this.bridge.admitManagedLaunch) {
+      throw new HubMcpToolError("orchestration_error", "This Hub cannot admit project allocations.");
+    }
+    const project = await this.bridge.admitManagedLaunch(projectKey, threadId, workspace);
+    allocation.checkWorkspace(project, workspace);
+  }
+
+  private async toolThreadLaunch(args: Record<string, unknown>, caller: HubMcpCaller): Promise<Record<string, unknown>> {
     const projectId = requireString(args.projectId, "projectId");
     const clientRequestId =
       typeof args.clientRequestId === "string" && args.clientRequestId.trim() ? args.clientRequestId.trim() : undefined;
     const scopedRequestKey = clientRequestId ? `${caller.clientId}:${clientRequestId}` : undefined;
+    const allocation = this.config.gatewayPolicy?.catalog?.allocation;
+    const workspace = { ...args };
+    delete workspace.delegatedFrom;
 
     // 1. Validate requested runtimeMode & interactionMode against caller's ceiling
     let runtimeMode: RuntimeMode = caller.runtimeMode;
@@ -3004,12 +3035,35 @@ export class HubMcpHandler {
       interactionMode = args.interactionMode;
     }
 
+    const stableThreadId = allocation && clientRequestId
+      ? createHash("sha256").update(JSON.stringify([this.state.ensureHub().environmentId, caller.clientId, clientRequestId])).digest("hex")
+      : undefined;
+    let retryProjectKey: string | undefined;
     // 2. Idempotency check by (caller, clientRequestId) — never spawn duplicate VMs on retry!
     if (scopedRequestKey) {
-      const existingThreadId = this.launchByRequestId.get(scopedRequestKey);
+      const existingThreadId = stableThreadId ?? this.launchByRequestId.get(scopedRequestKey);
       if (existingThreadId) {
         const pending = this.pendingLaunches.get(existingThreadId);
-        if (pending) {
+        const saved = allocation ? this.state.getHub()?.pendingLaunches?.[existingThreadId] : undefined;
+        const existingShell = allocation || !pending ? this.bridge.getThreadShell(existingThreadId) : undefined;
+        const existingSb = allocation || !pending ? this.bridge.getSandboxForThread(existingThreadId) : undefined;
+        const retry = !!allocation && saved?.driver === "mcp" && saved.phase === "failed";
+        if (allocation) {
+          const existingProjectId = pending?.projectId ?? saved?.hubProjectId ?? existingSb?.hubProjectId ?? existingShell?.projectId;
+          if (existingProjectId && existingProjectId !== projectId) {
+            throw new HubMcpToolError("invalid_request", "This request already belongs to a different project");
+          }
+          if (existingProjectId) {
+            const key = pending?.projectKey ?? saved?.projectKey ?? existingSb?.project ?? this.bridge.projectKeyFromHubId(projectId);
+            if (retry && (!pending || pending.phase === "error")) {
+              retryProjectKey = saved.projectKey;
+            } else {
+              if (!key) throw new HubMcpToolError("project_not_found", `Project "${projectId}" was not found in Sentinel Hub.`);
+              await this.checkAllocatedLaunch(key, existingThreadId, workspace);
+            }
+          }
+        }
+        if (pending && (!allocation || pending.phase !== "error")) {
           return {
             threadId: existingThreadId,
             projectId: pending.projectId,
@@ -3033,9 +3087,7 @@ export class HubMcpHandler {
             },
           };
         }
-        const existingShell = this.bridge.getThreadShell(existingThreadId);
-        const existingSb = this.bridge.getSandboxForThread(existingThreadId);
-        if (existingShell || existingSb) {
+        if ((existingShell || existingSb) && !retry) {
           const existingSel =
             normalizeModelSelection(existingShell?.modelSelection) ??
             normalizeModelSelection(args.modelSelection) ??
@@ -3058,13 +3110,16 @@ export class HubMcpHandler {
     }
 
     // 3. Validate projectId
-    const projectKey = this.bridge.projectKeyFromHubId(projectId);
+    const projectKey = retryProjectKey ?? this.bridge.projectKeyFromHubId(projectId);
     if (!projectKey) {
       throw new HubMcpToolError("project_not_found", `Project "${projectId}" was not found in Sentinel Hub.`);
     }
 
     // 4. Validate capacity up front before returning (auto-archiving oldest sleeping VM if configured)
-    if (this.bridge.ensureCapacity) {
+    const threadId = stableThreadId ?? randomUUID();
+    if (allocation) {
+      await this.checkAllocatedLaunch(projectKey, threadId, workspace);
+    } else if (this.bridge.ensureCapacity) {
       const limitErr = await this.bridge.ensureCapacity();
       if (limitErr) {
         throw new HubMcpToolError("capacity_exceeded", limitErr);
@@ -3081,7 +3136,6 @@ export class HubMcpHandler {
     }
 
     // 5. Create thread record immediately and kick off async VM boot (< 50ms return!)
-    const threadId = randomUUID();
     const message = typeof args.message === "string" && args.message.trim() ? args.message : undefined;
     const title =
       typeof args.title === "string" && args.title.trim()
@@ -3089,8 +3143,9 @@ export class HubMcpHandler {
         : message
           ? message.slice(0, 72)
           : `${projectKey} task`;
-    const workspaceStrategy =
-      args.workspaceStrategy && typeof args.workspaceStrategy === "object"
+    const workspaceStrategy = allocation
+      ? { type: "root" }
+      : args.workspaceStrategy && typeof args.workspaceStrategy === "object"
         ? (args.workspaceStrategy as Record<string, unknown>)
         : undefined;
     const modelSelection =
@@ -3224,8 +3279,9 @@ export class HubMcpHandler {
       });
 
       const strategy = pending.workspaceStrategy ?? { type: "root" };
+      const allocation = this.config.gatewayPolicy?.catalog?.allocation;
       const launchPayload: Record<string, unknown> = {
-        commandId: randomUUID(),
+        commandId: allocation ? pending.threadId : randomUUID(),
         creationSource: "mcp",
         threadId: pending.threadId,
         projectId: sb.vmProjectId,
@@ -3233,7 +3289,9 @@ export class HubMcpHandler {
         runtimeMode: pending.runtimeMode,
         interactionMode: pending.interactionMode,
         workspaceStrategy: strategy,
-        ...(pending.message ? { initialMessage: { text: pending.message, attachments: [] } } : {}),
+        ...(pending.message ? { initialMessage: {
+          text: pending.message, attachments: [], ...(allocation ? { messageId: pending.threadId } : {}),
+        } } : {}),
         modelSelection: pending.modelSelection,
       };
 
@@ -3596,41 +3654,46 @@ export class HubMcpHandler {
       throw new HubMcpToolError("thread_not_found", `Thread "${threadId}" was not found.`);
     }
 
-    if (sb.phase === "sleeping") {
-      sb = await this.bridge.wakeSandbox(sb.sandboxId);
-    }
-    if (sb.phase !== "running") {
-      throw new HubMcpToolError("sandbox_destroyed", `Sandbox "${sb.sandboxId}" is ${sb.phase}.`);
-    }
+    const finish = this.bridge.beginManagedWrite?.(sb.sandboxId);
+    try {
+      if (sb.phase === "sleeping" || finish) {
+        sb = await this.bridge.wakeSandbox(sb.sandboxId);
+      }
+      if (sb.phase !== "running") {
+        throw new HubMcpToolError("sandbox_destroyed", `Sandbox "${sb.sandboxId}" is ${sb.phase}.`);
+      }
 
-    const sent = await this.dispatchMessageToVm(
-      sb.sandboxId,
-      threadId,
-      message,
-      mode,
-      clientRequestId,
-      freshContext,
-      outputSchema,
-      caller.senderThread,
-    );
-    if (scopedRequestKey) {
-      this.sendByRequestId.set(scopedRequestKey, {
+      const sent = await this.dispatchMessageToVm(
+        sb.sandboxId,
+        threadId,
+        message,
+        mode,
+        clientRequestId,
+        freshContext,
+        outputSchema,
+        caller.senderThread,
+      );
+      if (scopedRequestKey) {
+        this.sendByRequestId.set(scopedRequestKey, {
+          threadId,
+          messageId: sent.messageId,
+          runId: sent.runId,
+          status: sent.status,
+          delivery: sent.delivery,
+        });
+      }
+      return {
+        accepted: true,
         threadId,
         messageId: sent.messageId,
         runId: sent.runId,
         status: sent.status,
         delivery: sent.delivery,
-      });
+        link: this.threadLink(threadId),
+      };
+    } finally {
+      finish?.();
     }
-    return {
-      accepted: true,
-      threadId,
-      messageId: sent.messageId,
-      runId: sent.runId,
-      status: sent.status,
-      delivery: sent.delivery,
-      link: this.threadLink(threadId),
-    };
   }
 
   private async toolThreadWait(args: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -4204,10 +4267,23 @@ export class HubMcpHandler {
     throw new HubMcpToolError("invalid_request", `Unsupported action "${action}" for t3_pending_request.`);
   }
 
+  private workspaceReadSandbox(value: unknown): HubSandboxRecord | undefined {
+    if (!this.config.gatewayPolicy?.access?.requireThreadOwnership) {
+      const sb = (typeof value === "string" && value ? this.bridge.getSandboxForThread(value) : undefined) ??
+        this.bridge.anyRunningSandbox();
+      return sb?.phase === "running" ? sb : undefined;
+    }
+    if (value === undefined) return undefined;
+    const threadId = requireString(value, "threadId");
+    const sb = this.bridge.getSandboxForThread(threadId);
+    if (!sb) throw new HubMcpToolError("thread_not_found", `Thread "${threadId}" was not found.`);
+    if (sb.phase !== "running") throw new HubMcpToolError("sandbox_not_running", `Sandbox for thread "${threadId}" is ${sb.phase}.`);
+    return sb;
+  }
+
   private async toolWorktreeList(args: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const threadId = typeof args.threadId === "string" ? args.threadId : null;
-    const sb = (threadId ? this.bridge.getSandboxForThread(threadId) : null) ?? this.bridge.anyRunningSandbox();
-    if (!sb || sb.phase !== "running") {
+    const sb = this.workspaceReadSandbox(args.threadId);
+    if (!sb) {
       return { refs: [], branches: [], nextCursor: null };
     }
     const proj = this.state.getAllProjects(this.config)[sb.project];
@@ -4255,9 +4331,8 @@ export class HubMcpHandler {
   }
 
   private async toolCiLogs(args: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const threadId = typeof args.threadId === "string" ? args.threadId : null;
-    const sb = (threadId ? this.bridge.getSandboxForThread(threadId) : null) ?? this.bridge.anyRunningSandbox();
-    if (!sb || sb.phase !== "running") {
+    const sb = this.workspaceReadSandbox(args.threadId);
+    if (!sb) {
       return { logs: [], available: false, message: "No running sandbox available to fetch CI logs." };
     }
     const res = await this.bridge.callVmUnary(sb.sandboxId, "pullRequests.getCiLogs", args, 10_000);
