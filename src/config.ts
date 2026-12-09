@@ -127,6 +127,13 @@ export const DEFAULT_VM_HEALTH_THRESHOLDS: VmHealthThresholds = {
   confirmHeartbeats: 2,
 };
 
+/** Visibility callers pass to provider.exposePort. An explicit InstaBox provider.portAccess wins over boat.hostVisibility. */
+export function resolveProviderPortVisibility(config: SentinelConfig): "public" | "private" {
+  const provider = config.provider;
+  if (provider?.type === "instabox" && provider.portAccess) return provider.portAccess;
+  return config.boat.hostVisibility ?? "private";
+}
+
 /** The VM health thresholds in effect: `hub.vmHealth` over the defaults. */
 export function resolveVmHealthThresholds(config: SentinelConfig): VmHealthThresholds {
   return { ...DEFAULT_VM_HEALTH_THRESHOLDS, ...(config.hub?.vmHealth ?? {}) };
@@ -1015,9 +1022,18 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
             sizeMap[size] = entry.trim();
           } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
             const spec = entry as Record<string, unknown>;
-            const vcpus = Number(spec.vcpus);
-            const memMiB = Number(spec.memMiB);
-            if (!Number.isInteger(vcpus) || vcpus < 1 || !Number.isInteger(memMiB) || memMiB < 1) {
+            const vcpus = spec.vcpus;
+            const memMiB = spec.memMiB;
+            if (
+              typeof vcpus !== "number" ||
+              !Number.isFinite(vcpus) ||
+              !Number.isInteger(vcpus) ||
+              vcpus < 1 ||
+              typeof memMiB !== "number" ||
+              !Number.isFinite(memMiB) ||
+              !Number.isInteger(memMiB) ||
+              memMiB < 1
+            ) {
               throw new Error(`Config invalid: provider.sizeMap.${size} must contain positive integer vcpus and memMiB`);
             }
             sizeMap[size] = { vcpus, memMiB };
@@ -1032,16 +1048,36 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       }
       let idleSuspendMinutes: number | undefined;
       if (raw.idleSuspendMinutes !== undefined) {
-        const n = Number(raw.idleSuspendMinutes);
+        const rawIdle = raw.idleSuspendMinutes;
+        const n =
+          typeof rawIdle === "number"
+            ? rawIdle
+            : typeof rawIdle === "string" && rawIdle.trim() !== ""
+              ? Number(rawIdle)
+              : Number.NaN;
         if (!Number.isInteger(n) || (n !== 0 && (n < 5 || n > 30))) {
           throw new Error("Config invalid: provider.idleSuspendMinutes must be 0 or a whole number from 5 through 30");
         }
         idleSuspendMinutes = n;
       }
+      let baseUrl: string | undefined;
+      if (typeof raw.baseUrl === "string" && raw.baseUrl.trim()) {
+        baseUrl = raw.baseUrl.trim();
+        let parsedBaseUrl: URL;
+        try {
+          parsedBaseUrl = new URL(baseUrl);
+        } catch {
+          throw new Error("Config invalid: provider.baseUrl must be a valid URL for the instabox provider");
+        }
+        const localDev = parsedBaseUrl.protocol === "http:" && (parsedBaseUrl.hostname === "localhost" || parsedBaseUrl.hostname === "127.0.0.1");
+        if (parsedBaseUrl.protocol !== "https:" && !localDev) {
+          throw new Error("Config invalid: provider.baseUrl must use https:// (http:// is allowed only for localhost/127.0.0.1)");
+        }
+      }
       provider = {
         type: "instabox",
         apiKey,
-        ...(typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? { baseUrl: raw.baseUrl.trim() } : {}),
+        ...(baseUrl ? { baseUrl } : {}),
         ...(typeof raw.templateId === "string" && raw.templateId.trim() ? { templateId: raw.templateId.trim() } : {}),
         ...(portAccess ? { portAccess } : {}),
         ...(Object.keys(sizeMap).length > 0 ? { sizeMap } : {}),

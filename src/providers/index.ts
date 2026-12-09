@@ -96,7 +96,7 @@ export function createSandboxProvider(
       apiKey: prov.apiKey,
       baseUrl: prov.baseUrl,
       templateId: prov.templateId,
-      portAccess: prov.portAccess,
+      portAccess: prov.portAccess ?? config.boat.hostVisibility,
       sizeMap: prov.sizeMap,
       idleSuspendMinutes: prov.idleSuspendMinutes,
     });

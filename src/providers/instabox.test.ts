@@ -3,7 +3,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfig } from "../config.ts";
+import { loadConfig, resolveProviderPortVisibility } from "../config.ts";
+import { defaultPreviewAllowedHosts } from "../lifecycle.ts";
 import { createSandboxProvider, InstaBoxProvider, INSTABOX_MISSING_KEY_MESSAGE } from "./index.ts";
 
 interface Call {
@@ -21,6 +22,8 @@ interface FakeMachine {
   state: string;
   spec: { vcpus: number; memMiB: number };
   runtime: { ready: boolean };
+  metadata?: Record<string, string>;
+  snapshot?: { id: string };
   updatedAt: string;
 }
 
@@ -40,6 +43,7 @@ interface FakeSnapshot {
   sizeLocked?: boolean;
   pendingGets?: number;
   error?: string;
+  createdAt?: string;
 }
 
 class FakeInstaBox {
@@ -50,10 +54,17 @@ class FakeInstaBox {
   ports = new Map<string, { id: string; url: string; access: string; token: string }>();
   files = new Map<string, Uint8Array>();
   failNextOperation: { code: string; message: string } | null = null;
+  createFailures: Array<{ status: number; code: string; message: string; retryable?: boolean; retryAfterSeconds?: number }> = [];
+  execFailureHandler: ((cmd: string) => { status: number; code: string; message: string; retryable?: boolean; retryAfterSeconds?: number } | undefined) | undefined;
+  failNextSnapshotError: string | null = null;
   deleteConflicts = 0;
+  rejectStartSpec = false;
   snapshotPendingGets = 1;
   operationPendingPolls = 1;
-  execHandler: (cmd: string, timeout: number) => { stdout?: string; stderr?: string; exitCode: number } | undefined = () => undefined;
+  execHandler: (
+    cmd: string,
+    timeout: number,
+  ) => { stdout?: string; stderr?: string; exitCode?: number | null; timedOut?: boolean; truncated?: boolean } | undefined = () => undefined;
   private machineSeq = 1;
   private operationSeq = 1;
   private snapshotSeq = 1;
@@ -116,12 +127,23 @@ class FakeInstaBox {
     if (needsIdempotency && !header("idempotency-key")) return error(400, "bad_request", "missing Idempotency-Key");
 
     if (call.method === "POST" && path === "/machines") {
+      const failure = this.createFailures.shift();
+      if (failure) {
+        return error(failure.status, failure.code, failure.message, {
+          ...(failure.retryable !== undefined ? { retryable: failure.retryable } : {}),
+          ...(failure.retryAfterSeconds !== undefined ? { retryAfterSeconds: failure.retryAfterSeconds } : {}),
+        });
+      }
       const id = `m_test${String(this.machineSeq++).padStart(3, "0")}`;
       const machine = this.seedMachine(id, "running", {
         vcpus: Number(body?.vcpus ?? 4),
         memMiB: Number(body?.memMiB ?? 8192),
       });
       machine.name = String(body?.name ?? machine.name);
+      if (body?.metadata && typeof body.metadata === "object") {
+        machine.metadata = Object.fromEntries(Object.entries(body.metadata as Record<string, unknown>).map(([k, v]) => [k, String(v)]));
+      }
+      if (body?.snapshotId) machine.snapshot = { id: String(body.snapshotId) };
       const op = newOperation("create", id);
       return json(202, op);
     }
@@ -151,7 +173,13 @@ class FakeInstaBox {
         if (snap.status === "pending" && (snap.pendingGets ?? this.snapshotPendingGets) > 0) {
           snap.pendingGets = (snap.pendingGets ?? this.snapshotPendingGets) - 1;
         } else if (snap.status === "pending") {
-          snap.status = "ready";
+          if (this.failNextSnapshotError) {
+            snap.status = "failed";
+            snap.error = this.failNextSnapshotError;
+            this.failNextSnapshotError = null;
+          } else {
+            snap.status = "ready";
+          }
         }
         return json(200, snap);
       }
@@ -187,6 +215,9 @@ class FakeInstaBox {
     }
 
     if (["suspend", "resume", "start", "stop"].includes(sub ?? "") && call.method === "POST") {
+      if (sub === "start" && this.rejectStartSpec && (body?.vcpus !== undefined || body?.memMiB !== undefined)) {
+        return error(400, "spec_not_allowed", "requested size is not available on this plan", { retryable: false });
+      }
       if (sub === "suspend") machine.state = "suspended";
       if (sub === "resume" || sub === "start") {
         machine.state = "running";
@@ -225,7 +256,7 @@ class FakeInstaBox {
         return json(200, { id: existing.id, port, url: existing.url, access: existing.access });
       }
       const token = `ibp_${this.portTokenSeq++}`;
-      const entry = { id: `pub_${access}`, url: `https://${port}-${machine.id}.instabox.app`, access, token };
+      const entry = { id: `pub_${access}`, url: `https://${port}-${machine.id}.instabox.tech`, access, token };
       this.ports.set(key, entry);
       return json(existing ? 200 : 201, {
         id: entry.id,
@@ -240,6 +271,13 @@ class FakeInstaBox {
     if (sub === "exec" && call.method === "POST") {
       const cmd = String(body?.cmd ?? "");
       const timeout = Number(body?.timeoutSeconds ?? 60);
+      const failure = this.execFailureHandler?.(cmd);
+      if (failure) {
+        return error(failure.status, failure.code, failure.message, {
+          ...(failure.retryable !== undefined ? { retryable: failure.retryable } : {}),
+          ...(failure.retryAfterSeconds !== undefined ? { retryAfterSeconds: failure.retryAfterSeconds } : {}),
+        });
+      }
       const custom = this.execHandler(cmd, timeout);
       if (custom) return json(200, { stdout: "", stderr: "", timedOut: false, truncated: false, ...custom });
       return json(200, { stdout: "ok\n", stderr: "", exitCode: 0, timedOut: false, truncated: false });
@@ -350,7 +388,7 @@ describe("InstaBoxProvider", () => {
     const plain = setup();
     await plain.provider.create({ name: "legacy-default", size: "default" });
     const legacy = plain.fake.calls.find((c) => c.method === "POST" && c.path === "/machines")!;
-    expect(legacy.body).toMatchObject({ vcpus: 2, memMiB: 4096 });
+    expect(legacy.body).toMatchObject({ vcpus: 4, memMiB: 8192 });
   });
 
   test("create from a snapshot omits size fields only when the snapshot is sizeLocked", async () => {
@@ -379,6 +417,10 @@ describe("InstaBoxProvider", () => {
     const { fake, provider } = setup();
     fake.failNextOperation = { code: "no_capacity", message: "no host capacity" };
     await expect(provider.create({ name: "x", size: "4cpu-8gb" })).rejects.toThrow(/no_capacity: no host capacity/);
+
+    const specRejected = setup();
+    specRejected.fake.failNextOperation = { code: "spec_not_allowed", message: "size unavailable on this plan" };
+    await expect(specRejected.provider.create({ name: "spec", size: "8cpu-16gb" })).rejects.toThrow(/free plan supports only 4 vCPU/);
   });
 
   test("delete requires and sends X-Confirm-Delete, then polls the delete operation", async () => {
@@ -451,9 +493,9 @@ describe("InstaBoxProvider", () => {
     expect(header(del, "idempotency-key")).toBeTruthy();
     expect(header(del, "x-confirm-delete")).toBe("sn_old");
     const create = fake.calls.find((c) => c.method === "POST" && c.path === "/machines/m_snap/snapshots")!;
-    expect(create.body).toEqual({ name: "base" });
+    expect(String(create.body?.name)).toMatch(/^base--[a-z0-9-]+$/);
     expect(header(create, "idempotency-key")).toBeTruthy();
-    const newSnap = fake.snapshots.find((s) => s.name === "base")!;
+    const newSnap = fake.snapshots.find((s) => s.name.startsWith("base--"))!;
     expect(newSnap.status).toBe("ready");
     expect(fake.calls.filter((c) => c.method === "GET" && c.path === `/snapshots/${newSnap.id}`).length).toBeGreaterThanOrEqual(2);
   });
@@ -468,24 +510,27 @@ describe("InstaBoxProvider", () => {
     await expect(provider.listSnapshots()).resolves.toEqual(["alpha", "zeta"]);
   });
 
-  test("exposePort private returns bearer auth, reuses cached token, and rotates on cold re-expose", async () => {
+  test("exposePort private returns a Cookie gate and never Authorization, reuses cached token, and rotates on cold re-expose", async () => {
     const { fake, provider } = setup();
     fake.seedMachine("m_port");
     const first = await provider.exposePort("m_port", 3000);
-    expect(first.url).toBe("https://3000-m_port.instabox.app");
-    expect(first.headers?.Authorization).toBe("Bearer ibp_1");
+    expect(first.url).toBe("https://3000-m_port.instabox.tech");
+    expect(first.headers?.Cookie).toBe("__Host-instabox_port_auth=ibp_1");
+    expect(first.headers?.Authorization).toBeUndefined();
     const firstPost = fake.calls.find((c) => c.path === "/machines/m_port/ports")!;
     expect(firstPost.body).toMatchObject({ port: 3000, access: "private" });
 
     const second = await provider.exposePort("m_port", 3000);
-    expect(second.headers?.Authorization).toBe("Bearer ibp_1");
+    expect(second.headers?.Cookie).toBe("__Host-instabox_port_auth=ibp_1");
+    expect(second.headers?.Authorization).toBeUndefined();
     const postsBeforeCold = fake.callsTo("/machines/m_port/ports").length;
     expect(postsBeforeCold).toBe(2);
     expect(fake.callsTo("/machines/m_port/ports").some((c) => c.body?.rotateToken === true)).toBe(false);
 
     const cold = new InstaBoxProvider({ apiKey: "ibk_test", fetch: fake.fetch, sleep: async () => {} });
     const rotated = await cold.exposePort("m_port", 3000);
-    expect(rotated.headers?.Authorization).toBe("Bearer ibp_2");
+    expect(rotated.headers?.Cookie).toBe("__Host-instabox_port_auth=ibp_2");
+    expect(rotated.headers?.Authorization).toBeUndefined();
     const rotate = fake.callsTo("/machines/m_port/ports").find((c) => c.body?.rotateToken === true);
     expect(rotate).toBeTruthy();
   });
@@ -494,10 +539,13 @@ describe("InstaBoxProvider", () => {
     const { fake, provider } = setup();
     fake.seedMachine("m_flip");
     const first = await provider.exposePort("m_flip", 3000);
-    expect(first.headers?.Authorization).toBe("Bearer ibp_1");
+    expect(first.headers?.Cookie).toBe("__Host-instabox_port_auth=ibp_1");
+    expect(first.headers?.Authorization).toBeUndefined();
     await provider.exposePort("m_flip", 3000, { visibility: "public" });
     const backPrivate = await provider.exposePort("m_flip", 3000);
-    expect(backPrivate.headers?.Authorization).not.toBe("Bearer ibp_1");
+    expect(backPrivate.headers?.Cookie).toBeTruthy();
+    expect(backPrivate.headers?.Cookie).not.toBe("__Host-instabox_port_auth=ibp_1");
+    expect(backPrivate.headers?.Authorization).toBeUndefined();
     expect(fake.callsTo("/machines/m_flip/ports").some((c) => c.body?.rotateToken === true)).toBe(true);
   });
 
@@ -505,7 +553,7 @@ describe("InstaBoxProvider", () => {
     const { fake, provider } = setup({ portAccess: "public" });
     fake.seedMachine("m_public");
     const endpoint = await provider.exposePort("m_public", 8080);
-    expect(endpoint).toEqual({ url: "https://8080-m_public.instabox.app" });
+    expect(endpoint).toEqual({ url: "https://8080-m_public.instabox.tech" });
     const post = fake.calls.find((c) => c.path === "/machines/m_public/ports")!;
     expect(post.body).toMatchObject({ port: 8080, access: "public" });
   });
@@ -518,7 +566,7 @@ describe("InstaBoxProvider", () => {
       return { exitCode: 0, stdout: `ran:${cmd}:${timeout}` };
     };
     const result = await provider.exec("m_exec", "echo hi", 42);
-    expect(result).toEqual({ exitCode: 0, stdout: "ran:echo hi:42", stderr: "" });
+    expect(result).toMatchObject({ exitCode: 0, stdout: "ran:echo hi:42", stderr: "", timedOut: false, truncated: false });
     const call = fake.calls.find((c) => c.path === "/machines/m_exec/exec")!;
     expect(call.body).toEqual({ cmd: "echo hi", timeoutSeconds: 42 });
     expect(header(call, "idempotency-key")).toBeUndefined();
@@ -548,6 +596,281 @@ describe("InstaBoxProvider", () => {
     expect(Buffer.from(readFileSync(out)).equals(bytes)).toBe(true);
     const download = fake.calls.find((c) => c.path === "/machines/m_files/files/content")!;
     expect(download.query.get("path")).toBe("/data/home/data/in.bin");
+  });
+
+  test("create aligns /home/user with /data/home and normalizes machine names", async () => {
+    const { fake, provider } = setup();
+    await provider.create({ name: "MyBox-Test", size: "4cpu-8gb" });
+    const create = fake.calls.find((c) => c.method === "POST" && c.path === "/machines")!;
+    expect(create.body?.name).toBe("mybox-test");
+    const homeExec = fake.calls.find((c) => c.path === "/machines/m_test001/exec" && String(c.body?.cmd).includes("/home/user"))!;
+    expect(homeExec).toBeTruthy();
+    expect(String(homeExec.body?.cmd)).toContain("ln -s /data/home /home/user");
+    expect(String(homeExec.body?.cmd)).toContain("test -w /home/user");
+    expect(header(homeExec, "x-instabox-exec-keepalive")).toBe("1");
+
+    const before = fake.callsTo("/machines").length;
+    await expect(provider.create({ name: "bad_name", size: "4cpu-8gb" })).rejects.toThrow(/sandbox name/);
+    expect(fake.calls.filter((c) => c.method === "POST" && c.path === "/machines").length).toBe(1);
+    expect(before).toBeGreaterThan(0);
+  });
+
+  test("create cleans up the orphan machine when the create operation fails", async () => {
+    const { fake, provider } = setup();
+    fake.failNextOperation = { code: "no_capacity", message: "no host capacity" };
+    await expect(provider.create({ name: "orphan", size: "4cpu-8gb" })).rejects.toThrow(/no_capacity/);
+    const del = fake.calls.find((c) => c.method === "DELETE" && c.path === "/machines/m_test001");
+    expect(del).toBeTruthy();
+    expect(header(del, "x-confirm-delete")).toBe("m_test001");
+    expect(fake.machines.has("m_test001")).toBe(false);
+  });
+
+  test("create cleans up the orphan machine when post-create home alignment fails", async () => {
+    const { fake, provider } = setup();
+    fake.execHandler = (cmd) => {
+      if (cmd.includes("/home/user")) return { exitCode: 1, stderr: "sudo unavailable" };
+      return { exitCode: 0, stdout: "" };
+    };
+    await expect(provider.create({ name: "post-fail", size: "4cpu-8gb" })).rejects.toThrow(/home alignment failed/);
+    expect(fake.calls.some((c) => c.method === "DELETE" && c.path === "/machines/m_test001")).toBe(true);
+    expect(fake.machines.has("m_test001")).toBe(false);
+  });
+
+  test("saveSnapshot keeps the old snapshot when the replacement fails", async () => {
+    const { fake, provider } = setup();
+    fake.seedMachine("m_snapfail", "stopped");
+    fake.snapshots.push({ id: "sn_old", name: "base", status: "ready" });
+    fake.failNextSnapshotError = "snapshot storage full";
+    await expect(provider.saveSnapshot("m_snapfail", "base")).rejects.toThrow(/snapshot storage full/);
+    expect(fake.snapshots.some((s) => s.id === "sn_old" && s.status === "ready")).toBe(true);
+    expect(fake.calls.some((c) => c.method === "DELETE" && c.path === "/snapshots/sn_old")).toBe(false);
+  });
+
+  test("saveSnapshot versions atomically and create resolves the latest ready logical snapshot", async () => {
+    const { fake, provider } = setup();
+    fake.seedMachine("m_atomic", "stopped");
+    fake.snapshots.push(
+      { id: "sn_exact_old", name: "base", status: "ready", createdAt: "2025-01-01T00:00:00Z" },
+      { id: "sn_old_version", name: "base--old", status: "ready", createdAt: "2025-01-02T00:00:00Z" },
+    );
+    await provider.saveSnapshot("m_atomic", "base");
+    const replacement = fake.snapshots.find((s) => s.name.startsWith("base--") && s.status === "ready" && s.id.startsWith("sn_test"))!;
+    expect(replacement).toBeTruthy();
+    expect(fake.snapshots.some((s) => s.id === "sn_exact_old" || s.id === "sn_old_version")).toBe(false);
+
+    const snapshotPost = fake.calls.findIndex((c) => c.method === "POST" && c.path === "/machines/m_atomic/snapshots");
+    const firstOldDelete = fake.calls.findIndex((c) => c.method === "DELETE" && c.path.startsWith("/snapshots/sn_"));
+    expect(snapshotPost).toBeGreaterThanOrEqual(0);
+    expect(firstOldDelete).toBeGreaterThan(snapshotPost);
+    await expect(provider.listSnapshots()).resolves.toEqual(["base"]);
+
+    await provider.create({ name: "from-base", size: "4cpu-8gb", fromSnapshot: "base" });
+    const create = fake.calls.filter((c) => c.method === "POST" && c.path === "/machines").at(-1)!;
+    expect(create.body?.snapshotId).toBe(replacement.id);
+  });
+
+  test("create resolves numeric snapshot revisions latest-first and exact pins exactly", async () => {
+    const { fake, provider } = setup();
+    fake.snapshots.push(
+      { id: "sn_rev2", name: "base--2", status: "ready" },
+      { id: "sn_rev10", name: "base--10", status: "ready" },
+    );
+    await provider.create({ name: "latest-rev", size: "4cpu-8gb", fromSnapshot: "base" });
+    let create = fake.calls.filter((c) => c.method === "POST" && c.path === "/machines").at(-1)!;
+    expect(create.body?.snapshotId).toBe("sn_rev10");
+
+    await provider.create({ name: "pinned-rev", size: "4cpu-8gb", fromSnapshot: "base--2" });
+    create = fake.calls.filter((c) => c.method === "POST" && c.path === "/machines").at(-1)!;
+    expect(create.body?.snapshotId).toBe("sn_rev2");
+    await expect(provider.create({ name: "missing-rev", size: "4cpu-8gb", fromSnapshot: "base--3" })).rejects.toThrow(
+      /snapshot not found/,
+    );
+  });
+
+  test("saveSnapshot resumes a suspended machine for the snapshot and restores suspension", async () => {
+    const { fake, provider } = setup();
+    const machine = fake.seedMachine("m_snapsusp", "suspended");
+    await provider.saveSnapshot("m_snapsusp", "sleepy");
+    const resumeIndex = fake.calls.findIndex((c) => c.method === "POST" && c.path === "/machines/m_snapsusp/resume");
+    const snapshotIndex = fake.calls.findIndex((c) => c.method === "POST" && c.path === "/machines/m_snapsusp/snapshots");
+    const suspendIndexes = fake.calls
+      .map((c, i) => ({ c, i }))
+      .filter(({ c }) => c.method === "POST" && c.path === "/machines/m_snapsusp/suspend")
+      .map(({ i }) => i);
+    expect(resumeIndex).toBeGreaterThanOrEqual(0);
+    expect(snapshotIndex).toBeGreaterThan(resumeIndex);
+    expect(suspendIndexes.some((i) => i > snapshotIndex)).toBe(true);
+    expect(machine.state).toBe("suspended");
+  });
+
+  test("resume of a sizeLocked snapshot restore preserves memory instead of resizing", async () => {
+    const { fake, provider } = setup();
+    const machine = fake.seedMachine("m_locked", "suspended", { vcpus: 2, memMiB: 4096 });
+    machine.snapshot = { id: "sn_locked" };
+    fake.snapshots.push({ id: "sn_locked", name: "locked", status: "ready", sizeLocked: true });
+    await expect(provider.resume("m_locked", "default")).resolves.toBe("resumed");
+    expect(fake.calls.some((c) => c.method === "POST" && c.path === "/machines/m_locked/resume")).toBe(true);
+    expect(fake.calls.some((c) => c.method === "POST" && c.path === "/machines/m_locked/stop")).toBe(false);
+    expect(fake.calls.some((c) => c.method === "POST" && c.path === "/machines/m_locked/start")).toBe(false);
+    expect(machine.state).toBe("running");
+  });
+
+  test("an explicit upsize of a sizeLocked restore fails before memory is discarded", async () => {
+    const { fake, provider } = setup();
+    const machine = fake.seedMachine("m_locked_upsize", "suspended", { vcpus: 2, memMiB: 4096 });
+    machine.snapshot = { id: "sn_locked" };
+    machine.metadata = { "t3-sentinel-size": "default" };
+    fake.snapshots.push({ id: "sn_locked", name: "locked", status: "ready", sizeLocked: true });
+    await expect(provider.resume("m_locked_upsize", "8cpu-16gb")).rejects.toThrow(/size-locked snapshot/);
+    expect(fake.calls.some((c) => c.method === "POST" && c.path === "/machines/m_locked_upsize/stop")).toBe(false);
+    expect(fake.calls.some((c) => c.method === "POST" && c.path === "/machines/m_locked_upsize/resume")).toBe(false);
+    expect(machine.state).toBe("suspended");
+  });
+
+  test("stopped resize falls back to the current spec when start rejects spec_not_allowed", async () => {
+    const { fake, provider } = setup();
+    const machine = fake.seedMachine("m_spec", "stopped", { vcpus: 2, memMiB: 4096 });
+    fake.rejectStartSpec = true;
+    await expect(provider.resume("m_spec", "4cpu-8gb")).resolves.toBe("resumed");
+    const starts = fake.calls.filter((c) => c.method === "POST" && c.path === "/machines/m_spec/start");
+    expect(starts.length).toBe(2);
+    expect(starts[0]!.body).toEqual({ vcpus: 4, memMiB: 8192 });
+    expect(starts[1]!.body).toEqual({});
+    expect(machine.state).toBe("running");
+    expect(machine.spec).toEqual({ vcpus: 2, memMiB: 4096 });
+  });
+
+  test("private port Cookie gate merges cleanly with T3's upstream Authorization bearer", async () => {
+    const { fake, provider } = setup();
+    fake.seedMachine("m_gate");
+    const endpoint = await provider.exposePort("m_gate", 3773);
+    expect(endpoint.headers?.Cookie).toBe("__Host-instabox_port_auth=ibp_1");
+    expect(Object.keys(endpoint.headers ?? {}).some((k) => k.toLowerCase() === "authorization")).toBe(false);
+    const merged: Record<string, string> = { ...(endpoint.headers ?? {}), authorization: "Bearer t3-upstream-token" };
+    expect(merged["Cookie"]).toBe("__Host-instabox_port_auth=ibp_1");
+    expect(merged.authorization).toBe("Bearer t3-upstream-token");
+  });
+
+  test("concurrent cold exposePort calls share one rotation flight", async () => {
+    const { fake, provider } = setup();
+    fake.seedMachine("m_sf");
+    fake.ports.set("m_sf:3000", {
+      id: "pub_private",
+      url: "https://3000-m_sf.instabox.tech",
+      access: "private",
+      token: "ibp_old",
+    });
+    const [a, b] = await Promise.all([provider.exposePort("m_sf", 3000), provider.exposePort("m_sf", 3000)]);
+    expect(a).toBe(b);
+    expect(a.headers?.Cookie).toBe("__Host-instabox_port_auth=ibp_1");
+    const posts = fake.callsTo("/machines/m_sf/ports");
+    expect(posts.length).toBe(2);
+    expect(posts.filter((c) => c.body?.rotateToken === true).length).toBe(1);
+  });
+
+  test("exec surfaces timedOut/truncated and annotates stderr", async () => {
+    const { fake, provider } = setup();
+    fake.seedMachine("m_flags");
+    fake.execHandler = (cmd) => {
+      if (cmd === "long") return { exitCode: null, stdout: "partial", stderr: "err", timedOut: true, truncated: true };
+      return { exitCode: 0, stdout: "" };
+    };
+    const result = await provider.exec("m_flags", "long", 42);
+    expect(result.exitCode).toBeNull();
+    expect(result.timedOut).toBe(true);
+    expect(result.truncated).toBe(true);
+    expect(result.stderr).toContain("err");
+    expect(result.stderr).toContain("timed out after 42s");
+    expect(result.stderr).toContain("truncated");
+    const call = fake.calls.find((c) => c.path === "/machines/m_flags/exec" && c.body?.cmd === "long")!;
+    expect(header(call, "x-instabox-exec-keepalive")).toBe("1");
+  });
+
+  test("detached exec retries a transient 503 poll and returns captured output", async () => {
+    const { fake, provider } = setup();
+    fake.seedMachine("m_detached");
+    let failures = 0;
+    let successfulPolls = 0;
+    fake.execFailureHandler = (cmd) => {
+      if (cmd.includes("/rc 2>/dev/null") && failures === 0) {
+        failures++;
+        return { status: 503, code: "host_unavailable", message: "temporary host failure", retryable: true };
+      }
+      return undefined;
+    };
+    fake.execHandler = (cmd) => {
+      if (cmd.includes("/rc 2>/dev/null")) {
+        successfulPolls++;
+        return { exitCode: 0, stdout: "0\n" };
+      }
+      if (cmd.includes("tail -c 1048576")) return { exitCode: 0, stdout: "detached output\n" };
+      if (cmd.includes("tail -c 65536")) return { exitCode: 0, stdout: "" };
+      return { exitCode: 0, stdout: "" };
+    };
+    const result = await provider.exec("m_detached", "echo long", 601);
+    expect(result).toEqual({ exitCode: 0, stdout: "detached output\n", stderr: "" });
+    expect(failures).toBe(1);
+    expect(successfulPolls).toBeGreaterThanOrEqual(1);
+  });
+
+  test("detached exec abort kills the remote process group before cleaning the workdir", async () => {
+    const { fake, provider } = setup();
+    fake.seedMachine("m_abort");
+    const controller = new AbortController();
+    let polls = 0;
+    fake.execHandler = (cmd) => {
+      if (cmd.includes("/rc 2>/dev/null")) {
+        if (polls++ === 0) controller.abort();
+        return { exitCode: 0, stdout: "" };
+      }
+      return { exitCode: 0, stdout: "" };
+    };
+    await expect(provider.exec("m_abort", "sleep forever", 601, { signal: controller.signal })).rejects.toThrow(/Aborted/);
+    const commands = fake.calls.filter((c) => c.path === "/machines/m_abort/exec").map((c) => String(c.body?.cmd ?? ""));
+    const killIndex = commands.findIndex((cmd) => cmd.includes("kill -TERM --"));
+    const cleanupIndex = commands.findIndex((cmd) => cmd.startsWith("rm -rf /tmp/t3s-exec-"));
+    expect(killIndex).toBeGreaterThanOrEqual(0);
+    expect(cleanupIndex).toBeGreaterThan(killIndex);
+  });
+
+  test("mutation retry honors the Retry-After header on a 429", async () => {
+    const fake = new FakeInstaBox();
+    const realFetch = fake.fetch;
+    let firstCreate = true;
+    const sleeps: number[] = [];
+    const headerOnlyFetch: typeof fake.fetch = async (input, init) => {
+      const u = new URL(String(input));
+      if (firstCreate && init?.method === "POST" && u.pathname.endsWith("/v1/machines")) {
+        firstCreate = false;
+        return new Response(JSON.stringify({ error: { code: "rate_limited", message: "slow down", retryable: true } }), {
+          status: 429,
+          headers: { "content-type": "application/json", "retry-after": "1" },
+        });
+      }
+      return realFetch(input, init);
+    };
+    const provider = new InstaBoxProvider({
+      apiKey: "ibk_test",
+      fetch: headerOnlyFetch,
+      sleep: async (ms) => void sleeps.push(ms),
+      pollIntervalMs: 1,
+    });
+    await provider.create({ name: "retry-header", size: "4cpu-8gb" });
+    expect(sleeps).toContain(1000);
+    expect(fake.calls.filter((c) => c.method === "POST" && c.path === "/machines").length).toBe(1);
+  });
+
+  test("mutation retry honors retryAfterSeconds on a 429", async () => {
+    const sleeps: number[] = [];
+    const { fake, provider } = setup({ sleep: async (ms) => void sleeps.push(ms) });
+    fake.createFailures.push({ status: 429, code: "rate_limited", message: "slow down", retryable: true, retryAfterSeconds: 0.2 });
+    await provider.create({ name: "retry-create", size: "4cpu-8gb" });
+    const posts = fake.calls.filter((c) => c.method === "POST" && c.path === "/machines");
+    expect(posts.length).toBe(2);
+    const keys = posts.map((c) => header(c, "idempotency-key"));
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+    expect(sleeps).toContain(200);
   });
 
   test("info/list map suspended and transitional states for Sentinel's live-state logic", async () => {
@@ -612,6 +935,70 @@ describe("instabox provider config", () => {
       if (prev === undefined) delete process.env.INSTABOX_API_KEY;
       else process.env.INSTABOX_API_KEY = prev;
     }
+  });
+
+  test("provider.portAccess wins over boat.hostVisibility, which is only the fallback", () => {
+    const explicit = loadConfig(
+      writeYaml("boat:\n  hostVisibility: private\nprovider:\n  type: instabox\n  apiKey: ibk_x\n  portAccess: public\n"),
+    );
+    expect(resolveProviderPortVisibility(explicit)).toBe("public");
+
+    const fallback = loadConfig(writeYaml("boat:\n  hostVisibility: public\nprovider:\n  type: instabox\n  apiKey: ibk_x\n"));
+    expect(fallback.provider).toMatchObject({ type: "instabox" });
+    expect(fallback.provider).not.toHaveProperty("portAccess");
+    expect(resolveProviderPortVisibility(fallback)).toBe("public");
+  });
+
+  test("strictly rejects coercible idleSuspendMinutes and sizeMap values", () => {
+    for (const yaml of ["idleSuspendMinutes:", "idleSuspendMinutes: false", 'idleSuspendMinutes: ""']) {
+      expect(() => loadConfig(writeYaml(`provider:\n  type: instabox\n  ${yaml}\n`))).toThrow(/idleSuspendMinutes/);
+    }
+    const numericString = loadConfig(writeYaml('provider:\n  type: instabox\n  idleSuspendMinutes: "20"\n'));
+    expect(numericString.provider).toMatchObject({ idleSuspendMinutes: 20 });
+
+    for (const spec of [
+      "{ vcpus: true, memMiB: 1024 }",
+      "{ vcpus: [4], memMiB: 1024 }",
+      '{ vcpus: "4", memMiB: 1024 }',
+      "{ vcpus: 4, memMiB: false }",
+    ]) {
+      expect(() => loadConfig(writeYaml(`provider:\n  type: instabox\n  sizeMap: { huge: ${spec} }\n`))).toThrow(/sizeMap\.huge/);
+    }
+  });
+
+  test("validates instabox baseUrl as https except local development hosts", () => {
+    expect(() => loadConfig(writeYaml("provider:\n  type: instabox\n  baseUrl: http://api.example.com\n"))).toThrow(/https/);
+    expect(() => loadConfig(writeYaml("provider:\n  type: instabox\n  baseUrl: not-a-url\n"))).toThrow(/baseUrl/);
+    for (const local of ["http://localhost:4321/v1", "http://127.0.0.1:4321"]) {
+      expect(loadConfig(writeYaml(`provider:\n  type: instabox\n  baseUrl: ${local}\n`)).provider).toMatchObject({ baseUrl: local });
+    }
+    expect(() => new InstaBoxProvider({ apiKey: "ibk_x", baseUrl: "http://api.example.com" })).toThrow(/https/);
+    expect(() => new InstaBoxProvider({ apiKey: "ibk_x", baseUrl: "http://localhost:4321" })).not.toThrow();
+  });
+
+  test("desktop-proxy previews allow InstaBox's published-port host suffix", () => {
+    const cfg = loadConfig(
+      writeYaml(
+        "provider:\n  type: instabox\n  apiKey: ibk_x\nhub:\n  host: hub.example.com\n  preview:\n    mode: desktop-proxy\n",
+      ),
+    );
+    expect(defaultPreviewAllowedHosts(cfg)).toBe(".instabox.tech");
+  });
+
+  test("serve startup rejects a missing instabox API key before listening", async () => {
+    const cfgPath = writeYaml("provider:\n  type: instabox\n");
+    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "index.ts"), "serve"], {
+      cwd: tmpdir(),
+      env: { ...process.env, SENTINEL_CONFIG: cfgPath, INSTABOX_API_KEY: "" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    await Promise.race([proc.exited, Bun.sleep(1_500)]);
+    if (proc.exitCode === null) proc.kill();
+    const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect(proc.exitCode).not.toBe(0);
+    expect(stderr).toContain(INSTABOX_MISSING_KEY_MESSAGE);
+    expect(stdout).not.toContain("listening on");
   });
 
   test("rejects invalid portAccess, sizeMap, and idleSuspendMinutes values", () => {

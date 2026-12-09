@@ -19,6 +19,10 @@ export interface ExecResult {
   exitCode: number | null;
   stdout: string;
   stderr: string;
+  /** True when the provider timed the command out server-side. */
+  timedOut?: boolean;
+  /** True when the provider capped stdout or stderr before returning it. */
+  truncated?: boolean;
 }
 
 export type ResumeResult = "resumed" | "data_expired";

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { AgentConfigSync } from "./agent-config-sync.ts";
 import {
   CELESTO_MISSING_KEY_MESSAGE,
+  INSTABOX_MISSING_KEY_MESSAGE,
   asSandboxProvider,
   createSandboxProvider,
   type LegacyBoatClient,
@@ -318,6 +319,9 @@ async function main(): Promise<void> {
       // The daemon reaches Celesto on its own (reaper, chats), so it needs the key from the start
       if (config.provider?.type === "celesto" && !config.provider.apiKey) {
         throw new Error(CELESTO_MISSING_KEY_MESSAGE);
+      }
+      if (config.provider?.type === "instabox" && !config.provider.apiKey) {
+        throw new Error(INSTABOX_MISSING_KEY_MESSAGE);
       }
       const versionWarning = hubT3VersionWarning(config);
       if (versionWarning) console.warn(versionWarning);

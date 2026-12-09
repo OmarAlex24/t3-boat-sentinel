@@ -19,6 +19,10 @@ const MAX_DIRECT_EXEC_TIMEOUT_SECS = 600;
 const MAX_DIRECT_EXEC_CMD_BYTES = 60 * 1024; // API hard limit is 64 KiB; leave framing headroom.
 const OPERATION_WAIT_SECONDS = 25;
 const SANDBOX_HOME = "/data/home";
+const INSTABOX_PORT_COOKIE = "__Host-instabox_port_auth";
+const SIZE_METADATA_KEY = "t3-sentinel-size";
+const SIZE_LOCKED_METADATA_KEY = "t3-sentinel-size-locked";
+const MAX_RETRY_AFTER_MS = 30_000;
 
 /** Sentinel's Boat sizes, translated into InstaBox's machine-spec units. */
 export const INSTABOX_SIZE_MAP: Record<string, InstaBoxSizeSpec> = {
@@ -30,7 +34,7 @@ export const INSTABOX_SIZE_MAP: Record<string, InstaBoxSizeSpec> = {
   // Sentinel's legacy Boat size names. `medium` rounds up to `large`: there is no
   // intermediate documented InstaBox-sized Sentinel tier and over-provisioning is safer
   // than failing a configuration that works on Boat today.
-  default: { vcpus: 2, memMiB: 4096 },
+  default: { vcpus: 4, memMiB: 8192 },
   medium: { vcpus: 4, memMiB: 8192 },
   large: { vcpus: 4, memMiB: 8192 },
   xlarge: { vcpus: 8, memMiB: 16384 },
@@ -73,7 +77,6 @@ interface ApiRequestOptions {
   query?: Record<string, string | number | boolean | undefined>;
   timeoutMs?: number;
   signal?: AbortSignal;
-  redactBody?: boolean;
 }
 
 interface ApiResponse {
@@ -88,7 +91,7 @@ interface InstaBoxOperation {
   type?: string;
   state: "queued" | "running" | "succeeded" | "failed" | string;
   phase?: string;
-  error?: { code?: string; message?: string; retryable?: boolean } | null;
+  error?: { code?: string; message?: string; retryable?: boolean; retryAfterSeconds?: number } | null;
   machine?: InstaBoxMachine | null;
 }
 
@@ -100,6 +103,8 @@ interface InstaBoxMachine {
   operationId?: string | null;
   spec?: { vcpus?: number; memMiB?: number };
   runtime?: { ready?: boolean; processesPreserved?: boolean };
+  metadata?: Record<string, string>;
+  snapshot?: { id?: string };
   createdAt?: string;
   updatedAt?: string;
 }
@@ -111,6 +116,7 @@ interface InstaBoxSnapshot {
   sizeLocked?: boolean;
   error?: string;
   defaultSpec?: { vcpus?: number; memMiB?: number };
+  createdAt?: string;
 }
 
 interface InstaBoxPort {
@@ -131,9 +137,20 @@ class InstaBoxHttpError extends Error {
     message: string,
     readonly retryable: boolean | undefined,
     readonly operationId: string | undefined,
+    readonly retryAfterSeconds: number | undefined,
   ) {
     super(message);
     this.name = "InstaBoxHttpError";
+  }
+}
+
+class InstaBoxOperationError extends Error {
+  constructor(
+    message: string,
+    readonly operation: InstaBoxOperation,
+  ) {
+    super(message);
+    this.name = "InstaBoxOperationError";
   }
 }
 
@@ -159,13 +176,20 @@ export class InstaBoxProvider implements SandboxProvider {
   private readonly snapshotTimeoutMs: number;
   private readonly pollIntervalMs: number;
   private readonly privatePortTokens = new Map<string, CachedPrivatePort>();
+  private readonly exposePortFlights = new Map<string, Promise<ExposedEndpoint>>();
   private snapshotCache: { expiresAt: number; names: string[] } | null = null;
 
   constructor(private readonly opts: InstaBoxProviderOptions) {
-    this.baseUrl = (opts.baseUrl ?? INSTABOX_DEFAULT_BASE_URL).replace(/\/+$/, "");
+    this.baseUrl = validateInstaBoxBaseUrl(opts.baseUrl ?? INSTABOX_DEFAULT_BASE_URL);
     this.templateId = opts.templateId ?? INSTABOX_DEFAULT_TEMPLATE_ID;
     this.portAccess = opts.portAccess ?? "private";
     this.sizeMap = { ...INSTABOX_SIZE_MAP, ...(opts.sizeMap ?? {}) };
+    if (
+      opts.idleSuspendMinutes !== undefined &&
+      (!Number.isInteger(opts.idleSuspendMinutes) || (opts.idleSuspendMinutes !== 0 && (opts.idleSuspendMinutes < 5 || opts.idleSuspendMinutes > 30)))
+    ) {
+      throw new Error("instabox idleSuspendMinutes must be 0 or a whole number from 5 through 30");
+    }
     this.idleSuspendMinutes = opts.idleSuspendMinutes;
     this.fetchImpl = opts.fetch ?? fetch;
     this.sleepImpl = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -196,10 +220,10 @@ export class InstaBoxProvider implements SandboxProvider {
     return u.toString();
   }
 
-  private async rawRequest(method: string, path: string, opts: ApiRequestOptions = {}): Promise<ApiResponse> {
+  private async sendRequest(method: string, path: string, opts: ApiRequestOptions, accept: string): Promise<Response> {
     const headers: Record<string, string> = {
       "X-API-Key": this.requireApiKey(),
-      Accept: "application/json",
+      Accept: accept,
       ...(opts.headers ?? {}),
     };
     let body: BodyInit | undefined;
@@ -220,15 +244,20 @@ export class InstaBoxProvider implements SandboxProvider {
       signal: AbortSignal.any(signals),
       timeout: false,
     };
-    const res = await this.fetchImpl(this.url(path, opts.query), init);
+    return this.fetchImpl(this.url(path, opts.query), init);
+  }
+
+  private async rawRequest(method: string, path: string, opts: ApiRequestOptions = {}): Promise<ApiResponse> {
+    const res = await this.sendRequest(method, path, opts, "application/json");
     return { status: res.status, headers: res.headers, text: await res.text() };
   }
 
-  private parseError(status: number, text: string, method: string, path: string): InstaBoxHttpError {
+  private parseError(status: number, text: string, method: string, path: string, headers?: Headers): InstaBoxHttpError {
     let code: string | undefined;
     let message = text.trim().slice(0, 400);
     let retryable: boolean | undefined;
     let operationId: string | undefined;
+    let retryAfterSeconds: number | undefined;
     try {
       const parsed = JSON.parse(text) as Record<string, unknown>;
       const err = (parsed.error && typeof parsed.error === "object" ? parsed.error : parsed) as Record<string, unknown>;
@@ -236,12 +265,23 @@ export class InstaBoxProvider implements SandboxProvider {
       if (typeof err.message === "string") message = err.message;
       if (typeof err.retryable === "boolean") retryable = err.retryable;
       if (typeof err.operationId === "string") operationId = err.operationId;
+      if (typeof err.retryAfterSeconds === "number" && Number.isFinite(err.retryAfterSeconds) && err.retryAfterSeconds > 0) {
+        retryAfterSeconds = err.retryAfterSeconds;
+      }
     } catch {
       // Non-JSON error body (proxy/edge failure); use the text fallback.
     }
+    retryAfterSeconds ??= parseRetryAfterHeader(headers?.get("retry-after") ?? null);
     const where = `${method} ${path}`;
     const suffix = code ? ` [${code}]` : "";
-    return new InstaBoxHttpError(status, code, `instabox ${where} failed with ${status}${suffix}: ${message}`, retryable, operationId);
+    return new InstaBoxHttpError(
+      status,
+      code,
+      `instabox ${where} failed with ${status}${suffix}: ${message}`,
+      retryable,
+      operationId,
+      retryAfterSeconds,
+    );
   }
 
   private async request<T>(
@@ -252,29 +292,16 @@ export class InstaBoxProvider implements SandboxProvider {
     const res = await this.rawRequest(method, path, opts);
     const allowed = opts.allowStatuses ?? [];
     if ((res.status < 200 || res.status >= 300) && !allowed.includes(res.status)) {
-      throw this.parseError(res.status, res.text, method, path);
+      throw this.parseError(res.status, res.text, method, path, res.headers);
     }
     if (res.status === 204 || !res.text) return { status: res.status, headers: res.headers, data: null };
     return { status: res.status, headers: res.headers, data: JSON.parse(res.text) as T };
   }
 
   private async requestBytes(method: string, path: string, opts: ApiRequestOptions = {}): Promise<Uint8Array> {
-    const headers: Record<string, string> = {
-      "X-API-Key": this.requireApiKey(),
-      Accept: "application/octet-stream",
-      ...(opts.headers ?? {}),
-    };
-    const timeoutMs = opts.timeoutMs ?? 30_000;
-    const signals = [AbortSignal.timeout(timeoutMs)];
-    if (opts.signal) signals.push(opts.signal);
-    const response = await this.fetchImpl(this.url(path, opts.query), {
-      method,
-      headers,
-      signal: AbortSignal.any(signals),
-      timeout: false,
-    } as RequestInit & { timeout?: false });
+    const response = await this.sendRequest(method, path, opts, "application/octet-stream");
     if (response.status < 200 || response.status >= 300) {
-      throw this.parseError(response.status, await response.text(), method, path);
+      throw this.parseError(response.status, await response.text(), method, path, response.headers);
     }
     return new Uint8Array(await response.arrayBuffer());
   }
@@ -364,7 +391,7 @@ export class InstaBoxProvider implements SandboxProvider {
     }
     if (op.state === "failed") {
       const code = op.error?.code ? `${op.error.code}: ` : "";
-      throw new Error(`instabox ${what} operation ${op.id} failed: ${code}${op.error?.message ?? "unknown error"}`);
+      throw new InstaBoxOperationError(`instabox ${what} operation ${op.id} failed: ${code}${op.error?.message ?? "unknown error"}`, op);
     }
     return op;
   }
@@ -386,7 +413,7 @@ export class InstaBoxProvider implements SandboxProvider {
       } catch (err) {
         last = err;
         if (opts.signal?.aborted || attempt === 2 || !isRetryableMutationError(err)) throw err;
-        await this.sleepImpl(250 * (attempt + 1));
+        await this.sleepImpl(retryDelayMs(err, 250 * (attempt + 1)));
       }
     }
     throw last;
@@ -427,6 +454,52 @@ export class InstaBoxProvider implements SandboxProvider {
     return res.data?.snapshots ?? [];
   }
 
+  private resolveSnapshot(snapshots: InstaBoxSnapshot[], name: string): InstaBoxSnapshot | undefined {
+    const candidates = name.includes("--")
+      ? snapshots.filter((s) => s.name === name)
+      : snapshots.filter((s) => logicalSnapshotName(s.name) === name);
+    if (candidates.length === 0) return undefined;
+    const ready = candidates.filter((s) => s.status === "ready");
+    return latestSnapshot(ready.length > 0 ? ready : candidates);
+  }
+
+  private async waitSnapshotSourceState(id: string, signal?: AbortSignal): Promise<InstaBoxMachine> {
+    const deadline = Date.now() + this.machineReadyTimeoutMs;
+    for (;;) {
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      const m = await this.getMachine(id, { signal });
+      if (!m) throw new Error(`instabox machine not found: ${id}`);
+      if (this.machineReady(m) || m.state === "stopped" || m.state === "suspended") return m;
+      if (m.state === "error" || m.state === "deleted" || m.state === "deleting") {
+        throw new Error(`instabox machine ${id} is ${m.state}; cannot snapshot it`);
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for instabox machine ${id} to become snapshotable (last state ${m.state})`);
+      }
+      await this.sleepImpl(this.pollIntervalMs);
+    }
+  }
+
+  /** Align Sentinel's stable `/home/user` paths with InstaBox's persistent login home (`/data/home`). */
+  private async prepareHomeUser(id: string): Promise<void> {
+    const inner = [
+      "set -e",
+      "mkdir -p /data/home /home",
+      'if [ -L /home/user ]; then [ "$(readlink /home/user)" = "/data/home" ]',
+      "elif [ -e /home/user ]; then " +
+        'if [ -d /home/user ] && [ -z "$(ls -A /home/user)" ]; then rmdir /home/user; ' +
+        'else echo "/home/user exists and is not the /data/home symlink" >&2; exit 1; fi',
+      "fi",
+      "[ -e /home/user ] || ln -s /data/home /home/user",
+      '[ "$(readlink -f /home/user)" = "/data/home" ]',
+    ].join("; ");
+    const script = `sudo -n bash -c ${shellQuote(inner)} && test -w /home/user`;
+    const r = await this.rawExec(id, script, 60);
+    if (r.exitCode !== 0) {
+      throw new Error(`instabox home alignment failed (exit ${r.exitCode}): ${(r.stderr.trim() || r.stdout.trim()).slice(-600)}`);
+    }
+  }
+
   private async waitSnapshotReady(id: string, timeoutMs: number, signal?: AbortSignal): Promise<InstaBoxSnapshot> {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
@@ -443,20 +516,26 @@ export class InstaBoxProvider implements SandboxProvider {
   // ---------------------------------------------------------- SandboxProvider
 
   async create(opts: Parameters<SandboxProvider["create"]>[0]): Promise<string> {
+    const machineName = normalizeInstaBoxMachineName(opts.name);
     let snapshot: InstaBoxSnapshot | undefined;
     if (opts.fromSnapshot) {
-      const matches = (await this.listSnapshotObjects()).filter((s) => s.name === opts.fromSnapshot);
-      snapshot = matches.find((s) => s.status === "ready") ?? matches[0];
+      snapshot = this.resolveSnapshot(await this.listSnapshotObjects(), opts.fromSnapshot);
       if (!snapshot) throw new Error(`instabox snapshot not found: ${opts.fromSnapshot}`);
       if (snapshot.status !== "ready") {
         throw new Error(`instabox snapshot ${opts.fromSnapshot} is ${snapshot.status}, not ready`);
       }
     }
 
+    const spec = this.resolveSize(opts.size);
+    const metadata: Record<string, string> = {
+      ...(opts.labels ?? {}),
+      [SIZE_METADATA_KEY]: opts.size,
+      [SIZE_LOCKED_METADATA_KEY]: snapshot?.sizeLocked === true ? "1" : "0",
+    };
     const body: Record<string, unknown> = {
-      name: opts.name,
+      name: machineName,
       // `environment` is a Boat-environment concept; providers without environments ignore it.
-      ...(opts.labels ? { metadata: opts.labels } : {}),
+      metadata,
     };
     if (snapshot) body.snapshotId = snapshot.id;
     else body.templateId = this.templateId;
@@ -464,7 +543,6 @@ export class InstaBoxProvider implements SandboxProvider {
     // A size-locked snapshot has exactly one valid spec: its source machine's. Passing any
     // size fields is rejected, so omit them entirely there.
     if (!snapshot?.sizeLocked) {
-      const spec = this.resolveSize(opts.size);
       body.vcpus = spec.vcpus;
       body.memMiB = spec.memMiB;
     }
@@ -472,17 +550,32 @@ export class InstaBoxProvider implements SandboxProvider {
       body.autoSuspendAfterSeconds = Math.round(this.idleSuspendMinutes * 60);
     }
 
-    const res = await this.requestIdempotent<InstaBoxOperation>("POST", "/machines", {
-      body,
-      timeoutMs: 30_000,
-    });
+    let res: { status: number; headers: Headers; data: InstaBoxOperation | null };
+    try {
+      res = await this.requestIdempotent<InstaBoxOperation>("POST", "/machines", {
+        body,
+        timeoutMs: 30_000,
+      });
+    } catch (err) {
+      throw withSpecNotAllowedHint(err);
+    }
     const operation = res.data;
     if (!operation?.id) throw new Error("instabox create returned no operation");
-    const done = await this.waitOperation(operation, this.operationTimeoutMs, "create");
-    const id = done.machineId ?? operation.machineId;
-    if (!id) throw new Error(`instabox create operation ${operation.id} succeeded without a machineId`);
-    await this.waitForMachineReady(id, this.machineReadyTimeoutMs, "become ready");
-    return id;
+    let machineId = operation.machineId ?? undefined;
+    try {
+      const done = await this.waitOperation(operation, this.operationTimeoutMs, "create");
+      machineId = done.machineId ?? machineId;
+      const id = machineId;
+      if (!id) throw new Error(`instabox create operation ${operation.id} succeeded without a machineId`);
+      await this.waitForMachineReady(id, this.machineReadyTimeoutMs, "become ready");
+      await this.prepareHomeUser(id);
+      return id;
+    } catch (err) {
+      if (err instanceof InstaBoxOperationError) machineId = err.operation.machineId ?? machineId;
+      // The caller never learns this id, so nothing else would clean the machine up promptly.
+      if (machineId) await this.delete(machineId).catch(() => {});
+      throw withSpecNotAllowedHint(err);
+    }
   }
 
   async info(id: string): Promise<SandboxInfo> {
@@ -564,6 +657,67 @@ export class InstaBoxProvider implements SandboxProvider {
     await this.waitOperation(op, this.operationTimeoutMs, `suspend ${id}`, opts?.signal);
   }
 
+  private isUpgradeSpec(current: { vcpus?: number; memMiB?: number }, spec: InstaBoxSizeSpec): boolean {
+    const vcpus = current.vcpus ?? 0;
+    const memMiB = current.memMiB ?? 0;
+    return spec.vcpus >= vcpus && spec.memMiB >= memMiB && (spec.vcpus > vcpus || spec.memMiB > memMiB);
+  }
+
+  /**
+   * Normal wakes pass the sandbox's recorded size; auto-upsize is the caller that changes it.
+   * The create-time metadata distinguishes those two cases for machines restored from a size-locked
+   * snapshot. Older machines without that metadata use the safe direction heuristic: only an actual
+   * upgrade may discard suspended memory; sideways/smaller mismatches boot with memory preserved.
+   */
+  private async machineUsesSizeLockedSnapshot(m: InstaBoxMachine): Promise<boolean> {
+    const recorded = m.metadata?.[SIZE_LOCKED_METADATA_KEY];
+    if (recorded === "1") return true;
+    if (recorded === "0") return false;
+    const snapshotId = m.snapshot?.id;
+    if (!snapshotId) return false;
+    try {
+      const res = await this.request<InstaBoxSnapshot>("GET", `/snapshots/${encodeURIComponent(snapshotId)}`);
+      return res.data?.sizeLocked === true;
+    } catch {
+      // If the source snapshot was deleted or cannot be read, prefer memory preservation over data loss.
+      return true;
+    }
+  }
+
+  private async shouldResizeSuspended(m: InstaBoxMachine, size: string, spec: InstaBoxSizeSpec): Promise<boolean> {
+    const currentSpec = m.spec ?? {};
+    if (currentSpec.vcpus === spec.vcpus && currentSpec.memMiB === spec.memMiB) return false;
+    if (!this.isUpgradeSpec(currentSpec, spec)) return false;
+    const originalSize = m.metadata?.[SIZE_METADATA_KEY];
+    const explicitChange = originalSize ? originalSize !== size : true;
+    // A size-locked restore has exactly one legal spec. A routine wake whose configured size differs
+    // must resume its memory image as-is. An explicit upsize is rejected before memory is discarded.
+    if (await this.machineUsesSizeLockedSnapshot(m)) {
+      if (originalSize && explicitChange) {
+        throw new Error(`instabox machine ${m.id} was restored from a size-locked snapshot and cannot be resized to "${size}"`);
+      }
+      return false;
+    }
+    return explicitChange;
+  }
+
+  private async startStoppedMachine(
+    id: string,
+    startBody: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    try {
+      const op = await this.lifecyclePost(id, "start", startBody, this.operationTimeoutMs, signal);
+      await this.waitOperation(op, this.operationTimeoutMs, `start ${id}`, signal);
+    } catch (err) {
+      if (Object.keys(startBody).length === 0 || !isSpecNotAllowedError(err)) throw err;
+      // A size the plan rejects must never wedge the VM stopped. Boot it at its current spec instead.
+      const fallback = await this.lifecyclePost(id, "start", {}, this.operationTimeoutMs, signal);
+      await this.waitOperation(fallback, this.operationTimeoutMs, `start ${id} at its current size`, signal);
+    }
+    await this.waitForMachineReady(id, this.machineReadyTimeoutMs, `start ${id}`, signal);
+  }
+
   async resume(id: string, size: string, opts?: { signal?: AbortSignal }): Promise<ResumeResult> {
     const m = await this.getMachine(id, opts);
     if (!m || m.state === "deleted" || m.state === "deleting" || m.state === "error") return "data_expired";
@@ -572,6 +726,7 @@ export class InstaBoxProvider implements SandboxProvider {
     const sizeDiffers = currentSpec.vcpus !== spec.vcpus || currentSpec.memMiB !== spec.memMiB;
 
     if (m.state === "running") {
+      if (!this.machineReady(m)) await this.waitForMachineReady(id, this.machineReadyTimeoutMs, `resume ${id}`, opts?.signal);
       return "resumed";
     }
 
@@ -595,12 +750,13 @@ export class InstaBoxProvider implements SandboxProvider {
     }
 
     if (m.state === "suspended") {
-      if (sizeDiffers) {
-        // InstaBox cannot resize while memory is suspended. Discard only memory/processes;
-        // disk state remains, then perform the resize as part of `start`.
+      if (await this.shouldResizeSuspended(m, size, spec)) {
+        // Only an explicit upgrade may discard memory. The resize needs a stopped machine; disk state remains.
         const stopOp = await this.lifecyclePost(id, "stop", { discardMemory: true }, this.operationTimeoutMs, opts?.signal);
         await this.waitOperation(stopOp, this.operationTimeoutMs, `stop suspended ${id}`, opts?.signal);
       } else {
+        // A normal wake must preserve the suspended memory image even when the recorded logical size
+        // differs from a size-locked snapshot's actual spec.
         const op = await this.lifecyclePost(id, "resume", {}, this.operationTimeoutMs, opts?.signal);
         await this.waitOperation(op, this.operationTimeoutMs, `resume ${id}`, opts?.signal);
         await this.waitForMachineReady(id, this.machineReadyTimeoutMs, `resume ${id}`, opts?.signal);
@@ -610,52 +766,83 @@ export class InstaBoxProvider implements SandboxProvider {
 
     const latest = await this.getMachine(id, opts);
     if (!latest || latest.state === "deleted" || latest.state === "deleting" || latest.state === "error") return "data_expired";
+    if (latest.state === "suspended") return this.resume(id, size, opts);
     if (latest.state !== "stopped") {
       await this.waitForMachineReady(id, this.machineReadyTimeoutMs, `resume ${id}`, opts?.signal);
       return "resumed";
     }
     const startBody: Record<string, unknown> = {};
     if (sizeDiffers) {
-      startBody.vcpus = spec.vcpus;
-      startBody.memMiB = spec.memMiB;
+      const locked = await this.machineUsesSizeLockedSnapshot(m);
+      const originalSize = m.metadata?.[SIZE_METADATA_KEY];
+      if (locked && originalSize && originalSize !== size) {
+        throw new Error(`instabox machine ${m.id} was restored from a size-locked snapshot and cannot be resized to "${size}"`);
+      }
+      if (!locked) {
+        startBody.vcpus = spec.vcpus;
+        startBody.memMiB = spec.memMiB;
+      }
     }
-    const op = await this.lifecyclePost(id, "start", startBody, this.operationTimeoutMs, opts?.signal);
-    await this.waitOperation(op, this.operationTimeoutMs, `start ${id}`, opts?.signal);
-    await this.waitForMachineReady(id, this.machineReadyTimeoutMs, `start ${id}`, opts?.signal);
+    await this.startStoppedMachine(id, startBody, opts?.signal);
     return "resumed";
   }
 
   async saveSnapshot(id: string, name: string, opts?: { signal?: AbortSignal }): Promise<void> {
-    // InstaBox snapshot names are unique. Mirror Boat's save semantics by replacing an
-    // existing snapshot of the same name before creating the refreshed one.
-    const existing = (await this.listSnapshotObjects(opts)).filter((s) => s.name === name);
-    for (const snap of existing) {
-      this.invalidateSnapshotCache();
-      await this.requestIdempotent("DELETE", `/snapshots/${encodeURIComponent(snap.id)}`, {
-        headers: {
-          "X-Confirm-Delete": snap.id,
-        },
-        allowStatuses: [404],
-        signal: opts?.signal,
-      });
+    validateInstaBoxSnapshotName(name);
+    const source = await this.waitSnapshotSourceState(id, opts?.signal);
+    let restoreSuspended = false;
+    if (source.state === "suspended") {
+      // The API documents snapshots of running or stopped machines, not paused ones. Resume with
+      // memory intact, take a live snapshot, then put the machine back to sleep.
+      const op = await this.lifecyclePost(id, "resume", {}, this.operationTimeoutMs, opts?.signal);
+      await this.waitOperation(op, this.operationTimeoutMs, `resume ${id} for snapshot`, opts?.signal);
+      await this.waitForMachineReady(id, this.machineReadyTimeoutMs, `resume ${id} for snapshot`, opts?.signal);
+      restoreSuspended = true;
     }
 
-    const res = await this.requestIdempotent<InstaBoxSnapshot>("POST", `/machines/${encodeURIComponent(id)}/snapshots`, {
-      body: { name },
-      timeoutMs: 60_000,
-      signal: opts?.signal,
-    });
-    const snap = res.data;
-    if (!snap?.id) throw new Error("instabox snapshot create returned no snapshot");
-    const ready = await this.waitSnapshotReady(snap.id, this.snapshotTimeoutMs, opts?.signal);
-    this.invalidateSnapshotCache();
-    if (ready.name !== name) throw new Error(`instabox snapshot name mismatch: wanted ${name}, got ${ready.name}`);
+    try {
+      // InstaBox snapshot names are immutable and unique. Build the replacement under a versioned
+      // name first; the previously good logical snapshot is deleted only after the new one is ready.
+      const existing = await this.listSnapshotObjects(opts);
+      const versionedName = `${name}--${Date.now().toString(36)}-${randomBytes(2).toString("hex")}`;
+      const res = await this.requestIdempotent<InstaBoxSnapshot>("POST", `/machines/${encodeURIComponent(id)}/snapshots`, {
+        body: { name: versionedName },
+        timeoutMs: 60_000,
+        signal: opts?.signal,
+      });
+      const snap = res.data;
+      if (!snap?.id) throw new Error("instabox snapshot create returned no snapshot");
+      const ready = await this.waitSnapshotReady(snap.id, this.snapshotTimeoutMs, opts?.signal);
+      this.invalidateSnapshotCache();
+      if (ready.name !== versionedName) throw new Error(`instabox snapshot name mismatch: wanted ${versionedName}, got ${ready.name}`);
+
+      const stale = existing.filter((s) => s.id !== snap.id && logicalSnapshotName(s.name) === name);
+      for (const old of stale) {
+        await this.requestIdempotent("DELETE", `/snapshots/${encodeURIComponent(old.id)}`, {
+          headers: {
+            "X-Confirm-Delete": old.id,
+          },
+          allowStatuses: [404],
+          signal: opts?.signal,
+        });
+      }
+      this.invalidateSnapshotCache();
+    } finally {
+      if (restoreSuspended) {
+        const op = await this.lifecyclePost(id, "suspend", {}, this.operationTimeoutMs).catch(() => null);
+        if (op) await this.waitOperation(op, this.operationTimeoutMs, `re-suspend ${id}`).catch(() => {});
+      }
+    }
   }
 
   async listSnapshots(): Promise<string[]> {
     if (this.snapshotCache && this.snapshotCache.expiresAt > Date.now()) return [...this.snapshotCache.names];
     const snapshots = await this.listSnapshotObjects();
-    const names = snapshots.filter((s) => s.status === "ready").map((s) => s.name).sort();
+    const logical = new Set<string>();
+    for (const snap of snapshots) {
+      if (snap.status === "ready") logical.add(logicalSnapshotName(snap.name));
+    }
+    const names = [...logical].sort();
     this.snapshotCache = { expiresAt: Date.now() + 60_000, names };
     return [...names];
   }
@@ -665,6 +852,19 @@ export class InstaBoxProvider implements SandboxProvider {
       throw new Error(`instabox public ports must be integers in [1024, 65535], got ${port}`);
     }
     const access = opts?.visibility ?? this.portAccess;
+    const flightKey = `${id}:${port}:${access}`;
+    const existing = this.exposePortFlights.get(flightKey);
+    if (existing) return existing;
+    const flight = this.doExposePort(id, port, access);
+    this.exposePortFlights.set(flightKey, flight);
+    try {
+      return await flight;
+    } finally {
+      if (this.exposePortFlights.get(flightKey) === flight) this.exposePortFlights.delete(flightKey);
+    }
+  }
+
+  private async doExposePort(id: string, port: number, access: "private" | "public"): Promise<ExposedEndpoint> {
     const path = `/machines/${encodeURIComponent(id)}/ports`;
     const publish = (rotateToken?: boolean) =>
       this.request<InstaBoxPort>("POST", path, {
@@ -682,13 +882,17 @@ export class InstaBoxProvider implements SandboxProvider {
       return { url };
     }
 
+    const gate = (token: string): ExposedEndpoint => ({
+      url,
+      headers: { Cookie: `${INSTABOX_PORT_COOKIE}=${token}` },
+    });
     const cached = this.privatePortTokens.get(cacheKey);
     if (first.token) {
       this.privatePortTokens.set(cacheKey, { id: first.id, url, token: first.token });
-      return { url, headers: { Authorization: `Bearer ${first.token}` } };
+      return gate(first.token);
     }
     if (cached?.url === url && (!first.id || !cached.id || cached.id === first.id)) {
-      return { url, headers: { Authorization: `Bearer ${cached.token}` } };
+      return gate(cached.token);
     }
 
     // InstaBox only reveals a private port token at creation or rotation. On a cold process
@@ -697,29 +901,46 @@ export class InstaBoxProvider implements SandboxProvider {
     if (!rotated?.token) throw new Error(`instabox private port ${port} on ${id} did not return a rotated token`);
     const rotatedUrl = (rotated.url || first.url).replace(/\/+$/, "");
     this.privatePortTokens.set(cacheKey, { id: rotated.id, url: rotatedUrl, token: rotated.token });
-    return { url: rotatedUrl, headers: { Authorization: `Bearer ${rotated.token}` } };
+    return {
+      url: rotatedUrl,
+      headers: { Cookie: `${INSTABOX_PORT_COOKIE}=${rotated.token}` },
+    };
   }
 
   // -------------------------------------------------------------- Exec
 
   private async rawExec(id: string, script: string, timeoutSecs: number, signal?: AbortSignal): Promise<ExecResult> {
     const timeoutSeconds = Math.max(1, Math.min(MAX_DIRECT_EXEC_TIMEOUT_SECS, Math.ceil(timeoutSecs)));
+    const path = `/machines/${encodeURIComponent(id)}/exec`;
     const res = await this.request<{
       stdout?: string;
       stderr?: string;
       exitCode?: number | null;
       timedOut?: boolean;
-    }>("POST", `/machines/${encodeURIComponent(id)}/exec`, {
+      truncated?: boolean;
+      error?: unknown;
+      status?: number;
+    }>("POST", path, {
       body: { cmd: script, timeoutSeconds },
+      headers: { "X-Instabox-Exec-Keepalive": "1" },
       timeoutMs: (timeoutSeconds + 30) * 1000,
       signal,
-      redactBody: true,
     });
     const data = res.data;
+    if (data?.error !== undefined) {
+      throw this.parseError(typeof data.status === "number" ? data.status : 500, JSON.stringify({ error: data.error }), "POST", path, res.headers);
+    }
+    const notes: string[] = [];
+    if (data?.timedOut === true) notes.push(`[instabox] command timed out after ${timeoutSeconds}s`);
+    if (data?.truncated === true) notes.push("[instabox] stdout or stderr exceeded InstaBox's 1 MiB response cap and was truncated");
+    let stderr = data?.stderr ?? "";
+    if (notes.length > 0) stderr = `${stderr}${stderr.endsWith("\n") || !stderr ? "" : "\n"}${notes.join("\n")}`;
     return {
       exitCode: data?.exitCode ?? null,
       stdout: data?.stdout ?? "",
-      stderr: data?.stderr ?? "",
+      stderr,
+      ...(data?.timedOut !== undefined ? { timedOut: data.timedOut } : {}),
+      ...(data?.truncated !== undefined ? { truncated: data.truncated } : {}),
     };
   }
 
@@ -746,6 +967,7 @@ export class InstaBoxProvider implements SandboxProvider {
   private async detachedExec(id: string, script: string, timeoutSecs: number, signal?: AbortSignal): Promise<ExecResult> {
     const dir = `/tmp/t3s-exec-${randomBytes(8).toString("hex")}`;
     await this.uploadBytes(id, Buffer.from(script, "utf8"), `${dir}/script.sh`, { parents: true, mode: "0600", signal });
+    let killPromise: Promise<void> | null = null;
     const kill = async () => {
       await this.rawExec(
         id,
@@ -753,6 +975,15 @@ export class InstaBoxProvider implements SandboxProvider {
         30,
       ).catch(() => {});
     };
+    const startKill = () => {
+      killPromise ??= kill();
+      return killPromise;
+    };
+    const onAbort = () => {
+      void startKill();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
     try {
       const inner =
         `bash -l ${dir}/script.sh >${dir}/stdout 2>${dir}/stderr </dev/null; ` +
@@ -766,11 +997,16 @@ export class InstaBoxProvider implements SandboxProvider {
       const pollMs = Math.max(this.pollIntervalMs, 3_000);
       const deadline = Date.now() + (timeoutSecs + 30) * 1000;
       for (;;) {
-        if (signal?.aborted) {
-          await kill();
-          throw new DOMException("Aborted", "AbortError");
+        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        let probe: ExecResult;
+        try {
+          probe = await this.rawExec(id, `cat ${dir}/rc 2>/dev/null || true`, 30, signal);
+        } catch (err) {
+          if (signal?.aborted) throw err;
+          if (!isTransientExecPollError(err) || Date.now() >= deadline) throw err;
+          await this.sleepWithAbort(retryDelayMs(err, pollMs), signal);
+          continue;
         }
-        const probe = await this.rawExec(id, `cat ${dir}/rc 2>/dev/null || true`, 30, signal);
         const rcText = probe.stdout.trim();
         if (probe.exitCode === 0 && /^\d+$/.test(rcText)) {
           const stdout = (await this.rawExec(id, `tail -c 1048576 ${dir}/stdout 2>/dev/null || true`, 60, signal)).stdout;
@@ -778,15 +1014,49 @@ export class InstaBoxProvider implements SandboxProvider {
           return { exitCode: Number(rcText), stdout, stderr };
         }
         if (Date.now() >= deadline) {
-          await kill();
+          await startKill();
           const stderr = (await this.rawExec(id, `tail -c 4096 ${dir}/stderr 2>/dev/null || true`, 30).catch(() => ({ stdout: "" }))).stdout;
           return { exitCode: null, stdout: "", stderr: `${stderr}\n[instabox] command timed out after ${timeoutSecs}s` };
         }
-        await this.sleepImpl(pollMs);
+        await this.sleepWithAbort(pollMs, signal);
       }
+    } catch (err) {
+      // Once launch has been attempted, abandoning the exec must not leave a remote process running
+      // while its workdir is removed. The pid file may not exist yet; in that case the kill is a no-op.
+      await startKill();
+      if (signal?.aborted) {
+        if (err instanceof DOMException && err.name === "AbortError") throw err;
+        throw new DOMException("Aborted", "AbortError");
+      }
+      throw err;
     } finally {
+      signal?.removeEventListener("abort", onAbort);
+      // Never remove the workdir before a best-effort remote process-group kill has finished.
+      if (killPromise) await killPromise;
       await this.rawExec(id, `rm -rf ${dir}`, 30).catch(() => {});
     }
+  }
+
+  /** Sleep that observes aborts even when the poll interval implementation itself cannot be cancelled. */
+  private sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+    if (!signal) return this.sleepImpl(ms);
+    if (signal.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => signal.removeEventListener("abort", onAbort);
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn();
+      };
+      const onAbort = () => finish(() => reject(new DOMException("Aborted", "AbortError")));
+      signal.addEventListener("abort", onAbort, { once: true });
+      Promise.resolve(this.sleepImpl(ms)).then(
+        () => finish(resolve),
+        (err) => finish(() => reject(err)),
+      );
+    });
   }
 
   async execOk(id: string, script: string, timeoutSecs = 120, opts?: { signal?: AbortSignal }): Promise<string> {
@@ -851,6 +1121,124 @@ export class InstaBoxProvider implements SandboxProvider {
     mkdirSync(dirname(localPath), { recursive: true });
     writeFileSync(localPath, bytes, { mode: 0o600 });
   }
+}
+
+function validateInstaBoxBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new Error(`instabox baseUrl must be a valid URL, got ${JSON.stringify(raw)}`);
+  }
+  const localDev = url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1");
+  if (url.protocol !== "https:" && !localDev) {
+    throw new Error("instabox baseUrl must use https:// (http:// is allowed only for localhost/127.0.0.1)");
+  }
+  return trimmed;
+}
+
+function normalizeInstaBoxMachineName(name: string): string {
+  const normalized = name.trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(normalized)) {
+    throw new Error(`instabox sandbox name "${name}" is invalid: use 1-63 lowercase letters, digits or '-', starting with a letter or digit`);
+  }
+  return normalized;
+}
+
+function validateInstaBoxSnapshotName(name: string): void {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name) || /^(sn|im)_/.test(name)) {
+    throw new Error(`instabox snapshot name "${name}" is invalid: use 1-128 letters, digits, '.', '_' or '-', starting with a letter or digit`);
+  }
+  if (name.length > 113) {
+    throw new Error(`instabox snapshot name "${name}" is too long for atomic versioned replacement (maximum 113 characters)`);
+  }
+}
+
+function logicalSnapshotName(name: string): string {
+  const i = name.indexOf("--");
+  return i > 0 ? name.slice(0, i) : name;
+}
+
+function snapshotVersion(name: string): string {
+  const i = name.indexOf("--");
+  return i > 0 ? name.slice(i + 2) : "";
+}
+
+function snapshotRevision(version: string): number | null {
+  const first = version.split("-")[0] ?? "";
+  if (/^\d+$/.test(first)) return Number(first);
+  // This provider's generated revisions are millisecond base36 timestamps followed by random hex.
+  if (/^[0-9a-z]{7,9}$/.test(first) && /\d/.test(first)) {
+    const n = Number.parseInt(first, 36);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function compareSnapshots(a: InstaBoxSnapshot, b: InstaBoxSnapshot): number {
+  const at = Date.parse(a.createdAt ?? "");
+  const bt = Date.parse(b.createdAt ?? "");
+  const aHas = Number.isFinite(at);
+  const bHas = Number.isFinite(bt);
+  if (aHas && bHas && at !== bt) return at - bt;
+  if (aHas !== bHas) return aHas ? 1 : -1;
+  const av = snapshotVersion(a.name);
+  const bv = snapshotVersion(b.name);
+  const ar = snapshotRevision(av);
+  const br = snapshotRevision(bv);
+  if (ar !== null && br !== null && ar !== br) return ar - br;
+  if ((ar !== null) !== (br !== null)) return ar !== null ? 1 : -1;
+  if (av !== bv) return av < bv ? -1 : 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+function latestSnapshot(snapshots: InstaBoxSnapshot[]): InstaBoxSnapshot | undefined {
+  let latest: InstaBoxSnapshot | undefined;
+  for (const snap of snapshots) {
+    if (!latest || compareSnapshots(latest, snap) < 0) latest = snap;
+  }
+  return latest;
+}
+
+function parseRetryAfterHeader(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds > 0) return Math.ceil(seconds);
+  const date = Date.parse(value);
+  if (Number.isFinite(date)) return Math.max(1, Math.ceil((date - Date.now()) / 1000));
+  return undefined;
+}
+
+function retryDelayMs(err: unknown, fallbackMs: number): number {
+  if (err instanceof InstaBoxHttpError && err.status === 429 && err.retryAfterSeconds) {
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(1, Math.ceil(err.retryAfterSeconds * 1000)));
+  }
+  return fallbackMs;
+}
+
+function specNotAllowedHint(): string {
+  return " InstaBox rejected the requested machine spec. The free plan supports only 4 vCPU / 8192 MiB; upgrade the workspace or adjust provider.sizeMap.";
+}
+
+function withSpecNotAllowedHint(err: unknown): unknown {
+  if (!isSpecNotAllowedError(err) || !(err instanceof Error)) return err;
+  return new Error(`${err.message}${specNotAllowedHint()}`);
+}
+
+function isSpecNotAllowedError(err: unknown): boolean {
+  if (err instanceof InstaBoxHttpError) {
+    return (err.status === 400 || err.status === 403) && err.code === "spec_not_allowed";
+  }
+  if (err instanceof InstaBoxOperationError) {
+    return err.operation.error?.code === "spec_not_allowed";
+  }
+  return err instanceof Error && err.message.includes("spec_not_allowed");
+}
+
+function isTransientExecPollError(err: unknown): boolean {
+  if (err instanceof TypeError) return true;
+  return err instanceof InstaBoxHttpError && (err.status === 429 || err.status === 502 || err.status === 503 || err.status === 504);
 }
 
 function isRetryableMutationError(err: unknown): boolean {

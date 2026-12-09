@@ -39,6 +39,7 @@ import {
   hasAnyLlmProxy,
   resolveAutoKillRunawayConfig,
   resolveAutoUpsizeConfig,
+  resolveProviderPortVisibility,
   resolveVmHealthThresholds,
   type ProjectConfig,
   type ProjectKlavConfig,
@@ -1348,7 +1349,7 @@ export class HubServer {
       this.portGateway = new HubPortGateway({
         domain: this.config.domain,
         signingSecret: this.config.controlSecret,
-        exposePort: (sandboxId, port) => this.boat.exposePort(sandboxId, port, { visibility: this.config.boat.hostVisibility }),
+        exposePort: (sandboxId, port) => this.boat.exposePort(sandboxId, port, { visibility: resolveProviderPortVisibility(this.config) }),
         isSandboxRunning: (sandboxId) => {
           const sb = this.state.getHubSandbox(sandboxId);
           return sb?.phase === "running" && !this.destroyingSandboxes.has(sandboxId) && !this.inFlightSleeps.has(sandboxId);
@@ -6757,7 +6758,7 @@ export class HubServer {
 
       emitStage("agent", `Connecting live stream to VM ${sandboxId}...`, 90);
       const endpoint = await this.boat.exposePort(sandboxId, 3773, {
-        visibility: this.config.boat.hostVisibility,
+        visibility: resolveProviderPortVisibility(this.config),
       });
       const vmProjectId = await ensureT3Project(
         endpoint.url,
@@ -7082,7 +7083,7 @@ export class HubServer {
 
       step = "expose-port";
       const endpoint = await this.boat.exposePort(sandboxId, 3773, {
-        visibility: this.config.boat.hostVisibility,
+        visibility: resolveProviderPortVisibility(this.config),
       });
       const now = new Date().toISOString();
       const updated = this.state.updateHubSandbox(sandboxId, (s) => {
@@ -7814,7 +7815,7 @@ export class HubServer {
       }
       if (!this.relayRepairAllowed(sandboxId)) return false;
       const endpoint = await Promise.race([
-        this.boat.exposePort(sandboxId, 3773, { visibility: this.config.boat.hostVisibility }),
+        this.boat.exposePort(sandboxId, 3773, { visibility: resolveProviderPortVisibility(this.config) }),
         timeout,
       ]);
       // A sleep or destroy may have started meanwhile; it owns the bridge now
