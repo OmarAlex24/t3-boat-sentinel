@@ -283,11 +283,11 @@ interface HubInternals {
 
 const ON: HubSharedPeerLinksConfig = { enabled: true, allowLoopback: true };
 
-function makeHub(sharing: HubSharedPeerLinksConfig | undefined = ON, opts: { rateLimiter?: AuthRateLimiter; dir?: string } = {}) {
+function makeHub(sharing: HubSharedPeerLinksConfig | undefined = ON, opts: { rateLimiter?: AuthRateLimiter; dir?: string; pairingOrigin?: string } = {}) {
   const cfg = makeConfig(opts.dir ?? tempDir(), sharing);
   const state = new StateStore(cfg.stateDir, cfg);
   const provider = new FakeProvider();
-  const hub = new HubServer(cfg, state, provider, new LifecycleManager(cfg, state, provider), undefined, opts.rateLimiter);
+  const hub = new HubServer(cfg, state, provider, new LifecycleManager(cfg, state, provider), undefined, opts.rateLimiter, { pairingOrigin: opts.pairingOrigin });
   cleanups.push(() => hub.stop());
   const hubId = state.ensureHub("Cloud", ["app"]).environmentId;
   const internals = hub as unknown as HubInternals;
@@ -347,7 +347,7 @@ function addVm(h: Hub, sandboxId: string, overrides: Partial<HubSandboxRecord> =
 const settled = (h: Hub) => Promise.all([...h.vms.keys()].map((id) => h.shared.connect(id)));
 
 /** A Hub linked to `peer`, with VMs `sb-1` and `sb-2` linked through it. */
-async function linked(opts: { access?: string; rateLimiter?: AuthRateLimiter; dir?: string } = {}) {
+async function linked(opts: { access?: string; rateLimiter?: AuthRateLimiter; dir?: string; pairingOrigin?: string } = {}) {
   const peer = new FakePeer();
   const h = makeHub(ON, opts);
   const one = addVm(h, "sb-1");
@@ -655,8 +655,8 @@ describe("what ends it", () => {
     return reader;
   };
 
-  test("sleep: that VM's token and open stream at once, no other's; its next wake brings a new token", async () => {
-    const h = await linked();
+  test.each([undefined, "https://relay.example.test:8443"])("sleep ends only that VM's token and stream, its next wake renews via %s", async (pairingOrigin) => {
+    const h = await linked({ pairingOrigin });
     const old = h.tokenOf(h.one);
     const [mine, other] = [await openStream(h, h.one), await openStream(h, h.two)];
     await h.hub.sleepHubSandbox("sb-1");
@@ -673,7 +673,7 @@ describe("what ends it", () => {
     const woken = h.vms.get("sb-1")!;
     expect(h.tokenOf(woken)).not.toBe(old);
     expect([await mcpStatus(h, woken, h.tokenOf(woken)), await mcpStatus(h, woken, old)]).toEqual([200, 503]);
-    expect(h.provider.bootSecrets.at(-1)!.sharedPeers).toEqual({ basePort: SHARED_PEER_PORT_BASE, count: SHARED_PEER_SLOTS, origin: `https://${HUB_HOST}` });
+    expect(h.provider.bootSecrets.at(-1)!.sharedPeers).toEqual({ basePort: SHARED_PEER_PORT_BASE, count: SHARED_PEER_SLOTS, origin: pairingOrigin ?? `https://${HUB_HOST}` });
     await other.cancel();
   });
 

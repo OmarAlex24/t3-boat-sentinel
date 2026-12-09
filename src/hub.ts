@@ -1595,14 +1595,15 @@ export class HubServer {
     private readonly lifecycle: LifecycleManager,
     private readonly klav?: KlavClient,
     private readonly rateLimiter?: AuthRateLimiter,
-    opts: {
+    private readonly options: {
       previewSlugSalt?: string;
       envId?: string;
+      pairingOrigin?: string;
       findSharedProjectTemplate?: SharedProjectTemplateLookup;
     } = {},
   ) {
     this.boat = asSandboxProvider(provider);
-    this.findSharedProjectTemplate = opts.findSharedProjectTemplate;
+    this.findSharedProjectTemplate = options.findSharedProjectTemplate;
     this.devinAuthCallbacks = new DevinAuthCallbackBook((instanceId) => this.lifecycle.providerSessions.isDevinAcpInstance(instanceId));
     this.lifecycle.providerSessions.addForgetHook((instanceId) => this.purgeProviderSessionFromRunningVms(instanceId));
     this.lifecycle.providerSessions.addCaptureHook((instanceId, sourceSandboxId, opts) =>
@@ -1636,8 +1637,8 @@ export class HubServer {
         bootstrapHost: this.config.hub?.host,
         edgeWorkerHost: previewCfg.edgeWorkerHost,
         edgeWorkerSecret: previewCfg.edgeWorkerSecret,
-        slugSalt: opts.previewSlugSalt,
-        envId: opts.envId,
+        slugSalt: options.previewSlugSalt,
+        envId: options.envId,
       });
     }
     this.shellStore = new HubShellStore(config.stateDir, (threadId) => this.keepsStoredShell(threadId));
@@ -2780,7 +2781,7 @@ export class HubServer {
   createPairingLink(): { url: string; code: string; expiresAt: string } {
     if (!this.config.hub) throw new Error("Hub is not configured in sentinel.yaml");
     const { code, expiresAt } = this.auth.newPairingCode();
-    const url = `https://${this.config.hub.host}/pair#token=${encodeURIComponent(code)}`;
+    const url = `${this.publicOrigin}/pair#token=${encodeURIComponent(code)}`;
     return { url, code, expiresAt };
   }
 
@@ -2802,6 +2803,10 @@ export class HubServer {
     });
     console.log(`[hub] minted machine Bearer token for "${cleanLabel}" (clientId=${clientId})`);
     return { clientId, token, label: cleanLabel, pairedAt };
+  }
+
+  get publicOrigin(): string {
+    return this.options.pairingOrigin ?? `https://${this.config.hub!.host}`;
   }
 
   getAuth(): SlotAuth {
@@ -3133,7 +3138,7 @@ export class HubServer {
     };
   }
 
-  async handleHttp(req: Request, server: WebSocketUpgradeServer<HubSocketData>): Promise<Response | undefined> {
+  async handleHttp(req: Request, server: WebSocketUpgradeServer<HubSocketData>, origin?: string): Promise<Response | undefined> {
     if (req.method === "OPTIONS") {
       return withCors(new Response(null, { status: 204 }));
     }
@@ -3158,9 +3163,9 @@ export class HubServer {
     if (req.headers.has(SELF_LINK_HEADER)) return this.selfLink.handleHttp(req, url);
     if (req.headers.has(SHARED_PEER_HEADER)) return this.sharedPeers.handleHttp(req, url);
     if (path === "/mcp" || path === "/mcp/") {
-      return this.mcp.handleHttp(req);
+      return this.mcp.handleHttp(req, origin);
     }
-    const mcpOAuthResponse = await this.mcpOAuth.handleHttp(req, url);
+    const mcpOAuthResponse = await this.mcpOAuth.handleHttp(req, url, origin);
     if (mcpOAuthResponse) {
       return withCors(mcpOAuthResponse);
     }
@@ -8143,8 +8148,8 @@ export class HubServer {
         autoUpsize: this.autoUpsizeConfigForSize(projectKey, size),
         autoKillRunaway,
         autoGrowDisk,
-        ...(selfLinked ? { selfLink: this.selfLink.forwarderConfig() } : {}),
-        ...(sharesPeers ? { sharedPeers: this.sharedPeers.forwarderConfig() } : {}),
+        ...(selfLinked ? { selfLink: this.selfLink.forwarderConfig(this.publicOrigin) } : {}),
+        ...(sharesPeers ? { sharedPeers: this.sharedPeers.forwarderConfig(this.publicOrigin) } : {}),
         installDevinAuthOpener: true,
         ...(klavTask ? { beforeBoot: klavTask } : {}),
       });
@@ -8578,8 +8583,8 @@ export class HubServer {
           autoUpsize: !current.upsizedAt && resolvedAutoUpsize && resolvedAutoUpsize.to !== current.size ? resolvedAutoUpsize : null,
           autoKillRunaway: resolvedAutoKillRunaway,
           autoGrowDisk: resolvedAutoGrowDisk,
-          ...(selfLinked ? { selfLink: this.selfLink.forwarderConfig() } : {}),
-          ...(sharesPeers ? { sharedPeers: this.sharedPeers.forwarderConfig() } : {}),
+          ...(selfLinked ? { selfLink: this.selfLink.forwarderConfig(this.publicOrigin) } : {}),
+          ...(sharesPeers ? { sharedPeers: this.sharedPeers.forwarderConfig(this.publicOrigin) } : {}),
           installDevinAuthOpener: true,
           skipSyncDirs: true,
           injectProviderSessions: true,

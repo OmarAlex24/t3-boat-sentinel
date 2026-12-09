@@ -146,8 +146,8 @@ export class HubSelfLink {
   }
 
   /** What the VM's watchdog needs to run the forwarder (no secret). */
-  forwarderConfig(): { port: number; origin: string } {
-    return { port: SELF_LINK_PORT, origin: `https://${this.deps.config.hub!.host}` };
+  forwarderConfig(origin: string): { port: number; origin: string } {
+    return { port: SELF_LINK_PORT, origin };
   }
 
   /** The record of a VM that was given the forwarder and has no token yet. */

@@ -229,11 +229,11 @@ interface HubInternals {
   buildAuthAccessSnapshot(clientId: string): { payload: { clientSessions: unknown[]; pairingLinks: unknown[] } };
 }
 
-function makeHub(selfLink?: HubSelfLinkConfig, opts: { rateLimiter?: AuthRateLimiter; dir?: string } = {}) {
+function makeHub(selfLink?: HubSelfLinkConfig, opts: { rateLimiter?: AuthRateLimiter; dir?: string; pairingOrigin?: string } = {}) {
   const cfg = makeConfig(opts.dir ?? tempDir(), selfLink);
   const state = new StateStore(cfg.stateDir, cfg);
   const provider = new FakeProvider();
-  const hub = new HubServer(cfg, state, provider, new LifecycleManager(cfg, state, provider), undefined, opts.rateLimiter);
+  const hub = new HubServer(cfg, state, provider, new LifecycleManager(cfg, state, provider), undefined, opts.rateLimiter, { pairingOrigin: opts.pairingOrigin });
   cleanups.push(() => hub.stop());
   const hubId = state.ensureHub("Cloud", Object.keys(cfg.projects)).environmentId;
   const internals = hub as unknown as HubInternals;
@@ -503,8 +503,8 @@ describe("a linked chat VM", () => {
 });
 
 describe("a self-link token's life", () => {
-  test("ends with the sleep, comes back new with the wake, and the old one is told to retry, never let in", async () => {
-    const h = makeHub({ enabled: true });
+  test.each([undefined, "https://relay.example.test:8443"])("renews the self-link on wake and forwards to the Hub with pairing origin %s", async (pairingOrigin) => {
+    const h = makeHub({ enabled: true }, { pairingOrigin });
     const first = (await linkedVm(h)).token;
     await h.hub.sleepHubSandbox("sb-1", { reason: "test" });
     expect(h.state.getHubSandbox("sb-1")).toMatchObject({ phase: "sleeping", selfLink: { tokenHash: null } });
@@ -517,7 +517,7 @@ describe("a self-link token's life", () => {
     const second = h.vms.get("sb-1")!.token;
     expect(second).not.toBe(first);
     expect([await listStatus(h, first), await listStatus(h, second)]).toEqual([503, 200]);
-    expect(h.provider.bootSecrets.at(-1)!.selfLink).toEqual({ port: SELF_LINK_PORT, origin: `https://${HUB_HOST}` });
+    expect(h.provider.bootSecrets.at(-1)!.selfLink).toEqual({ port: SELF_LINK_PORT, origin: pairingOrigin ?? `https://${HUB_HOST}` });
   });
 
   test("ends with the VM's deletion, already while it is being deleted", async () => {
