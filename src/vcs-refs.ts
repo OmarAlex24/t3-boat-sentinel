@@ -41,8 +41,9 @@ export function templateVcsRefs(value: unknown): Record<string, unknown> | null 
 }
 
 /**
- * `vcs.listRefs` for a project no VM has listed yet: its default branch and that branch on
- * `origin` when the bake recorded it, else no refs (never a guessed `main`).
+ * `vcs.listRefs` for a project no VM has listed yet: the supplied default branch and that branch on
+ * `origin`. Callers pass a recorded branch when one exists, or the conventional `main` for a remote-backed
+ * project whose refs have never been cached, so T3's ref picker is not empty before the first bake/boot.
  */
 export function fallbackVcsRefs(defaultBranch: string | null, hasRemote: boolean): Record<string, unknown> {
   const refs = defaultBranch

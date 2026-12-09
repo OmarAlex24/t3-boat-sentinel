@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SandboxProvider } from "./providers/types.ts";
-import { resolveKlavLlmRouting, type KlavGlobalConfig, type ProjectKlavConfig } from "./config.ts";
+import { KLAV_DEFAULT_GIT_HOSTS, resolveKlavRouting, type KlavGlobalConfig, type ProjectKlavConfig } from "./config.ts";
 
 export type KlavSandboxTransport = Pick<SandboxProvider, "upload" | "execOk">;
 
@@ -80,6 +80,29 @@ export function buildKlavSystemdEnvCommand(envShPath: string, envSystemdPath: st
     `klav_base_path="$(systemctl --user show-environment 2>/dev/null | sed -n 's/^PATH=//p' || true)"`,
     `sed -E "s/^export //; s/'//g" ${envShPath} | KLAV_BASE_PATH="\${klav_base_path:-$PATH}" awk ${shellQuote(awkScript)} > ${envSystemdPath}`,
   ].join("\n");
+}
+
+/** `git config` lines that send each configured HTTPS Git host through this sandbox's Klav profile. */
+export function buildKlavGitInsteadOfCommands(gitProfile: string, gitHosts: readonly string[] = KLAV_DEFAULT_GIT_HOSTS): string[] {
+  return gitHosts.map((host, index) => {
+    const add = index === 0 ? "" : "--add ";
+    return `git config --global ${add}url."http://127.0.0.1:${KLAV_FORWARD_PORT}/${gitProfile}/".insteadOf "https://${host}/"`;
+  });
+}
+
+/** Best-effort removal of the temporary Git proxy inside a bake VM before its snapshot is taken. */
+export function buildKlavGitProxyCleanupScript(): string {
+  return [
+    "if command -v klav-forward >/dev/null 2>&1; then if command -v timeout >/dev/null 2>&1; then timeout 20 klav-forward down >/dev/null 2>&1 || true; else klav-forward down >/dev/null 2>&1 || true; fi; fi",
+    `klav_git_keys="$(git config --global --get-regexp '^url[.]http://127[.]0[.]0[.]1:${KLAV_FORWARD_PORT}/.*[.]insteadof$' 2>/dev/null || true)"; if [ -n "$klav_git_keys" ]; then printf '%s\n' "$klav_git_keys" | while read -r key _value; do git config --global --unset-all "$key" >/dev/null 2>&1 || true; done; fi`,
+  ].join("\n");
+}
+
+function setupLinesWithGitProxy(setupLines: readonly string[], gitCommands: readonly string[]): string[] {
+  if (gitCommands.length === 0) return [...setupLines];
+  const upIndex = setupLines.findIndex((line) => line.trim().startsWith("klav-forward up --daemon"));
+  if (upIndex < 0) return [...setupLines, ...gitCommands];
+  return [...setupLines.slice(0, upIndex + 1), ...gitCommands, ...setupLines.slice(upIndex + 1)];
 }
 
 export function buildKlavT3McpMergeCommand(input: {
@@ -416,11 +439,11 @@ export class KlavCliProvider implements KlavClient {
     projectKlav: ProjectKlavConfig,
     remoteHome: string,
   ): Promise<KlavProvisionResult> {
-    const routing = resolveKlavLlmRouting(this.cfg, projectKlav);
+    const routing = resolveKlavRouting(this.cfg, projectKlav);
     const profiles = routing.profiles;
     if (profiles.length === 0) {
       throw new Error(
-        "Klav proxy mode requires at least one profile in `klav.profiles`/`project.klav.profiles` or an effective `anthropicProfile`/`openaiProfile`",
+        "Klav proxy mode requires at least one profile in `klav.profiles`/`project.klav.profiles` or an effective `anthropicProfile`/`openaiProfile`/`gitProfile`",
       );
     }
     const ttl = projectKlav.ttl ?? this.cfg.defaultTtl;
@@ -469,11 +492,14 @@ export class KlavCliProvider implements KlavClient {
 
       // Upload one-time package into tmpfs (/dev/shm), claim with klav-forward, and delete immediately!
       await boat.upload(sandboxId, pkgPath, "/dev/shm/klav-sandbox.pkg");
-      const setupLines = parsed.setup ?? [
-        "klav-forward down --if-other-package",
-        "klav-forward up --daemon",
-        'eval "$(klav-forward env)"',
-      ];
+      const setupLines = setupLinesWithGitProxy(
+        parsed.setup ?? [
+          "klav-forward down --if-other-package",
+          "klav-forward up --daemon",
+          'eval "$(klav-forward env)"',
+        ],
+        routing.gitProfile ? buildKlavGitInsteadOfCommands(routing.gitProfile, this.cfg.gitHosts ?? KLAV_DEFAULT_GIT_HOSTS) : [],
+      );
       const t3McpMerge = buildKlavT3McpMergeCommand({
         settingsPath: `${remoteHome}/.t3/userdata/settings.json`,
         statePath: `${remoteHome}/.klav-forward/t3-mcp-servers.json`,

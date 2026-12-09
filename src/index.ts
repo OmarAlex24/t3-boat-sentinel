@@ -24,11 +24,13 @@ import { LifecycleManager } from "./lifecycle.ts";
 import { LlmProxy, type SandboxTokenState } from "./llm-proxy.ts";
 import { createProviderSessionSharedState } from "./provider-sessions.ts";
 import { runStdioMcp } from "./mcp.ts";
+import { normalizeGitRemoteUrl } from "./repository-identity.ts";
 import { UpstreamMcpProxy } from "./mcp-proxy.ts";
 import { SlotProxy, type WsData } from "./proxy.ts";
 import { AuthRateLimiter, applySecurityHeaders } from "./security.ts";
 import { SelfUpdater, type CmdRunner } from "./self-update.ts";
 import type { WebSocketUpgradeServer } from "./ws-upgrade.ts";
+import { isVcsRefsResult } from "./vcs-refs.ts";
 import { StateStore } from "./state.ts";
 
 export type ServerWsData = WsData | HubSocketData | PortGatewayWsData;
@@ -119,6 +121,35 @@ export function createSentinelServer(
 
   const environments = new Map<string, EnvironmentRuntime>();
   const sharedState = createProviderSessionSharedState();
+  const normalizedRepoKey = (repo: string): string | null => {
+    try {
+      const normalized = normalizeGitRemoteUrl(repo).trim().toLowerCase();
+      return normalized || null;
+    } catch {
+      return null;
+    }
+  };
+  const findSharedProjectTemplate = (repo: string, selfId: string): { defaultBranch?: string | null; vcsRefs?: Record<string, unknown> } | undefined => {
+    const wanted = normalizedRepoKey(repo);
+    if (!wanted) return undefined;
+    for (const other of environments.values()) {
+      if (other.id === selfId) continue;
+      for (const [projectKey, project] of Object.entries(other.state.getAllProjects(other.config))) {
+        if (!project.repo || normalizedRepoKey(project.repo) !== wanted) continue;
+        const template = other.state.getHub()?.projectTemplates[projectKey];
+        if (!template) continue;
+        const vcsRefs = isVcsRefsResult(template.vcsRefs) ? (template.vcsRefs as Record<string, unknown>) : undefined;
+        const defaultBranch = typeof template.defaultBranch === "string" && template.defaultBranch.trim() ? template.defaultBranch : undefined;
+        if (vcsRefs || defaultBranch) {
+          return {
+            ...(defaultBranch ? { defaultBranch } : {}),
+            ...(vcsRefs ? { vcsRefs } : {}),
+          };
+        }
+      }
+    }
+    return undefined;
+  };
   const externalSandboxOwner = (selfId: string, sandbox: { id: string; name?: string }): boolean => {
     for (const other of environments.values()) {
       if (other.id === selfId) continue;
@@ -148,6 +179,7 @@ export function createSentinelServer(
       ? new HubServer(entry.config, state, provider, lifecycle, klav, rateLimiter, {
           previewSlugSalt: multiEnvironment ? entry.id : undefined,
           envId: multiEnvironment ? entry.id : undefined,
+          findSharedProjectTemplate: (repo) => findSharedProjectTemplate(repo, entry.id),
         })
       : undefined;
     environments.set(entry.id, {

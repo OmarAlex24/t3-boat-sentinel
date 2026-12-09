@@ -1319,6 +1319,7 @@ export class HubServer {
   private readonly settingsResyncs = new Set<string>();
 
   private readonly boat: SandboxProvider;
+  private readonly findSharedProjectTemplate?: (repo: string) => { defaultBranch?: string | null; vcsRefs?: Record<string, unknown> } | undefined;
   private readonly mcp: HubMcpHandler;
   private readonly mcpOAuth: HubMcpOAuthHandler;
   private authAccessRevision = 0;
@@ -1330,9 +1331,14 @@ export class HubServer {
     private readonly lifecycle: LifecycleManager,
     private readonly klav?: KlavClient,
     private readonly rateLimiter?: AuthRateLimiter,
-    opts: { previewSlugSalt?: string; envId?: string } = {},
+    opts: {
+      previewSlugSalt?: string;
+      envId?: string;
+      findSharedProjectTemplate?: (repo: string) => { defaultBranch?: string | null; vcsRefs?: Record<string, unknown> } | undefined;
+    } = {},
   ) {
     this.boat = asSandboxProvider(provider);
+    this.findSharedProjectTemplate = opts.findSharedProjectTemplate;
     this.devinAuthCallbacks = new DevinAuthCallbackBook((instanceId) => this.lifecycle.providerSessions.isDevinAcpInstance(instanceId));
     this.vmHealth = new VmHealthMonitor({ thresholds: resolveVmHealthThresholds(config) });
     this.initialConfigT3Version = config.t3.version;
@@ -6019,7 +6025,13 @@ export class HubServer {
         return;
       }
       const project = projKey ? this.state.getAllProjects(this.config)[projKey] : undefined;
-      sendRpcExitSuccess(ws, reqId, fallbackVcsRefs(template?.defaultBranch ?? null, !!project?.repo));
+      const shared = project?.repo ? this.findSharedProjectTemplate?.(project.repo) : undefined;
+      if (isVcsRefsResult(shared?.vcsRefs)) {
+        sendRpcExitSuccess(ws, reqId, shared.vcsRefs);
+        return;
+      }
+      const fallbackBranch = template?.defaultBranch ?? shared?.defaultBranch ?? (project?.repo ? "main" : null);
+      sendRpcExitSuccess(ws, reqId, fallbackVcsRefs(fallbackBranch, !!project?.repo));
       return;
     }
 

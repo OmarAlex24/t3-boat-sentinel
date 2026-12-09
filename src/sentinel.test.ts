@@ -17,6 +17,7 @@ import {
 } from "./config.ts";
 import { createSentinelServer, type SentinelServerHandle } from "./index.ts";
 import {
+  buildKlavGitProxyCleanupScript,
   forwarderProbeScript,
   forwarderStopScript,
   judgeForwarder,
@@ -813,6 +814,112 @@ describe("LifecycleManager hardening", () => {
     await tick();
     await tick();
     expect(attempts).toBe(1);
+  });
+
+  test("repo sync waits for Klav only when an effective gitProfile is configured", async () => {
+    const run = async (gitProfile: boolean) => {
+      const config = makeTestConfig();
+      config.klav = {
+        mode: "proxy",
+        defaultTtl: "8h",
+        defaultAllow: [],
+        defaultDeny: [],
+        defaultExpires: "8h",
+        anthropicProfile: "cliproxy",
+        ...(gitProfile ? { gitProfile: "github-git" } : {}),
+      };
+      const state = new StateStore(config.stateDir, config);
+      const boat = new MockBoat();
+      const lifecycle = new LifecycleManager(config, state, boat);
+      const events: string[] = [];
+      boat.execHook = (_id, script) => {
+        if (script.includes(REPO_SYNC_MARKER)) events.push("repoSync");
+        return undefined;
+      };
+      let releaseKlav!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseKlav = resolve;
+      });
+      const beforeBoot = gate.then(() => {
+        events.push("beforeBoot");
+      });
+      const provisioning = lifecycle.provisionStandaloneVm({
+        sandboxId: `sb-order-${gitProfile}`,
+        watchdogSlotKey: "hub:sb-order",
+        environmentId: "env",
+        label: "Boat",
+        projectName: "my-app",
+        project: { snapshot: "env-my-app", repo: "https://github.com/acme/my-app.git", workdir: "/home/user/my-app" },
+        watchdogSecret: "w",
+        llmToken: null,
+        mintToken: false,
+        syncRepoToRemote: true,
+        beforeBoot,
+      });
+      for (let i = 0; i < 20 && !events.includes("repoSync"); i++) await Bun.sleep(10);
+      if (gitProfile) expect(events).not.toContain("repoSync");
+      else expect(events).toContain("repoSync");
+      releaseKlav();
+      await provisioning;
+      return events;
+    };
+
+    const withGit = await run(true);
+    expect(withGit.indexOf("beforeBoot")).toBeGreaterThanOrEqual(0);
+    expect(withGit.indexOf("beforeBoot")).toBeLessThan(withGit.indexOf("repoSync"));
+
+    const withoutGit = await run(false);
+    expect(withoutGit.indexOf("repoSync")).toBeGreaterThanOrEqual(0);
+    expect(withoutGit.indexOf("repoSync")).toBeLessThan(withoutGit.indexOf("beforeBoot"));
+  });
+
+  test("a project bake wraps bakeCmd in an ephemeral Klav Git proxy and removes it before the snapshot", async () => {
+    const config = makeTestConfig();
+    config.klav = {
+      mode: "proxy",
+      defaultTtl: "8h",
+      defaultAllow: [],
+      defaultDeny: [],
+      defaultExpires: "8h",
+      gitProfile: "github-git",
+    };
+    const state = new StateStore(config.stateDir, config);
+    const boat = new MockBoat();
+    const provisioned: Array<{ sandboxId: string; project: ProjectKlavConfig }> = [];
+    const revoked: string[] = [];
+    const klav: KlavClient = {
+      async provisionForSandbox(_boat, sandboxId, project) {
+        provisioned.push({ sandboxId, project });
+        return { agentName: `bake-klav-${provisioned.length}`, project: project.gitProfile ?? "" };
+      },
+      async revokeForSandbox(handle) {
+        revoked.push(handle);
+      },
+    };
+    const lifecycle = new LifecycleManager(config, state, boat, klav);
+
+    await lifecycle.bake("base");
+    expect(provisioned).toEqual([]);
+
+    await lifecycle.bake("my-app");
+    expect(provisioned).toEqual([{ sandboxId: "sb-2", project: { profiles: ["github-git"], gitProfile: "github-git" } }]);
+    expect(revoked).toEqual(["bake-klav-1"]);
+    const bakeCmdIndex = boat.execScripts.indexOf(config.projects["my-app"]!.bakeCmd!);
+    const cleanupIndex = boat.execScripts.findIndex((script) => script.includes("klav-forward down") && script.includes("--get-regexp"));
+    const snapshotScriptIndex = boat.execScripts.reduce((latest, script, index) => (script.includes("BAKE_CLEAN=1") ? index : latest), -1);
+    expect(bakeCmdIndex).toBeGreaterThanOrEqual(0);
+    expect(cleanupIndex).toBeGreaterThan(bakeCmdIndex);
+    expect(snapshotScriptIndex).toBeGreaterThan(cleanupIndex);
+    expect(boat.execScripts[cleanupIndex]).toBe(buildKlavGitProxyCleanupScript());
+
+    // A failing bakeCmd still tears down and revokes the temporary proxy before the temp VM is deleted.
+    boat.execHook = (_id, script) =>
+      script === config.projects["my-app"]!.bakeCmd ? Promise.resolve({ exitCode: 1, stdout: "", stderr: "bake exploded" }) : undefined;
+    await expect(lifecycle.bake("my-app")).rejects.toThrow("bake exploded");
+    expect(provisioned).toHaveLength(2);
+    expect(revoked).toEqual(["bake-klav-1", "bake-klav-2"]);
+    expect(boat.execScripts.filter((script) => script.includes("klav-forward down") && script.includes("--get-regexp"))).toHaveLength(2);
+    expect(boat.savedSnapshots.filter((snap) => snap.name === "env-my-app")).toHaveLength(1);
   });
 
   test("reaper never kills an in-flight bake VM; env-* always bakes from base-t3", async () => {
@@ -11838,6 +11945,72 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       }
     }
 
+    test("a fresh Hub boot gates repo sync on Klav only when gitProfile is set", async () => {
+      const run = async (gitProfile: boolean) => {
+        const vm = startFakeVmT3Server(`vm-klav-boot-order-${gitProfile}`);
+        cleanups.push(() => vm.server.stop(true));
+        const events: string[] = [];
+        let releaseKlav!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          releaseKlav = resolve;
+        });
+        const orderingKlav: KlavClient = {
+          async provisionForSandbox(_boat, sandboxId) {
+            events.push("klav:start");
+            await gate;
+            events.push("klav:done");
+            return { agentName: `ksb-${sandboxId}`, project: "dev" };
+          },
+          async revokeForSandbox() {},
+        };
+        const { cfg, handle, boat } = await startHubWithVm(vm, `t3-sentinel-klav-boot-order-${gitProfile}-`, {
+          klav: orderingKlav,
+          patchConfig: (c) => ({
+            ...c,
+            klav: {
+              mode: "proxy",
+              defaultTtl: "8h",
+              defaultAllow: [],
+              defaultDeny: [],
+              defaultExpires: "8h",
+              anthropicProfile: "cliproxy",
+              ...(gitProfile ? { gitProfile: "github-git" } : {}),
+            },
+            projects: {
+              "my-app": {
+                ...c.projects["my-app"]!,
+                repo: "https://github.com/acme/my-app.git",
+                klav: { profiles: ["dev"] },
+              },
+            },
+          }),
+        });
+        boat.execHook = (_id, script) => {
+          if (script.includes(REPO_SYNC_MARKER)) events.push("repoSync");
+          return undefined;
+        };
+        const client = await connectHubClient(handle, cfg);
+        const threadId = `thread-klav-order-${gitProfile}`;
+        const hubProjectId = await subscribeHubShell(client);
+        client.request(`launch-${threadId}`, "orchestration.launchThread", clientLaunchPayload(threadId, hubProjectId));
+
+        for (let i = 0; i < 100 && !events.includes("klav:start"); i++) await Bun.sleep(10);
+        expect(events).toContain("klav:start");
+        for (let i = 0; i < 10; i++) await Bun.sleep(10);
+        if (gitProfile) expect(events).not.toContain("repoSync");
+        else expect(events).toContain("repoSync");
+        releaseKlav();
+        await client.waitForFrame(shellThreadUpdate(threadId, (t) => t.status === "running"));
+        expect(events).toContain("repoSync");
+        return events;
+      };
+
+      const withGit = await run(true);
+      expect(withGit.indexOf("klav:done")).toBeLessThan(withGit.indexOf("repoSync"));
+      const withoutGit = await run(false);
+      expect(withoutGit.indexOf("repoSync")).toBeLessThan(withoutGit.indexOf("klav:done"));
+    });
+
     test("sleep stops klav-forward and ends the Klav sandbox before pausing", async () => {
       const { hub, handle, log } = await startKlavHub();
       await hub.sleepHubSandbox("sb-k");
@@ -12238,15 +12411,24 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       });
       expect(derived.repositoryIdentity.canonicalKey).toBe(normalizeGitRemoteUrl("git@github.com:OmarAlex24/webservice_panel.git"));
 
-      // No refs listed yet: an empty, schema-valid list rather than a guessed `main`
+      // No environment has listed refs yet: an unbaked repo still offers its conventional default branch
       const none = await a.call("vcs.listRefs", { cwd });
-      expect(none!.exit!.value).toEqual({ isRepo: true, hasPrimaryRemote: true, nextCursor: null, totalCount: 0, refs: [] });
+      expect(none!.exit!.value).toEqual({
+        isRepo: true,
+        hasPrimaryRemote: true,
+        nextCursor: null,
+        totalCount: 2,
+        refs: [
+          { name: "main", current: true, isDefault: true, isRemote: false, worktreePath: null },
+          { name: "origin/main", current: false, isDefault: true, isRemote: true, remoteName: "origin", worktreePath: null },
+        ],
+      });
 
       // Refs an older Hub stored in a shape the app no longer decodes are not served
       handle.state.updateHub((h) => {
         h.projectTemplates["my-app"] = { vcsRefs: { branches: [{ name: "main" }] } };
       });
-      expect((await a.call("vcs.listRefs", { cwd }))!.exit!.value.refs).toEqual([]);
+      expect((await a.call("vcs.listRefs", { cwd }))!.exit!.value.refs.map((r: { name: string }) => r.name)).toEqual(["main", "origin/main"]);
 
       // The bake recorded the default branch (`origin/HEAD`): that branch, locally and on origin
       handle.state.updateHub((h) => {
@@ -13042,7 +13224,7 @@ describe("repository identity of Boat projects (T3's RepositoryIdentityResolver)
     expect(identity.canonicalKey).toBe("github.com/acme/app");
   });
 
-  test("the fallback refs never guess a branch, and decode with the app's schema", () => {
+  test("the fallback refs use only an explicit branch, and decode with the app's schema", () => {
     expect(fallbackVcsRefs(null, true)).toEqual({ isRepo: true, hasPrimaryRemote: true, nextCursor: null, totalCount: 0, refs: [] });
     expect((fallbackVcsRefs("master", true).refs as Array<{ name: string }>).map((r) => r.name)).toEqual(["master", "origin/master"]);
     expect((fallbackVcsRefs("trunk", false).refs as Array<{ name: string }>).map((r) => r.name)).toEqual(["trunk"]);

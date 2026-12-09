@@ -842,6 +842,13 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/acp_token.json \
       "$HOME/.local/share/devin/credentials.toml" \
       "$HOME"/.t3/caches/acp-auth-*.json
+    # A project bake's temporary Klav Git proxy must never be frozen into a golden snapshot.
+    if [ -f "$HOME/.gitconfig" ]; then
+      klav_git_keys="$(git config --global --get-regexp '^url[.]http://127[.]0[.]0[.]1:8790/.*[.]insteadof$' 2>/dev/null || true)"
+      if [ -n "$klav_git_keys" ]; then
+        printf '%s\n' "$klav_git_keys" | while read -r key _value; do git config --global --unset-all "$key" >/dev/null 2>&1 || true; done
+      fi
+    fi
     for supervisor_script in "$sentinel_dir"/*-supervisor.sh; do
       [ -f "$supervisor_script" ] || continue
       sed -i 's/^export BASH_ENV=.*/unset BASH_ENV/' "$supervisor_script"
