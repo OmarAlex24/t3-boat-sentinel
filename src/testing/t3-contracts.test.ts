@@ -67,10 +67,12 @@ describe("T3 contract bundle parsing", () => {
   test("skips chunks that throw on import and matches Schema.Void as a function", async () => {
     const dir = mkdtempSync(join(tmpdir(), "t3-contract-throwing-"));
     try {
-      writeFileSync(join(dir, "aaa-throws.mjs"), 'throw new Error("server.getConfig side effect");export{};');
+      // Mentions `toCodecJson` so it passes the prefilter and genuinely exercises the import try/catch.
+      writeFileSync(join(dir, "aaa-throws.mjs"), 'const marker="toCodecJson";throw new Error("side effect "+marker);export{};');
+      // Uses minified identifier `ht` (not `Void$1`) so it genuinely exercises the `typeof === "function"` structural match.
       writeFileSync(
         join(dir, "schema.mjs"),
-        'function Void$1(){};Void$1.ast={_tag:"Void"};function decodeUnknownExit(){return "exit"};function toCodecJson(){return "codec"};export{Void$1 as vv,decodeUnknownExit as de,toCodecJson as tc};',
+        'function ht(){};ht.ast={_tag:"Void"};function decodeUnknownExit(){return "exit"};function toCodecJson(){return "codec"};export{ht as vv,decodeUnknownExit as de,toCodecJson as tc};',
       );
       const get = await importBySourceName(dir, ["Void", "decodeUnknownExit", "toCodecJson"]);
       expect(typeof get("Void")).toBe("function");

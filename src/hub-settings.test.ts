@@ -84,13 +84,22 @@ describe("hub settings T3 0.1.16 patch semantics", () => {
 
     const unknownEcho = serverWith("GONE", { value: "", valueRedacted: true, storedAs: { server: "api", variable: "MISSING" } });
     overlay = recordSettingsUpdate(overlay, input({ mcpServers: { api: unknownEcho } }), baseSettings());
-    // No raw secret exists in the overlay: keep T3's echo so each VM resolves its own store.
+    // No raw secret exists in the overlay: keep T3's plain redacted echo without `storedAs`, so
+    // later replays keep the renamed secret instead of clearing it when `storedAs` no longer exists.
     expect(((overlay.patch.mcpServers as any).api.transport.env as any[])[0]).toEqual({
       name: "GONE",
       value: "",
       sensitive: true,
       valueRedacted: true,
-      storedAs: { server: "api", variable: "MISSING" },
+    });
+  });
+
+  test("projectSettingsOverrides delete-then-set clears stale providerInstances on replay", () => {
+    let overlay = recordSettingsUpdate(null, input({ projectSettingsOverrides: { p1: null } }), baseSettings());
+    overlay = recordSettingsUpdate(overlay, input({ projectSettingsOverrides: { p1: { defaultAutoPull: false } } }), baseSettings());
+    expect((overlay.patch.projectSettingsOverrides as any).p1).toEqual({
+      defaultAutoPull: false,
+      providerInstances: {},
     });
   });
 

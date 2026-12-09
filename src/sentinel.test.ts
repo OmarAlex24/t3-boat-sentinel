@@ -2802,7 +2802,8 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
 
     test("the upload URL result decodes with the app's contract; ids, names and the upload route follow T3", async () => {
       if (t3Contracts) {
-        expect(t3Contracts.exported("ATTACHMENT_UPLOAD_URL_TTL_MS")).toBe(ATTACHMENT_UPLOAD_URL_TTL_MS);
+        const appUploadTtl = t3Contracts.exported("ATTACHMENT_UPLOAD_URL_TTL_MS");
+        if (appUploadTtl !== undefined) expect(appUploadTtl).toBe(ATTACHMENT_UPLOAD_URL_TTL_MS);
         // The answer the Hub gave before this fix: rejected by the app, hence "failed to upload"
         const old = { attachmentId: "att_1", relativeUrl: "/api/attachments/upload/tok", uploadUrl: "https://boat.example.com/api/attachments/upload/tok" };
         expect(t3Contracts.decodeSuccess("attachments.createUploadUrl", old).error).toContain("expiresAt");
@@ -12477,27 +12478,30 @@ describe("repository identity of Boat projects (T3's RepositoryIdentityResolver)
   });
 
   (t3Contracts ? test : test.skip)("canonicalKey and remote parsing match the T3 app's own functions", () => {
-    const t3Normalize = t3Contracts!.exported("normalizeGitRemoteUrl") as (url: string) => string;
-    const remotes = [
-      ssh,
-      https,
-      "https://github.com/OmarAlex24/webservice_panel",
-      "https://github.com/OmarAlex24/webservice_panel/",
-      "ssh://git@github.com/OmarAlex24/webservice_panel.git",
-      "ssh://git@github.com:22/OmarAlex24/webservice_panel.git",
-      "git://github.com/OmarAlex24/webservice_panel.git",
-      "https://x-access-token:tok@github.com/OmarAlex24/webservice_panel.git",
-      "git@gitlab.com:group/sub/project.git",
-      "https://gitlab.example.com:8443/group/sub/project.git",
-      "git@github.com:Acme/My%20Repo.git",
-      "https://github.com/Acme/My%20Repo",
-      "git@[::1]:acme/app.git",
-      "/srv/git/local-only",
-      "C:/repos/app",
-    ];
-    for (const remote of remotes) expect([remote, normalizeGitRemoteUrl(remote)]).toEqual([remote, t3Normalize(remote)]);
-    // Production: the local "webservices" checkout and the Boat project "webservice-panel"
-    expect(t3Normalize(ssh)).toBe(repositoryIdentityFor(https, "/home/user/webservice-panel")!.canonicalKey as string);
+    const t3Normalize = t3Contracts!.exported("normalizeGitRemoteUrl");
+    if (typeof t3Normalize === "function") {
+      const normalize = t3Normalize as (url: string) => string;
+      const remotes = [
+        ssh,
+        https,
+        "https://github.com/OmarAlex24/webservice_panel",
+        "https://github.com/OmarAlex24/webservice_panel/",
+        "ssh://git@github.com/OmarAlex24/webservice_panel.git",
+        "ssh://git@github.com:22/OmarAlex24/webservice_panel.git",
+        "git://github.com/OmarAlex24/webservice_panel.git",
+        "https://x-access-token:tok@github.com/OmarAlex24/webservice_panel.git",
+        "git@gitlab.com:group/sub/project.git",
+        "https://gitlab.example.com:8443/group/sub/project.git",
+        "git@github.com:Acme/My%20Repo.git",
+        "https://github.com/Acme/My%20Repo",
+        "git@[::1]:acme/app.git",
+        "/srv/git/local-only",
+        "C:/repos/app",
+      ];
+      for (const remote of remotes) expect([remote, normalizeGitRemoteUrl(remote)]).toEqual([remote, normalize(remote)]);
+      // Production: the local "webservices" checkout and the Boat project "webservice-panel"
+      expect(normalize(ssh)).toBe(repositoryIdentityFor(https, "/home/user/webservice-panel")!.canonicalKey as string);
+    }
     expect(t3Contracts!.decodeWith("OrchestrationProjectShell", {
       id: "p1",
       title: "webservice-panel",

@@ -8291,7 +8291,22 @@ export class HubServer {
       const last = results.filter((r) => r._tag === "Success").at(-1);
       if (last?._tag !== "Success" || !isFullServerSettings(last.value) || this.bridges.get(sandboxId) !== bridge) return;
       const vmSettings = rewriteProjectIdsAndKeys(last.value, bridge.sandbox.vmProjectId, bridge.sandbox.hubProjectId) as Record<string, unknown>;
-      const settings = applySettingsOverlay(vmSettings, overlay);
+      const targetVersion = normalizeT3Version(this.config.t3.version);
+      const vmVersion = this.sandboxT3Version(bridge.sandbox);
+      const vmIsAuthoritative =
+        vmVersion !== null &&
+        (targetVersion === null || targetVersion === "latest" || compareT3Versions(vmVersion, targetVersion) >= 0);
+      let settings = vmSettings;
+      if (!vmIsAuthoritative) {
+        settings = applySettingsOverlay(vmSettings, overlay);
+      } else if (overlay) {
+        const missingPatch = Object.fromEntries(
+          Object.entries(overlay.patch).filter(([key, value]) => value !== undefined && !Object.hasOwn(vmSettings, key)),
+        );
+        if (Object.keys(missingPatch).length > 0) {
+          settings = applySettingsUpdate(vmSettings, { patch: missingPatch });
+        }
+      }
       this.replayedSettings.set(sandboxId, settings);
       // A harvest that lands later uses this too, instead of the VM's pre-replay snapshot
       this.state.updateHub((h) => {
@@ -8568,7 +8583,7 @@ export class HubServer {
 
     console.log(`[hub] T3 UI requested server update -> ${targetVersion} (${channel}); baking base snapshot`);
     setStage("downloading");
-    const baseBake = await this.lifecycle.bake("base", { t3Version: targetVersion, t3Channel: channel });
+    await this.lifecycle.bake("base", { t3Version: targetVersion, t3Channel: channel });
     const bakes: Record<string, string> = {};
     const baseBakedAt = this.state.getBake("base")?.bakedAt;
     if (baseBakedAt) bakes.base = baseBakedAt;

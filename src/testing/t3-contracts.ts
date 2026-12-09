@@ -284,8 +284,18 @@ async function load(): Promise<T3Contracts | null> {
     decodePayload: (tag, payload) => run(rpc(tag).payloadSchema, payload),
     decodeWith: (name, value) => {
       const s = model(name);
-      if (!s) throw new Error(`the contracts chunk has no export "${name}"`);
-      return run(s, value);
+      if (s) return run(s, value);
+      // Minified 0.1.16+ chunks do not export `OrchestrationProjectShell` by name, but the archived
+      // shell snapshot RPC validates each element of `projects` against that exact schema.
+      if (name === "OrchestrationProjectShell" && requests.has("orchestration.getArchivedShellSnapshot")) {
+        return contracts.decodeSuccess("orchestration.getArchivedShellSnapshot", {
+          schemaVersion: 2,
+          snapshotSequence: 0,
+          projects: [value],
+          threads: [],
+        });
+      }
+      throw new Error(`the contracts chunk has no export "${name}"`);
     },
     exported: (name) => model(name),
     decodeExit: (tag, exit) => run(exitSchema(tag), exit),

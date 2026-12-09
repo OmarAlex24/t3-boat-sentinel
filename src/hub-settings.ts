@@ -611,9 +611,11 @@ function carryMcpVariableSecrets(variable: Obj, previousServers: unknown, server
   const source = findMcpSecretSource(previousServers, serverName, kind, rest, storedAs);
   const sourceValue = typeof source?.value === "string" ? source.value : "";
   if (sourceValue.length > 0 && source?.valueRedacted !== true) return { ...rest, value: sourceValue };
-  // No raw secret exists in the Hub overlay. Keep this as T3's redacted echo (and its rename source),
-  // so each VM resolves it against its own secret store instead of clearing that store.
-  return { ...rest, value: "", valueRedacted: true, ...(storedAs !== undefined ? { storedAs } : {}) };
+  // No raw secret exists in the Hub overlay. Keep this as T3's plain redacted echo without `storedAs`:
+  // the live VM already received `storedAs` in the forwarded request and copied the secret to its new
+  // name, while keeping `storedAs` in the overlay would make later replays look for the deleted source
+  // and clear the secret.
+  return { ...rest, value: "", valueRedacted: true };
 }
 
 function carryMcpServerSecrets(server: unknown, previousServers: unknown, serverName: string): unknown {
@@ -758,6 +760,7 @@ export function recordSettingsUpdate(
             out[projectId] = null;
             continue;
           }
+          const wasDeleted = out[projectId] === null;
           const prev = isObject(out[projectId]) ? (out[projectId] as Obj) : {};
           const fields = isObject(entry) ? { ...entry } : {};
           const known = pickOverrideKeys(fields, true);
@@ -767,9 +770,13 @@ export function recordSettingsUpdate(
           out[projectId] = {
             ...pickOverrideKeys(prev, false),
             ...known,
-            ...(Object.hasOwn(fields, "providerInstances") || prev.providerInstances === undefined
+            ...(Object.hasOwn(fields, "providerInstances")
               ? {}
-              : { providerInstances: prev.providerInstances }),
+              : wasDeleted
+                ? { providerInstances: {} }
+                : prev.providerInstances !== undefined
+                  ? { providerInstances: prev.providerInstances }
+                  : {}),
           };
         }
         acc.projectSettingsOverrides = out;
