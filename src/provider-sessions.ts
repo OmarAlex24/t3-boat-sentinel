@@ -148,21 +148,14 @@ interface ObservedProvider {
   auth?: { status?: unknown } | null;
 }
 
-interface ProviderSessionScopeState {
+export interface ProviderSessionSharedState {
   lastStatus: Map<string, string>;
   suppressed: Set<string>;
   generation: Map<string, number>;
 }
 
-const providerSessionScopes = new Map<string, ProviderSessionScopeState>();
-
-function providerSessionScope(baseDir: string): ProviderSessionScopeState {
-  let scope = providerSessionScopes.get(baseDir);
-  if (!scope) {
-    scope = { lastStatus: new Map(), suppressed: new Set(), generation: new Map() };
-    providerSessionScopes.set(baseDir, scope);
-  }
-  return scope;
+export function createProviderSessionSharedState(): ProviderSessionSharedState {
+  return { lastStatus: new Map(), suppressed: new Set(), generation: new Map() };
 }
 
 export class ProviderSessionStore {
@@ -191,13 +184,13 @@ export class ProviderSessionStore {
   constructor(
     private readonly config: SentinelConfig,
     private readonly boat: SandboxProvider,
-    opts: { credentialsDir?: string } = {},
+    opts: { credentialsDir?: string; sharedState?: ProviderSessionSharedState } = {},
   ) {
     this.baseDir = opts.credentialsDir ?? join(config.stateDir, "credentials");
-    const scope = providerSessionScope(this.baseDir);
-    this.lastStatus = scope.lastStatus;
-    this.suppressed = scope.suppressed;
-    this.generation = scope.generation;
+    const shared = opts.sharedState ?? createProviderSessionSharedState();
+    this.lastStatus = shared.lastStatus;
+    this.suppressed = shared.suppressed;
+    this.generation = shared.generation;
     this.enabled = new Set(
       (config.t3.persistProviderSessions ?? []).filter((id) => PROVIDER_INSTANCE_ID_RE.test(id)),
     );

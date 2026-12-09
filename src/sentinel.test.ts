@@ -134,6 +134,8 @@ class MockBoat implements BoatClient {
 
   /** While set, `saveSnapshot` waits on it (a snapshot still being written). */
   saveGate: Promise<void> | null = null;
+  /** Optional ServerConfig a bake's provisioning output reports. */
+  bakeServerConfig: Record<string, unknown> | null = null;
 
   async saveSnapshot(id: string, name: string): Promise<void> {
     if (this.saveGate) await this.saveGate;
@@ -188,6 +190,7 @@ class MockBoat implements BoatClient {
             scopes: ["orchestration:read", "orchestration:operate"],
             permissions: ["orchestration:read", "orchestration:operate"],
           },
+          ...(this.bakeServerConfig ? { serverConfig: this.bakeServerConfig } : {}),
           cleaned: true,
         }),
         stderr: "",
@@ -7361,6 +7364,127 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     });
   });
 
+  describe("bake serverConfig seeding", () => {
+    const until = async (cond: () => boolean, timeoutMs = 5_000) => {
+      const start = Date.now();
+      while (!cond()) {
+        if (Date.now() - start > timeoutMs) throw new Error("condition not met in time");
+        await Bun.sleep(20);
+      }
+    };
+    const authProviders = (status: string) => [
+      { instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, installed: true, status: "ready" },
+      { instanceId: "antigravity", driver: "antigravity", enabled: true, installed: true, status: "ready", auth: { status } },
+    ];
+    const fullSettings = () => ({
+      providerInstances: {
+        claudeAgent: { driver: "claudeAgent", enabled: true },
+        antigravity: { driver: "antigravity", enabled: true },
+      },
+    });
+    const providerAuthStatus = (providers: unknown, instanceId: string) => {
+      if (!Array.isArray(providers)) return undefined;
+      const provider = providers.find((p) => p && typeof p === "object" && (p as { instanceId?: unknown }).instanceId === instanceId) as
+        | { auth?: { status?: unknown } }
+        | undefined;
+      return provider?.auth?.status;
+    };
+
+    test("a base rebake never replaces live provider auth, and a project bake never seeds serverConfig", async () => {
+      const vm = startFakeVmT3Server("vm-bake-live-auth", {
+        configSnapshot: {
+          cwd: "/home/user/live",
+          keybindings: [],
+          providers: authProviders("unauthenticated"),
+          settings: fullSettings(),
+        },
+        applySettings: true,
+      });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-bake-live-auth-");
+      const client = await connectHubClient(handle, cfg);
+      client.request("cfg", "subscribeServerConfig", {});
+      await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "cfg");
+      await launchThreadOnHub(client, "thread-bake-live-auth");
+      await until(() => handle.state.getHub()?.serverConfig?.cwd === "/home/user/live");
+
+      vm.pushConfigItems([{ version: 1, type: "providerStatuses", payload: { providers: authProviders("authenticated") } }]);
+      await client.waitForFrame(
+        (f) =>
+          f._tag === "Chunk" &&
+          f.requestId === "cfg" &&
+          (f.values as Array<{ type?: string; payload?: { providers?: unknown } }>).some(
+            (v) => v.type === "providerStatuses" && providerAuthStatus(v.payload?.providers, "antigravity") === "authenticated",
+          ),
+      );
+      expect(providerAuthStatus(handle.state.getHub()?.serverConfig?.providers, "antigravity")).toBe("authenticated");
+
+      client.inbox.length = 0;
+      boat.bakeServerConfig = {
+        cwd: "/home/user/rebaked",
+        keybindings: [],
+        providers: authProviders("unauthenticated"),
+        settings: { ...fullSettings(), newBakeDefault: true },
+      };
+      await handle.lifecycle.bake("base");
+
+      expect(providerAuthStatus(handle.state.getHub()?.serverConfig?.providers, "antigravity")).toBe("authenticated");
+      expect(handle.state.getHub()?.serverConfig?.cwd).toBe("/home/user/live");
+      expect((handle.state.getHub()?.serverConfig?.settings as Record<string, unknown>).newBakeDefault).toBeUndefined();
+      client.request("get-after-rebake", "server.getConfig", {});
+      const configExit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "get-after-rebake");
+      const config = (configExit.exit as { value?: Record<string, unknown> }).value;
+      expect(providerAuthStatus(config?.providers, "antigravity")).toBe("authenticated");
+      await Bun.sleep(100);
+      expect(JSON.stringify(client.inbox)).not.toContain('"status":"unauthenticated"');
+
+      const beforeProjectBake = JSON.stringify(handle.state.getHub()?.serverConfig);
+      boat.bakeServerConfig = {
+        cwd: "/home/user/project-bake",
+        keybindings: [],
+        providers: authProviders("unauthenticated"),
+        settings: { ...fullSettings(), projectBakeOnly: true },
+      };
+      await handle.lifecycle.bake("my-app");
+      expect(JSON.stringify(handle.state.getHub()?.serverConfig)).toBe(beforeProjectBake);
+    }, 20_000);
+
+    test("incomplete bake settings do not break updateSettings or drop pre-bake overlay edits", async () => {
+      const vm = startFakeVmT3Server("vm-bake-partial-settings");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-bake-partial-settings-");
+      const client = await connectHubClient(handle, cfg);
+      const update = async (id: string, patch: Record<string, unknown>) => {
+        client.request(id, "server.updateSettings", { patch });
+        const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === id);
+        return exit.exit as { _tag: string; value?: Record<string, unknown> };
+      };
+
+      const beforeBake = await update("update-before-partial-bake", { workflowsEnabled: true });
+      expect(beforeBake._tag).toBe("Success");
+      expect(handle.state.getHub()?.settingsOverlay?.patch.workflowsEnabled).toBe(true);
+
+      boat.bakeServerConfig = {
+        cwd: "/home/user/incomplete-settings-bake",
+        keybindings: [],
+        providers: authProviders("unauthenticated"),
+        settings: {},
+      };
+      await handle.lifecycle.bake("base");
+      expect(handle.state.getHub()?.serverConfig?.cwd).toBe("/home/user/incomplete-settings-bake");
+      expect(handle.state.getHub()?.serverConfig?.settings).toBeUndefined();
+
+      const afterBake = await update("update-after-partial-bake", { threadGroupsEnabled: true });
+      expect(afterBake._tag).toBe("Success");
+      expect(afterBake.value?.workflowsEnabled).toBe(true);
+      expect(afterBake.value?.threadGroupsEnabled).toBe(true);
+      expect(afterBake.value?.providerInstances).toBeTruthy();
+      const storedSettings = handle.state.getHub()?.serverConfig?.settings as Record<string, unknown>;
+      expect(storedSettings.workflowsEnabled).toBe(true);
+      expect(storedSettings.threadGroupsEnabled).toBe(true);
+    }, 20_000);
+  });
+
   describe("persisted provider sessions (Antigravity sign-in sync)", () => {
     const AG_HASH = createHash("sha256").update("antigravity").digest("hex");
     const AG_STAGED = `~/.t3-sentinel/provider-sessions/.t3/userdata/providers/antigravity/${AG_HASH}/antigravity-acp/antigravity-oauth-token`;
@@ -7783,6 +7907,44 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(execs).toBe(0);
       expect(existsSync(storedPath(dir))).toBe(false);
       expect(warnings.filter((w) => w.includes("no file download")).length).toBe(1);
+    });
+
+    test("standalone stores on the same stateDir do not share in-memory status or suppression", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "t3-sentinel-ag-standalone-"));
+      cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+      const base = makeTestConfig(0);
+      const cfg: SentinelConfig = { ...base, stateDir: dir, t3: { ...base.t3, persistProviderSessions: ["antigravity"] } };
+      const token = agToken("ya29.STANDALONE-SECRET", "2026-12-01T00:00:00Z");
+      let listings = 0;
+      const provider = {
+        name: "fake",
+        capabilities: new Set(),
+        exec: async () => {
+          listings++;
+          return { exitCode: 0, stdout: listingFor(token), stderr: "" };
+        },
+        download: async (_id: string, _remote: string, local: string) => writeFileSync(local, token),
+      } as unknown as SandboxProvider;
+      const first = new ProviderSessionStore(cfg, provider);
+      const second = new ProviderSessionStore(cfg, provider);
+      first.debounceMs = 1;
+      second.debounceMs = 1;
+
+      first.observe("vm-a", agProviders("authenticated"));
+      await first.settle();
+      expect(first.lastStatusOf("vm-a", "antigravity")).toBe("authenticated");
+      expect(second.lastStatusOf("vm-a", "antigravity")).toBeUndefined();
+      expect(listings).toBe(1);
+
+      first.forget("antigravity");
+      const afterForget = listings;
+      // No sandboxCreatedAt: only the first store's in-memory suppression could block this capture.
+      // The on-disk sign-out marker alone does not apply without the VM's creation time.
+      second.observe("vm-a", agProviders("authenticated"));
+      await second.settle();
+      expect(listings).toBe(afterForget + 1);
+      first.stop();
+      second.stop();
     });
 
     test("a successful sign-out forwarded by the Hub deletes the stored copy; forget-session API validates input", async () => {

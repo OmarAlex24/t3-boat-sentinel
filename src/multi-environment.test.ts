@@ -489,7 +489,7 @@ describe("multi-environment Sentinel runtime", () => {
     };
     await boatEnv.lifecycle.bake("base");
     const settings = boatEnv.state.getHub()?.serverConfig?.settings as Record<string, unknown>;
-    expect(boatEnv.state.getHub()?.serverConfig?.cwd).toBe("/home/user/rebaked");
+    expect(boatEnv.state.getHub()?.serverConfig?.cwd).toBe("/home/user/baked");
     expect(settings.threadGroupsEnabled).toBe(true);
     expect(settings.workflowsEnabled).toBe(true);
     expect(settings.newBakeDefault).toBeUndefined();

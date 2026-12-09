@@ -27,7 +27,12 @@ import {
 import { applySettingsOverlay, isFullServerSettings } from "./hub-settings.ts";
 import { parseRunawayKilledDetail } from "./hub-vm-health.ts";
 import { KLAV_FORWARD_PORT, type KlavClient } from "./klav.ts";
-import { ProviderSessionStore, STAGED_SESSIONS_DIR, type StagedCredential } from "./provider-sessions.ts";
+import {
+  ProviderSessionStore,
+  STAGED_SESSIONS_DIR,
+  type ProviderSessionSharedState,
+  type StagedCredential,
+} from "./provider-sessions.ts";
 import {
   buildProvisionBundle,
   parseFailedGroups,
@@ -194,11 +199,15 @@ export class LifecycleManager {
       /** Multi-environment guard: true for a sandbox owned by (or named for) another environment in this process. */
       isExternalSandboxOwner?: (sandbox: { id: string; name?: string }) => boolean;
       credentialsDir?: string;
+      sharedState?: ProviderSessionSharedState;
     } = {},
   ) {
     this.isExternalSandboxOwner = opts.isExternalSandboxOwner;
     this.boat = asSandboxProvider(provider);
-    this.providerSessions = new ProviderSessionStore(config, this.boat, { credentialsDir: opts.credentialsDir });
+    this.providerSessions = new ProviderSessionStore(config, this.boat, {
+      credentialsDir: opts.credentialsDir,
+      sharedState: opts.sharedState,
+    });
     this.t3Releases = opts.t3Releases ?? new T3ReleaseResolver();
   }
 
@@ -832,42 +841,42 @@ export class LifecycleManager {
   }
 
   private seedBakedServerConfig(serverConfig: Record<string, unknown>): boolean {
-    const settings = serverConfig.settings;
-    const usable =
-      isFullServerSettings(settings) ||
-      (Array.isArray(serverConfig.providers) && serverConfig.providers.length > 0) ||
-      (settings !== null && typeof settings === "object" && !Array.isArray(settings) && Object.keys(settings).length > 0);
-    if (!usable || (!this.config.hub && !this.state.getHub())) return false;
+    if (!this.config.hub && !this.state.getHub()) return false;
 
     let changed = false;
     this.state.updateHub((h) => {
       const existing = h.serverConfig && typeof h.serverConfig === "object" && !Array.isArray(h.serverConfig) ? h.serverConfig : null;
-      const existingSettings = existing?.settings;
-      let next: Record<string, unknown>;
-      if (isFullServerSettings(existingSettings)) {
-        const { settings: _harvestedSettings, ...harvestedRest } = serverConfig;
-        next = {
-          ...harvestedRest,
-          settings: h.settingsOverlay ? applySettingsOverlay(existingSettings, h.settingsOverlay) : existingSettings,
-        };
-      } else {
-        const harvestedSettings = serverConfig.settings;
-        let seededSettings = harvestedSettings;
-        if (isFullServerSettings(seededSettings)) {
-          if (h.settingsOverlay) seededSettings = applySettingsOverlay(seededSettings, h.settingsOverlay);
-        } else if (
-          existingSettings !== null &&
-          typeof existingSettings === "object" &&
-          !Array.isArray(existingSettings) &&
-          harvestedSettings !== null &&
-          typeof harvestedSettings === "object" &&
-          !Array.isArray(harvestedSettings)
-        ) {
-          seededSettings = { ...existingSettings, ...harvestedSettings };
-        } else if (existingSettings !== null && typeof existingSettings === "object" && !Array.isArray(existingSettings)) {
-          seededSettings = existingSettings;
+      const bakedSettings = serverConfig.settings;
+      const bakedFullSettings = isFullServerSettings(bakedSettings);
+      const settingsWithOverlay = () =>
+        h.settingsOverlay && bakedFullSettings ? applySettingsOverlay(bakedSettings, h.settingsOverlay) : bakedSettings;
+
+      if (!existing) {
+        const next = { ...serverConfig };
+        if (bakedFullSettings) next.settings = settingsWithOverlay();
+        else delete next.settings;
+        if (Object.keys(next).length > 0) {
+          h.serverConfig = next;
+          changed = true;
         }
-        next = { ...serverConfig, ...(seededSettings !== undefined ? { settings: seededSettings } : {}) };
+        return;
+      }
+
+      const next: Record<string, unknown> = { ...existing };
+      const missing = (key: string) => !Object.hasOwn(next, key) || next[key] === undefined || next[key] === null;
+      for (const [key, value] of Object.entries(serverConfig)) {
+        if (key === "providers" || key === "settings") continue;
+        if (missing(key)) next[key] = value;
+      }
+      // A bake VM's provider probe is throwaway: once any real config carries a provider list,
+      // live VM statuses own it and a rebake must never downgrade them.
+      if (!Array.isArray(existing.providers) && Array.isArray(serverConfig.providers)) {
+        next.providers = serverConfig.providers;
+      }
+      // Only a complete ServerSettings object is seedable. Partial bake output (notably `{}`)
+      // must never replace the Hub fallback or an existing settings object.
+      if (!isFullServerSettings(existing.settings) && bakedFullSettings) {
+        next.settings = settingsWithOverlay();
       }
       if (JSON.stringify(existing) !== JSON.stringify(next)) {
         h.serverConfig = next;
@@ -1148,7 +1157,7 @@ export class LifecycleManager {
       if ((isBase || !this.state.getTemplates().descriptor) && (parsed.descriptor || parsed.authSession)) {
         this.state.setTemplates(parsed.descriptor ?? null, parsed.authSession ?? null);
       }
-      if (parsed.serverConfig && this.seedBakedServerConfig(parsed.serverConfig)) {
+      if (isBase && parsed.serverConfig && this.seedBakedServerConfig(parsed.serverConfig)) {
         this.onServerConfigSeeded?.();
       }
       // The project as the bake VM's T3 reported it: the Hub's no-VM answers start from these

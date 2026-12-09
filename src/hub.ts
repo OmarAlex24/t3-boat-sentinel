@@ -2341,6 +2341,15 @@ export class HubServer {
   private buildHubServerConfig(): Record<string, unknown> {
     const hub = this.state.ensureHub(this.config.hub?.label ?? "Boat", Object.keys(this.state.getAllProjects(this.config)));
     const desc = this.buildDescriptor();
+    // Fallback before first VM/bake harvests the real ServerConfig
+    const fallbackSettings = {
+      providerInstances: {
+        claudeAgent: { driver: "claudeAgent", enabled: true },
+      },
+    };
+    const effectiveFallbackSettings = isEmptySettingsOverlay(hub.settingsOverlay)
+      ? fallbackSettings
+      : applySettingsOverlay(fallbackSettings, hub.settingsOverlay);
     const cached = hub.serverConfig;
     if (cached && typeof cached === "object") {
       const cachedAuth =
@@ -2360,14 +2369,11 @@ export class HubServer {
         ...cached,
         environment: desc,
         auth: cachedAuth,
+        // A bake can seed the non-settings parts before its T3 settings capture is usable;
+        // keep the Hub's complete fallback visible instead of exposing `{}` or no settings at all.
+        settings: isFullServerSettings(cached.settings) ? cached.settings : effectiveFallbackSettings,
       };
     }
-    // Fallback before first VM/bake harvests the real ServerConfig
-    const fallbackSettings = {
-      providerInstances: {
-        claudeAgent: { driver: "claudeAgent", enabled: true },
-      },
-    };
     return {
       environment: desc,
       auth: {
@@ -2408,7 +2414,7 @@ export class HubServer {
         otlpLogsEnabled: false,
       },
       // Every ServerSettings key has a decoding default; a VM's real settings replace these
-      settings: isEmptySettingsOverlay(hub.settingsOverlay) ? fallbackSettings : applySettingsOverlay(fallbackSettings, hub.settingsOverlay),
+      settings: effectiveFallbackSettings,
     };
   }
 
