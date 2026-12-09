@@ -42,6 +42,50 @@ export function t3TagPattern(channel: string): RegExp {
   throw new Error(`Unknown T3 channel "${channel}" (expected stable, nightly or preview)`);
 }
 
+/** Normalizes the forms provisioning reports (`t3 v0.1.16...`, `v0.1.16...`) to T3's version string. */
+export function normalizeT3Version(version: string | null | undefined): string | null {
+  if (typeof version !== "string") return null;
+  const normalized = version.trim().replace(/^t3\s+v?/i, "").replace(/^v/, "");
+  return normalized || null;
+}
+
+/** Semver-ish comparison of T3 versions; unknown versions sort before every known one. */
+export function compareT3Versions(a: string | null | undefined, b: string | null | undefined): number {
+  const av = normalizeT3Version(a);
+  const bv = normalizeT3Version(b);
+  if (!av || !bv) return av === bv ? 0 : av ? 1 : -1;
+  if (av === bv) return 0;
+  const parse = (v: string) => {
+    const [core, pre = ""] = v.split("-", 2);
+    return { core: core.split(".").map((n) => Number.parseInt(n, 10) || 0), pre: pre ? pre.split(".") : [] };
+  };
+  const x = parse(av);
+  const y = parse(bv);
+  for (let i = 0; i < 3; i++) {
+    const d = (x.core[i] ?? 0) - (y.core[i] ?? 0);
+    if (d !== 0) return d < 0 ? -1 : 1;
+  }
+  if (x.pre.length === 0 || y.pre.length === 0) return x.pre.length === 0 ? 1 : -1;
+  for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
+    const xp = x.pre[i];
+    const yp = y.pre[i];
+    if (xp === undefined) return -1;
+    if (yp === undefined) return 1;
+    const xn = /^\d+$/.test(xp) ? Number(xp) : null;
+    const yn = /^\d+$/.test(yp) ? Number(yp) : null;
+    if (xn !== null && yn !== null && xn !== yn) return xn < yn ? -1 : 1;
+    if ((xn === null) !== (yn === null)) return xn === null ? 1 : -1;
+    if (xn === null && yn === null && xp !== yp) return xp < yp ? -1 : 1;
+  }
+  return 0;
+}
+
+export function sameT3Version(a: string | null | undefined, b: string | null | undefined): boolean {
+  const av = normalizeT3Version(a);
+  const bv = normalizeT3Version(b);
+  return av !== null && av === bv;
+}
+
 export class T3ReleaseResolver {
   private readonly fetchImpl: FetchLike;
   private readonly now: () => number;

@@ -13,6 +13,28 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+let nodeSeaPluginRegistered = false;
+
+/** T3 server chunks import Node's single-executable API; Bun has no such builtin. */
+function registerNodeSeaShim(): void {
+  if (nodeSeaPluginRegistered) return;
+  nodeSeaPluginRegistered = true;
+  Bun.plugin({
+    name: "t3-node-sea-shim",
+    setup(builder) {
+      builder.module("node:sea", () => ({
+        exports: {
+          isSea: () => false,
+          getAsset: () => undefined,
+          getAssetAsBlob: () => undefined,
+          getRawAsset: () => undefined,
+        },
+        loader: "object",
+      }));
+    },
+  });
+}
+
 const DEFAULT_ASAR = "/Applications/T3 Code (Nightly).app/Contents/Resources/app.asar";
 const SERVER_DIST = "apps/server/dist";
 
@@ -77,30 +99,102 @@ async function extractServerChunks(asarPath: string, cacheDir: string): Promise<
 }
 
 /** Export names of a bundled chunk, by their source name (`export { x as y }` -> x: y). */
-function exportMap(source: string): Map<string, string> {
+export function exportMap(source: string): Map<string, string> {
   const map = new Map<string, string>();
-  const blocks = source.match(/export \{([^}]*)\}/g) ?? [];
-  const last = blocks.at(-1);
+  const blocks = [...source.matchAll(/export\s*\{([^}]*)\}/g)];
+  const last = blocks.at(-1)?.[1];
   if (!last) return map;
-  for (const part of last.slice(8, -1).split(",")) {
+  for (const part of last.split(",")) {
     const [local, exported] = part.trim().split(/\s+as\s+/);
     if (local) map.set(local, exported ?? local);
   }
   return map;
 }
 
-async function importBySourceName(dir: string, wanted: string[]): Promise<(name: string) => unknown> {
-  for (const name of readdirSync(dir)) {
+const IDENT = String.raw`[A-Za-z_$][A-Za-z0-9_$]*`;
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Local identifiers that can mean `wanted` in a Rolldown bundle: the unminified name, a `$1` suffix,
+ * the argument of Rolldown's `t(fn, "name")` display-name helper, or a function with that name.
+ * Simple aliases (`const x = candidate`) are followed because Rolldown often exports only the alias.
+ */
+function localNameCandidates(source: string, wanted: string): Set<string> {
+  const candidates = new Set<string>([wanted, `${wanted}$1`]);
+  const named = new RegExp(`\\bt\\(\\s*(${IDENT})\\s*,\\s*[\`"']${escapeRegExp(wanted)}[\`"']\\)`, "g");
+  for (const match of source.matchAll(named)) candidates.add(match[1]);
+  const fn = new RegExp(`function\\s+(${IDENT})\\s*\\(`, "g");
+  for (const match of source.matchAll(fn)) {
+    const local = match[1];
+    if (local === wanted || local.startsWith(`${wanted}$`)) candidates.add(local);
+  }
+  for (let pass = 0; pass < 4; pass++) {
+    let grew = false;
+    for (const local of [...candidates]) {
+      const alias = new RegExp(`(?:const|let|var)\\s+(${IDENT})\\s*=\\s*(?:new\\s+)?${escapeRegExp(local)}\\s*;`, "g");
+      for (const match of source.matchAll(alias)) {
+        if (!candidates.has(match[1])) {
+          candidates.add(match[1]);
+          grew = true;
+        }
+      }
+    }
+    if (!grew) break;
+  }
+  return candidates;
+}
+
+function structuralExportMatch(name: string, value: unknown): boolean {
+  if (name === "WsRpcGroup") {
+    const requests = (value as { requests?: unknown } | null)?.requests;
+    return requests instanceof Map && requests.has("server.getConfig");
+  }
+  if (typeof value === "function" && (value.name === name || value.name === `${name}$1`)) return true;
+  if (name === "Void" && value && (typeof value === "object" || typeof value === "function")) {
+    const tagged = value as { _tag?: unknown; ast?: { _tag?: unknown } };
+    const tag = tagged._tag ?? tagged.ast?._tag;
+    return tag === "Void" || tag === "VoidKeyword";
+  }
+  return false;
+}
+
+function resolveModuleExport(source: string, map: Map<string, string>, mod: AnyModule, wanted: string): unknown {
+  for (const local of localNameCandidates(source, wanted)) {
+    const exported = map.get(local);
+    if (exported !== undefined && mod[exported] !== undefined) return mod[exported];
+  }
+  // Unminified chunks may export the semantic name itself, either directly or as the alias.
+  if (mod[wanted] !== undefined) return mod[wanted];
+  for (const exported of map.values()) {
+    if (exported === wanted && mod[exported] !== undefined) return mod[exported];
+  }
+  for (const value of Object.values(mod)) {
+    if (structuralExportMatch(wanted, value)) return value;
+  }
+  return undefined;
+}
+
+export async function importBySourceName(dir: string, wanted: string[]): Promise<(name: string) => unknown> {
+  registerNodeSeaShim();
+  for (const name of readdirSync(dir).sort()) {
     if (!name.endsWith(".mjs")) continue;
     const source = readFileSync(join(dir, name), "latin1");
-    if (!source.includes("export {")) continue;
+    if (!/export\s*\{/.test(source)) continue;
+    // Cheap prefilter so unrelated server chunks are not imported merely to inspect their exports.
+    const structurallyInteresting =
+      wanted.some((key) => source.includes(key)) || (wanted.includes("WsRpcGroup") && source.includes("server.getConfig"));
+    if (!structurallyInteresting) continue;
     const map = exportMap(source);
-    if (!wanted.every((w) => map.has(w))) continue;
-    const mod = (await import(join(dir, name))) as AnyModule;
-    return (key: string) => {
-      const exported = map.get(key);
-      return exported === undefined ? undefined : mod[exported];
-    };
+    let mod: AnyModule;
+    try {
+      mod = (await import(join(dir, name))) as AnyModule;
+    } catch {
+      // Rolldown chunks share strings; an unrelated chunk must not abort the scan by throwing at import.
+      continue;
+    }
+    const values = new Map(wanted.map((key) => [key, resolveModuleExport(source, map, mod, key)] as const));
+    if (!wanted.every((key) => values.get(key) !== undefined)) continue;
+    return (key: string) => values.get(key) ?? resolveModuleExport(source, map, mod, key);
   }
   throw new Error(`no chunk in ${dir} exports ${wanted.join(", ")}`);
 }
@@ -127,7 +221,7 @@ async function load(): Promise<T3Contracts | null> {
     : await extractServerChunks(asarPath, cacheDir);
 
   const schema = await importBySourceName(cacheDir, ["decodeUnknownExit", "toCodecJson"]);
-  const model = await importBySourceName(cacheDir, ["WsRpcGroup", "AttachmentCreateUploadUrlResult", "EnvironmentHttpApi"]);
+  const model = await importBySourceName(cacheDir, ["WsRpcGroup", "EnvironmentHttpApi"]);
   const httpApi = model("EnvironmentHttpApi") as { groups: Record<string, { endpoints: Record<string, { success: Set<unknown> }> }> };
   const decodeUnknownExit = schema("decodeUnknownExit") as (s: unknown) => (v: unknown) => { _tag: string; toString(): string };
   const toCodecJson = schema("toCodecJson") as (s: unknown) => unknown;
@@ -190,8 +284,18 @@ async function load(): Promise<T3Contracts | null> {
     decodePayload: (tag, payload) => run(rpc(tag).payloadSchema, payload),
     decodeWith: (name, value) => {
       const s = model(name);
-      if (!s) throw new Error(`the contracts chunk has no export "${name}"`);
-      return run(s, value);
+      if (s) return run(s, value);
+      // Minified 0.1.16+ chunks do not export `OrchestrationProjectShell` by name, but the archived
+      // shell snapshot RPC validates each element of `projects` against that exact schema.
+      if (name === "OrchestrationProjectShell" && requests.has("orchestration.getArchivedShellSnapshot")) {
+        return contracts.decodeSuccess("orchestration.getArchivedShellSnapshot", {
+          schemaVersion: 2,
+          snapshotSequence: 0,
+          projects: [value],
+          threads: [],
+        });
+      }
+      throw new Error(`the contracts chunk has no export "${name}"`);
     },
     exported: (name) => model(name),
     decodeExit: (tag, exit) => run(exitSchema(tag), exit),

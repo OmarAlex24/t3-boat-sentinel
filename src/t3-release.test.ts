@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { T3ReleaseResolver, t3TagPattern } from "./t3-release.ts";
+import { T3ReleaseResolver, compareT3Versions, normalizeT3Version, sameT3Version, t3TagPattern } from "./t3-release.ts";
 
 type Call = { url: string; headers: Record<string, string> };
 
@@ -32,6 +32,33 @@ describe("t3TagPattern", () => {
     expect(t3TagPattern("nightly").exec("v0.1.11")).toBeNull();
     expect(t3TagPattern("preview").exec("v0.1.12-preview.20261124.7")?.[1]).toBe("0.1.12-preview.20261124.7");
     expect(() => t3TagPattern("beta")).toThrow(/channel/);
+  });
+});
+
+describe("T3 version helpers", () => {
+  test("normalizeT3Version strips provisioning and tag prefixes", () => {
+    expect(normalizeT3Version("t3 v0.1.16-nightly.20261208.5941")).toBe("0.1.16-nightly.20261208.5941");
+    expect(normalizeT3Version("v0.1.15")).toBe("0.1.15");
+    expect(normalizeT3Version(" 0.1.15 ")).toBe("0.1.15");
+    expect(normalizeT3Version("")).toBeNull();
+    expect(normalizeT3Version(null)).toBeNull();
+  });
+
+  test("compareT3Versions orders cores, prereleases and unknown versions", () => {
+    expect(compareT3Versions("0.1.16", "0.1.15")).toBeGreaterThan(0);
+    expect(compareT3Versions("0.1.15", "0.1.16")).toBeLessThan(0);
+    expect(compareT3Versions("0.1.16", "0.1.16-nightly.20261208.5941")).toBeGreaterThan(0);
+    expect(compareT3Versions("0.1.16-nightly.20261208.5941", "0.1.16-nightly.20261208.5942")).toBeLessThan(0);
+    expect(compareT3Versions(null, "0.1.0")).toBeLessThan(0);
+    expect(compareT3Versions("0.1.0", null)).toBeGreaterThan(0);
+    expect(compareT3Versions(null, null)).toBe(0);
+  });
+
+  test("sameT3Version compares normalized forms", () => {
+    expect(sameT3Version("t3 v0.1.16", "v0.1.16")).toBe(true);
+    expect(sameT3Version("0.1.16", "0.1.16-nightly.1")).toBe(false);
+    expect(sameT3Version(null, null)).toBe(false);
+    expect(sameT3Version(null, "0.1.16")).toBe(false);
   });
 });
 

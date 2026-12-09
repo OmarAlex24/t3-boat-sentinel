@@ -77,6 +77,8 @@ export interface HubSandboxRecord {
   klavAgentName: string | null;
   /** Content-hash manifest of `boat.syncDirs` already present in this exact sandbox. */
   syncManifest?: SyncedFilesManifest;
+  /** T3 version provisioning last reported for this exact VM (`t3 v...` as printed by `t3 --version`). */
+  t3Version?: string | null;
   threadIds: string[];
   worktreePaths: string[];
   phase: "provisioning" | "running" | "sleeping" | "destroying";
