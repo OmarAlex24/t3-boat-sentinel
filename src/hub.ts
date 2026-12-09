@@ -1465,6 +1465,7 @@ export class HubServer {
       this.lifecycle.onParkedHubSandboxGone = (sandboxId) => this.expireParkedSandbox(sandboxId, "gone-remotely");
       this.lifecycle.onHubSandboxGone = (sandboxId) => this.forgetVanishedSandbox(sandboxId);
       this.lifecycle.onHubSandboxStopped = (sandboxId) => this.announceStoppedRuns(sandboxId);
+      this.lifecycle.onServerConfigSeeded = () => this.broadcastServerConfigSnapshot();
     }
   }
 
@@ -2340,6 +2341,15 @@ export class HubServer {
   private buildHubServerConfig(): Record<string, unknown> {
     const hub = this.state.ensureHub(this.config.hub?.label ?? "Boat", Object.keys(this.state.getAllProjects(this.config)));
     const desc = this.buildDescriptor();
+    // Fallback before first VM/bake harvests the real ServerConfig
+    const fallbackSettings = {
+      providerInstances: {
+        claudeAgent: { driver: "claudeAgent", enabled: true },
+      },
+    };
+    const effectiveFallbackSettings = isEmptySettingsOverlay(hub.settingsOverlay)
+      ? fallbackSettings
+      : applySettingsOverlay(fallbackSettings, hub.settingsOverlay);
     const cached = hub.serverConfig;
     if (cached && typeof cached === "object") {
       const cachedAuth =
@@ -2359,9 +2369,11 @@ export class HubServer {
         ...cached,
         environment: desc,
         auth: cachedAuth,
+        // A bake can seed the non-settings parts before its T3 settings capture is usable;
+        // keep the Hub's complete fallback visible instead of exposing `{}` or no settings at all.
+        settings: isFullServerSettings(cached.settings) ? cached.settings : effectiveFallbackSettings,
       };
     }
-    // Fallback before first VM/bake harvests the real ServerConfig
     return {
       environment: desc,
       auth: {
@@ -2402,7 +2414,7 @@ export class HubServer {
         otlpLogsEnabled: false,
       },
       // Every ServerSettings key has a decoding default; a VM's real settings replace these
-      settings: {},
+      settings: effectiveFallbackSettings,
     };
   }
 
@@ -8944,6 +8956,16 @@ export class HubServer {
     return changed;
   }
 
+  private broadcastServerConfigSnapshot(config = this.buildHubServerConfig()): void {
+    for (const client of this.clients) {
+      for (const [, sub] of client.data.localStreams) {
+        if (sub.tag === "subscribeServerConfig") {
+          sendRpcFrame(client, { _tag: "Chunk", requestId: sub.rawId, values: [{ version: 1, type: "snapshot", config }] });
+        }
+      }
+    }
+  }
+
   /** Pushes the updated environment to live config/lifecycle subscribers and records a fresh ready event. */
   private broadcastServerUpdateSnapshots(): void {
     const config = this.buildHubServerConfig();
@@ -8958,11 +8980,10 @@ export class HubServer {
     this.state.updateHub((h) => {
       h.lifecycleEvents = [...(h.lifecycleEvents ?? []).filter((ev) => !(ev && typeof ev === "object" && (ev as { type?: unknown }).type === "ready")), ready];
     });
+    this.broadcastServerConfigSnapshot(config);
     for (const client of this.clients) {
       for (const [, sub] of client.data.localStreams) {
-        if (sub.tag === "subscribeServerConfig") {
-          sendRpcFrame(client, { _tag: "Chunk", requestId: sub.rawId, values: [{ version: 1, type: "snapshot", config }] });
-        } else if (sub.tag === "subscribeServerLifecycle") {
+        if (sub.tag === "subscribeServerLifecycle") {
           sendRpcFrame(client, { _tag: "Chunk", requestId: sub.rawId, values: [ready] });
         }
       }

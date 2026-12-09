@@ -22,6 +22,7 @@ import { JobManager } from "./jobs.ts";
 import { KlavCliProvider, type KlavClient } from "./klav.ts";
 import { LifecycleManager } from "./lifecycle.ts";
 import { LlmProxy, type SandboxTokenState } from "./llm-proxy.ts";
+import { createProviderSessionSharedState } from "./provider-sessions.ts";
 import { runStdioMcp } from "./mcp.ts";
 import { UpstreamMcpProxy } from "./mcp-proxy.ts";
 import { SlotProxy, type WsData } from "./proxy.ts";
@@ -117,6 +118,7 @@ export function createSentinelServer(
   const multiEnvironment = resolved.length > 1;
 
   const environments = new Map<string, EnvironmentRuntime>();
+  const sharedState = createProviderSessionSharedState();
   const externalSandboxOwner = (selfId: string, sandbox: { id: string; name?: string }): boolean => {
     for (const other of environments.values()) {
       if (other.id === selfId) continue;
@@ -138,6 +140,8 @@ export function createSentinelServer(
     });
     const lifecycle = new LifecycleManager(entry.config, state, provider, klav, {
       isExternalSandboxOwner: (sandbox) => externalSandboxOwner(entry.id, sandbox),
+      credentialsDir: join(config.stateDir, "credentials"),
+      sharedState,
     });
     const proxy = new SlotProxy(entry.config, state, lifecycle, rateLimiter);
     const hub = entry.config.hub
