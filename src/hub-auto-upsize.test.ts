@@ -1141,6 +1141,23 @@ describe("automatic upsize revert on wake", () => {
     expect(typeof handle.state.getHubSandbox("sb-1")!.upsizedAt).toBe("string");
   });
 
+  test("an HTTP 4xx refusal of the shrink also falls back to the upsized size", async () => {
+    const { handle, boat } = await setupHub();
+    markUpsizedSleeping(handle);
+    const originalResume = boat.resume.bind(boat);
+    const attempts: string[] = [];
+    boat.resume = async (id, size) => {
+      attempts.push(size);
+      if (size === "large") throw Object.assign(new Error("Boat API POST /sandboxes/sb-1/resume failed (422)"), { status: 422 });
+      return originalResume(id, size);
+    };
+
+    await handle.hub!.wakeHubSandbox("sb-1");
+
+    expect(attempts).toEqual(["large", "xlarge"]);
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ size: "xlarge", upsizedFrom: "large", upsizedBy: "auto", phase: "running" });
+  });
+
   test("a readiness failure after an accepted shrink does not resume a second time at the upsized size", async () => {
     const { handle, boat } = await setupHub();
     markUpsizedSleeping(handle);

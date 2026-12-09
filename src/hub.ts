@@ -1103,6 +1103,16 @@ function parkSleepReason(request: HubParkRequest): string {
   return request.trigger.startsWith("MCP t3_thread_organize") ? MCP_SETTLED_PARK_SLEEP_REASON : SETTLED_PARK_SLEEP_REASON;
 }
 
+/**
+ * The provider refused the resume request itself (typed, or an HTTP 4xx such as Boat rejecting a size),
+ * so resuming again at another size is safe. Failures after an accepted resume are not refusals.
+ */
+function isResumeRefusal(err: unknown): boolean {
+  if (err instanceof ResumeRejectedError) return true;
+  const status = (err as { status?: unknown } | null)?.status;
+  return typeof status === "number" && status >= 400 && status < 500;
+}
+
 export class HubServer {
   private readonly auth = new SlotAuth();
   private readonly bridges = new Map<string, HubVmBridge>();
@@ -7027,7 +7037,7 @@ export class HubServer {
           res = await this.resumeAfterStop(sandboxId, revertToSize);
           resumeSize = revertToSize;
         } catch (err) {
-          if (!(err instanceof ResumeRejectedError)) throw err;
+          if (!isResumeRefusal(err)) throw err;
           console.warn(
             `[hub] sandbox ${sandboxId} could not resume at its original size ${revertToSize}; keeping auto-upsize ${sb.size}: ${redactForLog(err)}`,
           );
