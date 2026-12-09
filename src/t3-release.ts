@@ -172,7 +172,7 @@ export class T3ReleaseResolver {
   private async getJson(url: string, headers: Record<string, string>, signal: AbortSignal): Promise<unknown> {
     let res: Response;
     try {
-      res = await this.fetchImpl(url, { headers: { "User-Agent": "t3-boat-sentinel", ...headers }, signal });
+      res = await this.fetchImpl(url, { headers: { "User-Agent": "t3-sentinel", ...headers }, signal });
     } catch (err) {
       const reason = err instanceof Error ? (err.name === "TimeoutError" ? "timed out" : err.message) : String(err);
       throw new Error(`GET ${url} failed: ${reason}`);

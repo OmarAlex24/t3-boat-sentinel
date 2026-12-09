@@ -1,4 +1,4 @@
-# Agent Deployment Guide (`t3-boat-sentinel`)
+# Agent Deployment Guide (`t3-sentinel`)
 
 > **Designed for coding agents (Claude Code, T3 Code, Codex, Antigravity).**
 > Most users shouldn't wire tunnels, DNS, snapshots, and Cloudflare Access by hand — hand this file to your agent and let it deploy everything end-to-end while asking you only for credentials/approvals.
@@ -6,7 +6,7 @@
 ## One-Prompt Quickstart (for humans to paste to their agent)
 
 ```text
-Read https://github.com/OmarAlex24/t3-boat-sentinel/blob/main/docs/AGENT-DEPLOY.md and deploy t3-boat-sentinel for me.
+Read https://github.com/OmarAlex24/t3-boat-sentinel/blob/main/docs/AGENT-DEPLOY.md and deploy t3-sentinel for me.
 Ask me first whether I want:
 (A) Self-hosted on my Proxmox LXC / VPS / Docker (~$0–$4/mo, full Boat CLI snapshots + private previews + optional LAN LLM proxy), or
 (B) Serverless on Cloudflare Workers + Durable Objects ($5/mo Workers Paid, zero VPS to manage, HTTP sandbox providers like Daytona/E2B/Freestyle/Boat API).
@@ -32,26 +32,30 @@ Execute these steps in order. **Never print or commit secrets.**
 Ask the user for:
 1. Target host (`ssh <host>` or local Docker).
 2. Domain managed in Cloudflare (e.g. `example.com` → `boat.example.com`, `boat-ctrl.example.com`, optional `boat-llm.example.com`).
-3. Sandbox provider: **Boat** (default) or an `@opencoredev/sandbox-sdk` adapter (`daytona`, `e2b`, `docker`, `freestyle`, `boxd`, `upstash`, `railway`).
+3. Sandbox provider: **Boat** (default), **InstaBox**, **Celesto**, or an `@opencoredev/sandbox-sdk` adapter (`daytona`, `e2b`, `docker`, `freestyle`, `boxd`, `upstash`, `railway`). For several backends at once, ask for each `environments:` entry's id, host, label, provider, and capacity.
 4. First GitHub repo(s) to pre-bake (e.g. `owner/repo`) and desired default VM size (`default`, `medium`, `large`).
 5. Optional: secrets mode — standalone LLM gateway URL/key (`llmProxy`) or Klav issuer/profile details (`secretsMode: klav` + `klav.mode: proxy`) — plus Cloudflare API token (to automate Tunnel + Access), and email for Cloudflare Access.
 6. Git identity for commits made inside chat VMs: name and email (`git.userName`, `git.userEmail`). Suggest their GitHub noreply address (`<id>+<login>@users.noreply.github.com`, listed at github.com/settings/emails) so their real email stays private. Without it, agents in every chat ask the user who they are or cannot commit.
 
 ### 2. Install & configure Sentinel on the host
 ```bash
-git clone https://github.com/OmarAlex24/t3-boat-sentinel /opt/t3-boat-sentinel
-cd /opt/t3-boat-sentinel
+git clone https://github.com/OmarAlex24/t3-boat-sentinel /opt/t3-sentinel
+cd /opt/t3-sentinel
 bash scripts/install-lxc.sh   # or use `docker compose --profile tunnel up -d`
 bun run sentinel init         # creates sentinel.yaml (0600) with random controlSecret
 ```
+
+Fresh installs use `/opt/t3-sentinel` and `t3-sentinel.service`. When `scripts/install-lxc.sh` is re-run on a host that already has `/opt/t3-boat-sentinel` or `t3-boat-sentinel.service` (and neither `APP_DIR` nor `SERVICE_NAME` is explicitly set), it intentionally preserves the legacy path and unit so the existing installation is updated in place.
 - **Connecting Boat (pick one):**
   - **Recommended — Sign in with Boat (OAuth 2 + PKCE, zero CLI):** Create a Boat OAuth app (`boat app create "T3 Sentinel" --redirect-uri https://boat-ctrl.<domain>/api/auth/callback/boat`, or via `boat.dev/dashboard?tab=apps`; also add `https://boat-ctrl.<domain>/auth/boat/callback` if you want standalone reconnect). Set `provider: { type: boat-api, clientId: "${BOAT_OAUTH_CLIENT_ID}", clientSecret: "${BOAT_OAUTH_CLIENT_SECRET}" }` in `sentinel.yaml`. Open `https://boat-ctrl.<domain>/` and click **Sign in with Boat** — Better Auth + SQLite (`<stateDir>/auth.sqlite`) signs the owner into the dashboard with an `HttpOnly` session cookie AND connects `BoatApiProvider` in 1 click (or run `bun run sentinel boat-login` for a CLI URL). Lock down ownership with `security.dashboardAuth.allowedEmails: [<user-email>]` (by default, the first user becomes the sole owner). Then run the smoke test in step 5.
     - Already running on the Boat CLI? Follow step 6 instead of just adding the block.
   - **Classic — Boat CLI on the host:** Leave `provider` omitted and have the user complete `boat onboard` once on the host.
 - If using `@opencoredev/sandbox-sdk`, run `bun add @opencoredev/sandbox-sdk` and set `provider: { type: sandbox-sdk, adapter: <name>, options: {} }` in `sentinel.yaml`.
 - If using Celesto, set `provider: { type: celesto }` and `CELESTO_API_KEY` in sentinel's environment, use a paid plan (`standard` or larger), and read the limits in [Celesto](../README.md#celesto) (no snapshots, uploads inside exec requests, public URLs, no sign-in persistence).
+- If using InstaBox, set `provider: { type: instabox }` and `INSTABOX_API_KEY` in sentinel's environment. InstaBox supports snapshots, memory-preserving suspend/resume, and private token-gated preview ports.
+- If hosting multiple backends, use `environments:` from `sentinel.example.yaml`; give every entry a unique host and let Sentinel create isolated per-environment state and sandbox prefixes unless explicit overrides are required.
 - Recommended `sentinel.yaml` defaults:
-  - `hub: { host: boat.<domain>, label: Boat, maxSandboxes: 20 }`
+  - Single environment: `hub: { host: boat.<domain>, label: Boat, maxSandboxes: 20 }`; with `environments:`, put `host`, `label`, and capacity on each entry instead
   - `slots: []`
   - `git: { userName: "<name>", userEmail: "<email>" }` from step 1. Sentinel runs `git config --global` with them before T3 starts on every new chat VM and in bakes, so no re-bake is needed. `projects.<name>.git` overrides it field by field.
   - `boat.hostVisibility: private` (enforces Boat's `_port_auth` cookie gate → external scanners get `403`)
@@ -87,7 +91,7 @@ security:
 
 ### 5. Bake Golden Snapshots, Pair & Verify
 ```bash
-sudo systemctl restart t3-boat-sentinel
+sudo systemctl restart t3-sentinel
 bun run sentinel bake base
 bun run sentinel bake <first-project>
 bun run sentinel pair hub    # give the single-use URL to the user for T3 Desktop, run again for T3 Mobile
@@ -97,11 +101,11 @@ Verify all security invariants before finishing:
 - `POST https://boat-ctrl.<domain>/internal/watchdog` (invalid Bearer) → `401` (NOT `302`!).
 - `GET https://boat.<domain>/.well-known/t3/environment` → `200` JSON with `capabilities.projectCloneTracking: true`.
 - `GET https://boat.<domain>/robots.txt` → `Disallow: /`.
-- With `provider.type: boat-api`: `SENTINEL_CONFIG=/opt/t3-boat-sentinel/sentinel.yaml bun run scripts/boat-api-smoke.ts --snapshot base-t3` must end with `[smoke] OK: all steps passed`. It boots one throwaway VM, goes through every provider call the Hub makes and deletes the VM. Run it within the hour after signing in: the running service keeps its tokens in memory, and if the script has to refresh them, the service's refresh token stops working (refresh tokens rotate).
-- Start one chat from T3 and confirm its VM boots (`[hub] sandbox <id> ready for thread=` in `journalctl -u t3-boat-sentinel`).
+- With `provider.type: boat-api`: `SENTINEL_CONFIG=/opt/t3-sentinel/sentinel.yaml bun run scripts/boat-api-smoke.ts --snapshot base-t3` must end with `[smoke] OK: all steps passed`. It boots one throwaway VM, goes through every provider call the Hub makes and deletes the VM. Run it within the hour after signing in: the running service keeps its tokens in memory, and if the script has to refresh them, the service's refresh token stops working (refresh tokens rotate).
+- Start one chat from T3 and confirm its VM boots (`[hub] sandbox <id> ready for thread=` in `journalctl -u t3-sentinel`, or `journalctl -u t3-boat-sentinel` on a preserved legacy install).
 
 ### 6. Switch an Existing Install from the Boat CLI to Sign in with Boat
-A restart kills any chat VM boot, wake or bake in flight. Before each restart below, wait until `bun run sentinel status` shows no Hub sandbox in `provisioning` and the last 3 minutes of `journalctl -u t3-boat-sentinel` have no `[hub] spawning fresh VM` or `[hub] waking sleeping sandbox` line without a later `ready for thread=`, `held messages sent to` or failure line.
+A restart kills any chat VM boot, wake or bake in flight. Before each restart below, wait until `bun run sentinel status` shows no Hub sandbox in `provisioning` and the last 3 minutes of `journalctl -u t3-sentinel` (or `journalctl -u t3-boat-sentinel` on a preserved legacy install) have no `[hub] spawning fresh VM` or `[hub] waking sleeping sandbox` line without a later `ready for thread=`, `held messages sent to` or failure line.
 1. Create the OAuth app as in step 2. Keep the Boat CLI installed and signed in.
 2. Back up the config (`cp -p sentinel.yaml sentinel.yaml.bak-pre-boat-api`; it holds the `controlSecret`, so keep it 0600 and untracked). Add the `provider:` block, restart, and click **Sign in with Boat**.
 3. Run the smoke test from step 5 right away. If it fails, restore the backup and restart. The token stays in `<stateDir>/boat-oauth.json` for the next try.
@@ -118,7 +122,7 @@ Self-update is on by default (`selfUpdate`). Every hour, a clean checkout of `ma
 Use this path when the user **does not have a Proxmox host or VPS** and wants Sentinel hosted completely on **Cloudflare Workers ($5/mo Workers Paid)**.
 
 ### Why it works & exact architecture
-`t3-boat-sentinel`'s core (`HubServer`, `ControlPlane`, `SlotAuth`, `AuthRateLimiter`, `CloudflareAccessVerifier`, `SandboxProvider`) is pure TypeScript using Web Standard APIs (`fetch`, `Request`, `Response`, `WebSocket`, `crypto.subtle`).
+`t3-sentinel`'s core (`HubServer`, `ControlPlane`, `SlotAuth`, `AuthRateLimiter`, `CloudflareAccessVerifier`, `SandboxProvider`) is pure TypeScript using Web Standard APIs (`fetch`, `Request`, `Response`, `WebSocket`, `crypto.subtle`).
 
 To deploy it serverless on Cloudflare Workers, the agent scaffolds a thin Workers adapter around Sentinel's modules:
 

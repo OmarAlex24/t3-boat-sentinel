@@ -10,7 +10,7 @@ services:
     volumes:
       - ./sentinel.yaml:/config/sentinel.yaml:ro
       - ./data:/app/data
-      - ./envs:/etc/t3-boat-sentinel/envs:ro
+      - ./envs:/etc/t3-sentinel/envs:ro
       # Mount your Boat CLI auth directory after running `docker compose run --rm sentinel boat onboard`
       - boat-auth:/root/.ascii
 

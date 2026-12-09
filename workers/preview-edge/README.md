@@ -1,6 +1,6 @@
 # Preview Edge Worker
 
-A single, stateless Cloudflare Worker that proxies **every sandbox dev-server preview** for `t3-boat-sentinel` directly from Cloudflare's edge.
+A single, stateless Cloudflare Worker that proxies **every sandbox dev-server preview** for `t3-sentinel` directly from Cloudflare's edge.
 
 - No Cloudflare API key or token is ever stored in Sentinel.
 - No KV, Durable Objects, Containers, queues, caches, or file synchronization.

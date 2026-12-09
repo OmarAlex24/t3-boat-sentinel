@@ -879,7 +879,7 @@ export class HubMcpHandler {
             protocolVersion: MCP_PROTOCOL_VERSION,
             capabilities: { tools: {} },
             serverInfo: {
-              name: "t3-boat-sentinel-hub",
+              name: "t3-sentinel-hub",
               version: "1.0.0",
             },
           },
@@ -2171,7 +2171,7 @@ export class HubMcpHandler {
       status: "completed",
       title: "Sandbox paused",
       text:
-        `[t3-boat-sentinel] This chat's Boat VM (${sb.sandboxId}) was paused while a turn was active: ${sb.sleepReason}. ` +
+        `[t3-sentinel] This chat's sandbox VM (${sb.sandboxId}) was paused while a turn was active: ${sb.sleepReason}. ` +
         "Its disk, worktree, and chat history are preserved — send a message to wake it and continue.",
       updatedAt: at,
     };

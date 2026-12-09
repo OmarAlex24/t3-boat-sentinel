@@ -11,7 +11,7 @@ import type {
 
 /**
  * Minimal structural shape of an `@opencoredev/sandbox-sdk` Provider / Sandbox handle
- * so `t3-boat-sentinel` stays zero-dependency when users only run Boat, while allowing
+ * so `t3-sentinel` stays zero-dependency when users only run Boat, while allowing
  * any of the 14+ Sandbox SDK adapters (E2B, Daytona, Docker, Vercel, Upstash Box,
  * Railway, Freestyle, boxd, Superserve, Sandboxer, Luxor, ...) to plug in via config!
  */

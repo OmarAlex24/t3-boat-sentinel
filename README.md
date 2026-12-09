@@ -1,24 +1,24 @@
-# t3-boat-sentinel
+# t3-sentinel
 
-![t3-boat-sentinel — 1 T3 Code chat = 1 disposable Boat VM](docs/banner-boat.png)
+![t3-sentinel — 1 T3 Code chat = 1 disposable sandbox VM](docs/banner-boat.png)
 
-**1 chat = 1 disposable [Boat](https://boat.dev) cloud sandbox behind a single [T3 Code](https://t3.codes) Environment (Desktop & Mobile) — zero T3 forks, zero T3 Connect tunnels consumed, immutable golden snapshots, and zero-trust proxies.**
+**1 chat = 1 disposable cloud sandbox behind one or more [T3 Code](https://t3.codes) Environments (Desktop & Mobile) — zero T3 forks, zero T3 Connect tunnels consumed, immutable golden snapshots, and zero-trust proxies. Boat is the native default; InstaBox, Celesto, E2B, Daytona, Docker, and other sandbox providers can run side by side.**
 
-`t3-boat-sentinel` runs as a tiny always-on sentinel daemon (Proxmox LXC, Raspberry Pi, or any $4 VPS — **none of your project code runs on the sentinel**) behind a single wildcard Cloudflare Tunnel.
+`t3-sentinel` runs as a tiny always-on sentinel daemon (Proxmox LXC, Raspberry Pi, or any $4 VPS — **none of your project code runs on the sentinel**) behind a single wildcard Cloudflare Tunnel.
 
 ### Watch the 60s Launch Film
 
-[![Watch the t3-boat-sentinel launch film (60s, with voiceover)](docs/launch-video-poster.png)](https://github.com/OmarAlex24/t3-boat-sentinel/releases/download/launch-film-v2/t3-boat-sentinel-launch-v2-en.mp4)
+[![Watch the t3-sentinel launch film (60s, with voiceover)](docs/launch-video-poster.png)](https://github.com/OmarAlex24/t3-boat-sentinel/releases/download/launch-film-v2/t3-boat-sentinel-launch-v2-en.mp4)
 
-> **Just point your coding agent to this repo** — it ships with [`skills/t3-boat-sentinel/SKILL.md`](skills/t3-boat-sentinel/SKILL.md) and [`docs/AGENT-DEPLOY.md`](docs/AGENT-DEPLOY.md) with everything your agent needs to deploy Sentinel, configure **Sign in with Boat** (OAuth 2 + PKCE) + Better Auth dashboard login, and wire up your proxies and snapshots end-to-end.
+> **Just point your coding agent to this repo** — it ships with [`skills/t3-sentinel/SKILL.md`](skills/t3-sentinel/SKILL.md) and [`docs/AGENT-DEPLOY.md`](docs/AGENT-DEPLOY.md) with everything your agent needs to deploy Sentinel, configure **Sign in with Boat** (OAuth 2 + PKCE) + Better Auth dashboard login, and wire up your proxies and snapshots end-to-end.
 
 ---
 
 ## Why this exists
 
-| | Traditional single-VM setups | `t3-boat-sentinel` |
+| | Traditional single-VM setups | `t3-sentinel` |
 |---|---|---|
-| **Environment UX** | Pair 1 environment per VM/slot | **1 single `Boat` Environment** — spawns up to `N` (e.g. 20) parallel Boat VMs on demand |
+| **Environment UX** | Pair 1 environment per VM/slot | **Pair once per backend environment** — each environment spawns up to `N` (e.g. 20) parallel sandbox VMs on demand |
 | **Sandbox isolation** | 1 persistent VM shared across chats | **1 chat = 1 fresh disposable VM** from an immutable golden snapshot (`env-<project>`) |
 | **Golden snapshots** | Overwritten on sleep (accumulates worktrees & bloat) | **Strictly immutable** — chats never mutate snapshots; only clean `bake` updates them |
 | **Settle / Archive a chat** | Keeps VM & disk around | **Archive destroys only that chat's Boat VM ($0)**; **settle parks it** (stopped, chat kept, not counted toward the limit) + revokes its ephemeral tokens & Klav sandbox |
@@ -31,7 +31,7 @@
 
 ## Architecture (Hub Mode — Recommended)
 
-![t3-boat-sentinel architecture](docs/architecture.svg)
+![t3-sentinel architecture](docs/architecture.svg)
 
 ```text
 T3 Code Desktop (Mac/Linux/Win) + T3 Mobile
@@ -87,9 +87,9 @@ Disposable Boat VMs (`boat new --type large --from env-<project>`)
 - **Zero-Knowledge Secrets with [Klav](https://klav.dev) (`klav:`):** Supports Klav ADR 0036/0042 self-hosted proxies and the Klav Cloud hosted proxy (ADR 0051). With Klav Cloud, each Boat VM only runs `klav-forward` against `proxy.klav.dev`; no Tailscale, no plaintext API keys and no LLM keys enter the sandbox, and access is revoked automatically when the chat ends.
 - **Auto-Delete on Settle or Archive:** Configure `deleteWhen: archived-or-settled` (or `archived`) and `archiveAction: delete` (or `stop`). After `archiveGraceSecs` (default 20s), the VM is permanently deleted ($0/hr idle, no standby pool required). In the Hub, `settleAction: park` (default) keeps a VM whose chats are all settled (none archived or deleted) stopped instead. Before stopping it the Hub reads what the VM lists now and refuses the park (logged as `not parking <id>: chat <tid> is running` / `is not settled`) while any chat on it, delegated children included, still runs, or an open top-level chat is not settled; settling a delegated chat (e.g. through the MCP `t3_thread_organize` tool) never parks its parent's VM. Each park is logged with who asked (`— trigger: watchdog all-archived` or `— trigger: MCP t3_thread_organize settle of <thread> by "<client>"`). The same holds when the MCP `t3_thread_organize` tool archives (or, with `settleAction: delete`, settles) a chat: it deletes or stops the chat's VM only when the chat is one of the VM's top-level chats, the VM took the command, and afterwards the VM lists no open top-level chat and nothing running (otherwise only that chat is archived, logged as `not destroying <id>: …`, and the watchdog's `all-archived` closes the VM once its chats are done). If the VM's chats cannot be read, nothing is deleted; for a chat whose VM is asleep the tool fails with `sandbox_not_running` instead of deleting it. A parked VM: reading the chat never wakes it, it does not count toward `hub.maxSandboxes`, and once `boat.parkedTtlHours` (default `48` hours / 2 days) or `hub.maxParkedSandboxes` (default `8`, oldest first; `0` disables the cap) is exceeded, its Boat sandbox is deleted to free its snapshot and the chat stays listed read only. `settleAction: delete` deletes it as before.
 - **Archiving or Settling a Sleeping Chat Never Wakes Its VM:** When the app archives or settles a chat whose VM is asleep (idle or parked) and the chat has no live run, pending request or background work, the Hub updates the chat in every client at once, answers the app, and queues the command on the sandbox record (kept across Sentinel restarts). The VM gets the queued commands in order, before anything else, on its next wake; if every chat on it is then done, the same `deleteWhen` / `archiveAction` / `settleAction` policy applies without a wake (a delete waits `archiveGraceSecs`, and the queue goes with the VM). Logged as `[hub] chat <id> archived while <sandbox> sleeps: recorded without waking (N commands queued)`. Unarchive, unsettle and messages wake the VM as before.
-- **Modular Sandbox Providers (`src/providers/`):** Built around a capability-gated `SandboxProvider` contract inspired by [`@opencoredev/sandbox-sdk`](https://sandbox-sdk.app/docs) (`pause`, `snapshots`, `private-preview` with `{ url, headers }`). Ships with native `BoatProvider` by default AND a drop-in `SandboxSdkProvider` adapter so Daytona, E2B, Docker, Vercel Sandbox, Upstash Box, Railway, Freestyle, or `boxd` can plug in via `provider:` in `sentinel.yaml`.
+- **Multi-Environment, Modular Sandbox Providers (`src/providers/`):** Built around a capability-gated `SandboxProvider` contract inspired by [`@opencoredev/sandbox-sdk`](https://sandbox-sdk.app/docs) (`pause`, `snapshots`, `private-preview` with `{ url, headers }`). Ships with native Boat and InstaBox providers, Celesto support, and a drop-in `SandboxSdkProvider` adapter so E2B, Daytona, Docker, Vercel Sandbox, Upstash Box, Railway, Freestyle, or `boxd` can plug in via `provider:` in `sentinel.yaml`. With `environments:`, one Sentinel can host isolated Boat, InstaBox, and other provider-backed T3 environments side by side behind one control plane.
 - **Link Security Hardening (`src/security.ts`):** Built-in sliding-window auth rate limiting (`429` on `/oauth/token` and API brute force), optional zero-dependency origin-side **Cloudflare Access RS256 JWT verification** (`security.cloudflareAccess`), `robots.txt` + `X-Robots-Tag: noindex`, strict CSP & `X-Frame-Options: DENY` on the Dashboard, and `boat.hostVisibility: private` support for cookie/token-gated upstream VM URLs.
-- **Built-in stdio MCP Server + Agent Skill:** Run `bun run sentinel mcp` and install [`skills/t3-boat-sentinel/SKILL.md`](skills/t3-boat-sentinel/SKILL.md) so personal assistants and coding agents can check status, add repos, bake snapshots, and manage sandboxes.
+- **Built-in stdio MCP Server + Agent Skill:** Run `bun run sentinel mcp` and install [`skills/t3-sentinel/SKILL.md`](skills/t3-sentinel/SKILL.md) so personal assistants and coding agents can check status, add repos, bake snapshots, and manage sandboxes.
 
 ---
 
@@ -100,7 +100,7 @@ Disposable Boat VMs (`boat new --type large --from env-<project>`)
 Don't wire tunnels, DNS, snapshots, and Cloudflare Access by hand — paste this into **Claude Code / T3 Code / Codex / Antigravity**:
 
 ```text
-Read https://github.com/OmarAlex24/t3-boat-sentinel/blob/main/docs/AGENT-DEPLOY.md and deploy t3-boat-sentinel for me.
+Read https://github.com/OmarAlex24/t3-boat-sentinel/blob/main/docs/AGENT-DEPLOY.md and deploy t3-sentinel for me.
 Ask me first whether I want self-hosted (Proxmox LXC / VPS / Docker) or serverless on Cloudflare Workers (no VPS required), then configure everything and verify end-to-end.
 ```
 
@@ -109,8 +109,8 @@ See [**`docs/AGENT-DEPLOY.md`**](docs/AGENT-DEPLOY.md) for the full agent runboo
 ### Option A: Proxmox LXC / Linux host (recommended, ~512MB RAM, $0 extra)
 
 ```bash
-git clone https://github.com/OmarAlex24/t3-boat-sentinel /opt/t3-boat-sentinel
-cd /opt/t3-boat-sentinel
+git clone https://github.com/OmarAlex24/t3-boat-sentinel /opt/t3-sentinel
+cd /opt/t3-sentinel
 bash scripts/install-lxc.sh
 
 # 1. Authenticate Boat CLI once
@@ -131,7 +131,7 @@ $EDITOR sentinel.yaml
 #      so Boat VMs can deliver per-sandbox signed watchdog events.
 
 # 4. Start the daemon
-sudo systemctl start t3-boat-sentinel
+sudo systemctl start t3-sentinel
 ```
 
 ### Option B: Docker Compose
@@ -244,6 +244,47 @@ Secret and snapshot hygiene matters as much as the hook:
 
 ---
 
+## Multi-environment Hub (Boat + InstaBox + more)
+
+A single-environment `sentinel.yaml` remains fully backwards compatible. To host several isolated T3 environments in one Sentinel process, move the provider and public Hub host into `environments:` entries:
+
+```yaml
+environments:
+  boat:
+    default: true               # keeps the root stateDir for existing Boat installs
+    host: boat.example.com
+    label: Boat
+    provider:
+      type: boat-api
+      clientId: ${BOAT_OAUTH_CLIENT_ID}
+      clientSecret: ${BOAT_OAUTH_CLIENT_SECRET}
+    maxSandboxes: 20
+  instabox:
+    host: instabox.example.com
+    label: InstaBox
+    provider:
+      type: instabox
+      apiKey: ${INSTABOX_API_KEY}
+    maxSandboxes: 10
+    boat:                       # per-environment VM/snapshot overrides (the key keeps its historical name)
+      defaultSize: medium
+    preview:
+      mode: desktop-proxy
+```
+
+Each key is an environment id. The default entry keeps the existing root `stateDir`; secondary environments automatically use `<stateDir>/environments/<id>` plus isolated sandbox/snapshot namespaces (`t3-<env>-`, `base-t3-<env>`) so one environment's reaper cannot touch another environment's VMs. When `environments:` is enabled, root `provider:` and root `hub.host` are rejected; root `hub:` may still carry shared defaults such as `maxSandboxes` and `preview`.
+
+Target a non-default environment explicitly with the CLI's `--env` flag or the MCP tools' optional `env` parameter:
+
+```bash
+bun run sentinel status --env instabox
+bun run sentinel bake my-app --env boat
+```
+
+Omitting `env` / `--env` selects the default environment. See the annotated multi-provider example in [`sentinel.example.yaml`](sentinel.example.yaml).
+
+---
+
 ## Secrets modes: standalone vs Klav
 
 `secretsMode` is optional and defaults to `"standalone"`, so existing `sentinel.yaml` files keep working unchanged. Standalone mode keeps sentinel's built-in secret paths: `llmProxy`, `mcpProxy`, and per-project `envFile` may all be configured as before.
@@ -276,7 +317,7 @@ provider:
 t3:
   version: 0.1.15                    # pin the exact version your clients run; avoid "latest"
   channel: stable
-  settingsFile: /opt/t3-boat-sentinel/t3-settings.json
+  settingsFile: /opt/t3-sentinel/t3-settings.json
   prepareAcpAgents: [devin]
   installProviders: [antigravity]
   persistProviderSessions: [antigravity, acpRegistry_devin]
@@ -319,11 +360,11 @@ Chat VMs are disposable, so providers that need a runtime install or a sign-in m
 
 1. **Create a T3 settings file** with a `providerInstances` entry for each provider, and point `t3.settingsFile` at it. Start from [`t3-settings.example.json`](t3-settings.example.json):
    ```bash
-   cp t3-settings.example.json /opt/t3-boat-sentinel/t3-settings.json
+   cp t3-settings.example.json /opt/t3-sentinel/t3-settings.json
    ```
    ```yaml
    t3:
-     settingsFile: /opt/t3-boat-sentinel/t3-settings.json
+     settingsFile: /opt/t3-sentinel/t3-settings.json
    ```
    Use an absolute path. If the file does not exist, sentinel skips it without an error. With Docker Compose, mount the file into the container and use the container path.
 
@@ -334,7 +375,7 @@ Chat VMs are disposable, so providers that need a runtime install or a sign-in m
 2. **Tell the bake what to install and check:**
    ```yaml
    t3:
-     settingsFile: /opt/t3-boat-sentinel/t3-settings.json
+     settingsFile: /opt/t3-sentinel/t3-settings.json
      prepareAcpAgents: [devin]          # ACP Registry agent IDs
      installProviders: [antigravity]    # provider instance IDs
      persistProviderSessions: [antigravity, acpRegistry_devin]  # optional, see step 4
@@ -343,7 +384,7 @@ Chat VMs are disposable, so providers that need a runtime install or a sign-in m
 
 3. **Restart sentinel and re-bake every snapshot:**
    ```bash
-   sudo systemctl restart t3-boat-sentinel
+   sudo systemctl restart t3-sentinel
    bun run sentinel bake base
    bun run sentinel bake <project>   # repeat for every project
    ```
@@ -429,11 +470,32 @@ How it differs from Boat:
 
 ---
 
+## InstaBox
+
+Hub chats can run on [InstaBox](https://instabox.sh) machines instead of Boat VMs. Sentinel talks directly to InstaBox's REST API; no extra package is needed. InstaBox supports immutable snapshots, memory-preserving suspend/resume, and private token-gated preview ports proxied by Sentinel.
+
+```yaml
+provider:
+  type: instabox
+  apiKey: ${INSTABOX_API_KEY}  # or leave apiKey out and set INSTABOX_API_KEY in sentinel's environment
+  # baseUrl: https://api.instabox.sh
+  # templateId: agent-browser
+  # portAccess: private          # default; use public only when the network should be unauthenticated
+  # idleSuspendMinutes: 30       # 5-30, or 0 for always-on where the plan permits
+boat:
+  defaultSize: default         # default/medium/large -> 4 vCPU / 8 GiB; larger Boat sizes map upward
+```
+
+InstaBox sizes are explicit `{ vcpus, memMiB }` machine specs; `provider.sizeMap` can add aliases or override the built-in mappings. Snapshot restores that are size-locked automatically use the source machine size because InstaBox requires it. Set `INSTABOX_API_KEY` in Sentinel's environment (or `provider.apiKey`) before starting the daemon.
+
+---
+
 ## CLI & MCP Usage
 
 ### CLI (talks to the running daemon)
 ```bash
 bun run sentinel status
+bun run sentinel status --env instabox  # target a non-default environment
 bun run sentinel pair hub               # pairing link for T3 Desktop / Mobile
 bun run sentinel bake base              # refresh base-t3 golden snapshot
 bun run sentinel bake my-app            # refresh env-my-app from base-t3
@@ -447,9 +509,9 @@ bun run sentinel forget-session antigravity  # delete a stored provider sign-in,
 ```json
 {
   "mcpServers": {
-    "t3-boat-sentinel": {
+    "t3-sentinel": {
       "command": "bun",
-      "args": ["run", "/path/to/t3-boat-sentinel/src/index.ts", "mcp"],
+      "args": ["run", "/path/to/t3-sentinel/src/index.ts", "mcp"],
       "env": {
         "SENTINEL_URL": "https://boat-ctrl.example.com",
         "CONTROL_SECRET": "<your-controlSecret>"
@@ -458,6 +520,8 @@ bun run sentinel forget-session antigravity  # delete a stored provider sign-in,
   }
 }
 ```
+
+Every MCP tool also accepts an optional `env` argument (for example `{ "env": "instabox" }`) to target a non-default environment in a multi-environment Sentinel.
 
 ---
 

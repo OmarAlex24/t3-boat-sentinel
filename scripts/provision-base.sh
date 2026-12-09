@@ -1222,7 +1222,7 @@ if [ -f "$sentinel_dir/boot-secrets.json" ] && [ -f "$sentinel_dir/watchdog.mjs"
   else
   cat >"$units/t3-sentinel-watchdog.service" <<'UNIT'
 [Unit]
-Description=t3-boat-sentinel watchdog (reports idle/archive/heartbeats to sentinel)
+Description=t3-sentinel watchdog (reports idle/archive/heartbeats to sentinel)
 After=t3code.service
 
 [Service]

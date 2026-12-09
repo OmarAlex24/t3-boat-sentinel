@@ -88,7 +88,8 @@ export class DashboardAuth {
         : null;
     this.allowSignUp = authCfg.allowSignUp === true;
 
-    // Derive a deterministic 32+ char Better Auth secret from controlSecret unless explicitly overridden
+    // Derive a deterministic 32+ char Better Auth secret from controlSecret unless explicitly overridden.
+    // The original t3-boat-sentinel salt is intentionally preserved: changing it would invalidate existing auth.sqlite sessions.
     const secret =
       authCfg.secret?.trim() ||
       createHash("sha256").update(`t3-boat-sentinel-better-auth:${config.controlSecret}`).digest("hex");

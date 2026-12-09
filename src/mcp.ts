@@ -1,6 +1,6 @@
 /**
  * Zero-dependency stdio MCP server (`sentinel mcp`) so coding agents & personal assistants
- * (e.g., Zumith, Claude Code, Codex, T3 Code) can manage disposable Boat sandboxes.
+ * (e.g., Zumith, Claude Code, Codex, T3 Code) can manage disposable sandbox VMs.
  *
  * Long operations (`sentinel_spawn`, `sentinel_wake`, `sentinel_bake`) run as async jobs by default
  * so MCP clients never hit 60s tool timeouts; poll progress with `sentinel_job`.
@@ -21,7 +21,7 @@ const TOOLS = [
   {
     name: "sentinel_status",
     description:
-      "List the Hub environment (live per-chat Boat sandboxes), any legacy slots, configured & dynamically added projects, and golden snapshot freshness.",
+      "List the Hub environment (live per-chat sandbox VMs), any legacy slots, configured & dynamically added projects, and golden snapshot freshness.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     inputSchema: { type: "object", properties: { env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." } } },
   },
@@ -36,7 +36,7 @@ const TOOLS = [
         env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." },
         repo: { type: "string", description: "GitHub shorthand `owner/repo` or full git clone URL." },
         name: { type: "string", description: "Optional short project slug (defaults to repo name)." },
-        size: { type: "string", description: "Optional Boat VM size override (e.g. default, medium, large)." },
+        size: { type: "string", description: "Optional sandbox size override (e.g. default, medium, large)." },
         klavProfiles: {
           type: "array",
           items: { type: "string" },
@@ -63,7 +63,7 @@ const TOOLS = [
   {
     name: "sentinel_spawn",
     description:
-      "Start an async job to spawn a brand-new disposable Boat VM from an immutable project snapshot into a free slot, auto-register the project in T3, and optionally start an initial thread with `prompt`. Poll with `sentinel_job`.",
+      "Start an async job to spawn a brand-new disposable sandbox VM from an immutable project snapshot into a free slot, auto-register the project in T3, and optionally start an initial thread with `prompt`. Poll with `sentinel_job`.",
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     inputSchema: {
       type: "object",
@@ -73,7 +73,7 @@ const TOOLS = [
         slot: { type: "string", description: "Optional explicit slot name (e.g. boat-1). Picks a free slot if omitted." },
         replace: { type: "boolean", description: "Must be true to destroy and replace an occupied slot. Default false." },
         idempotencyKey: { type: "string", description: "Optional dedupe key so retried tool calls do not spawn twice." },
-        prompt: { type: "string", description: "Optional initial prompt to start a thread immediately inside the new Boat VM." },
+        prompt: { type: "string", description: "Optional initial prompt to start a thread immediately inside the new sandbox VM." },
         title: { type: "string", description: "Optional thread title when `prompt` is provided." },
         provider: { type: "string", description: "Optional T3 provider instance id (defaults to project.defaultProvider)." },
         model: { type: "string", description: "Optional model id (defaults to project.defaultModel)." },
@@ -88,7 +88,7 @@ const TOOLS = [
   },
   {
     name: "sentinel_wake",
-    description: "Start an async job to wake a sleeping Boat slot. Poll with `sentinel_job`.",
+    description: "Start an async job to wake a sleeping sandbox slot. Poll with `sentinel_job`.",
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     inputSchema: {
       type: "object",
@@ -101,7 +101,7 @@ const TOOLS = [
   },
   {
     name: "sentinel_sleep",
-    description: "Pause a running Boat slot without modifying any saved snapshot.",
+    description: "Pause a running sandbox slot without modifying any saved snapshot.",
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     inputSchema: {
       type: "object",
@@ -115,7 +115,7 @@ const TOOLS = [
   {
     name: "sentinel_reset",
     description:
-      "DESTRUCTIVE: Permanently delete a disposable Boat VM, revoke its ephemeral Klav agent, and free the slot. Pass `slot: \"hub:<sandboxId>\"` for a Hub VM, `slot: \"hub\"` for all Hub VMs, or a legacy slot name (`boat-1`). Unpushed git work in the VM will be lost.",
+      "DESTRUCTIVE: Permanently delete a disposable sandbox VM, revoke its ephemeral Klav agent, and free the slot. Pass `slot: \"hub:<sandboxId>\"` for a Hub VM, `slot: \"hub\"` for all Hub VMs, or a legacy slot name (`boat-1`). Unpushed git work in the VM will be lost.",
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     inputSchema: {
       type: "object",
@@ -160,7 +160,7 @@ export async function handleMcpRequest(req: JsonRpcRequest, api: McpApiClient): 
           result: {
             protocolVersion: "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: "t3-boat-sentinel", version: "0.1.0" },
+            serverInfo: { name: "t3-sentinel", version: "0.1.0" },
           },
         };
 

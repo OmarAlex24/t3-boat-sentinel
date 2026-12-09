@@ -1,4 +1,4 @@
-// Boat-side watchdog for t3-boat-sentinel (Node built-ins only, 0 npm deps).
+// Sandbox-side watchdog for t3-sentinel (Node built-ins only, 0 npm deps).
 //
 // Design (sentinel owns stop/delete, watchdog reports + acts as dead-man safety net):
 // 1. Persists `saw-thread` on disk so restarts never forget a chat existed.
