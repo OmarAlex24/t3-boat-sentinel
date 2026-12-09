@@ -25,7 +25,7 @@ import {
   type SentinelConfig,
 } from "./config.ts";
 import { parseRunawayKilledDetail } from "./hub-vm-health.ts";
-import { KLAV_FORWARD_PORT, type KlavClient } from "./klav.ts";
+import { KLAV_FORWARD_PORT, releaseVmForwarder, type KlavClient } from "./klav.ts";
 import { ProviderSessionStore, STAGED_SESSIONS_DIR, type StagedCredential } from "./provider-sessions.ts";
 import {
   buildProvisionBundle,
@@ -688,7 +688,32 @@ export class LifecycleManager {
       }
 
       console.log(`[lifecycle] pausing ${slotName} (sandbox=${slot.sandboxId})`);
-      await this.boat.pause(slot.sandboxId);
+      const sandboxId = slot.sandboxId;
+      const project = slot.project ? this.state.getAllProjects(this.config)[slot.project] : undefined;
+      const klavProject = this.config.klav?.mode === "proxy" ? effectiveProjectKlav(this.config.klav, project) : null;
+      if (klavProject && this.klav) {
+        // Match Hub sleep: stop the in-VM forwarder before pausing, then revoke its issuer-side
+        // sandbox. If revocation fails the name stays in state so the next wake retries it.
+        await releaseVmForwarder(this.boat, sandboxId).catch((err) => {
+          console.warn(`[lifecycle] klav-forward release before sleep failed for ${sandboxId}:`, err);
+        });
+        const klavAgentName = slot.klavAgentName;
+        if (klavAgentName) {
+          const revoked = await this.klav.revokeForSandbox(klavAgentName).then(
+            () => true,
+            (err) => {
+              console.warn(`[lifecycle] Klav revoke before sleep failed for ${sandboxId}:`, err);
+              return false;
+            },
+          );
+          if (revoked) {
+            this.state.updateSlot(slotName, (s) => {
+              if (s.klavAgentName === klavAgentName) s.klavAgentName = null;
+            });
+          }
+        }
+      }
+      await this.boat.pause(sandboxId);
       return this.state.updateSlot(slotName, (s) => {
         s.phase = "sleeping";
         s.sleepingSince = new Date().toISOString();
@@ -1538,12 +1563,14 @@ export class LifecycleManager {
 
     const resolvedT3Version = await this.provisionT3Version();
     const supportsSnapshots = hasCapability(this.boat, "snapshots") && typeof this.boat.listSnapshots === "function";
+    const canDownload = typeof this.boat.download === "function";
     const envVars = [
       `T3_VERSION=${shellQuote(resolvedT3Version)}`,
       `T3_CHANNEL=${shellQuote(this.config.t3.channel)}`,
       `SLOT_ENV_ID=${shellQuote(environmentId)}`,
       `SLOT_LABEL=${shellQuote(label)}`,
       `MINT_UPSTREAM_TOKEN=${mintToken ? "1" : "0"}`,
+      `UPSTREAM_TOKEN_STDOUT_FALLBACK=${!canDownload && mintToken ? "1" : "0"}`,
     ];
     if (supportsSnapshots && resolvedT3Version === "latest" && !this.config.t3.autoUpdateOnWake) {
       envVars.push(`T3_SKIP_LATEST_UPDATE=1`);
@@ -1578,8 +1605,18 @@ export class LifecycleManager {
       descriptor?: Record<string, unknown>;
       authSession?: Record<string, unknown>;
       upstreamToken?: string;
+      upstreamTokenFile?: string;
       t3Version?: string;
     }>(out);
+    if (canDownload && parsed.upstreamToken) {
+      // Boat/InstaBox keep exec output in command history; treat stdout token delivery there as a
+      // provisioning bug rather than accepting and persisting the leaked value.
+      throw new Error(`provision-base.sh exposed upstreamToken on stdout for file-transfer provider ${this.boat.name}`);
+    }
+    if (parsed.upstreamTokenFile) {
+      parsed.upstreamToken = await this.downloadUpstreamToken(sandboxId, parsed.upstreamTokenFile);
+      delete parsed.upstreamTokenFile;
+    }
 
     const templates = this.state.getTemplates();
     const parsedServerVersion = typeof parsed.descriptor?.serverVersion === "string" ? parsed.descriptor.serverVersion : null;
@@ -1915,6 +1952,40 @@ export class LifecycleManager {
     if (result.status === "failed") console.warn(line);
     else console.log(line);
     return result;
+  }
+
+  /**
+   * Copies the one-time upstream-token file out of a VM without ever putting the token in exec
+   * stdout, then removes the remote copy. Errors are deliberately constant: provider errors can echo
+   * command output, and this file's contents are a 10-year bearer token.
+   */
+  private async downloadUpstreamToken(sandboxId: string, remotePath: string): Promise<string> {
+    if (!this.boat.download) throw new Error(`Provider ${this.boat.name} cannot copy the upstream token file out of ${sandboxId}`);
+    if (remotePath !== "/dev/shm/.t3s-upstream-token.json" && remotePath !== "/tmp/.t3s-upstream-token.json") {
+      throw new Error(`provision-base.sh reported an unexpected upstream token path for ${sandboxId}`);
+    }
+    const localDir = mkdtempSync(join(tmpdir(), "t3-sentinel-upstream-token-"));
+    const cleanupRemote = `{ shred -u ${shellQuote(remotePath)} 2>/dev/null || rm -f ${shellQuote(remotePath)} 2>/dev/null || true; }`;
+    try {
+      chmodSync(localDir, 0o700);
+      const localPath = join(localDir, "upstream-token.json");
+      await this.boat.download(sandboxId, remotePath, localPath, 30);
+      let token: unknown;
+      try {
+        token = (JSON.parse(readFileSync(localPath, "utf8")) as { upstreamToken?: unknown }).upstreamToken;
+      } catch {
+        token = null;
+      }
+      if (typeof token !== "string" || token.length === 0 || token.length > 4096) {
+        throw new Error("invalid token file");
+      }
+      return token;
+    } catch {
+      throw new Error(`provision-base.sh upstream token could not be copied out of ${sandboxId}`);
+    } finally {
+      await this.boat.exec(sandboxId, cleanupRemote, 30).catch(() => {});
+      rmSync(localDir, { recursive: true, force: true });
+    }
   }
 
   private async provisionRunningVm(

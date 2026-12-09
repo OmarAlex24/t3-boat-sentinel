@@ -221,6 +221,17 @@ describe("BoatApiProvider.download: direct vs staged", () => {
     expect(readFileSync(out, "utf8")).toBe("sys");
   });
 
+  test("a direct symlink Boat rejects as invalid_path falls back to staged copy (which follows the symlink)", async () => {
+    const mock = fileApiMock({ downloadBody: "linked-secret", refuse: (p) => p === "/home/user/linked/token" });
+    const out = join(tempDir("t3-boat-dl-"), "out");
+    await providerFor(mock).download(ID, "~/linked/token", out);
+    expect(mock.downloadPaths[0]).toBe("/home/user/linked/token");
+    expect(mock.downloadPaths[1]).toMatch(/^\/tmp\/\.t3s-download-/);
+    expect(mock.commands[0]).toContain("cp \"$s\" \"$t\"");
+    expect(mock.commands[0]).toContain("/home/user/linked/token");
+    expect(readFileSync(out, "utf8")).toBe("linked-secret");
+  });
+
   test("copy failure: error names the path and the staging file is still removed", async () => {
     const mock = fileApiMock({ onExec: (c) => (c.includes("umask") ? { exitCode: 1, stderr: "cannot read /etc/shadow" } : { exitCode: 0 }) });
     await expect(providerFor(mock).download(ID, "/etc/shadow", join(tempDir("t3-boat-dl-"), "o"))).rejects.toThrow(
@@ -270,6 +281,19 @@ describe("staging scripts under real bash", () => {
     expect(bash(buildStagedUploadScript(staged, dest, "600")).exitCode).toBe(0);
     expect(readFileSync(dest, "utf8")).toBe("v2");
     expect((statSync(dest).mode & 0o777).toString(8)).toBe("604");
+  });
+
+  test("download staging follows a symlink whose target is outside /home/user", () => {
+    const outside = join(tempDir("t3-boat-outside-"), "target");
+    writeFileSync(outside, "tmpfs-bytes");
+    const dir = tempDir("t3-boat-link-");
+    const link = join(dir, "credential-link");
+    Bun.spawnSync(["ln", "-s", outside, link]);
+    const staged = join(tempDir("t3-stage-"), "out");
+    const r = bash(buildStagedDownloadScript(link, staged));
+    expect(r.exitCode).toBe(0);
+    expect(readFileSync(staged, "utf8")).toBe("tmpfs-bytes");
+    expect((statSync(staged).mode & 0o777).toString(8)).toBe("600");
   });
 
   test("download: copies to a 0600 staging file; a missing source fails with its path", () => {

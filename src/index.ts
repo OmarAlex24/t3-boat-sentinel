@@ -112,6 +112,7 @@ export function createSentinelServer(
   const dashboardAuth =
     opts.dashboardAuth ??
     (config.security?.dashboardAuth?.enabled !== false ? new DashboardAuth(dashboardAuthConfig, { boatOAuth }) : undefined);
+  if (boatOAuth && dashboardAuth) boatOAuth.setDisconnectHook(() => dashboardAuth.clearBoatAccountTokens());
   const klav = opts.klav ?? (config.klav ? new KlavCliProvider(config.klav) : undefined);
   const rateLimiter = config.security?.disableRateLimit ? undefined : new AuthRateLimiter();
   const multiEnvironment = resolved.length > 1;

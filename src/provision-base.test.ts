@@ -705,3 +705,77 @@ describe("provision-base.sh t3 settings merge", () => {
     expect(existsSync(join(sentinelDir, "t3-settings.json"))).toBe(false);
   });
 });
+
+describe("provision-base.sh upstream token delivery", () => {
+  const tokenStep = SCRIPT.slice(SCRIPT.indexOf('upstream_token=""'));
+  const token = "test-upstream-token-not-a-secret";
+
+  function runTokenStep(fallback: "0" | "1") {
+    const home = fakeHome();
+    writeFileSync(
+      join(home, ".local", "bin", "t3"),
+      `#!/bin/sh
+if [ "$1" = "auth" ]; then printf '%s\\n' '${token}'; exit 0; fi
+if [ "$1" = "--version" ]; then echo "t3 v0.1.15"; exit 0; fi
+exit 2
+`,
+    );
+    chmodSync(join(home, ".local", "bin", "t3"), 0o755);
+    const bin = join(home, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, "curl"),
+      `#!/bin/sh
+case "$*" in
+  *auth/session*) echo '{}' ;;
+  *) echo '{"environmentId":"env-test","serverVersion":"0.1.15"}' ;;
+esac
+`,
+    );
+    chmodSync(join(bin, "curl"), 0o755);
+    const file = join(home, "token-snippet.sh");
+    writeFileSync(file, `${preamble}mkdir -p "$sentinel_dir"\nsupervisor_mode=0\n${tokenStep}\n`);
+    // A private tmpfs mounted over /dev/shm keeps this regression test away from the host's real file.
+    const wrapper = `mount -t tmpfs tmpfs /dev/shm
+bash "$1"
+rc=$?
+f=/dev/shm/.t3s-upstream-token.json
+if [ -f "$f" ]; then
+  printf 'tokenfile-mode=%s\\n' "$(stat -c %a "$f")"
+  node -e 'const x=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log("tokenfile-json="+(x.upstreamToken === process.argv[2]))' "$f" '${token}'
+fi
+exit "$rc"
+`;
+    const proc = Bun.spawnSync(["unshare", "-rm", "sh", "-c", wrapper, "sh", file], {
+      env: {
+        ...process.env,
+        HOME: home,
+        PATH: `${bin}:/usr/bin:/bin`,
+        MINT_UPSTREAM_TOKEN: "1",
+        UPSTREAM_TOKEN_STDOUT_FALLBACK: fallback,
+      },
+    });
+    return { exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
+  }
+
+  test("writes the token only to a 0600 file and prints only its path by default", () => {
+    const r = runTokenStep("0");
+    expect(r.exitCode).toBe(0);
+    expect(r.stderr).toBe("");
+    const lines = r.stdout.trim().split("\n");
+    const marker = JSON.parse(lines[0]!) as { upstreamToken?: string; upstreamTokenFile?: string };
+    expect(marker.upstreamTokenFile).toBe("/dev/shm/.t3s-upstream-token.json");
+    expect(marker.upstreamToken).toBeUndefined();
+    expect(r.stdout).not.toContain(token);
+    expect(lines).toContain("tokenfile-mode=600");
+    expect(lines).toContain("tokenfile-json=true");
+  });
+
+  test("UPSTREAM_TOKEN_STDOUT_FALLBACK=1 keeps the explicit legacy stdout path for providers without download", () => {
+    const r = runTokenStep("1");
+    expect(r.exitCode).toBe(0);
+    const marker = JSON.parse(r.stdout.trim().split("\n")[0]!) as { upstreamToken?: string; upstreamTokenFile?: string };
+    expect(marker.upstreamToken).toBe(token);
+    expect(marker.upstreamTokenFile).toBeUndefined();
+  });
+});

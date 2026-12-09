@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -43,7 +43,7 @@ import {
 import { handleMcpRequest } from "./mcp.ts";
 import { CelestoProvider, SandboxSdkProvider, createSandboxProvider, type ExternalSdkProviderLike } from "./providers/index.ts";
 import { asSandboxProvider, type CreateSandboxOptions, type ProviderCapability, type SandboxProvider } from "./providers/types.ts";
-import { ProviderSessionStore } from "./provider-sessions.ts";
+import { ProviderSessionStore, providerSessionTmpfsAuthId } from "./provider-sessions.ts";
 import { ProviderSetupRouter, ProviderStatusBook } from "./hub-providers.ts";
 import { StateStore, buildAutoProjectConfig, normalizeProjectWorkdir } from "./state.ts";
 import { BAKE_STEPS, bakeProgress, formatElapsed, type BakeStep } from "./bake-progress.ts";
@@ -64,6 +64,12 @@ else console.log("[contracts] no T3 app bundle found: contract decodes skipped")
 
 /** The exec that runs provisioning (the bundle's place script only names the file). */
 const RUN_PROVISION = "bash ~/.t3-sentinel/provision-base.sh";
+const MOCK_UPSTREAM_TOKEN = "upstream-secret-token";
+const MOCK_UPSTREAM_TOKEN_FILE = "/dev/shm/.t3s-upstream-token.json";
+
+function writeMockUpstreamToken(localPath: string): void {
+  writeFileSync(localPath, JSON.stringify({ upstreamToken: MOCK_UPSTREAM_TOKEN }), { mode: 0o600 });
+}
 
 class MockBoat implements BoatClient {
   sandboxes = new Map<string, BoatSandbox>();
@@ -217,7 +223,11 @@ class MockBoat implements BoatClient {
             scopes: ["orchestration:read", "orchestration:operate"],
             permissions: ["orchestration:read", "orchestration:operate"],
           },
-          upstreamToken: "upstream-secret-token",
+          ...(script.includes("MINT_UPSTREAM_TOKEN=1")
+            ? script.includes("UPSTREAM_TOKEN_STDOUT_FALLBACK=1")
+              ? { upstreamToken: MOCK_UPSTREAM_TOKEN }
+              : { upstreamTokenFile: MOCK_UPSTREAM_TOKEN_FILE }
+            : {}),
           t3Version: "t3 v0.1.0",
         }),
         stderr: "",
@@ -267,6 +277,10 @@ class MockBoat implements BoatClient {
   downloads: Array<{ id: string; remotePath: string; localPath: string }> = [];
   async download(id: string, remotePath: string, localPath: string): Promise<void> {
     this.downloads.push({ id, remotePath, localPath });
+    if (remotePath === MOCK_UPSTREAM_TOKEN_FILE || remotePath === "/tmp/.t3s-upstream-token.json") {
+      writeMockUpstreamToken(localPath);
+      return;
+    }
     throw new Error("no such file");
   }
 }
@@ -683,6 +697,7 @@ describe("LifecycleManager hardening", () => {
       const legacy = asSandboxProvider(boat);
       const uploads: string[] = [];
       const execs: Array<{ script: string; timeout?: number }> = [];
+      let provisionStdout = "";
       const provider: SandboxProvider = {
         ...legacy,
         name: "test-provider",
@@ -692,13 +707,17 @@ describe("LifecycleManager hardening", () => {
         upload: async (_id, _local, remote) => {
           uploads.push(remote);
         },
-        exec: (id, script, timeout) => {
+        exec: async (id, script, timeout) => {
           execs.push({ script, timeout });
-          return legacy.exec(id, script, timeout);
+          const res = await legacy.exec(id, script, timeout);
+          if (script.includes("bash ~/.t3-sentinel/provision-base.sh")) provisionStdout = res.stdout;
+          return res;
         },
-        execOk: (id, script, timeout) => {
+        execOk: async (id, script, timeout) => {
           execs.push({ script, timeout });
-          return legacy.execOk(id, script, timeout);
+          const out = await legacy.execOk(id, script, timeout);
+          if (script.includes("bash ~/.t3-sentinel/provision-base.sh")) provisionStdout = out;
+          return out;
         },
       };
       const state = new StateStore(cfg.stateDir, cfg);
@@ -706,7 +725,7 @@ describe("LifecycleManager hardening", () => {
       const res = await lifecycle.spawn("my-app", { slot: "boat-1" });
       expect(res.slot.phase).toBe("running");
       const provision = execs.find((e) => e.script.includes("bash ~/.t3-sentinel/provision-base.sh"))!;
-      return { uploads, provision, execs };
+      return { uploads, provision, execs, provisionStdout, downloads: boat.downloads.map((d) => d.remotePath) };
     };
 
     // Celesto-like: no snapshots, no download
@@ -715,9 +734,19 @@ describe("LifecycleManager hardening", () => {
     expect(celestoLike.provision.script).toContain("T3_PREPARE_ACP_AGENTS='devin'");
     expect(celestoLike.provision.script).toContain("T3_INSTALL_PROVIDERS='antigravity'");
     expect(celestoLike.provision.timeout).toBe(900);
+    // Providers without file transfer explicitly opt into the legacy stdout token path.
+    expect(celestoLike.provision.script).toContain("UPSTREAM_TOKEN_STDOUT_FALLBACK=1");
+    expect(celestoLike.provisionStdout).toContain(`"upstreamToken":"${MOCK_UPSTREAM_TOKEN}"`);
 
     // Boat-like: snapshots + download keep today's behavior
     const boatLike = await run({ snapshots: true, download: true });
+    // File-transfer providers never receive the token in exec stdout: only a marker is printed,
+    // the bytes come through download(), and the remote file is shredded/removed afterwards.
+    expect(boatLike.provision.script).toContain("UPSTREAM_TOKEN_STDOUT_FALLBACK=0");
+    expect(boatLike.provisionStdout).toContain(`"upstreamTokenFile":"${MOCK_UPSTREAM_TOKEN_FILE}"`);
+    expect(boatLike.provisionStdout).not.toContain(MOCK_UPSTREAM_TOKEN);
+    expect(boatLike.downloads).toContain(MOCK_UPSTREAM_TOKEN_FILE);
+    expect(boatLike.execs.some((e) => e.script.includes("shred -u '/dev/shm/.t3s-upstream-token.json'"))).toBe(true);
     // One archive upload; the place script puts the stored sign-in under the staging dir
     expect(boatLike.uploads).toHaveLength(1);
     expect(boatLike.execs.some((e) => e.script.includes("t3s_place()") && e.script.includes("provider-sessions"))).toBe(true);
@@ -1189,6 +1218,7 @@ describe("LifecycleManager hardening", () => {
       const state = new StateStore(config.stateDir, config);
       const provisioned: Array<{ sandboxId: string; proj: ProjectKlavConfig }> = [];
       const revoked: string[] = [];
+      let revokeFailures = 0;
       const klav: KlavClient = {
         async provisionForSandbox(_b, sandboxId, proj) {
           provisioned.push({ sandboxId, proj });
@@ -1196,6 +1226,10 @@ describe("LifecycleManager hardening", () => {
         },
         async revokeForSandbox(handle) {
           revoked.push(handle);
+          if (revokeFailures > 0) {
+            revokeFailures--;
+            throw new Error("revoke unavailable");
+          }
         },
       };
       const lifecycle = new LifecycleManager(config, state, boat, klav);
@@ -1203,7 +1237,7 @@ describe("LifecycleManager hardening", () => {
         const path = boat.vmPath("~/.claude/settings.json");
         return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as { env: Record<string, string> }) : null;
       };
-      return { boat, state, lifecycle, provisioned, revoked, claudeSettings };
+      return { boat, state, lifecycle, provisioned, revoked, claudeSettings, failNextRevokes: (n: number) => (revokeFailures = n) };
     }
 
     test("a static project inherits top-level anthropic/openai profiles on spawn and wake", async () => {
@@ -1220,8 +1254,34 @@ describe("LifecycleManager hardening", () => {
 
       await lifecycle.handleWatchdogEvent({ slot: "boat-1", sandboxId, event: "idle" });
       expect(boat.stopped).toContain(sandboxId);
+      expect(boat.execScripts).toContain(forwarderProbeScript());
+      expect(revoked).toEqual([`ksb-${sandboxId}-1`]);
       const woken = await lifecycle.wake("boat-1");
       expect(revoked).toEqual([`ksb-${sandboxId}-1`]);
+      expect(provisioned).toEqual([
+        { sandboxId, proj: {} },
+        { sandboxId, proj: {} },
+      ]);
+      expect(woken.klavAgentName).toBe(`ksb-${sandboxId}-2`);
+    });
+
+    test("a failed sleep revoke keeps the old name so wake revokes it before re-provisioning", async () => {
+      const { state, lifecycle, provisioned, revoked, failNextRevokes } = setup((c) => {
+        c.secretsMode = "klav";
+        c.klav = { ...klavGlobal, anthropicProfile: "cliproxy" };
+      });
+      const res = await lifecycle.spawn("my-app");
+      const sandboxId = res.slot.sandboxId!;
+      const first = `ksb-${sandboxId}-1`;
+
+      failNextRevokes(1);
+      await lifecycle.handleWatchdogEvent({ slot: "boat-1", sandboxId, event: "idle" });
+      expect(revoked).toEqual([first]);
+      expect(state.getSlot("boat-1")!.klavAgentName).toBe(first);
+      expect(state.getSlot("boat-1")!.phase).toBe("sleeping");
+
+      const woken = await lifecycle.wake("boat-1");
+      expect(revoked).toEqual([first, first]);
       expect(provisioned).toEqual([
         { sandboxId, proj: {} },
         { sandboxId, proj: {} },
@@ -7390,6 +7450,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
         return original(id, script);
       };
       boat.download = async (_id: string, remotePath: string, localPath: string) => {
+        if (remotePath === MOCK_UPSTREAM_TOKEN_FILE) return writeMockUpstreamToken(localPath);
         expect(remotePath).toBe(AG_VM_PATH);
         if (vmToken.current === null) throw new Error("no such file");
         writeFileSync(localPath, vmToken.current);
@@ -7655,7 +7716,8 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
         return { exitCode: 0, stdout: listingFor(token), stderr: "" };
       };
       // The hung teardown pull is the file copy itself
-      boat.download = async (_id: string, _remote: string, local: string) => {
+      boat.download = async (_id: string, remote: string, local: string) => {
+        if (remote === MOCK_UPSTREAM_TOKEN_FILE) return writeMockUpstreamToken(local);
         if (mode === "hang") return new Promise<never>(() => {});
         writeFileSync(local, token);
       };
@@ -7703,7 +7765,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const original = boat.exec.bind(boat);
       boat.exec = async (id: string, script: string) => {
         let res: { exitCode: number | null; stdout: string; stderr: string };
-        if (script.includes("antigravity-acp")) {
+        if (script.includes("antigravity-acp") && script.includes("wc -c")) {
           const p = Bun.spawnSync(["bash", "-c", script], { env: { ...process.env, HOME: home } });
           res = { exitCode: p.exitCode, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
         } else {
@@ -7714,6 +7776,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       };
       const downloads: Array<{ remotePath: string; localPath: string; mode: number }> = [];
       boat.download = async (_id: string, remotePath: string, localPath: string) => {
+        if (remotePath === MOCK_UPSTREAM_TOKEN_FILE) return writeMockUpstreamToken(localPath);
         downloads.push({ remotePath, localPath, mode: statSync(localPath).mode & 0o777 });
         writeFileSync(localPath, readFileSync(join(home, remotePath.replace(/^~\//, ""))));
       };
@@ -7734,9 +7797,11 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(readFileSync(storedPath(dir), "utf8")).toBe(token);
 
       // Two captures (sign-in, teardown pull), two files each, all over download
-      const credScripts = execs.filter((e) => /antigravity-oauth-token|acp_token/.test(e.script));
+      const credScripts = execs.filter((e) => /antigravity-oauth-token|acp_token/.test(e.script) && e.script.includes("wc -c"));
       expect(credScripts.length).toBe(2);
-      expect(downloads.length).toBe(4);
+      // Captures also best-effort move real on-disk credential files back into /dev/shm and symlink them.
+      expect(execs.some((e) => e.script.includes("/dev/shm/.t3-sentinel-auth") && e.script.includes("ln -s"))).toBe(true);
+      expect(downloads.filter((d) => d.remotePath.includes("antigravity") || d.remotePath.includes("acp_token"))).toHaveLength(4);
       for (const e of credScripts) {
         expect(e.script).not.toMatch(/\b(base64|cat|head|tail|xxd|od|dd|less|more|strings|openssl)\b/);
         expect(e.stdout).toMatch(/^(?:(?:antigravity-oauth-token|acp_token\.json) \d+\n)+$/);
@@ -7911,9 +7976,12 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(statSync(join(storedDir(dir), "credentials.toml")).mode & 0o777).toBe(0o600);
       expect(statSync(storedDir(dir)).mode & 0o777).toBe(0o700);
       expect(vm.downloads.sort()).toEqual([`~/${CREDS_VM}`, `~/${FLAG_VM}`].sort());
-      expect(vm.execs.length).toBe(1);
+      expect(vm.execs.length).toBe(2);
       expect(vm.execs[0].stdout).toMatch(/^(?:(?:credentials\.toml|acp-auth\.json) \d+\n){2}$/);
       expect(vm.execs[0].script).not.toMatch(/\b(base64|cat|head|tail|xxd|od|dd|less|more|strings|openssl)\b/);
+      // The second exec only moves the secret into the VM's tmpfs and recreates its symlink.
+      expect(vm.execs[1].script).toContain("/dev/shm/.t3-sentinel-auth");
+      expect(vm.execs[1].script).not.toMatch(/\b(base64|cat|head|tail|xxd|od|dd|less|more|strings|openssl)\b/);
       for (const e of vm.execs) expect(`${e.script}\n${e.stdout}\n${e.stderr}`).not.toContain("SECRET");
 
       // Not an expiring token: a later capture with different bytes replaces it
@@ -8018,7 +8086,10 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const original = boat.exec.bind(boat);
       boat.exec = async (id: string, script: string) =>
         script.includes("credentials.toml") && script.includes("wc -c") ? fixture.exec(id, script) : original(id, script);
-      boat.download = fixture.download;
+      boat.download = async (id, remote, local) => {
+        if (remote === MOCK_UPSTREAM_TOKEN_FILE) return writeMockUpstreamToken(local);
+        return fixture.download(id, remote, local);
+      };
 
       const client = await connectHubClient(handle, cfg);
       client.request("cfg", "subscribeServerConfig", {});
@@ -8062,6 +8133,20 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "logout");
       expect((exit.exit as { _tag: string })._tag).toBe("Success");
       expect(existsSync(storedDir(dir))).toBe(false);
+
+      // forget-session is local-first, then Hub best-effort purges credential copies from running VMs:
+      // both the home path (symlink or real file) and the tmpfs backing directory, without printing bytes.
+      const purgeStart = Date.now();
+      let purgeScript = "";
+      while (Date.now() - purgeStart < 2_000) {
+        purgeScript = boat.execScripts.find((sc) => sc.includes(`rm -f "$HOME/${CREDS_VM}"`)) ?? "";
+        if (purgeScript) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(purgeScript).toContain(`rm -f "$HOME/${CREDS_VM}"`);
+      expect(purgeScript).toContain(`rm -rf '/dev/shm/.t3-sentinel-auth/${providerSessionTmpfsAuthId(CREDS_VM)}'`);
+      expect(purgeScript).toContain(`rm -f "$HOME/${FLAG_VM}"`);
+      expect(purgeScript).not.toContain("cog_HUB-SECRET");
     });
 
     test("provision-base.sh installs staged files at the same path under $HOME; the bake wipes and refuses Devin sign-ins", () => {
@@ -8081,23 +8166,38 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const legacyRel = `providers/antigravity/${"b".repeat(64)}/antigravity-acp/antigravity-oauth-token`;
       stage(legacyRel, "ya29.LEGACY");
 
+      const tmpfsRoot = "/dev/shm/.t3-sentinel-auth";
+      const tmpfsId = (stagedRel: string) => createHash("sha256").update(stagedRel).digest("hex");
+      const secretInstalls = [
+        { stagedRel: CREDS_VM, homeRel: CREDS_VM, authRel: CREDS_VM, content: devinCreds("cog_INSTALL") },
+        { stagedRel: agRel, homeRel: agRel, authRel: agRel, content: "ya29.INSTALL" },
+        { stagedRel: legacyRel, homeRel: `.t3/userdata/${legacyRel}`, authRel: `.t3/userdata/${legacyRel}`, content: "ya29.LEGACY" },
+      ];
+      for (const item of secretInstalls) rmSync(join(tmpfsRoot, tmpfsId(item.authRel)), { recursive: true, force: true });
+      cleanups.push(() => {
+        for (const item of secretInstalls) rmSync(join(tmpfsRoot, tmpfsId(item.authRel)), { recursive: true, force: true });
+      });
+
       const install = script.slice(script.indexOf('staged_sessions="$sentinel_dir/provider-sessions"'));
       const loop = install.slice(0, install.indexOf("\nfi\n") + 4);
       const run = Bun.spawnSync(
-        ["bash", "-c", `set -euo pipefail; sentinel_dir="$HOME/.t3-sentinel"; userdata_dir="$HOME/.t3/userdata"; restart_t3=0\n${loop}\necho "restart=$restart_t3"`],
+        ["bash", "-c", `set -euo pipefail; sentinel_dir="$HOME/.t3-sentinel"; tmpfs_auth_root="${tmpfsRoot}"; userdata_dir="$HOME/.t3/userdata"; restart_t3=0\n${loop}\necho "restart=$restart_t3"`],
         { env: { ...process.env, HOME: home } },
       );
       expect(run.stderr.toString()).toBe("");
       expect(run.stdout.toString().trim()).toBe("restart=1");
-      for (const [rel, content] of [
-        [CREDS_VM, devinCreds("cog_INSTALL")],
-        [FLAG_VM, devinFlag],
-        [agRel, "ya29.INSTALL"],
-        [`.t3/userdata/${legacyRel}`, "ya29.LEGACY"],
-      ]) {
-        expect(readFileSync(join(home, rel), "utf8")).toBe(content);
-        expect(statSync(join(home, rel)).mode & 0o777).toBe(0o600);
+      for (const item of secretInstalls) {
+        const homePath = join(home, item.homeRel);
+        const tmpfsPath = join(tmpfsRoot, tmpfsId(item.authRel), item.homeRel.split("/").pop()!);
+        expect(lstatSync(homePath).isSymbolicLink()).toBe(true);
+        expect(readlinkSync(homePath)).toBe(tmpfsPath);
+        expect(readFileSync(homePath, "utf8")).toBe(item.content);
+        expect(statSync(tmpfsPath).mode & 0o777).toBe(0o600);
+        expect(statSync(dirname(tmpfsPath)).mode & 0o777).toBe(0o700);
       }
+      expect(lstatSync(join(home, FLAG_VM)).isSymbolicLink()).toBe(false);
+      expect(readFileSync(join(home, FLAG_VM), "utf8")).toBe(devinFlag);
+      expect(statSync(join(home, FLAG_VM)).mode & 0o777).toBe(0o600);
       expect(existsSync(staging)).toBe(false);
       expect(existsSync(join(home, "providers"))).toBe(false);
 
@@ -8105,23 +8205,28 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const wipe = script.slice(script.indexOf("wipe_userdata() {"), script.indexOf("\n  }\n", script.indexOf("wipe_userdata() {")));
       expect(wipe).toContain('"$HOME/.local/share/devin/credentials.toml"');
       expect(wipe).toContain('"$HOME"/.t3/caches/acp-auth-*.json');
+      expect(wipe).toContain('"$tmpfs_auth_root"');
       // ...and the leak check finds them, without flagging Antigravity's own acp-auth-state.json
       const leakStart = script.indexOf('leaked="$({');
       const leak = script.slice(leakStart, script.indexOf('} 2>/dev/null || true)"', leakStart) + '} 2>/dev/null || true)"'.length);
       mkdirSync(join(home, ".t3/userdata/providers/antigravity/x/antigravity-acp/cache"), { recursive: true });
       writeFileSync(join(home, ".t3/userdata/providers/antigravity/x/antigravity-acp/cache/acp-auth-state.json"), "{}");
       const check = () =>
-        Bun.spawnSync(["bash", "-c", `sentinel_dir="$HOME/.t3-sentinel"; userdata_dir="$HOME/.t3/userdata"\n${leak}\nprintf '%s' "$leaked"`], {
+        Bun.spawnSync(["bash", "-c", `sentinel_dir="$HOME/.t3-sentinel"; tmpfs_auth_root="/dev/shm/.t3-sentinel-auth"; userdata_dir="$HOME/.t3/userdata"\n${leak}\nprintf '%s' "$leaked"`], {
           env: { ...process.env, HOME: home },
         })
           .stdout.toString()
           .split("\n")
           .filter(Boolean)
-          .map((p) => p.slice(home.length + 1))
           .sort();
       const legacyInstalled = `.t3/userdata/${legacyRel}`;
-      expect(check()).toEqual([CREDS_VM, FLAG_VM, agRel, legacyInstalled].sort());
+      const initialLeaks = check();
+      for (const rel of [CREDS_VM, FLAG_VM, agRel, legacyInstalled]) expect(initialLeaks).toContain(join(home, rel));
+      for (const item of secretInstalls) expect(initialLeaks.some((p) => p.startsWith(join(tmpfsRoot, tmpfsId(item.authRel))))).toBe(true);
       for (const rel of [CREDS_VM, FLAG_VM, agRel, legacyInstalled]) rmSync(join(home, rel));
+      const withoutHomeLinks = check();
+      expect(withoutHomeLinks.some((p) => p.startsWith(home))).toBe(false);
+      for (const item of secretInstalls) rmSync(join(tmpfsRoot, tmpfsId(item.authRel)), { recursive: true, force: true });
       expect(check()).toEqual([]);
     });
   });
@@ -10755,7 +10860,6 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
             capabilities: { repositoryIdentity: true, sentinelLatestCapability: true },
           },
           authSession: null,
-          upstreamToken: "upstream-secret-token",
           t3Version: "t3 v0.2.1",
         }),
         stderr: "",

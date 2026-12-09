@@ -125,6 +125,23 @@ function acpAuthFlagPath(instanceId: string): string {
   return `.t3/caches/acp-auth-${sha256Hex(JSON.stringify(instanceId))}.json`;
 }
 
+/** tmpfs root inside each VM where provider-session secrets live while it is running. */
+export const PROVIDER_SESSION_TMPFS_ROOT = "/dev/shm/.t3-sentinel-auth";
+
+/** Stable per-path tmpfs directory id shared by provisioning and forget purges. */
+export function providerSessionTmpfsAuthId(homePath: string): string {
+  return createHash("sha256").update(homePath).digest("hex");
+}
+
+/** Full tmpfs target for one credential file. */
+function providerSessionTmpfsPath(file: Pick<ResolvedFile, "homePath" | "spec">): string {
+  return `${PROVIDER_SESSION_TMPFS_ROOT}/${providerSessionTmpfsAuthId(file.homePath)}/${file.spec.name}`;
+}
+
+function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\''`)}'`;
+}
+
 /** The spec's files with their VM paths; entries with an unsafe name or path are dropped. */
 function resolveFiles(spec: DriverCredentialSpec, instanceId: string): ResolvedFile[] {
   return spec.files
@@ -170,6 +187,8 @@ export class ProviderSessionStore {
   private warnedNoDownload = false;
   /** In-flight captures, so tests and teardown can await them. */
   private readonly inFlight = new Set<Promise<void>>();
+  /** Best-effort remote purge hook (Hub supplies it; errors are logged, never fatal). */
+  private forgetHook: ((instanceId: string) => Promise<void> | void) | null = null;
 
   constructor(
     private readonly config: SentinelConfig,
@@ -202,6 +221,29 @@ export class ProviderSessionStore {
 
   isEnabled(instanceId: string): boolean {
     return this.enabled.has(instanceId);
+  }
+
+  /** Registers the host's remote purge hook used after a sign-out forgets local copies. */
+  setForgetHook(hook: ((instanceId: string) => Promise<void> | void) | null): void {
+    this.forgetHook = hook;
+  }
+
+  /**
+   * Constant-output shell that removes every known copy of this instance's credentials from a VM:
+   * the expected home path (symlink or real file) and its tmpfs backing directory.
+   */
+  remoteForgetScript(instanceId: string): string | null {
+    const spec = this.specFor(instanceId);
+    if (!spec) return null;
+    const commands: string[] = [];
+    for (const file of resolveFiles(spec, instanceId)) {
+      // HOME_PATH_RE excludes quotes, backticks and `$`, so this double-quoted expansion is safe.
+      commands.push(`rm -f "$HOME/${file.homePath}"`);
+      if (!file.spec.companion) {
+        commands.push(`rm -rf ${shellQuote(`${PROVIDER_SESSION_TMPFS_ROOT}/${providerSessionTmpfsAuthId(file.homePath)}`)}`);
+      }
+    }
+    return commands.length > 0 ? commands.join("; ") : null;
   }
 
   enabledInstances(): string[] {
@@ -379,6 +421,37 @@ export class ProviderSessionStore {
     );
   }
 
+  /**
+   * A first sign-in writes the credential as a real file, and an agent may also replace a symlink
+   * atomically during refresh. After a successful capture, move that copy back under tmpfs and
+   * recreate the expected symlink. Best-effort: capture remains valid even when this races or the
+   * VM has no writable `/dev/shm`.
+   */
+  private async relinkTmpfsCredential(sandboxId: string, file: ResolvedFile): Promise<void> {
+    if (file.spec.companion) return;
+    const dst = providerSessionTmpfsPath(file);
+    const dir = `${PROVIDER_SESSION_TMPFS_ROOT}/${providerSessionTmpfsAuthId(file.homePath)}`;
+    const script = [
+      `src="$HOME/${file.homePath}"`,
+      `dst=${shellQuote(dst)}`,
+      `dir=${shellQuote(dir)}`,
+      'if [ -d /dev/shm ] && [ -w /dev/shm ] && [ -e "$src" ]; then',
+      '  if [ "$(readlink "$src" 2>/dev/null || true)" != "$dst" ] || ! cmp -s "$src" "$dst"; then',
+      '    umask 077',
+      '    mkdir -p "$dir" "$(dirname "$src")"',
+      `    chmod 700 ${shellQuote(PROVIDER_SESSION_TMPFS_ROOT)} "$dir"`,
+      '    tmp="$dst.tmp.$$"',
+      '    cp "$src" "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$dst" && rm -f "$src" && ln -s "$dst" "$src"',
+      '  fi',
+      'fi',
+    ].join("\n");
+    await this.boat.exec(sandboxId, script, 15).then((res) => {
+      if (res.exitCode !== 0) console.warn(`[sessions] tmpfs relink failed for ${file.spec.name} on ${sandboxId}`);
+    }).catch((err) => {
+      console.warn(`[sessions] tmpfs relink failed for ${file.spec.name} on ${sandboxId}:`, err);
+    });
+  }
+
   private track(p: Promise<void>): Promise<void> {
     this.inFlight.add(p);
     void p.finally(() => this.inFlight.delete(p));
@@ -455,7 +528,11 @@ export class ProviderSessionStore {
 
     for (const fileSpec of spec.files) {
       const content = found.get(fileSpec.name);
-      if (content) this.store(instanceId, fileSpec, content, sandboxId);
+      if (content) {
+        this.store(instanceId, fileSpec, content, sandboxId);
+        const resolved = files.find((f) => f.spec.name === fileSpec.name);
+        if (resolved) await this.relinkTmpfsCredential(sandboxId, resolved);
+      }
     }
   }
 
@@ -582,6 +659,12 @@ export class ProviderSessionStore {
       writeAtomic0600(this.baseDir, this.baseDir, this.forgottenMarker(instanceId), Buffer.from(new Date().toISOString()));
     } catch {
       console.warn(`[sessions] could not record the ${instanceId} sign-out time; a restart may re-capture it from older VMs`);
+    }
+    const hook = this.forgetHook;
+    if (hook) {
+      void Promise.resolve()
+        .then(() => hook(instanceId))
+        .catch((err) => console.warn(`[sessions] remote credential purge for ${instanceId} failed:`, err));
     }
     if (removed) console.log(`[sessions] forgot stored ${instanceId} session`);
     return { removed };

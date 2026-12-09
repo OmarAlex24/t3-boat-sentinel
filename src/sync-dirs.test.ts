@@ -151,7 +151,11 @@ class SnapshotExcludingProvider implements SandboxProvider {
     writeFileSync(dest, bytes, { mode: 0o600 });
   }
 
-  async download(): Promise<void> {
+  async download(_id: string, remotePath: string, localPath: string): Promise<void> {
+    if (remotePath === "/dev/shm/.t3s-upstream-token.json" || remotePath === "/tmp/.t3s-upstream-token.json") {
+      writeFileSync(localPath, JSON.stringify({ upstreamToken: "upstream-token" }), { mode: 0o600 });
+      return;
+    }
     throw new Error("download is not needed by these tests");
   }
 
@@ -162,7 +166,7 @@ class SnapshotExcludingProvider implements SandboxProvider {
         exitCode: 0,
         stdout: JSON.stringify({
           t3Version: "t3 v0.1.0",
-          upstreamToken: "upstream-token",
+          upstreamTokenFile: "/dev/shm/.t3s-upstream-token.json",
           descriptor: { environmentId: "env" },
           authSession: {},
         }),

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BoatOAuthManager } from "./boat-oauth.ts";
@@ -617,6 +618,115 @@ hub:
     expect(signInRes.status).toBe(200);
     const freshCookie = extractCookieHeader(signInRes);
     expect((await fetch(`${base}/api/status`, { headers: { ...hostHdr, cookie: freshCookie } })).status).toBe(200);
+  });
+
+  test("Boat social sign-in stores canonical tokens in boat-oauth.json and scrubs auth.sqlite, including on disconnect", async () => {
+    const dir = tempDir("t3-better-auth-boat-scrub-");
+    const oauth = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/oauth/token") {
+          return Response.json({
+            access_token: "boat_sqlite_access",
+            refresh_token: "boat_sqlite_refresh",
+            expires_in: 3600,
+            scope: "account.read sandbox.read",
+          });
+        }
+        if (url.pathname === "/api/me") return Response.json({ user: { id: "u-boat", email: "boat@example.com", name: "Boat User" } });
+        if (url.pathname === "/api/orgs") return Response.json({ orgs: [{ id: "team_1", name: "Team" }] });
+        return Response.json({ error: "not_found" }, { status: 404 });
+      },
+    });
+    cleanups.push(() => oauth.stop(true));
+    const oauthBase = `http://127.0.0.1:${oauth.port}`;
+
+    const yamlPath = join(dir, "sentinel.yaml");
+    writeFileSync(
+      yamlPath,
+      `
+domain: example.com
+controlHost: t3.example.com
+controlSecret: test-control-secret-1234567890
+listenHost: 127.0.0.1
+listenPort: 0
+stateDir: ${dir}
+provider:
+  type: boat-api
+  clientId: boatapp_dashboard_test
+  baseUrl: ${oauthBase}/api
+  oauthBaseUrl: ${oauthBase}/oauth
+  scopes:
+    - account.read
+    - sandbox.read
+security:
+  dashboardAuth:
+    enabled: true
+    baseUrl: http://127.0.0.1
+hub:
+  host: boat.example.com
+  label: Boat
+`,
+    );
+    chmodSync(dir, 0o755);
+    const handle = createSentinelServer(loadConfig(yamlPath), undefined, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const hostHdr = { host: "t3.example.com" };
+
+    const social = await fetch(`${base}/api/auth/sign-in/social`, {
+      method: "POST",
+      headers: { ...hostHdr, "content-type": "application/json", origin: base },
+      body: JSON.stringify({ provider: "boat", callbackURL: "/" }),
+    });
+    expect(social.status).toBe(200);
+    const socialBody = (await social.json()) as { url: string };
+    const authUrl = new URL(socialBody.url);
+    const state = authUrl.searchParams.get("state")!;
+    expect(state).toBeTruthy();
+    const stateCookie = extractCookieHeader(social);
+    expect(stateCookie).toContain("t3_sentinel");
+
+    const callback = await fetch(`${base}/api/auth/callback/boat?${new URLSearchParams({ code: "code-1", state })}`, {
+      headers: { ...hostHdr, cookie: stateCookie },
+      redirect: "manual",
+    });
+    expect([302, 303]).toContain(callback.status);
+    const sessionCookie = extractCookieHeader(callback);
+    expect(sessionCookie).toContain("t3_sentinel");
+
+    // The canonical 0600 copy is imported for BoatApiProvider use...
+    expect(handle.boatOAuth?.isConnected()).toBe(true);
+    const stored = JSON.parse(readFileSync(join(dir, "boat-oauth.json"), "utf8")) as { accessToken?: string; refreshToken?: string };
+    expect(stored.accessToken).toBe("boat_sqlite_access");
+    expect(stored.refreshToken).toBe("boat_sqlite_refresh");
+
+    // ...while Better Auth's duplicate account-row copies are immediately scrubbed. Session cookies
+    // are backed by the session table, so dashboard login keeps working without those token fields.
+    const db = new Database(join(dir, "auth.sqlite"));
+    try {
+      const row = db
+        .query("SELECT accessToken, refreshToken, idToken, accessTokenExpiresAt, refreshTokenExpiresAt FROM account WHERE providerId = 'boat'")
+        .get() as { accessToken: string | null; refreshToken: string | null; idToken: string | null; accessTokenExpiresAt: string | null; refreshTokenExpiresAt: string | null } | null;
+      expect(row).toEqual({ accessToken: null, refreshToken: null, idToken: null, accessTokenExpiresAt: null, refreshTokenExpiresAt: null });
+      const sessionUser = await fetch(`${base}/api/dashboard-auth`, { headers: { ...hostHdr, cookie: sessionCookie } });
+      expect(sessionUser.status).toBe(200);
+      expect(((await sessionUser.json()) as { user?: { email?: string } | null }).user?.email).toBe("boat@example.com");
+
+      // Disconnect also removes stale copies written before this hardening (or by an older sentinel).
+      db.run("UPDATE account SET accessToken = 'stale_access', refreshToken = 'stale_refresh', idToken = 'stale_id' WHERE providerId = 'boat'");
+      await handle.boatOAuth!.disconnect();
+      const after = db
+        .query("SELECT accessToken, refreshToken, idToken FROM account WHERE providerId = 'boat'")
+        .get() as { accessToken: string | null; refreshToken: string | null; idToken: string | null };
+      expect(after).toEqual({ accessToken: null, refreshToken: null, idToken: null });
+      expect(existsSync(join(dir, "boat-oauth.json"))).toBe(false);
+    } finally {
+      db.close();
+    }
   });
 
   test("allowedEmails restricts registration and loadConfig parses security.dashboardAuth", async () => {

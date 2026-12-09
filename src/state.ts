@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AuthMcpClientAccess, ClientCredentialRecord } from "./auth.ts";
@@ -285,7 +285,8 @@ export class StateStore {
     config: SentinelConfig,
     private readonly opts: { projectSnapshotNamespace?: string; rootBaseSnapshot?: string } = {},
   ) {
-    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    chmodSync(stateDir, 0o700);
     this.filePath = join(stateDir, "state.json");
     this.envBaseSnapshot = config.boat.baseSnapshot;
     this.data = this.load(config);

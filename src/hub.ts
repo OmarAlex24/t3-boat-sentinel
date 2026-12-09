@@ -1334,6 +1334,7 @@ export class HubServer {
   ) {
     this.boat = asSandboxProvider(provider);
     this.devinAuthCallbacks = new DevinAuthCallbackBook((instanceId) => this.lifecycle.providerSessions.isDevinAcpInstance(instanceId));
+    this.lifecycle.providerSessions.setForgetHook((instanceId) => this.purgeProviderSessionFromRunningVms(instanceId));
     this.vmHealth = new VmHealthMonitor({ thresholds: resolveVmHealthThresholds(config) });
     this.initialConfigT3Version = config.t3.version;
     const persistedUpdate = this.state.getHub()?.selfUpdate;
@@ -7251,6 +7252,24 @@ export class HubServer {
       console.warn(`[hub] pause retry failed for ${sandboxId}: ${redactForLog(err)}`);
       this.schedulePauseRetry(sandboxId);
     }
+  }
+
+  /**
+   * Removes a forgotten provider session's credential copies from currently running chat VMs. The
+   * shell is constant-output and paths come only from validated static specs; every VM is bounded
+   * independently and failures only warn because the local store has already been forgotten.
+   */
+  private async purgeProviderSessionFromRunningVms(instanceId: string): Promise<void> {
+    const script = this.lifecycle.providerSessions.remoteForgetScript(instanceId);
+    if (!script) return;
+    const targets = this.state
+      .listHubSandboxes()
+      .filter((sb) => sb.phase === "running" && !this.destroyingSandboxes.has(sb.sandboxId))
+      .map((sb) => sb.sandboxId);
+    if (targets.length === 0) return;
+    const results = await Promise.allSettled(targets.map((sandboxId) => this.boat.exec(sandboxId, script, 8)));
+    const failed = results.filter((r) => r.status === "rejected" || (r.status === "fulfilled" && r.value.exitCode !== 0)).length;
+    if (failed > 0) console.warn(`[sessions] remote credential purge for ${instanceId} failed on ${failed}/${targets.length} running VM(s)`);
   }
 
   async sleepHubSandbox(sandboxId: string, opts: { park?: HubParkRequest; reason?: string } = {}): Promise<void> {

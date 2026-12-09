@@ -222,19 +222,19 @@ async function provisionCommand(bashEnv?: string, ciCache?: boolean | { enabled?
 describe("project bashEnv provisioning command", () => {
   test("is exactly the historic command without bashEnv", async () => {
     await expect(provisionCommand()).resolves.toBe(
-      "T3_VERSION='0.1.0' T3_CHANNEL='stable' SLOT_ENV_ID='env' SLOT_LABEL='Boat' MINT_UPSTREAM_TOKEN=0 PROJECT_WORKDIR='/home/user/my-app' PROJECT_TITLE='my-app' bash ~/.t3-sentinel/provision-base.sh",
+      "T3_VERSION='0.1.0' T3_CHANNEL='stable' SLOT_ENV_ID='env' SLOT_LABEL='Boat' MINT_UPSTREAM_TOKEN=0 UPSTREAM_TOKEN_STDOUT_FALLBACK=0 PROJECT_WORKDIR='/home/user/my-app' PROJECT_TITLE='my-app' bash ~/.t3-sentinel/provision-base.sh",
     );
   });
 
   test("adds only T3_BASH_ENV when bashEnv is configured", async () => {
     await expect(provisionCommand("/home/user/.ci-cache/ci-cache-hook.sh")).resolves.toBe(
-      "T3_VERSION='0.1.0' T3_CHANNEL='stable' SLOT_ENV_ID='env' SLOT_LABEL='Boat' MINT_UPSTREAM_TOKEN=0 PROJECT_WORKDIR='/home/user/my-app' PROJECT_TITLE='my-app' T3_BASH_ENV='/home/user/.ci-cache/ci-cache-hook.sh' bash ~/.t3-sentinel/provision-base.sh",
+      "T3_VERSION='0.1.0' T3_CHANNEL='stable' SLOT_ENV_ID='env' SLOT_LABEL='Boat' MINT_UPSTREAM_TOKEN=0 UPSTREAM_TOKEN_STDOUT_FALLBACK=0 PROJECT_WORKDIR='/home/user/my-app' PROJECT_TITLE='my-app' T3_BASH_ENV='/home/user/.ci-cache/ci-cache-hook.sh' bash ~/.t3-sentinel/provision-base.sh",
     );
   });
 
   test("resolves T3_BASH_ENV from ciCache even when the object was not loaded from YAML", async () => {
     await expect(provisionCommand(undefined, true)).resolves.toBe(
-      "T3_VERSION='0.1.0' T3_CHANNEL='stable' SLOT_ENV_ID='env' SLOT_LABEL='Boat' MINT_UPSTREAM_TOKEN=0 PROJECT_WORKDIR='/home/user/my-app' PROJECT_TITLE='my-app' T3_BASH_ENV='/home/user/.ci-cache/ci-cache-hook.sh' bash ~/.t3-sentinel/provision-base.sh",
+      "T3_VERSION='0.1.0' T3_CHANNEL='stable' SLOT_ENV_ID='env' SLOT_LABEL='Boat' MINT_UPSTREAM_TOKEN=0 UPSTREAM_TOKEN_STDOUT_FALLBACK=0 PROJECT_WORKDIR='/home/user/my-app' PROJECT_TITLE='my-app' T3_BASH_ENV='/home/user/.ci-cache/ci-cache-hook.sh' bash ~/.t3-sentinel/provision-base.sh",
     );
   });
 });

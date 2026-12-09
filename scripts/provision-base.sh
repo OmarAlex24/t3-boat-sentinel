@@ -11,10 +11,12 @@
 #                  then stop t3 and wipe ALL of `~/.t3/userdata` so the golden snapshot is spotless
 #                  (provider sign-in tokens included; `providers/` runtimes are kept).
 #   (default)      Install provider sign-ins staged by sentinel in `~/.t3-sentinel/provider-sessions/`
-#                  (`t3.persistProviderSessions`, mode 0600, same path under `$HOME`) and
+#                  (`t3.persistProviderSessions`, secrets as 0600 tmpfs files symlinked at their expected `$HOME` paths) and
 #                  write slot's permanent `environment-id` BEFORE t3 starts, start `t3code.service`
 #                  and `t3-sentinel-watchdog.service`, optionally register `PROJECT_WORKDIR` via
-#                  `t3 project add`, and print one JSON line with `{ environmentId, descriptor, authSession, upstreamToken?, t3Version }`.
+#                  `t3 project add`, and print one JSON line with `{ environmentId, descriptor, authSession, upstreamTokenFile?, t3Version }`.
+#                  The upstream token itself is written to a 0600 file for Sentinel to copy out by file transfer.
+#                  Only providers without a file transfer get the legacy stdout fallback (`UPSTREAM_TOKEN_STDOUT_FALLBACK=1`).
 #                  With T3_PREPARE_ACP_AGENTS / T3_INSTALL_PROVIDERS set (providers without snapshots), also
 #                  install those runtimes once T3 is up; a failure there is logged, not fatal.
 #
@@ -42,6 +44,7 @@ T3_PREINSTALL_BROWSER="${T3_PREINSTALL_BROWSER:-0}"
 
 t3="$HOME/.local/bin/t3"
 sentinel_dir="$HOME/.t3-sentinel"
+tmpfs_auth_root="/dev/shm/.t3-sentinel-auth"
 userdata_dir="$HOME/.t3/userdata"
 units="$HOME/.config/systemd/user"
 # t3code.service appends stdout to userdata/logs/boot-service.log; systemd fails (209/STDOUT) if the dir is missing
@@ -796,6 +799,7 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       "$HOME/.klav-forward" "$units/t3code.service.d/klav-env.conf" "$units/t3code.service.d/preview-env.conf" "$units/t3code.service.d/bash-env.conf" \
       "$HOME/.ci-cache.env" "$HOME/.ci-cache.env.lock" "$HOME/.ci-cache.env.hook-backoff" "$HOME/.ci-cache/hook.log" \
       "$sentinel_dir/provider-sessions" \
+      "$tmpfs_auth_root" \
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/antigravity-oauth-token \
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/acp_token.json \
       "$HOME/.local/share/devin/credentials.toml" \
@@ -830,6 +834,7 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       find "$HOME/.t3/caches" -maxdepth 1 -name 'acp-auth-*.json' -print
       find "$HOME" -maxdepth 1 \( -name .ci-cache.env -o -name .ci-cache.env.lock -o -name .ci-cache.env.hook-backoff \) -print
       find "$HOME/.ci-cache" -maxdepth 1 -name hook.log -print
+      [ ! -e "$tmpfs_auth_root" ] || find "$tmpfs_auth_root" -mindepth 1 -print
     } 2>/dev/null || true)"
     if [ -n "$leaked" ]; then
       echo "[bake] provider credential or ci-cache session files survived the wipe; refusing to snapshot:" >&2
@@ -1098,10 +1103,33 @@ if [ -d "$staged_sessions" ]; then
     # Older sentinels staged paths relative to ~/.t3/userdata (providers/...): keep installing those there.
     rel="${staged#"$staged_sessions"/}"
     case "$rel" in
-      .*) dest="$HOME/$rel" ;;
-      *) dest="$userdata_dir/$rel" ;;
+      .*) dest="$HOME/$rel"; home_rel="$rel" ;;
+      *) dest="$userdata_dir/$rel"; home_rel=".t3/userdata/$rel" ;;
     esac
-    if ! cmp -s "$staged" "$dest"; then
+    secret=0
+    case "$rel" in
+      */antigravity-oauth-token|*/acp_token.json|.local/share/devin/credentials.toml) secret=1 ;;
+    esac
+    use_tmpfs=0
+    if [ "$secret" = 1 ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
+      use_tmpfs=1
+    fi
+    if [ "$use_tmpfs" = 1 ]; then
+      auth_id="$(printf '%s' "$home_rel" | sha256sum | awk '{print $1}')"
+      tmpfs_dest="$tmpfs_auth_root/$auth_id/$(basename "$dest")"
+      linked=0
+      if [ -L "$dest" ] && [ "$(readlink "$dest" 2>/dev/null || true)" = "$tmpfs_dest" ] && cmp -s "$staged" "$tmpfs_dest"; then
+        linked=1
+      fi
+      if [ "$linked" != 1 ]; then
+        (umask 077 && mkdir -p "$(dirname "$tmpfs_dest")" "$(dirname "$dest")")
+        chmod 700 "$tmpfs_auth_root" "$(dirname "$tmpfs_dest")"
+        install -m 600 "$staged" "$tmpfs_dest"
+        rm -f "$dest"
+        ln -s "$tmpfs_dest" "$dest"
+        restart_t3=1
+      fi
+    elif ! cmp -s "$staged" "$dest"; then
       (umask 077 && mkdir -p "$(dirname "$dest")")
       install -m 600 "$staged" "$dest"
       restart_t3=1
@@ -1242,6 +1270,7 @@ UNIT
 fi
 
 upstream_token=""
+upstream_token_file=""
 if [ "$MINT_UPSTREAM_TOKEN" = "1" ]; then
   upstream_token="$("$t3" auth session issue --token-only --ttl 3650d --label t3-sentinel)"
 fi
@@ -1253,12 +1282,29 @@ if [ -n "$upstream_token" ]; then
 fi
 ver="$("$t3" --version 2>/dev/null || echo unknown)"
 
+# The long-lived upstream token never belongs in exec stdout (Boat keeps command history). Providers
+# with a file transfer copy this 0600 file out and delete it; providers without one opt into the
+# legacy stdout fallback explicitly so their behavior stays unchanged.
+if [ -n "$upstream_token" ] && [ "${UPSTREAM_TOKEN_STDOUT_FALLBACK:-0}" != "1" ]; then
+  if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+    upstream_token_file="/dev/shm/.t3s-upstream-token.json"
+  else
+    upstream_token_file="/tmp/.t3s-upstream-token.json"
+  fi
+  rm -f "$upstream_token_file"
+  TOK="$upstream_token" TOKEN_FILE="$upstream_token_file" node -e '
+    const fs = require("fs");
+    fs.writeFileSync(process.env.TOKEN_FILE, JSON.stringify({ upstreamToken: process.env.TOK }), { mode: 0o600 });
+    fs.chmodSync(process.env.TOKEN_FILE, 0o600);
+  '
+fi
+
 # Provision marker for providers that resume stopped VMs without systemd (Celesto's `resume` checks it)
 if [ "$supervisor_mode" = "1" ]; then
   date -u +%Y-%m-%dT%H:%M:%SZ >"$sentinel_dir/provisioned"
 fi
 
-DESC="$descriptor" SESS="$auth_session" TOK="$upstream_token" VER="$ver" node -e '
+DESC="$descriptor" SESS="$auth_session" TOK="$upstream_token" TOK_FILE="$upstream_token_file" TOK_STDOUT="${UPSTREAM_TOKEN_STDOUT_FALLBACK:-0}" VER="$ver" node -e '
   const desc = JSON.parse(process.env.DESC);
   const out = {
     environmentId: desc.environmentId,
@@ -1266,6 +1312,9 @@ DESC="$descriptor" SESS="$auth_session" TOK="$upstream_token" VER="$ver" node -e
     authSession: JSON.parse(process.env.SESS || "{}"),
     t3Version: process.env.VER,
   };
-  if (process.env.TOK) out.upstreamToken = process.env.TOK;
+  if (process.env.TOK) {
+    if (process.env.TOK_STDOUT === "1") out.upstreamToken = process.env.TOK;
+    else out.upstreamTokenFile = process.env.TOK_FILE;
+  }
   console.log(JSON.stringify(out));
 '

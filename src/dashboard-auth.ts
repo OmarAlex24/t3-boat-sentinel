@@ -135,6 +135,11 @@ export class DashboardAuth {
         expiresAt,
         scopes,
       });
+      // Canonical storage is boat-oauth.json; immediately remove the duplicate SQLite copies.
+      this.db.run(
+        "UPDATE account SET accessToken = NULL, refreshToken = NULL, idToken = NULL, accessTokenExpiresAt = NULL, refreshTokenExpiresAt = NULL WHERE id = ?",
+        [String(account.id)],
+      );
     };
 
     const plugins = boatProviderCfg
@@ -303,6 +308,19 @@ export class DashboardAuth {
       allowSignUp: this.allowSignUp,
       user,
     };
+  }
+
+  /**
+   * Better Auth persists OAuth account tokens, but Sentinel's canonical copy is `boat-oauth.json`;
+   * the SQLite copies are scrubbed so they cannot go stale or survive disconnect. Dashboard sessions
+   * are cookie/session-table based and do not read them.
+   */
+  clearBoatAccountTokens(): void {
+    this.db.run(
+      `UPDATE account
+       SET accessToken = NULL, refreshToken = NULL, idToken = NULL, accessTokenExpiresAt = NULL, refreshTokenExpiresAt = NULL
+       WHERE providerId = 'boat'`,
+    );
   }
 
   close(): void {

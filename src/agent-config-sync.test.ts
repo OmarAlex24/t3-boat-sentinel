@@ -285,7 +285,11 @@ class FakeProvider implements SandboxProvider {
     writeFileSync(dest, bytes, { mode: 0o600 });
   }
 
-  async download(): Promise<void> {
+  async download(_id: string, remotePath: string, localPath: string): Promise<void> {
+    if (remotePath === "/dev/shm/.t3s-upstream-token.json" || remotePath === "/tmp/.t3s-upstream-token.json") {
+      writeFileSync(localPath, JSON.stringify({ upstreamToken: "upstream-token" }), { mode: 0o600 });
+      return;
+    }
     throw new Error("no such file");
   }
 
@@ -294,7 +298,7 @@ class FakeProvider implements SandboxProvider {
     if (script.includes("bash ~/.t3-sentinel/provision-base.sh")) {
       return {
         exitCode: 0,
-        stdout: JSON.stringify({ upstreamToken: "upstream-token", descriptor: { environmentId: "env" }, authSession: {} }),
+        stdout: JSON.stringify({ upstreamTokenFile: "/dev/shm/.t3s-upstream-token.json", descriptor: { environmentId: "env" }, authSession: {} }),
         stderr: "",
       };
     }
