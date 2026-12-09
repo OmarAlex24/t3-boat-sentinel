@@ -42,12 +42,20 @@ function fakeHome(opts: { versionExit?: number; updateOk?: boolean } = {}): stri
   return home;
 }
 
+function fakeShm(): string {
+  const shm = mkdtempSync(join(tmpdir(), "t3-provision-test-shm-"));
+  cleanups.push(() => rmSync(shm, { recursive: true, force: true }));
+  return shm;
+}
+
 /** Runs `body` after the real preamble, from a file so `$LINENO` counts lines of that file. */
 function run(home: string, body: string, env: Record<string, string> = {}) {
   const file = join(home, "provision-snippet.sh");
   const source = `${preamble}mkdir -p "$sentinel_dir"\n${body}\n`;
   writeFileSync(file, source);
-  const proc = Bun.spawnSync(["bash", file], { env: { ...process.env, HOME: home, ...env } });
+  const proc = Bun.spawnSync(["bash", file], {
+    env: { ...process.env, HOME: home, T3_SENTINEL_SHM_DIR: fakeShm(), ...env },
+  });
   return { source, exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
 }
 
@@ -184,6 +192,7 @@ describe("provision-base.sh BAKE_FAST=1", () => {
         ...process.env,
         HOME: home,
         T3_SENTINEL_SUPERVISOR: "1",
+        T3_SENTINEL_SHM_DIR: fakeShm(),
         BAKE_CLEAN: "1",
         BAKE_FAST: "1",
         T3_VERSION: "0.1.14",
@@ -300,6 +309,7 @@ Bun.serve({
         HOME: home,
         TEST_BUN: process.execPath,
         T3_SENTINEL_SUPERVISOR: "1",
+        T3_SENTINEL_SHM_DIR: fakeShm(),
         BAKE_CLEAN: "1",
         T3_VERSION: "0.1.16",
         T3_CHANNEL: "stable",
@@ -871,5 +881,78 @@ describe("provision-base.sh t3 settings merge", () => {
     expect(merged.defaultRuntimeMode).toBe("full-access");
     expect(merged.linkedEnvironmentsEnabled).toBe(true);
     expect(existsSync(join(sentinelDir, "t3-settings.json"))).toBe(false);
+  });
+});
+
+describe("provision-base.sh upstream token delivery", () => {
+  const tokenStep = SCRIPT.slice(SCRIPT.indexOf('upstream_token=""'));
+  const token = "test-upstream-token-not-a-secret";
+
+  function runTokenStep(fallback: "0" | "1") {
+    const home = fakeHome();
+    const shm = mkdtempSync(join(tmpdir(), "t3-provision-shm-"));
+    cleanups.push(() => rmSync(shm, { recursive: true, force: true }));
+    writeFileSync(
+      join(home, ".local", "bin", "t3"),
+      `#!/bin/sh
+if [ "$1" = "auth" ]; then printf '%s\n' '${token}'; exit 0; fi
+if [ "$1" = "--version" ]; then echo "t3 v0.1.15"; exit 0; fi
+exit 2
+`,
+    );
+    chmodSync(join(home, ".local", "bin", "t3"), 0o755);
+    const bin = join(home, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, "curl"),
+      `#!/bin/sh
+case "$*" in
+  *auth/session*) echo '{}' ;;
+  *) echo '{"environmentId":"env-test","serverVersion":"0.1.15"}' ;;
+esac
+`,
+    );
+    chmodSync(join(bin, "curl"), 0o755);
+    const file = join(home, "token-snippet.sh");
+    writeFileSync(file, `${preamble}mkdir -p "$sentinel_dir"
+supervisor_mode=0
+${tokenStep}
+`);
+    // No mount namespace needed: the script's test override keeps every token file inside this temp dir.
+    const proc = Bun.spawnSync(["bash", file], {
+      env: {
+        ...process.env,
+        HOME: home,
+        PATH: `${bin}:${process.env.PATH}`,
+        MINT_UPSTREAM_TOKEN: "1",
+        UPSTREAM_TOKEN_STDOUT_FALLBACK: fallback,
+        T3_SENTINEL_SHM_DIR: shm,
+      },
+    });
+    return { shm, exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
+  }
+
+  test("writes the token only to a 0600 file and prints only its path by default", () => {
+    const r = runTokenStep("0");
+    expect(r.exitCode).toBe(0);
+    expect(r.stderr).toBe("");
+    const lines = r.stdout.trim().split("\n");
+    const marker = JSON.parse(lines[0]!) as { upstreamToken?: string; upstreamTokenFile?: string };
+    expect(marker.upstreamTokenFile?.startsWith(`${r.shm}/.t3s-upstream-token.`)).toBe(true);
+    expect(marker.upstreamTokenFile?.endsWith(".json")).toBe(true);
+    expect(marker.upstreamTokenFile).not.toBe(`${r.shm}/.t3s-upstream-token.json`);
+    expect(marker.upstreamToken).toBeUndefined();
+    expect(r.stdout).not.toContain(token);
+    const tokenFile = marker.upstreamTokenFile!;
+    expect(statSync(tokenFile).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(tokenFile, "utf8"))).toEqual({ upstreamToken: token });
+  });
+
+  test("UPSTREAM_TOKEN_STDOUT_FALLBACK=1 keeps the explicit legacy stdout path for providers without download", () => {
+    const r = runTokenStep("1");
+    expect(r.exitCode).toBe(0);
+    const marker = JSON.parse(r.stdout.trim().split("\n")[0]!) as { upstreamToken?: string; upstreamTokenFile?: string };
+    expect(marker.upstreamToken).toBe(token);
+    expect(marker.upstreamTokenFile).toBeUndefined();
   });
 });

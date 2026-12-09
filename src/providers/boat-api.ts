@@ -63,7 +63,7 @@ function normalizeRemotePath(remotePath: string): string {
   return remotePath;
 }
 
-function shellQuote(s: string): string {
+export function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 

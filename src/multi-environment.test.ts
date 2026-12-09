@@ -141,7 +141,7 @@ class MiniProvider implements SandboxProvider {
             capabilities: { repositoryIdentity: true },
           },
           authSession: authSession(),
-          upstreamToken: `${this.name}-upstream-token`,
+          upstreamTokenFile: "/dev/shm/.t3s-upstream-token.json",
           t3Version: "t3 v0.1.0",
         }),
         stderr: "",
@@ -178,6 +178,10 @@ class MiniProvider implements SandboxProvider {
   async download(_id: string, remotePath: string, localPath: string): Promise<void> {
     this.downloads.push(remotePath);
     if (this.downloadGate) await this.downloadGate;
+    if (remotePath === "/dev/shm/.t3s-upstream-token.json" || remotePath === "/tmp/.t3s-upstream-token.json") {
+      writeFileSync(localPath, JSON.stringify({ upstreamToken: `${this.name}-upstream-token` }), { mode: 0o600 });
+      return;
+    }
     if (this.credentialContent === null) throw new Error("no credential file");
     writeFileSync(localPath, this.credentialContent, { mode: 0o600 });
   }

@@ -114,6 +114,8 @@ export class BoatOAuthManager {
   private readonly pending = new Map<string, PendingAuthFlow>();
   private tokens: BoatOAuthStoredTokens | null = null;
   private refreshInFlight: Promise<BoatOAuthStoredTokens> | null = null;
+  /** Post-disconnect cleanup (for example duplicate token copies kept by the dashboard auth library). */
+  private disconnectHook: (() => Promise<void> | void) | null = null;
 
   constructor(
     private readonly stateDir: string,
@@ -167,6 +169,11 @@ export class BoatOAuthManager {
     for (const [state, entry] of this.pending) {
       if (entry.createdAt < cutoff) this.pending.delete(state);
     }
+  }
+
+  /** Registers post-disconnect cleanup. Hook failures are logged and never block local disconnect. */
+  setDisconnectHook(hook: (() => Promise<void> | void) | null): void {
+    this.disconnectHook = hook;
   }
 
   get clientId(): string {
@@ -428,6 +435,9 @@ export class BoatOAuthManager {
   async disconnect(): Promise<void> {
     const cur = this.tokens;
     this.saveToDisk(null);
+    await Promise.resolve()
+      .then(() => this.disconnectHook?.())
+      .catch((err) => console.warn("[boat-oauth] post-disconnect token cleanup failed:", err));
     if (!cur?.refreshToken) return;
     const form = new URLSearchParams({ token: cur.refreshToken, client_id: this.cfg.clientId });
     if (this.cfg.clientSecret) form.set("client_secret", this.cfg.clientSecret);

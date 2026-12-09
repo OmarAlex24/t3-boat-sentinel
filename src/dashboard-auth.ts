@@ -29,6 +29,10 @@ export interface DashboardAuthStatus {
 
 type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
+const BOAT_TOKEN_SCRUB_COLUMNS =
+  "accessToken = NULL, refreshToken = NULL, idToken = NULL, accessTokenExpiresAt = NULL, refreshTokenExpiresAt = NULL";
+const boatTokenScrubSql = (where: string) => `UPDATE account SET ${BOAT_TOKEN_SCRUB_COLUMNS} ${where}`;
+
 interface BetterAuthInstance {
   handler: (request: Request) => Promise<Response>;
   options: Parameters<typeof getMigrations>[0];
@@ -80,6 +84,8 @@ export class DashboardAuth {
         // ignore on non-POSIX filesystems
       }
     }
+    const existingAccountTable = this.db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'account'").get();
+    if (existingAccountTable) this.clearBoatAccountTokens();
 
     const fetchImpl = opts.fetch ?? ((input, init) => fetch(input, init));
     this.allowedEmails =
@@ -135,6 +141,8 @@ export class DashboardAuth {
         expiresAt,
         scopes,
       });
+      // Canonical storage is boat-oauth.json; immediately remove the duplicate SQLite copies.
+      this.runBoatTokenScrub("WHERE id = ?", [String(account.id)]);
     };
 
     const plugins = boatProviderCfg
@@ -243,6 +251,10 @@ export class DashboardAuth {
         if (mig.toBeCreated.length > 0 || mig.toBeAdded.length > 0) {
           await mig.runMigrations();
         }
+        // Installations hardened after Boat sign-in was introduced can still carry duplicate
+        // bearer tokens in old account rows. Scrub them once at startup; new writes are scrubbed
+        // by the account hooks immediately after canonical import.
+        this.clearBoatAccountTokens();
       })().catch((err) => {
         this.readyPromise = null;
         throw err;
@@ -303,6 +315,20 @@ export class DashboardAuth {
       allowSignUp: this.allowSignUp,
       user,
     };
+  }
+
+  private runBoatTokenScrub(where: string, params: string[] = []): void {
+    this.db.run("PRAGMA secure_delete=ON");
+    this.db.run(boatTokenScrubSql(where), params);
+  }
+
+  /**
+   * Better Auth persists OAuth account tokens, but Sentinel's canonical copy is `boat-oauth.json`;
+   * the SQLite copies are scrubbed so they cannot go stale or survive disconnect. Dashboard sessions
+   * are cookie/session-table based and do not read them.
+   */
+  clearBoatAccountTokens(): void {
+    this.runBoatTokenScrub("WHERE providerId = 'boat'");
   }
 
   close(): void {

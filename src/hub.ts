@@ -1351,6 +1351,7 @@ export class HubServer {
     this.boat = asSandboxProvider(provider);
     this.findSharedProjectTemplate = opts.findSharedProjectTemplate;
     this.devinAuthCallbacks = new DevinAuthCallbackBook((instanceId) => this.lifecycle.providerSessions.isDevinAcpInstance(instanceId));
+    this.lifecycle.providerSessions.setForgetHook((instanceId) => this.purgeProviderSessionFromRunningVms(instanceId));
     this.vmHealth = new VmHealthMonitor({ thresholds: resolveVmHealthThresholds(config) });
     this.initialConfigT3Version = config.t3.version;
     const persistedUpdate = this.state.getHub()?.selfUpdate;
@@ -7085,6 +7086,10 @@ export class HubServer {
       }
       resumed = true;
 
+      step = "provider-session-cleanup";
+      await this.lifecycle.providerSessions.cleanupDanglingSessionsOnWake(sandboxId);
+      step = "resume";
+
       await this.lifecycle.materializeSyncCacheInSandbox(sandboxId);
       await this.lifecycle.syncAgentFilesToSandbox(sandboxId, sb.syncManifest).catch((err) => {
         console.warn(
@@ -7127,7 +7132,17 @@ export class HubServer {
       const resolvedAutoKillRunaway = resolveAutoKillRunawayConfig(this.config, project) ?? false;
       const previousAutoKillRunaway = sb.autoKillRunaway ?? DEFAULT_AUTO_KILL_RUNAWAY;
       const autoKillRunawayChanged = JSON.stringify(previousAutoKillRunaway) !== JSON.stringify(resolvedAutoKillRunaway);
-      const needsVmProvision = !!(llmToken || mcpToken || resolvedAutoUpsize || autoKillRunawayChanged);
+      // Sleep wipes the VM's tmpfs credential targets. Whenever the host has stored sessions, wake
+      // needs a provisioning pass even if no token or watchdog setting changed, so their symlinks
+      // resolve again before T3 serves provider status.
+      const needsProviderSessionRestore = this.lifecycle.providerSessions.listStored().length > 0;
+      const needsVmProvision = !!(
+        llmToken ||
+        mcpToken ||
+        resolvedAutoUpsize ||
+        autoKillRunawayChanged ||
+        needsProviderSessionRestore
+      );
       const current = this.state.getHubSandbox(sandboxId) ?? sb;
       if (needsVmProvision) {
         step = "provision-vm";
@@ -7147,7 +7162,9 @@ export class HubServer {
           autoKillRunaway: resolvedAutoKillRunaway,
           installDevinAuthOpener: true,
           skipSyncDirs: true,
+          injectProviderSessions: true,
         });
+        this.lifecycle.providerSessions.markInjected(sandboxId, wakeProvisioned.injectedProviderSessions ?? []);
         if (wakeProvisioned.t3Version) {
           this.state.updateHubSandbox(sandboxId, (current) => {
             current.t3Version = wakeProvisioned.t3Version;
@@ -7321,6 +7338,24 @@ export class HubServer {
     }
   }
 
+  /**
+   * Removes a forgotten provider session's credential copies from currently running chat VMs. The
+   * shell is constant-output and paths come only from validated static specs; every VM is bounded
+   * independently and failures only warn because the local store has already been forgotten.
+   */
+  private async purgeProviderSessionFromRunningVms(instanceId: string): Promise<void> {
+    const script = this.lifecycle.providerSessions.remoteForgetScript(instanceId);
+    if (!script) return;
+    const targets = this.state
+      .listHubSandboxes()
+      .filter((sb) => sb.phase === "running" && !this.destroyingSandboxes.has(sb.sandboxId))
+      .map((sb) => sb.sandboxId);
+    if (targets.length === 0) return;
+    const results = await Promise.allSettled(targets.map((sandboxId) => this.boat.exec(sandboxId, script, 8)));
+    const failed = results.filter((r) => r.status === "rejected" || (r.status === "fulfilled" && r.value.exitCode !== 0)).length;
+    if (failed > 0) console.warn(`[sessions] remote credential purge for ${instanceId} failed on ${failed}/${targets.length} running VM(s)`);
+  }
+
   async sleepHubSandbox(sandboxId: string, opts: { park?: HubParkRequest; reason?: string } = {}): Promise<void> {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb) return;
@@ -7381,6 +7416,12 @@ export class HubServer {
       this.parkCacheMisses.delete(sandboxId);
       console.log(`[hub] parking settled sandbox ${sandboxId} (${sb.project}) — trigger: ${park.trigger}`);
     }
+    // Pausing freezes the VM but its `/dev/shm` is gone on the next boot: refresh the host copy now
+    // so wake can stage the same sign-ins back into tmpfs. Bounded inside the session store.
+    await this.lifecycle.providerSessions.captureBeforeSleep(sandboxId).catch((err) => {
+      console.warn(`[sessions] pre-sleep credential capture failed for ${sandboxId}: ${redactForLog(err)}`);
+    });
+
     this.bridges.get(sandboxId)?.stop();
     this.bridges.delete(sandboxId);
     // A paused VM sends no close: end its media sockets here; the preview reconnects once it wakes
