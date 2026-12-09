@@ -651,7 +651,7 @@ describe("InstaBoxProvider", () => {
     fake.seedMachine("m_atomic", "stopped");
     fake.snapshots.push(
       { id: "sn_exact_old", name: "base", status: "ready", createdAt: "2025-01-01T00:00:00Z" },
-      { id: "sn_old_version", name: "base--old", status: "ready", createdAt: "2025-01-02T00:00:00Z" },
+      { id: "sn_old_version", name: "base--m000001-00aa", status: "ready", createdAt: "2025-01-02T00:00:00Z" },
     );
     await provider.saveSnapshot("m_atomic", "base");
     const replacement = fake.snapshots.find((s) => s.name.startsWith("base--") && s.status === "ready" && s.id.startsWith("sn_test"))!;
@@ -727,17 +727,33 @@ describe("InstaBoxProvider", () => {
     expect(machine.state).toBe("suspended");
   });
 
-  test("stopped resize falls back to the current spec when start rejects spec_not_allowed", async () => {
+  test("stopped resize falls back to current spec without wedging, then throws spec_not_allowed so Hub rolls back", async () => {
     const { fake, provider } = setup();
     const machine = fake.seedMachine("m_spec", "stopped", { vcpus: 2, memMiB: 4096 });
     fake.rejectStartSpec = true;
-    await expect(provider.resume("m_spec", "4cpu-8gb")).resolves.toBe("resumed");
+    await expect(provider.resume("m_spec", "4cpu-8gb")).rejects.toThrow(/spec_not_allowed/);
     const starts = fake.calls.filter((c) => c.method === "POST" && c.path === "/machines/m_spec/start");
     expect(starts.length).toBe(2);
     expect(starts[0]!.body).toEqual({ vcpus: 4, memMiB: 8192 });
     expect(starts[1]!.body).toEqual({});
     expect(machine.state).toBe("running");
     expect(machine.spec).toEqual({ vcpus: 2, memMiB: 4096 });
+  });
+
+  test("snapshot names containing '--' stay isolated and are never deleted by another logical snapshot", async () => {
+    const { fake, provider } = setup();
+    fake.seedMachine("m_dash", "running");
+    fake.snapshots.push({ id: "sn_backup", name: "base-t3--backup", status: "ready" });
+
+    await provider.saveSnapshot("m_dash", "acme--web");
+    expect(await provider.listSnapshots()).toEqual(["acme--web", "base-t3--backup"]);
+
+    const created = await provider.create({ name: "from-dash", size: "4cpu-8gb", fromSnapshot: "acme--web" });
+    expect(created).toBeTruthy();
+
+    await provider.saveSnapshot("m_dash", "base-t3");
+    expect(await provider.listSnapshots()).toEqual(["acme--web", "base-t3", "base-t3--backup"]);
+    expect(fake.snapshots.some((s) => s.id === "sn_backup")).toBe(true);
   });
 
   test("private port Cookie gate merges cleanly with T3's upstream Authorization bearer", async () => {

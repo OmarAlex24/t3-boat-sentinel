@@ -455,7 +455,7 @@ export class InstaBoxProvider implements SandboxProvider {
   }
 
   private resolveSnapshot(snapshots: InstaBoxSnapshot[], name: string): InstaBoxSnapshot | undefined {
-    const candidates = name.includes("--")
+    const candidates = VERSIONED_SNAPSHOT_SUFFIX.test(name)
       ? snapshots.filter((s) => s.name === name)
       : snapshots.filter((s) => logicalSnapshotName(s.name) === name);
     if (candidates.length === 0) return undefined;
@@ -711,9 +711,12 @@ export class InstaBoxProvider implements SandboxProvider {
       await this.waitOperation(op, this.operationTimeoutMs, `start ${id}`, signal);
     } catch (err) {
       if (Object.keys(startBody).length === 0 || !isSpecNotAllowedError(err)) throw err;
-      // A size the plan rejects must never wedge the VM stopped. Boot it at its current spec instead.
+      // A size the plan rejects must never wedge the VM stopped. Boot it at its current spec, then
+      // rethrow so the Hub rolls back its requested size instead of retrying failed resizes on wake.
       const fallback = await this.lifecyclePost(id, "start", {}, this.operationTimeoutMs, signal);
       await this.waitOperation(fallback, this.operationTimeoutMs, `start ${id} at its current size`, signal);
+      await this.waitForMachineReady(id, this.machineReadyTimeoutMs, `start ${id}`, signal);
+      throw withSpecNotAllowedHint(err);
     }
     await this.waitForMachineReady(id, this.machineReadyTimeoutMs, `start ${id}`, signal);
   }
@@ -1155,14 +1158,16 @@ function validateInstaBoxSnapshotName(name: string): void {
   }
 }
 
+const VERSIONED_SNAPSHOT_SUFFIX = /--(\d+|[0-9a-z]{7,9}-[0-9a-f]{4})$/;
+
 function logicalSnapshotName(name: string): string {
-  const i = name.indexOf("--");
-  return i > 0 ? name.slice(0, i) : name;
+  const m = VERSIONED_SNAPSHOT_SUFFIX.exec(name);
+  return m && m.index > 0 ? name.slice(0, m.index) : name;
 }
 
 function snapshotVersion(name: string): string {
-  const i = name.indexOf("--");
-  return i > 0 ? name.slice(i + 2) : "";
+  const m = VERSIONED_SNAPSHOT_SUFFIX.exec(name);
+  return m && m.index > 0 ? m[1]! : "";
 }
 
 function snapshotRevision(version: string): number | null {
@@ -1211,7 +1216,7 @@ function parseRetryAfterHeader(value: string | null): number | undefined {
 }
 
 function retryDelayMs(err: unknown, fallbackMs: number): number {
-  if (err instanceof InstaBoxHttpError && err.status === 429 && err.retryAfterSeconds) {
+  if (err instanceof InstaBoxHttpError && (err.status === 429 || err.status === 503) && err.retryAfterSeconds) {
     return Math.min(MAX_RETRY_AFTER_MS, Math.max(1, Math.ceil(err.retryAfterSeconds * 1000)));
   }
   return fallbackMs;
@@ -1238,6 +1243,7 @@ function isSpecNotAllowedError(err: unknown): boolean {
 
 function isTransientExecPollError(err: unknown): boolean {
   if (err instanceof TypeError) return true;
+  if (err instanceof DOMException && err.name === "TimeoutError") return true;
   return err instanceof InstaBoxHttpError && (err.status === 429 || err.status === 502 || err.status === 503 || err.status === 504);
 }
 
