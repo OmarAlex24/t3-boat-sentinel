@@ -17,7 +17,7 @@ import {
   rateLimitedResponse,
   type AuthRateLimiter,
 } from "./security.ts";
-import { buildAutoProjectConfig, type StateStore } from "./state.ts";
+import { buildAutoProjectConfig, countsTowardHubLimit, type HubSandboxRecord, type StateStore } from "./state.ts";
 import type { SelfUpdater } from "./self-update.ts";
 
 export type ControlEnvironment = EnvironmentRuntime;
@@ -326,6 +326,7 @@ export class ControlPlane {
         });
         const baseBake = state.getBake("base");
         const hubState = state.getHub();
+        const hubSandboxes = state.listHubSandboxes();
         const hubInfo =
           config.hub && hubState
             ? {
@@ -336,7 +337,9 @@ export class ControlPlane {
                 maxParkedSandboxes: config.hub.maxParkedSandboxes ?? DEFAULT_MAX_PARKED_SANDBOXES,
                 parkedTtlHours: config.boat.parkedTtlHours ?? DEFAULT_PARKED_TTL_HOURS,
                 pairedClients: hubState.clients.map((c) => ({ id: c.id, label: c.label, pairedAt: c.pairedAt })),
-                sandboxes: state.listHubSandboxes().map((sb) => ({
+                activeCount: hubSandboxes.filter((sb) => countsTowardHubLimit(sb)).length,
+                parkedCount: hubSandboxes.filter(isParkedHubSandbox).length,
+                sandboxes: hubSandboxes.map((sb) => ({
                   sandboxId: sb.sandboxId,
                   project: sb.project,
                   phase: sb.phase,
@@ -362,6 +365,7 @@ export class ControlPlane {
             capabilities: Array.from(provider.capabilities),
           },
           t3: config.t3,
+          defaultSize: config.boat.defaultSize,
           wakePolicy: config.wakePolicy,
           baseSnapshot: {
             name: config.boat.baseSnapshot,
@@ -738,22 +742,31 @@ export class ControlPlane {
     provider: string;
     isDefault: boolean;
     running: number;
+    active: number;
     parked: number;
     maxSandboxes: number;
     t3Version: string;
   }> {
-    return Array.from(this.environments.values()).map((env) => ({
-      id: env.id,
-      label: env.label,
-      host: env.host,
-      provider: env.config.provider?.type ?? env.provider?.name ?? env.lifecycle.getProvider().name,
-      isDefault: env.isDefault,
-      running: env.state.listHubSandboxes().filter((sb) => sb.phase === "running").length,
-      parked: env.state.listHubSandboxes().filter((sb) => sb.phase === "sleeping" && sb.parkedAt).length,
-      maxSandboxes: env.config.hub?.maxSandboxes ?? 0,
-      t3Version: env.config.t3.version,
-    }));
+    return Array.from(this.environments.values()).map((env) => {
+      const sandboxes = env.state.listHubSandboxes();
+      return {
+        id: env.id,
+        label: env.label,
+        host: env.host,
+        provider: env.config.provider?.type ?? env.provider?.name ?? env.lifecycle.getProvider().name,
+        isDefault: env.isDefault,
+        running: sandboxes.filter((sb) => sb.phase === "running").length,
+        active: sandboxes.filter((sb) => countsTowardHubLimit(sb)).length,
+        parked: sandboxes.filter(isParkedHubSandbox).length,
+        maxSandboxes: env.config.hub?.maxSandboxes ?? 0,
+        t3Version: env.config.t3.version,
+      };
+    });
   }
+}
+
+function isParkedHubSandbox(sb: HubSandboxRecord): boolean {
+  return sb.phase === "sleeping" && Boolean(sb.parkedAt);
 }
 
 function isLoopbackHost(hostHeader: string | null): boolean {
@@ -868,9 +881,9 @@ function renderDashboardHtml(config: SentinelConfig): string {
         <input id="repoInput" type="text" placeholder="owner/repo or https://github.com/owner/repo.git" style="flex:2;min-width:220px" />
         <select id="repoSize">
           <option value="">Size: ${defaultSize} (default)</option>
-          <option value="default">default (2vCPU/4GB)</option>
+          <option value="default">default</option>
           <option value="medium">medium</option>
-          <option value="large">large (4vCPU/8GB)</option>
+          <option value="large">large</option>
         </select>
         <button class="primary" onclick="addRepo()">Add &amp; Bake</button>
       </div>
@@ -911,13 +924,23 @@ function renderDashboardHtml(config: SentinelConfig): string {
     // Multi-environment selection. Environment-scoped calls carry selectedEnvId; whole-process
     // routes (/api/self-update/*, /api/jobs/:id) never do (the backend rejects env there).
     let selectedEnvId = new URLSearchParams(window.location.search).get('env') || null;
+    // True once the user (URL ?env=, OAuth return, tab click) picked an environment: such a selection is
+    // forwarded even before /api/status says how many environments exist. Single-env pages never send env.
+    let explicitEnvSelection = Boolean(selectedEnvId);
     let environments = [];
     let loadSeq = 0;
-    let envFallbackUsed = false;
+    let inFlightLoad = null; // { seq, envId } of the newest /api/status request still pending
+    let envSwitchCount = 0;
+    let fallbackAttemptedForEnv = null;
     function isMultiEnv() { return environments.length > 1; }
     function activeEnv() { return environments.find(e => e.id === selectedEnvId) || null; }
-    function withEnv(body) { return isMultiEnv() && selectedEnvId ? { ...(body || {}), env: selectedEnvId } : body; }
-    function envQuery() { return isMultiEnv() && selectedEnvId ? '?env=' + encodeURIComponent(selectedEnvId) : ''; }
+    function shouldSendEnv() { return Boolean(selectedEnvId && (isMultiEnv() || explicitEnvSelection)); }
+    function withEnv(body) { return shouldSendEnv() ? { ...(body || {}), env: selectedEnvId } : body; }
+    function envQuery() { return shouldSendEnv() ? '?env=' + encodeURIComponent(selectedEnvId) : ''; }
+    // sessionStorage is best-effort: it can throw (private mode, quota, disabled storage).
+    function sessionGet(key) { try { return sessionStorage.getItem(key); } catch { return null; } }
+    function sessionSet(key, value) { try { sessionStorage.setItem(key, value); } catch {} }
+    function sessionRemove(key) { try { sessionStorage.removeItem(key); } catch {} }
     function setEnvParam(id) {
       const u = new URL(window.location.href);
       if (id) u.searchParams.set('env', id); else u.searchParams.delete('env');
@@ -1003,29 +1026,61 @@ function renderDashboardHtml(config: SentinelConfig): string {
       renderAuthUi();
       if (authState.user || tokenEl.value.trim()) await load();
     }
+    let renderedEnvIds = null;
     function renderEnvSwitcher() {
       const el = document.getElementById('envSwitcher');
-      if (!isMultiEnv()) { el.style.display = 'none'; el.innerHTML = ''; return; }
+      const panel = document.getElementById('envScoped');
+      if (!isMultiEnv()) {
+        el.style.display = 'none';
+        el.innerHTML = '';
+        renderedEnvIds = null;
+        panel.removeAttribute('role');
+        panel.removeAttribute('aria-labelledby');
+        return;
+      }
       el.style.display = 'block';
-      el.innerHTML = \`
-        <div class="env-bar-head">
-          <h2>Environment</h2>
-          <span class="meta" style="margin:0">\${environments.length} configured</span>
-        </div>
-        <div class="env-tabs" role="tablist" aria-label="Sentinel environments">
-          \${environments.map(e => {
-            const active = e.id === selectedEnvId;
-            return \`<button type="button" class="env-tab" role="tab" aria-selected="\${active ? 'true' : 'false'}" data-env-id="\${esc(e.id)}" title="\${esc(e.host || e.id)}">
-              <span class="env-tab-label">\${esc(e.label || e.id)}</span>
+      const ids = JSON.stringify(environments.map(e => e.id));
+      // Rebuild only when the set of environments changes; otherwise update in place so focus survives polls.
+      if (ids !== renderedEnvIds) {
+        renderedEnvIds = ids;
+        el.innerHTML = \`
+          <div class="env-bar-head">
+            <h2 id="envSwitcherTitle">Environment</h2>
+            <span class="meta" style="margin:0" data-role="env-count"></span>
+          </div>
+          <div class="env-tabs" role="tablist" aria-labelledby="envSwitcherTitle">
+            \${environments.map((e, i) => \`<button type="button" class="env-tab" role="tab" id="envTab-\${i}" aria-controls="envScoped" data-env-id="\${esc(e.id)}">
+              <span class="env-tab-label" data-role="label"></span>
               <span class="env-tab-stats">
-                <span class="badge">\${esc(e.provider || 'provider')}</span>
-                <span><span class="env-dot \${e.running > 0 ? 'live' : ''}"></span>\${Number(e.running) || 0} / \${Number(e.maxSandboxes) || 0} VMs</span>
-                \${e.parked > 0 ? \`<span class="env-parked">\${Number(e.parked)} parked</span>\` : ''}
+                <span class="badge" data-role="provider"></span>
+                <span><span class="env-dot" data-role="dot"></span><span data-role="count"></span></span>
+                <span class="env-parked" data-role="parked"></span>
               </span>
-            </button>\`;
-          }).join('')}
-        </div>
-      \`;
+            </button>\`).join('')}
+          </div>
+        \`;
+      }
+      el.querySelector('[data-role="env-count"]').textContent = environments.length + ' configured';
+      const tabs = el.querySelectorAll('.env-tab');
+      environments.forEach((e, i) => {
+        const tab = tabs[i];
+        const active = e.id === selectedEnvId;
+        const parked = Number(e.parked) || 0;
+        tab.setAttribute('aria-selected', active ? 'true' : 'false');
+        tab.tabIndex = active ? 0 : -1;
+        tab.title = e.host || e.id;
+        tab.querySelector('[data-role="label"]').textContent = e.label || e.id;
+        tab.querySelector('[data-role="provider"]').textContent = e.provider || 'provider';
+        tab.querySelector('[data-role="dot"]').classList.toggle('live', Number(e.active) > 0);
+        tab.querySelector('[data-role="count"]').textContent = (Number(e.active) || 0) + ' / ' + (Number(e.maxSandboxes) || 0) + ' VMs';
+        const parkedEl = tab.querySelector('[data-role="parked"]');
+        parkedEl.textContent = parked > 0 ? parked + ' parked' : '';
+        parkedEl.style.display = parked > 0 ? '' : 'none';
+        if (active) {
+          panel.setAttribute('role', 'tabpanel');
+          panel.setAttribute('aria-labelledby', tab.id);
+        }
+      });
     }
     function renderRepoEnvHint() {
       const badge = document.getElementById('repoEnvBadge');
@@ -1045,6 +1100,8 @@ function renderDashboardHtml(config: SentinelConfig): string {
     function selectEnv(id) {
       if (!id || id === selectedEnvId) return;
       selectedEnvId = id;
+      explicitEnvSelection = true;
+      envSwitchCount++;
       setEnvParam(id);
       renderEnvSwitcher();
       renderRepoEnvHint();
@@ -1052,16 +1109,24 @@ function renderDashboardHtml(config: SentinelConfig): string {
       document.getElementById('envScoped').classList.add('switching');
       load();
     }
-    async function load() {
+    async function load(opts) {
       if (!authState.user && !tokenEl.value.trim()) return;
-      const seq = ++loadSeq;
       const requestedEnv = selectedEnvId;
+      // Background ticks never supersede a pending load for the same environment (slow /api/status would
+      // otherwise be discarded every 8s and never paint). User-initiated loads always supersede.
+      if (opts && opts.isPoll && inFlightLoad && inFlightLoad.envId === requestedEnv) return;
+      const seq = ++loadSeq;
+      const query = envQuery();
+      inFlightLoad = { seq, envId: requestedEnv };
+      let retryDefault = false;
       try {
-        const data = await api('/api/status' + (requestedEnv ? '?env=' + encodeURIComponent(requestedEnv) : ''));
+        const data = await api('/api/status' + query);
         // A newer load() (env switch or poll) superseded this one: never let a stale response repaint.
         if (seq !== loadSeq) return;
+        fallbackAttemptedForEnv = null;
         environments = Array.isArray(data.environments) ? data.environments : [];
         selectedEnvId = data.activeEnvironmentId || requestedEnv;
+        document.getElementById('repoSize').options[0].textContent = 'Size: ' + (data.defaultSize || 'default') + ' (default)';
         document.getElementById('envScoped').classList.remove('switching');
         renderEnvSwitcher();
         renderRepoEnvHint();
@@ -1125,15 +1190,16 @@ function renderDashboardHtml(config: SentinelConfig): string {
           const h = data.hub;
           const sbs = h.sandboxes || [];
           const paired = (h.pairedClients || []).length;
-          const running = sbs.filter(sb => sb.phase === 'running').length;
-          const parked = sbs.filter(sb => sb.phase === 'sleeping' && sb.parkedAt).length;
+          // Server-computed with countsTowardHubLimit (running + provisioning + unparked sleeping).
+          const active = Number(h.activeCount) || 0;
+          const parked = Number(h.parkedCount) || 0;
           document.getElementById('hub').innerHTML = \`
             <div class="card">
               <div class="row">
                 <div class="row-left">
                   <strong>Hub: \${esc(h.label)}</strong>
                   \${providerName ? \`<span class="badge provisioning">\${esc(providerName)}</span>\` : ''}
-                  <span class="badge running">\${running} / \${Number(h.maxSandboxes) || 0} VMs</span>
+                  <span class="badge running">\${active} / \${Number(h.maxSandboxes) || 0} VMs</span>
                   \${parked > 0 ? \`<span class="badge sleeping">\${parked} parked</span>\` : ''}
                   <span class="badge">\${paired} paired device\${paired === 1 ? '' : 's'}</span>
                 </div>
@@ -1142,7 +1208,7 @@ function renderDashboardHtml(config: SentinelConfig): string {
                   \${sbs.length > 0 ? '<button class="danger sm" data-action="reset" data-slot="hub">Destroy All</button>' : ''}
                 </div>
               </div>
-              <div class="meta">\${esc(h.url)} · default size: \${esc(data.t3?.channel || '')} · pending deletes: \${Number(data.pendingDeletes) || 0}</div>
+              <div class="meta">\${esc(h.url)} · default size: \${esc(data.defaultSize || '')} · channel: \${esc(data.t3?.channel || '')} · pending deletes: \${Number(data.pendingDeletes) || 0}</div>
               \${sbs.length === 0
                 ? '<div class="meta" style="margin-top:10px">No active sandboxes ($0/hr). Start a chat in T3 Code Desktop or Mobile to auto-spawn a fresh sandbox VM.</div>'
                 : sbs.map(sb => \`
@@ -1221,16 +1287,21 @@ function renderDashboardHtml(config: SentinelConfig): string {
       } catch (e) {
         if (seq !== loadSeq) return;
         document.getElementById('envScoped').classList.remove('switching');
-        if (requestedEnv && e.status === 400 && /^Unknown environment/.test(e.message) && !envFallbackUsed) {
-          // Bad/stale ?env=: drop it and retry once against the default environment.
-          envFallbackUsed = true;
+        if (query && e.status === 400 && /^Unknown environment/.test(e.message) && fallbackAttemptedForEnv !== requestedEnv) {
+          // Bad/stale ?env= (or an environment removed since): drop it and retry against the default environment.
+          fallbackAttemptedForEnv = requestedEnv;
           selectedEnvId = null;
+          explicitEnvSelection = false;
           setEnvParam(null);
           toast('Environment "' + requestedEnv + '" is not configured; showing the default environment.');
-          return load();
+          retryDefault = true;
+        } else {
+          toast('Error: ' + e.message);
         }
-        toast('Error: ' + e.message);
+      } finally {
+        if (inFlightLoad && inFlightLoad.seq === seq) inFlightLoad = null;
       }
+      if (retryDefault) return load();
     }
     async function addRepo() {
       const repo = document.getElementById('repoInput').value.trim();
@@ -1271,10 +1342,16 @@ function renderDashboardHtml(config: SentinelConfig): string {
       } catch (e) { toast('Error: ' + e.message); }
     }
     async function pair(slot) {
+      const targetEnvId = selectedEnvId;
+      const switchAt = envSwitchCount;
+      // The user switched environments while /api/pair was pending: drop the old environment's link.
+      const stale = () => envSwitchCount !== switchAt || (targetEnvId !== null && selectedEnvId !== targetEnvId);
       try {
         const env = isMultiEnv() ? activeEnv() : null;
         const r = await api('/api/pair', withEnv({ slot }));
+        if (stale()) return;
         const copied = await (navigator.clipboard ? navigator.clipboard.writeText(r.url).then(() => true, () => false) : Promise.resolve(false));
+        if (stale()) return;
         let host = '';
         try { host = new URL(r.url).host; } catch {}
         const target = (env ? (env.label || env.id) + ' · ' : '') + (host || slot);
@@ -1296,7 +1373,7 @@ function renderDashboardHtml(config: SentinelConfig): string {
           </div>
         \`;
         toast('Pairing link for ' + target + (copied ? ' copied to clipboard (valid 15 min).' : ' ready below (valid 15 min).'));
-      } catch (e) { toast('Error: ' + e.message); }
+      } catch (e) { if (!stale()) toast('Error: ' + e.message); }
     }
     async function copyPairUrl() {
       const input = document.getElementById('pairUrl');
@@ -1327,7 +1404,7 @@ function renderDashboardHtml(config: SentinelConfig): string {
     async function startBoatOAuth() {
       try {
         const r = await api('/api/boat/oauth/start', withEnv({}));
-        if (isMultiEnv() && selectedEnvId) sessionStorage.setItem('t3_sentinel_oauth_env', selectedEnvId);
+        if (shouldSendEnv()) sessionSet('t3_sentinel_oauth_env', selectedEnvId);
         window.location.href = r.url;
       } catch (e) { toast('Error: ' + e.message); }
     }
@@ -1367,21 +1444,37 @@ function renderDashboardHtml(config: SentinelConfig): string {
         case 'dismiss-pair': document.getElementById('pairBanner').innerHTML = ''; return;
       }
     });
+    document.getElementById('envSwitcher').addEventListener('keydown', (ev) => {
+      const tab = ev.target.closest('[role="tab"]');
+      if (!tab) return;
+      const tabs = Array.from(document.querySelectorAll('#envSwitcher [role="tab"]'));
+      const i = tabs.indexOf(tab);
+      const next = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: tabs.length - 1 }[ev.key];
+      if (next === undefined) return;
+      ev.preventDefault();
+      const target = tabs[(next + tabs.length) % tabs.length];
+      selectEnv(target.dataset.envId);
+      target.focus();
+    });
     document.getElementById('dashboardContent').addEventListener('change', (ev) => {
       if (ev.target.matches('select[data-action="set-org"]')) setBoatOrg(ev.target.value);
     });
     (function showOAuthNotice() {
       const p = new URLSearchParams(window.location.search);
-      const oauthEnv = sessionStorage.getItem('t3_sentinel_oauth_env');
+      const oauthEnv = sessionGet('t3_sentinel_oauth_env');
       if (oauthEnv) {
-        sessionStorage.removeItem('t3_sentinel_oauth_env');
-        if (!selectedEnvId && (p.get('boat_oauth') || p.get('boat_oauth_error'))) { selectedEnvId = oauthEnv; setEnvParam(oauthEnv); }
+        sessionRemove('t3_sentinel_oauth_env');
+        if (!selectedEnvId && (p.get('boat_oauth') || p.get('boat_oauth_error'))) {
+          selectedEnvId = oauthEnv;
+          explicitEnvSelection = true;
+          setEnvParam(oauthEnv);
+        }
       }
       if (p.get('boat_oauth') === 'connected') toast('Connected to Boat via Sign in with Boat (OAuth 2 + PKCE).');
       else if (p.get('boat_oauth_error')) toast('Boat OAuth error: ' + p.get('boat_oauth_error'));
     })();
     boot();
-    setInterval(load, 8000);
+    setInterval(() => load({ isPoll: true }), 8000);
   </script>
 </body>
 </html>`;
