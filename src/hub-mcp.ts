@@ -754,7 +754,7 @@ export class HubMcpHandler {
     return count;
   }
 
-  async handleHttp(req: Request): Promise<Response> {
+  async handleHttp(req: Request, origin?: string): Promise<Response> {
     if (req.method === "OPTIONS") {
       return withMcpCors(new Response(null, { status: 204 }));
     }
@@ -774,8 +774,8 @@ export class HubMcpHandler {
     const client = authenticateClient(hub.clients, req.headers, { allowMcpOnly: true });
     if (!client) {
       this.rateLimiter?.recordFailure("hub-mcp", ip, 5 * 60_000);
-      const origin = requestOrigin(req, this.config.hub?.host);
-      const resourceMetadata = `${origin}/.well-known/oauth-protected-resource/mcp`;
+      const resourceOrigin = origin ?? requestOrigin(req, this.config.hub?.host);
+      const resourceMetadata = `${resourceOrigin}/.well-known/oauth-protected-resource/mcp`;
       const challengeParts = [`resource_metadata="${resourceMetadata}"`];
       if (presentedToken) challengeParts.push('error="invalid_token"');
       return withMcpCors(

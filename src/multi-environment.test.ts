@@ -401,6 +401,12 @@ describe("multi-environment Sentinel runtime", () => {
     const boatProvider = new MiniProvider("boat-mock", boatVm.url);
     const instaProvider = new MiniProvider("instabox-mock", instaVm.url);
     const cfg = multiConfig(tempDir());
+    const hosted = "https://relay.example.test:8443";
+    const direct = "http://relay.example.test:8444";
+    const ingressHost = new URL(direct).host;
+    Object.assign(cfg.environments!.instabox, {
+      ingress: { origins: [hosted, direct], pairingOrigin: direct, forwardWatchdog: true },
+    });
     const handle = createSentinelServer(cfg, undefined, {
       startBackgroundLoops: false,
       providers: { boat: boatProvider, instabox: instaProvider },
@@ -412,13 +418,31 @@ describe("multi-environment Sentinel runtime", () => {
 
     const base = `http://127.0.0.1:${handle.server.port}`;
     const boatDesc = (await (await fetch(`${base}/.well-known/t3/environment`, { headers: { host: "boat.test.local" } })).json()) as Record<string, unknown>;
-    const instaDesc = (await (await fetch(`${base}/.well-known/t3/environment`, { headers: { host: "instabox.test.local" } })).json()) as Record<string, unknown>;
+    const instaDesc = (await (await fetch(`${base}/.well-known/t3/environment`, { headers: { host: ingressHost } })).json()) as Record<string, unknown>;
     expect(boatDesc.label).toBe("Boat Env");
     expect(instaDesc.label).toBe("InstaBox Env");
     expect(boatDesc.environmentId).not.toBe(instaDesc.environmentId);
+    expect((await fetch(`${base}/.well-known/t3/environment`, { headers: { host: "relay.example.test:8445" } })).status).toBe(404);
+    const metadata = await fetch(`${base}/.well-known/oauth-protected-resource/mcp`, {
+      headers: { host: new URL(hosted).host, "x-forwarded-host": "untrusted.example.test" },
+    });
+    expect(await metadata.json()).toMatchObject({ resource: hosted + "/mcp" });
 
     const boat = await pairAndConnect(handle, cfg.controlHost, "boat.test.local");
-    const insta = await pairAndConnect(handle, cfg.controlHost, "instabox.test.local", "instabox");
+    const insta = await pairAndConnect(handle, cfg.controlHost, ingressHost, "instabox");
+    const ticketResponse = await fetch(`${base}/api/auth/websocket-ticket/rpc`, {
+      method: "POST",
+      headers: { host: ingressHost, authorization: `Bearer ${insta.bearer}` },
+    });
+    const isolatedTicket = (await ticketResponse.json()).ticket;
+    const foreign = new WebSocket(`ws://127.0.0.1:${handle.server.port}/ws?wsTicket=${isolatedTicket}&orchestrationProtocol=2`, {
+      headers: { host: "boat.test.local" },
+    } as unknown as string[]);
+    cleanups.push(() => foreign.close());
+    expect(await new Promise((resolve) => {
+      foreign.addEventListener("open", () => resolve("open"), { once: true });
+      foreign.addEventListener("error", () => resolve("refused"), { once: true });
+    })).toBe("refused");
 
     boat.request("cfg-boat", "server.getConfig");
     insta.request("cfg-insta", "server.getConfig");
@@ -441,7 +465,7 @@ describe("multi-environment Sentinel runtime", () => {
     expect(instaVm.seenMethods.filter((m) => m.tag === "orchestration.launchThread")).toHaveLength(1);
 
     const shellBoat = await fetch(`${base}/api/orchestration/shell`, { headers: { host: "boat.test.local", authorization: `Bearer ${boat.bearer}` } });
-    const shellInsta = await fetch(`${base}/api/orchestration/shell`, { headers: { host: "instabox.test.local", authorization: `Bearer ${insta.bearer}` } });
+    const shellInsta = await fetch(`${base}/api/orchestration/shell`, { headers: { host: ingressHost, authorization: `Bearer ${insta.bearer}` } });
     expect(shellBoat.status).toBe(200);
     expect(shellInsta.status).toBe(200);
     expect(JSON.stringify(await shellBoat.json())).toContain("thread-boat");
@@ -453,7 +477,13 @@ describe("multi-environment Sentinel runtime", () => {
     expect((statusDefault.environments as unknown[]).length).toBe(2);
     const statusInsta = (await (await fetch(`${base}/api/status?env=instabox`, { headers: authHeaders })).json()) as Record<string, unknown>;
     expect(statusInsta.activeEnvironmentId).toBe("instabox");
-    expect((statusInsta.hub as Record<string, unknown>).label).toBe("InstaBox Env");
+    expect(statusInsta.hub).toMatchObject({ label: "InstaBox Env", url: direct });
+    const mint = await fetch(`${base}/api/token?env=instabox`, {
+      method: "POST",
+      headers: { ...authHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ slot: "hub" }),
+    });
+    expect(await mint.json()).toMatchObject({ mcpUrl: direct + "/mcp" });
     const unknown = await fetch(`${base}/api/status?env=nope`, { headers: authHeaders });
     expect(unknown.status).toBe(400);
     expect(((await unknown.json()) as { error: string }).error).toContain("Unknown environment: nope");
@@ -475,6 +505,22 @@ describe("multi-environment Sentinel runtime", () => {
     });
     expect(rightWatchdog.status).toBe(200);
     expect(((await rightWatchdog.json()) as { accepted?: boolean }).accepted).toBe(true);
+    const ingressWatchdog = (sandbox: typeof boatSb, envId?: string) => fetch(`${base}/internal/watchdog`, {
+      method: "POST",
+      headers: { host: ingressHost, authorization: `Bearer ${sandbox.watchdogSecret}`, "content-type": "application/json" },
+      body: JSON.stringify({ slot: `hub:${sandbox.sandboxId}`, sandboxId: sandbox.sandboxId, event: "heartbeat", envId }),
+    });
+    expect((await ingressWatchdog(boatSb)).status).toBe(401);
+    expect((await ingressWatchdog(instaSb, "boat")).status).toBe(401);
+    expect((await ingressWatchdog(instaSb)).status).toBe(200);
+    const invalidWatchdog = (body: string) => fetch(`${base}/internal/watchdog`, {
+      method: "POST",
+      headers: { host: ingressHost, authorization: `Bearer ${instaSb.watchdogSecret}`, "content-type": "application/json" },
+      body,
+    });
+    expect((await invalidWatchdog("null")).status).toBe(400);
+    expect((await invalidWatchdog(JSON.stringify({ slot: `hub:${instaSb.sandboxId}`,
+      sandboxId: instaSb.sandboxId, event: "heartbeat", detail: { data: "x".repeat(32_768) } }))).status).toBe(413);
 
     let releaseSave!: () => void;
     instaProvider.saveGate = new Promise<void>((resolve) => {
