@@ -234,6 +234,8 @@ export interface KlavGlobalConfig {
   forwarderUrl?: string;
   /** Proxy mode: expected lowercase/uppercase SHA-256 hex digest (64 chars) of `forwarderUrl`. */
   forwarderSha256?: string;
+  /** Proxy mode: profiles granted to every project sandbox before project-specific `profiles` are merged in. */
+  profiles?: string[];
   /** Proxy mode: default profile Anthropic-compatible clients use when a project does not override it. */
   anthropicProfile?: string;
   /** Proxy mode: default profile OpenAI-compatible clients use when a project does not override it. */
@@ -774,6 +776,11 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
   if (parsed.klav) {
     const mode = parsed.klav.mode === "agent" ? "agent" : "proxy";
     if (mode === "proxy") {
+      let profiles: string[] | undefined;
+      if (parsed.klav.profiles !== undefined) {
+        if (!Array.isArray(parsed.klav.profiles)) throw new Error('Config "klav.profiles" must be an array');
+        profiles = parsed.klav.profiles.map((profile, i) => validateKlavProfileName(profile, `klav.profiles[${i}]`));
+      }
       klav = {
         mode: "proxy",
         bin: parsed.klav.bin,
@@ -787,6 +794,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
         ...(parsed.klav.forwarderUrl !== undefined || parsed.klav.forwarderSha256 !== undefined
           ? parseForwarderDownload(parsed.klav.forwarderUrl, parsed.klav.forwarderSha256)
           : {}),
+        ...(profiles !== undefined ? { profiles } : {}),
         ...(parsed.klav.anthropicProfile !== undefined
           ? { anthropicProfile: validateKlavProfileName(parsed.klav.anthropicProfile, "klav.anthropicProfile") }
           : {}),
@@ -1352,25 +1360,31 @@ export interface ResolvedKlavLlmRouting {
 /**
  * Klav settings a project's VMs are provisioned with, or `null` for no Klav. A project without its own
  * `klav` block (including dynamic Hub projects and projects no longer configured) still gets a proxy
- * sandbox in proxy mode when top-level `klav.anthropicProfile`/`openaiProfile` give it LLM routing.
+ * sandbox in proxy mode when top-level `klav.profiles` or `klav.anthropicProfile`/`openaiProfile` give it routing.
  */
 export function effectiveProjectKlav(
-  globalKlav: Pick<KlavGlobalConfig, "mode" | "anthropicProfile" | "openaiProfile"> | undefined,
+  globalKlav: Pick<KlavGlobalConfig, "mode" | "profiles" | "anthropicProfile" | "openaiProfile"> | undefined,
   project: Pick<ProjectConfig, "klav"> | undefined,
 ): ProjectKlavConfig | null {
   if (project?.klav) return project.klav;
-  if (globalKlav?.mode === "proxy" && (globalKlav.anthropicProfile || globalKlav.openaiProfile)) return {};
+  if (
+    globalKlav?.mode === "proxy" &&
+    (globalKlav.anthropicProfile || globalKlav.openaiProfile || (globalKlav.profiles?.length ?? 0) > 0)
+  ) {
+    return {};
+  }
   return null;
 }
 
-/** Project Klav routing with top-level LLM profile defaults applied. */
+/** Project Klav routing with top-level proxy and LLM profile defaults applied. */
 export function resolveKlavLlmRouting(
-  globalKlav: Pick<KlavGlobalConfig, "anthropicProfile" | "openaiProfile"> | undefined,
+  globalKlav: Pick<KlavGlobalConfig, "profiles" | "anthropicProfile" | "openaiProfile"> | undefined,
   projectKlav: Pick<ProjectKlavConfig, "profiles" | "anthropicProfile" | "openaiProfile"> | undefined,
 ): ResolvedKlavLlmRouting {
   const anthropicProfile = projectKlav?.anthropicProfile ?? globalKlav?.anthropicProfile;
   const openaiProfile = projectKlav?.openaiProfile ?? globalKlav?.openaiProfile;
   const profiles = [...new Set([
+    ...(globalKlav?.profiles ?? []),
     ...(projectKlav?.profiles ?? []),
     ...(anthropicProfile ? [anthropicProfile] : []),
     ...(openaiProfile ? [openaiProfile] : []),

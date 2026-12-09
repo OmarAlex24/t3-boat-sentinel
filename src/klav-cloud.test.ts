@@ -93,6 +93,19 @@ describe("Klav Cloud proxy configuration", () => {
     }
   });
 
+  test("top-level proxy profiles parse and validate like project profiles", () => {
+    const dir = tempDir("t3-klav-config-");
+    try {
+      const cfg = loadConfig(writeConfig(dir, `${baseKlav}  profiles: [affectui, linear-dev]\n`));
+      expect(cfg.klav?.profiles).toEqual(["affectui", "linear-dev"]);
+
+      expect(() => loadConfig(writeConfig(dir, `${baseKlav}  profiles: [Affectui]\n`))).toThrow(/valid Klav profile name/);
+      expect(() => loadConfig(writeConfig(dir, `${baseKlav}  profiles: affectui\n`))).toThrow(/"klav\.profiles" must be an array/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("project LLM profiles override top-level defaults and are auto-included in sandbox profiles", () => {
     const routing = resolveKlavLlmRouting(
       { anthropicProfile: "cliproxy", openaiProfile: "openai" },
@@ -117,6 +130,34 @@ describe("Klav Cloud proxy configuration", () => {
     expect(effectiveProjectKlav({ mode: "proxy", openaiProfile: "openai" }, {})).toEqual({});
   });
 
+  test("dynamic projects without a klav block inherit top-level proxy profiles", () => {
+    const global = { mode: "proxy" as const, profiles: ["affectui"] };
+    const { project } = buildAutoProjectConfig({ repo: "o/r" });
+    expect(project.klav).toBeUndefined();
+    for (const candidate of [project, undefined]) {
+      const klavProject = effectiveProjectKlav(global, candidate);
+      expect(klavProject).toEqual({});
+      expect(resolveKlavLlmRouting(global, klavProject!)).toEqual({ profiles: ["affectui"] });
+    }
+  });
+
+  test("configured projects merge and deduplicate top-level and project proxy profiles in order", () => {
+    const global = {
+      mode: "proxy" as const,
+      profiles: ["affectui", "github"],
+      anthropicProfile: "cliproxy",
+      openaiProfile: "openai",
+    };
+    const own = { profiles: ["github", "maple"], anthropicProfile: "anthropic", ttl: "2h" };
+    const klavProject = effectiveProjectKlav(global, { klav: own });
+    expect(klavProject).toBe(own);
+    expect(resolveKlavLlmRouting(global, klavProject!)).toEqual({
+      anthropicProfile: "anthropic",
+      openaiProfile: "openai",
+      profiles: ["affectui", "github", "maple", "anthropic", "openai"],
+    });
+  });
+
   test("secretsMode klav boots with a project that has no klav block and routes it through top-level profiles", () => {
     const dir = tempDir("t3-klav-config-");
     try {
@@ -133,6 +174,7 @@ describe("Klav Cloud proxy configuration", () => {
 
   test("projects without a klav block get no Klav when no top-level LLM profile is set or mode is agent", () => {
     expect(effectiveProjectKlav({ mode: "proxy" }, {})).toBeNull();
+    expect(effectiveProjectKlav({ mode: "proxy", profiles: [] }, {})).toBeNull();
     expect(effectiveProjectKlav({ mode: "proxy" }, undefined)).toBeNull();
     expect(effectiveProjectKlav(undefined, {})).toBeNull();
     expect(effectiveProjectKlav({ mode: "agent", anthropicProfile: "cliproxy" }, {})).toBeNull();
@@ -256,6 +298,16 @@ describe("Klav T3 MCP server entries", () => {
       },
     });
     expect(Object.values(servers).some((entry) => "command" in entry && entry.command === "klav")).toBe(false);
+  });
+
+  test("preserves nested MCP endpoint paths in loopback profile URLs", () => {
+    const servers = klavT3McpServersFromSetup([
+      'if command -v claude >/dev/null 2>&1; then claude mcp add --transport http --scope user affectui "$KLAV_FORWARD_AFFECTUI_URL/api/mcp" --header "Authorization: Bearer klav-placeholder"; fi',
+    ]);
+    expect(servers.affectui).toEqual({
+      url: "http://127.0.0.1:8790/affectui/api/mcp",
+      headers: { Authorization: "Bearer klav-placeholder" },
+    });
   });
 
   test("ignores non-loopback and unsafe MCP setup lines", () => {
@@ -507,6 +559,24 @@ describe("KlavCliProvider proxy sandbox delivery", () => {
       expect(script).toContain("export OPENAI_BASE_URL='http://127.0.0.1:8790/openai'");
       expect(script).toContain("export OPENAI_API_KEY='klav-placeholder'");
       expect(script).not.toContain("klav-tailnet-up");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a project without its own klav block starts klav-forward with top-level proxy profiles", async () => {
+    const dir = tempDir("t3-klav-cli-");
+    try {
+      const { bin, argsFile } = writeFakeKlav(dir);
+      const cfg = { ...globalKlav, bin, profiles: ["affectui"] };
+      const provider = new KlavCliProvider(cfg);
+      const boat = new RecordingTransport() as RecordingTransport & KlavSandboxTransport;
+      const result = await provider.provisionForSandbox(boat, "vm1", effectiveProjectKlav(cfg, undefined)!);
+      expect(result).toEqual({ agentName: "sb-test", project: "affectui" });
+
+      const args = readFileSync(argsFile, "utf8").trim().split("\n");
+      expect(args.filter((x, i) => args[i - 1] === "--profile")).toEqual(["affectui"]);
+      expect(boat.scripts.join("\n")).toContain("klav-forward up --daemon");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

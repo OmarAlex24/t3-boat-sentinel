@@ -420,7 +420,7 @@ export class KlavCliProvider implements KlavClient {
     const profiles = routing.profiles;
     if (profiles.length === 0) {
       throw new Error(
-        "Klav proxy mode requires at least one profile in `project.klav.profiles` or an effective `anthropicProfile`/`openaiProfile`",
+        "Klav proxy mode requires at least one profile in `klav.profiles`/`project.klav.profiles` or an effective `anthropicProfile`/`openaiProfile`",
       );
     }
     const ttl = projectKlav.ttl ?? this.cfg.defaultTtl;
