@@ -681,7 +681,7 @@ function compactScanCache(records: UsageRecord[]): Record<string, unknown> {
 
 function startUsageVm(
   scanInputs: unknown[],
-  opts: { summaryBuckets?: Array<Record<string, unknown>>; hangUsage?: boolean } = {},
+  opts: { summaryBuckets?: Array<Record<string, unknown>>; hangUsage?: boolean; threads?: Array<Record<string, unknown>> } = {},
 ): { server: Bun.Server<unknown>; url: string } {
   const pricing = { status: "fresh", source: "test-rates", fetchedAt: "2026-01-02T12:00:00.000Z", knownModels: 1 };
   const server = Bun.serve({
@@ -707,7 +707,12 @@ function startUsageVm(
           ws.send(JSON.stringify({
             _tag: "Chunk",
             requestId: id,
-            values: [{ kind: "snapshot", snapshot: { schemaVersion: 2, snapshotSequence: 1, projects: [], threads: [], archivedThreads: [] } }],
+            values: [
+              {
+                kind: "snapshot",
+                snapshot: { schemaVersion: 2, snapshotSequence: 1, projects: [], threads: opts.threads ?? [], archivedThreads: [] },
+              },
+            ],
           }));
           return;
         }
@@ -907,13 +912,7 @@ describe("hub live plus persisted usage merging", () => {
 });
 
 describe("parked VM usage backfill", () => {
-  test("wakes a parked VM, harvests it once, and parks it again", async () => {
-    const dir = tempDir();
-    const scanInputs: unknown[] = [];
-    const vm = startUsageVm(scanInputs);
-    const usageRecord = record(Date.parse("2026-01-02T11:00:00.000Z"), { dedupeKey: "backfill-dedupe" });
-    const events: string[] = [];
-
+  function backfillBoat(vm: { url: string }, events: string[], usageRecord: UsageRecord): StubBoatClient {
     class BackfillBoat extends StubBoatClient {
       override async hostPublic(): Promise<string> {
         return vm.url;
@@ -938,9 +937,57 @@ describe("parked VM usage backfill", () => {
         return { exitCode: 0, stdout: "backfill-host\n", stderr: "" };
       }
     }
+    return new BackfillBoat();
+  }
+
+  function delegatedStopThread(): Record<string, unknown> {
+    return {
+      id: "thread-delegated",
+      title: "Delegated worker",
+      status: "interrupted",
+      settled: false,
+      settledAt: null,
+      activeRunId: null,
+      activityRunStatus: null,
+      archivedAt: null,
+      deletedAt: null,
+      pendingBackgroundTasks: [],
+      delegatedFrom: { environmentId: "env-coordinator", threadId: "coordinator-thread" },
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: "thread-delegated" },
+    };
+  }
+
+  function seedDelegatedParkedSandbox(
+    handle: ReturnType<typeof createSentinelServer>,
+    cfg: SentinelConfig,
+    vmUrl: string,
+    sandboxId: string,
+  ) {
+    seedRunningSandbox(handle, cfg, vmUrl, sandboxId);
+    const parkedState = {
+      sleepingSince: "2026-01-02T11:20:00.000Z",
+      parkedAt: "2026-01-02T11:30:00.000Z",
+      sleepReason: "Stopped (delegated task stopped; VM parked)",
+    };
+    handle.state.updateHubSandbox(sandboxId, (sb) => {
+      sb.phase = "sleeping";
+      sb.threadIds = ["thread-delegated"];
+      sb.sleepingSince = parkedState.sleepingSince;
+      sb.parkedAt = parkedState.parkedAt;
+      sb.sleepReason = parkedState.sleepReason;
+    });
+    return parkedState;
+  }
+
+  test("wakes a parked VM, harvests it once, and parks it again", async () => {
+    const dir = tempDir();
+    const scanInputs: unknown[] = [];
+    const vm = startUsageVm(scanInputs);
+    const usageRecord = record(Date.parse("2026-01-02T11:00:00.000Z"), { dedupeKey: "backfill-dedupe" });
+    const events: string[] = [];
 
     const cfg = makeHubConfig(dir);
-    const handle = createSentinelServer(cfg, new BackfillBoat() as never, { startBackgroundLoops: false });
+    const handle = createSentinelServer(cfg, backfillBoat(vm, events, usageRecord) as never, { startBackgroundLoops: false });
     cleanups.push(() => handle.stop());
     seedRunningSandbox(handle, cfg, vm.url, "sb-parked");
     handle.state.updateHubSandbox("sb-parked", (sb) => {
@@ -960,5 +1007,63 @@ describe("parked VM usage backfill", () => {
     const after = handle.state.getHubSandbox("sb-parked")!;
     expect(after.phase).toBe("sleeping");
     expect(after.parkedAt).toBeTruthy();
+  });
+
+  test("restores a delegated-stop park exactly when its chat is not settled", async () => {
+    const dir = tempDir();
+    const scanInputs: unknown[] = [];
+    const vm = startUsageVm(scanInputs, { threads: [delegatedStopThread()] });
+    const usageRecord = record(Date.parse("2026-01-02T11:00:00.000Z"), { dedupeKey: "delegated-backfill-dedupe" });
+    const events: string[] = [];
+
+    const cfg = makeHubConfig(dir);
+    const handle = createSentinelServer(cfg, backfillBoat(vm, events, usageRecord) as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const parkedState = seedDelegatedParkedSandbox(handle, cfg, vm.url, "sb-delegated-parked");
+    handle.hub!.usageHarvestPersistWaitMs = 5;
+
+    const result = await handle.hub!.backfillParkedUsage();
+
+    expect(result).toMatchObject({ ok: true, total: 1, harvested: 1, reparked: 1, failed: 0 });
+    expect(events).toEqual(["resume:sb-delegated-parked", "stop:sb-delegated-parked"]);
+    expect(scanInputs.length).toBeGreaterThanOrEqual(1);
+    expect(new UsageHarvestStore(dir).load("sb-delegated-parked")?.scan?.files[0]?.records[0]?.dedupeKey).toBe(
+      "delegated-backfill-dedupe",
+    );
+    expect(handle.state.getHubSandbox("sb-delegated-parked")).toMatchObject({
+      phase: "sleeping",
+      sleepingSince: parkedState.sleepingSince,
+      parkedAt: parkedState.parkedAt,
+      sleepReason: parkedState.sleepReason,
+    });
+  });
+
+  test("restores the prior park state when the harvest step throws", async () => {
+    const dir = tempDir();
+    const scanInputs: unknown[] = [];
+    const vm = startUsageVm(scanInputs, { threads: [delegatedStopThread()] });
+    const usageRecord = record(Date.parse("2026-01-02T11:00:00.000Z"), { dedupeKey: "throwing-backfill-dedupe" });
+    const events: string[] = [];
+
+    const cfg = makeHubConfig(dir);
+    const handle = createSentinelServer(cfg, backfillBoat(vm, events, usageRecord) as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const parkedState = seedDelegatedParkedSandbox(handle, cfg, vm.url, "sb-throwing-parked");
+    handle.hub!.usageHarvestPersistWaitMs = 5;
+    (handle.hub as unknown as { harvestHubSandboxUsage: unknown }).harvestHubSandboxUsage = async () => {
+      throw new Error("harvest exploded");
+    };
+
+    const result = await handle.hub!.backfillParkedUsage();
+
+    expect(result).toMatchObject({ ok: false, total: 1, harvested: 0, reparked: 1, failed: 1 });
+    expect(result.results[0]).toMatchObject({ sandboxId: "sb-throwing-parked", harvested: false, reparked: true, error: "harvest exploded" });
+    expect(events).toEqual(["resume:sb-throwing-parked", "stop:sb-throwing-parked"]);
+    expect(handle.state.getHubSandbox("sb-throwing-parked")).toMatchObject({
+      phase: "sleeping",
+      sleepingSince: parkedState.sleepingSince,
+      parkedAt: parkedState.parkedAt,
+      sleepReason: parkedState.sleepReason,
+    });
   });
 });

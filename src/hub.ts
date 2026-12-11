@@ -1130,6 +1130,12 @@ function parkSleepReason(request: HubParkRequest): string {
   return request.trigger.startsWith("MCP t3_thread_organize") ? MCP_SETTLED_PARK_SLEEP_REASON : SETTLED_PARK_SLEEP_REASON;
 }
 
+interface HubParkedState {
+  parkedAt: string;
+  sleepingSince: string | null;
+  sleepReason: string | null;
+}
+
 /**
  * The provider refused the resume request itself (typed, or an HTTP 4xx such as Boat rejecting a size),
  * so resuming again at another size is safe. Failures after an accepted resume are not refusals.
@@ -5377,9 +5383,43 @@ export class HubServer {
     return bridge.readShellThreads(this.parkCheckTimeoutMs);
   }
 
+  private async restoreParkedSandboxAfterBackfill(sandboxId: string, parkedState: HubParkedState): Promise<boolean> {
+    const current = this.state.getHubSandbox(sandboxId);
+    if (!current || this.destroyingSandboxes.has(sandboxId)) return false;
+    if (current.phase === "running" || (current.phase === "sleeping" && current.wakeFailure?.vmPaused === false)) {
+      await this.inFlightWakes.get(sandboxId)?.catch(() => {});
+      try {
+        await this.sleepHubSandbox(sandboxId, { restoreParkedState: parkedState });
+      } catch (err) {
+        console.warn(`[hub] could not restore parked sandbox ${sandboxId} after usage backfill: ${redactForLog(err)}`);
+        return false;
+      }
+    }
+    const after = this.state.getHubSandbox(sandboxId);
+    if (after?.phase !== "sleeping") return false;
+    this.state.updateHubSandbox(sandboxId, (s) => {
+      s.parkedAt = parkedState.parkedAt;
+      s.sleepingSince = parkedState.sleepingSince;
+      s.sleepReason = parkedState.sleepReason;
+    });
+    const restored = this.state.getHubSandbox(sandboxId);
+    const ok =
+      restored?.phase === "sleeping" &&
+      restored.wakeFailure?.vmPaused !== false &&
+      restored.parkedAt === parkedState.parkedAt &&
+      restored.sleepingSince === parkedState.sleepingSince &&
+      (restored.sleepReason ?? null) === parkedState.sleepReason;
+    if (ok) {
+      this.unparkedAt.delete(sandboxId);
+      this.pushSleepingSandboxViews(sandboxId);
+    }
+    return ok;
+  }
+
   /**
-   * Manual parked-VM usage backfill: wake each parked VM, replace its harvest, then park it again.
-   * Runs sequentially because every temporary wake consumes a normal Hub capacity slot.
+   * Manual parked-VM usage backfill: wake each parked VM, replace its harvest, then restore the exact
+   * park state it had before the wake. Runs sequentially because every temporary wake consumes a normal
+   * Hub capacity slot.
    */
   async backfillParkedUsage(): Promise<HubUsageBackfillResult> {
     if (this.usageBackfillPromise) return this.usageBackfillPromise;
@@ -5391,28 +5431,32 @@ export class HubServer {
         let harvested = false;
         let reparked = false;
         let error: string | null = null;
+        let parkedState: HubParkedState | null = null;
         try {
           const current = this.state.getHubSandbox(sandboxId);
           if (!current || current.phase !== "sleeping" || !current.parkedAt) {
             results.push({ sandboxId, harvested, reparked: true, error: null });
             continue;
           }
+          parkedState = {
+            parkedAt: current.parkedAt,
+            sleepingSince: current.sleepingSince,
+            sleepReason: current.sleepReason ?? null,
+          };
           await this.wakeHubSandbox(sandboxId);
           harvested = await this.harvestHubSandboxUsage(sandboxId);
           const afterHarvest = this.state.getHubSandbox(sandboxId);
-          if (afterHarvest?.phase === "sleeping" && afterHarvest.parkedAt) {
-            reparked = true;
-          } else if (afterHarvest && (afterHarvest.phase === "running" || afterHarvest.phase === "sleeping")) {
-            reparked = await this.parkHubSandbox(sandboxId, { trigger: "usage-backfill" });
+          if (afterHarvest && (afterHarvest.phase === "running" || afterHarvest.phase === "sleeping")) {
+            reparked = await this.restoreParkedSandboxAfterBackfill(sandboxId, parkedState);
           }
           if (!harvested) error = "usage harvest did not complete";
           if (!reparked) error = error ? `${error}; VM was not re-parked` : "VM was not re-parked";
         } catch (err) {
           error = redactForLog(err);
-          // Best effort: never leave a VM running only because the harvest or park step failed.
-          const current = this.state.getHubSandbox(sandboxId);
-          if (current?.phase === "running") {
-            reparked = await this.parkHubSandbox(sandboxId, { trigger: "usage-backfill-cleanup" }).catch(() => false);
+          if (parkedState) {
+            // Best effort: never leave a VM running only because the harvest or park step failed.
+            reparked = await this.restoreParkedSandboxAfterBackfill(sandboxId, parkedState).catch(() => false);
+            if (!reparked) error = `${error}; VM was not re-parked`;
           }
         }
         results.push({ sandboxId, harvested, reparked, error });
@@ -7478,7 +7522,10 @@ export class HubServer {
     if (failed > 0) console.warn(`[sessions] remote credential purge for ${instanceId} failed on ${failed}/${targets.length} running VM(s)`);
   }
 
-  async sleepHubSandbox(sandboxId: string, opts: { park?: HubParkRequest; reason?: string } = {}): Promise<void> {
+  async sleepHubSandbox(
+    sandboxId: string,
+    opts: { park?: HubParkRequest; reason?: string; restoreParkedState?: HubParkedState } = {},
+  ): Promise<void> {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb) return;
     if (sb.phase === "sleeping" && sb.wakeFailure?.vmPaused === false) {
@@ -7492,7 +7539,7 @@ export class HubServer {
     if (this.inFlightWakes.has(sandboxId)) return;
     const existing = this.inFlightSleeps.get(sandboxId);
     if (existing) return existing;
-    const promise = this.doSleepHubSandbox(sandboxId, opts.park ?? null, opts.reason).finally(() => {
+    const promise = this.doSleepHubSandbox(sandboxId, opts.park ?? null, opts.reason, opts.restoreParkedState ?? null).finally(() => {
       this.inFlightSleeps.delete(sandboxId);
       const after = this.state.getHubSandbox(sandboxId);
       if (after?.phase === "running") {
@@ -7505,11 +7552,18 @@ export class HubServer {
     return promise;
   }
 
-  private async doSleepHubSandbox(sandboxId: string, park: HubParkRequest | null, reason?: string): Promise<void> {
+  private async doSleepHubSandbox(
+    sandboxId: string,
+    park: HubParkRequest | null,
+    reason?: string,
+    restoreParkedState: HubParkedState | null = null,
+  ): Promise<void> {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb || sb.phase !== "running" || !this.boat.pause) return;
-    const resolvedReason = reason ?? (park ? parkSleepReason(park) : IDLE_SLEEP_REASON);
-    if (!park) console.log(`[hub] pausing idle sandbox ${sandboxId} (${sb.project})`);
+    const resolvedReason = restoreParkedState
+      ? restoreParkedState.sleepReason
+      : (reason ?? (park ? parkSleepReason(park) : IDLE_SLEEP_REASON));
+    if (!park && !restoreParkedState) console.log(`[hub] pausing idle sandbox ${sandboxId} (${sb.project})`);
     if (park) {
       // Checked before caching every chat's history (a refused park should cost little)...
       const early = this.parkRefusal(sb, park, await this.readVmThreadRows(sandboxId));
@@ -7602,9 +7656,9 @@ export class HubServer {
       s.phase = "sleeping";
       s.llmToken = null;
       s.mcpToken = null; // immediately revoke LLM token while sleeping
-      s.sleepingSince = now;
+      s.sleepingSince = restoreParkedState ? restoreParkedState.sleepingSince : now;
       s.sleepReason = resolvedReason;
-      s.parkedAt = park ? now : null;
+      s.parkedAt = restoreParkedState ? restoreParkedState.parkedAt : park ? now : null;
     });
     this.announceStoppedRuns(sandboxId);
     for (const tid of sb.threadIds) this.mcp.notifyThreadChanged(tid);
