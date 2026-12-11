@@ -839,6 +839,7 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       "$userdata_dir/environment-id" "$userdata_dir/settings.json" "$userdata_dir/keybindings.json" \
       "$userdata_dir/logs" "$userdata_dir/worktrees" "$userdata_dir/attachments" "$userdata_dir/auth" \
       "$userdata_dir/browser-profiles" "$userdata_dir/preview-downloads" \
+      "$userdata_dir"/usage-scan-cache*.json "$userdata_dir/usage-summary-cache-v1.json" "$userdata_dir/usage-antigravity-cache-v1.json" "$userdata_dir/usage-opencode-cache-v1.json" "$userdata_dir/usage-cursor-account-cache-v2.json" "$HOME/.t3/usage-host-id" \
       "$sentinel_dir/watchdog.json" "$sentinel_dir/boot-secrets.json" "$sentinel_dir/t3-settings.json" "$sentinel_dir/mcp-servers.json" "$sentinel_dir/saw-thread" "$sentinel_dir/browser-setup.log" "$sentinel_dir/preview.env" \
       "$HOME/.klav-forward" "$units/t3code.service.d/klav-env.conf" "$units/t3code.service.d/preview-env.conf" "$units/t3code.service.d/bash-env.conf" \
       "$HOME/.ci-cache.env" "$HOME/.ci-cache.env.lock" "$HOME/.ci-cache.env.hook-backoff" "$HOME/.ci-cache/hook.log" \

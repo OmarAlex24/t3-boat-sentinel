@@ -1,0 +1,964 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { SentinelConfig } from "./config.ts";
+import {
+  UsageHarvestStore,
+  aggregateHarvestedUsage,
+  buildMergedUsageSummary,
+  canonicalUsageSummaryInput,
+  decodeAntigravityUsageCache,
+  decodeCursorUsageCache,
+  decodeOpenCodeUsageCache,
+  decodeUsageScanCache,
+  dedupeSharedAccountUsageParts,
+  namespaceUsagePartForSandbox,
+  usagePartFromHarvest,
+  usageSummaryRevision,
+  type UsageHarvest,
+  type UsageRecord,
+  type UsageSummaryInput,
+} from "./hub-usage.ts";
+import { createSentinelServer } from "./index.ts";
+import type { HubSandboxRecord } from "./state.ts";
+
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()!();
+});
+
+function tempDir(prefix = "t3-hub-usage-test-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function record(timestampMs: number, extra: Partial<UsageRecord> = {}): UsageRecord {
+  return {
+    provider: "claude",
+    timestampMs,
+    model: "claude-test",
+    sessionId: "session-a",
+    totals: {
+      uncachedInputTokens: 1_000,
+      cachedInputTokens: 0,
+      cacheCreationTokens: 0,
+      outputTokens: 100,
+      reasoningTokens: 0,
+    },
+    reportedCostUsd: null,
+    speed: "standard",
+    dedupeKey: null,
+    ...extra,
+  };
+}
+
+function ratesDocument(): Record<string, unknown> {
+  return {
+    "claude-test": {
+      input_cost_per_token: 0.000001,
+      output_cost_per_token: 0.000005,
+      cache_read_input_token_cost: 0.0000001,
+      cache_creation_input_token_cost: 0.00000125,
+    },
+  };
+}
+
+function summaryBucket(tokens: number, costUsd = 0): Record<string, unknown> {
+  return {
+    day: "2026-01-02",
+    provider: "claude",
+    model: "claude-test",
+    totals: {
+      uncachedInputTokens: tokens,
+      cachedInputTokens: 0,
+      cacheCreationTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+    },
+    costUsd,
+    cacheSavingsUsd: 0,
+    costSource: "modelPriced",
+    records: 1,
+    unpricedRecords: 0,
+    sessions: 1,
+  };
+}
+
+function harvest(sandboxId: string, records: UsageRecord[], extra: Partial<UsageHarvest> = {}): UsageHarvest {
+  return {
+    version: 1,
+    sandboxId,
+    harvestedAt: "2026-01-02T12:00:00.000Z",
+    hostId: `host-${sandboxId}`,
+    scan: {
+      files:
+        records.length > 0
+          ? [{ path: "/home/user/.claude/projects/chat/one.jsonl", provider: "claude", records, malformedRecords: [] }]
+          : [],
+      sources: [{ provider: "claude", dir: "/home/user/.claude/projects/chat", volumeId: "volume-a" }],
+    },
+    rates: { fetchedAtMs: Date.parse("2026-01-02T12:00:00.000Z"), document: ratesDocument() },
+    summary: null,
+    pricing: { status: "fresh", source: "test-rates", fetchedAt: "2026-01-02T12:00:00.000Z", knownModels: 1 },
+    ...extra,
+  };
+}
+
+function hourlyInput(): UsageSummaryInput {
+  return {
+    sinceDay: "2026-01-02",
+    untilDay: "2026-01-03",
+    timeZone: "UTC",
+    resolution: "hour",
+    sinceTime: "2026-01-02T10:37:00.000Z",
+    untilTime: "2026-01-03T10:37:00.000Z",
+  };
+}
+
+describe("harvested T3 usage records", () => {
+  test("canonicalizes model filters before deriving a summary revision", () => {
+    const base: UsageSummaryInput = {
+      sinceDay: "2026-01-02",
+      untilDay: "2026-01-02",
+      timeZone: "UTC",
+      resolution: "day",
+    };
+    const first = canonicalUsageSummaryInput({
+      ...base,
+      modelFilter: { include: [{ model: "b" }, { model: "a" }, { model: "b" }] },
+    });
+    const second = canonicalUsageSummaryInput({
+      ...base,
+      modelFilter: { include: [{ model: "a" }, { model: "b" }] },
+    });
+    expect(first.modelFilter).toEqual(second.modelFilter);
+    expect(usageSummaryRevision(first, [])).toBe(usageSummaryRevision(second, []));
+  });
+
+  test("decodes T3's compact scan-cache rows", () => {
+    const ts = Date.parse("2026-01-02T11:00:00.000Z");
+    const decoded = decodeUsageScanCache({
+      version: 18,
+      models: ["claude-test"],
+      sessions: ["session-a"],
+      files: {
+        "/home/user/.claude/projects/chat/one.jsonl": {
+          p: "claude",
+          r: [[ts, 0, 0, 1_000, 0, 0, 100, 0, null, null, 0, null]],
+          t: [],
+          mt: [],
+        },
+      },
+      sources: {
+        "claude\0/home/user/.claude/projects/chat": { dir: "/home/user/.claude/projects/chat", volumeId: "volume-a" },
+      },
+    });
+    expect(decoded?.files).toHaveLength(1);
+    expect(decoded?.files[0]?.records[0]).toMatchObject({
+      provider: "claude",
+      timestampMs: ts,
+      model: "claude-test",
+      sessionId: "session-a",
+      speed: "standard",
+      dedupeKey: null,
+    });
+    expect(decoded?.sources[0]).toMatchObject({ dir: "/home/user/.claude/projects/chat", volumeId: "volume-a" });
+  });
+
+  test("reaggregates timestamped records into the client's exact rolling 24h window", () => {
+    const input = hourlyInput();
+    const before = record(Date.parse("2026-01-02T10:36:59.000Z"));
+    const first = record(Date.parse("2026-01-02T11:05:00.000Z"), { dedupeKey: "dedupe-a" });
+    const second = record(Date.parse("2026-01-02T11:50:00.000Z"), { sessionId: "session-b", dedupeKey: "dedupe-b" });
+    const atEnd = record(Date.parse("2026-01-03T10:37:00.000Z"));
+    const result = aggregateHarvestedUsage(harvest("sb-old", [before, first, second, atEnd]), input, {});
+
+    expect(result).not.toBeNull();
+    expect(result!.buckets).toHaveLength(2);
+    expect(result!.buckets.map((bucket) => bucket.hourStart)).toEqual([
+      "2026-01-02T10:37:00.000Z",
+      "2026-01-02T11:37:00.000Z",
+    ]);
+    for (const bucket of result!.buckets) {
+      expect(bucket.totals.uncachedInputTokens).toBe(1_000);
+      expect(bucket.totals.outputTokens).toBe(100);
+      expect(bucket.costUsd).toBeCloseTo(0.0015, 10);
+      expect(bucket.costSource).toBe("modelPriced");
+    }
+    expect(result!.buckets[0]!.sessions).toBe(1);
+    expect(result!.sources[0]).toMatchObject({
+      status: "ok",
+      scannedFiles: 1,
+      distinctSessions: 2,
+      fingerprint: { hostId: "host-sb-old", volumeId: "volume-a" },
+    });
+  });
+
+  test("decodes OpenCode and Cursor usage caches as timestamped scan sources", () => {
+    const ts = Date.parse("2026-01-02T11:00:00.000Z");
+    const openCode = decodeOpenCodeUsageCache({
+      version: 1,
+      strings: ["opencode-test", "opencode_go/opencode-test", "opencode-session"],
+      databases: {
+        "/home/user/.local/share/opencode/opencode.db": {
+          s: "stamp",
+          c: 0,
+          r: [[ts, 0, 1, 2, 700, 200, 100, 50, 10, 0.02, "opencode:message"]],
+        },
+      },
+    });
+    expect(openCode?.sources).toEqual([{ provider: "opencode", dir: "/home/user/.local/share/opencode", volumeId: "" }]);
+    expect(openCode?.files[0]?.records[0]).toMatchObject({
+      provider: "opencode",
+      timestampMs: ts,
+      model: "opencode-test",
+      rateModel: "opencode_go/opencode-test",
+      dedupeKey: "opencode:message",
+    });
+
+    const cursor = decodeCursorUsageCache({
+      version: 2,
+      strings: ["grok-4-fast", "cursor-session"],
+      accounts: {
+        credential: {
+          accountKey: "account-a",
+          sinceMs: 0,
+          untilMs: ts,
+          fetchedAtMs: ts,
+          records: [[ts, 0, 1, 300, 0, 0, 30, 0.01, "cursor:event"]],
+        },
+        olderDuplicateCredential: {
+          accountKey: "account-a",
+          sinceMs: 0,
+          untilMs: ts - 1,
+          fetchedAtMs: ts - 1,
+          records: [[ts, 0, 1, 300, 0, 0, 30, 0.01, "cursor:event"]],
+        },
+      },
+    });
+    expect(cursor?.sources[0]).toMatchObject({
+      provider: "cursor",
+      dir: "cursor-account:account-a",
+      volumeId: "account-a",
+      hostId: "cursor.com",
+    });
+    expect(cursor?.files).toHaveLength(1);
+    expect(cursor?.files[0]?.records[0]).toMatchObject({
+      provider: "cursor",
+      timestampMs: ts,
+      model: "grok-4-fast",
+      rateModel: "xai/grok-4",
+      dedupeKey: "cursor:event",
+    });
+  });
+
+  test("decodes Antigravity cache candidates and merges duplicate database rows", () => {
+    const ts = Date.parse("2026-01-02T11:00:00.000Z");
+    const decoded = decodeAntigravityUsageCache({
+      version: 1,
+      strings: ["", "anti-session", "gemini-3.7-flash-safety-le"],
+      databases: {
+        "/home/user/.gemini/antigravity/conversations/one.db": {
+          f: "one",
+          m: [[1026, null]],
+          c: [[ts + 1_000, 0, 1, 10, 0, 0, 5, 1, "anti-a", 1026, 2, 1, ["shared-generation"]]],
+        },
+        "/home/user/.gemini/antigravity/conversations/two.db": {
+          f: "two",
+          m: [],
+          c: [[ts, 2, 1, 20, 3, 0, 8, 2, "anti-b", 1026, 4, 2, ["shared-generation"]]],
+        },
+      },
+    });
+
+    expect(decoded?.files).toHaveLength(2);
+    const records = decoded!.files.flatMap((file) => file.records);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      provider: "antigravity",
+      timestampMs: ts,
+      model: "gemini-3.7-flash-safety-le",
+      rateModel: "gemini-3.7-flash",
+      sessionId: "anti-session",
+      dedupeKey: "anti-a",
+      totals: {
+        uncachedInputTokens: 20,
+        cachedInputTokens: 3,
+        cacheCreationTokens: 0,
+        outputTokens: 8,
+        reasoningTokens: 2,
+      },
+    });
+    expect(decoded?.sources).toEqual([
+      { provider: "antigravity", dir: "/home/user/.gemini/antigravity/conversations", volumeId: "" },
+    ]);
+  });
+
+  test("uses broad summary buckets only for providers missing from harvested scan caches", () => {
+    const input: UsageSummaryInput = { sinceDay: "2026-01-02", untilDay: "2026-01-02", timeZone: "UTC", resolution: "day" };
+    const data = harvest("sb-mixed", [record(Date.parse("2026-01-02T11:00:00.000Z"))]);
+    const antigravityBucket = { ...summaryBucket(500, 0.5), provider: "antigravity", model: "gemini-test" };
+    const source = (provider: "claude" | "antigravity") => ({
+      fingerprint: { hostId: "host-sb-mixed", provider, resolvedHomePath: `/${provider}`, volumeId: "volume-a" },
+      status: "ok" as const,
+      scannedFiles: 1,
+      skippedFiles: 0,
+      malformedRecords: 0,
+      distinctSessions: 1,
+      message: null,
+    });
+    data.summary = {
+      contractVersion: 6,
+      readAt: "2026-01-02T12:00:00.000Z",
+      timeZone: "UTC",
+      sinceDay: "1970-01-01",
+      untilDay: "2100-12-31",
+      buckets: [
+        { ...summaryBucket(999, 9), sourcePath: "/claude" } as never,
+        { ...antigravityBucket, sourcePath: "/antigravity" } as never,
+      ],
+      sources: [source("claude"), source("antigravity")],
+      pricing: data.pricing!,
+      scanDurationMs: 1,
+    };
+
+    const part = usagePartFromHarvest(data, input, {});
+    const claudeRows = part.buckets.filter((bucket) => bucket.provider === "claude");
+    const antigravityRows = part.buckets.filter((bucket) => bucket.provider === "antigravity");
+    expect(claudeRows).toHaveLength(1);
+    expect(claudeRows[0]?.totals.uncachedInputTokens).toBe(1_000);
+    expect(antigravityRows).toHaveLength(1);
+    expect(antigravityRows[0]?.totals.uncachedInputTokens).toBe(500);
+    expect(part.sources.some((row) => row.fingerprint.provider === "antigravity")).toBe(true);
+  });
+
+  test("deduplicates copied keyed records once instead of double counting them", () => {
+    const input: UsageSummaryInput = {
+      sinceDay: "2026-01-02",
+      untilDay: "2026-01-02",
+      timeZone: "UTC",
+      resolution: "day",
+    };
+    const original = record(Date.parse("2026-01-02T11:00:00.000Z"), { dedupeKey: "same-message" });
+    const copy = record(Date.parse("2026-01-02T11:00:00.000Z"), { dedupeKey: "same-message" });
+    const data = harvest("sb-old", []);
+    data.scan!.files = [
+      { path: "/home/user/.claude/projects/chat/a.jsonl", provider: "claude", records: [original], malformedRecords: [] },
+      { path: "/home/user/.claude/projects/chat-copy/b.jsonl", provider: "claude", records: [copy], malformedRecords: [] },
+    ];
+    data.scan!.sources.push({ provider: "claude", dir: "/home/user/.claude/projects/chat-copy", volumeId: "volume-a" });
+    const result = aggregateHarvestedUsage(data, input, {})!;
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]!.records).toBe(1);
+    expect(result.buckets[0]!.totals.uncachedInputTokens).toBe(1_000);
+  });
+});
+
+describe("UsageHarvestStore", () => {
+  test("replaces a sandbox harvest wholesale, making repeated harvests idempotent", () => {
+    const dir = tempDir();
+    const store = new UsageHarvestStore(dir);
+    const first = harvest("sb-1", [record(Date.parse("2026-01-02T11:00:00.000Z"))]);
+    const second = harvest("sb-1", [record(Date.parse("2026-01-02T12:00:00.000Z"), { sessionId: "replacement" })]);
+    store.save(first);
+    store.save(second);
+
+    expect(store.list()).toHaveLength(1);
+    const loaded = store.load("sb-1")!;
+    expect(loaded.scan?.files[0]?.records).toHaveLength(1);
+    expect(loaded.scan?.files[0]?.records[0]?.sessionId).toBe("replacement");
+
+    const reloaded = new UsageHarvestStore(dir);
+    expect(reloaded.list()).toHaveLength(1);
+    expect(reloaded.load("sb-1")?.scan?.files[0]?.records[0]?.sessionId).toBe("replacement");
+  });
+
+  test("keeps one shared rate document and only replaces it with a newer fetch", () => {
+    const dir = tempDir();
+    const store = new UsageHarvestStore(dir);
+    store.saveRates({ fetchedAtMs: 2_000, document: { newer: true } });
+    store.saveRates({ fetchedAtMs: 1_000, document: { older: true } });
+    expect(store.loadRates()).toEqual({ fetchedAtMs: 2_000, document: { newer: true } });
+    expect(new UsageHarvestStore(dir).loadRates()).toEqual({ fetchedAtMs: 2_000, document: { newer: true } });
+    expect(store.list()).toEqual([]);
+  });
+});
+
+describe("sandbox source namespacing", () => {
+  test("gives identical VM home paths distinct source identities for the T3 client merge", () => {
+    const input: UsageSummaryInput = { sinceDay: "2026-01-02", untilDay: "2026-01-02", timeZone: "UTC", resolution: "day" };
+    const one = aggregateHarvestedUsage(harvest("sb-one", [record(Date.parse("2026-01-02T11:00:00.000Z"))]), input, {})!;
+    const two = aggregateHarvestedUsage(harvest("sb-two", [record(Date.parse("2026-01-02T11:00:00.000Z"))]), input, {})!;
+    const first = namespaceUsagePartForSandbox("sb-one", one);
+    const second = namespaceUsagePartForSandbox("sb-two", two);
+    expect(first.sources[0]?.fingerprint.resolvedHomePath).not.toBe(second.sources[0]?.fingerprint.resolvedHomePath);
+    expect(first.sources[0]?.fingerprint.resolvedHomePath).toBe("/boat-vm/sb-one/home/user/.claude/projects/chat");
+    expect(first.buckets[0]?.sourcePath).toBe(first.sources[0]?.fingerprint.resolvedHomePath);
+    expect(second.buckets[0]?.sourcePath).toBe(second.sources[0]?.fingerprint.resolvedHomePath);
+    expect(first.sources[0]?.fingerprint.hostId).toBe("boat-vm-sb-one");
+  });
+});
+
+describe("merged environment usage summaries", () => {
+  test("combines disjoint live and harvested buckets and honors conditional revisions", () => {
+    const input: UsageSummaryInput = {
+      sinceDay: "2026-01-02",
+      untilDay: "2026-01-02",
+      timeZone: "UTC",
+      resolution: "day",
+    };
+    const bucket = (tokens: number, costUsd: number) => ({
+      day: "2026-01-02",
+      provider: "claude",
+      model: "claude-test",
+      totals: {
+        uncachedInputTokens: tokens,
+        cachedInputTokens: 0,
+        cacheCreationTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+      },
+      costUsd,
+      cacheSavingsUsd: 0,
+      costSource: "modelPriced" as const,
+      records: 1,
+      unpricedRecords: 0,
+      sessions: 1,
+    });
+    const pricing = { status: "fresh" as const, source: "test-rates", fetchedAt: null, knownModels: 1 };
+    const merged = buildMergedUsageSummary(
+      input,
+      [
+        { buckets: [bucket(100, 0.1)], sources: [], pricing },
+        { buckets: [bucket(200, 0.2)], sources: [], pricing },
+      ],
+      12,
+    );
+    expect(merged.buckets).toHaveLength(2);
+    expect(merged.buckets.reduce((sum, row) => sum + row.totals.uncachedInputTokens, 0)).toBe(300);
+    expect(merged.buckets.reduce((sum, row) => sum + row.costUsd, 0)).toBeCloseTo(0.3, 10);
+    expect(merged.revision).toBeTruthy();
+
+    const unchanged = buildMergedUsageSummary({ ...input, ifRevision: merged.revision }, [
+      { buckets: [bucket(100, 0.1)], sources: [], pricing },
+      { buckets: [bucket(200, 0.2)], sources: [], pricing },
+    ], 4);
+    expect(unchanged.notModified).toBe(true);
+    expect(unchanged.buckets).toEqual([]);
+    expect(unchanged.revision).toBe(merged.revision);
+  });
+
+  test("keeps only one copy of account-wide Cursor usage across VM parts", () => {
+    const sourcePath = "cursor-account:account-a";
+    const source = {
+      fingerprint: { hostId: "cursor.com", provider: "cursor" as const, resolvedHomePath: sourcePath, volumeId: "account-a" },
+      status: "ok" as const,
+      scannedFiles: 1,
+      skippedFiles: 0,
+      malformedRecords: 0,
+      distinctSessions: 1,
+      message: null,
+    };
+    const bucket = {
+      day: "2026-01-02",
+      provider: "cursor" as const,
+      model: "grok-4-fast",
+      sourcePath,
+      totals: { uncachedInputTokens: 100, cachedInputTokens: 0, cacheCreationTokens: 0, outputTokens: 10, reasoningTokens: 0 },
+      costUsd: 0.01,
+      cacheSavingsUsd: 0,
+      costSource: "providerReported" as const,
+      records: 1,
+      unpricedRecords: 0,
+      sessions: 1,
+    };
+    const pricing = { status: "fresh" as const, source: "test-rates", fetchedAt: null, knownModels: 1 };
+    const harvested = { buckets: [bucket], sources: [source], pricing, sharedAccountPriority: 0 };
+    const live = { buckets: [bucket], sources: [source], pricing, sharedAccountPriority: 1 };
+    const deduped = dedupeSharedAccountUsageParts([harvested, live]);
+    expect(deduped[0]?.buckets).toEqual([]);
+    expect(deduped[0]?.sources).toEqual([]);
+    expect(deduped[1]?.buckets).toHaveLength(1);
+    expect(deduped[1]?.sources).toHaveLength(1);
+
+    const namespaced = namespaceUsagePartForSandbox("sb-live", deduped[1]!);
+    expect(namespaced.sources[0]?.fingerprint.hostId).toBe("cursor.com");
+    expect(namespaced.sources[0]?.fingerprint.resolvedHomePath).toBe(sourcePath);
+    expect(namespaced.buckets[0]?.sourcePath).toBe(sourcePath);
+  });
+});
+
+class StubBoatClient {
+  upstreamBaseUrl = "http://127.0.0.1:1";
+  async create(name: string): Promise<string> {
+    return `sb-${name}`;
+  }
+  async info(id: string) {
+    return { id, name: id, state: "running", stoppedAt: null };
+  }
+  async list() {
+    return [];
+  }
+  async resume(_id: string, _size?: string) {
+    return "resumed" as const;
+  }
+  async stop(_id: string): Promise<void> {}
+  async delete(_id: string): Promise<void> {}
+  async saveSnapshot(): Promise<void> {}
+  async namedSnapshots(): Promise<string[]> {
+    return [];
+  }
+  async hostPublic(): Promise<string> {
+    return this.upstreamBaseUrl;
+  }
+  async exec() {
+    return { exitCode: 0, stdout: "", stderr: "" };
+  }
+  async execOk(): Promise<string> {
+    return "";
+  }
+  async upload(): Promise<void> {}
+}
+
+function makeHubConfig(stateDir: string): SentinelConfig {
+  return {
+    domain: "boat.example.com",
+    controlHost: "sentinel.boat.example.com",
+    controlSecret: "test-secret-0123456789abcdef",
+    listenHost: "127.0.0.1",
+    listenPort: 0,
+    stateDir,
+    hub: { host: "boat.boat.example.com", label: "Boat Cloud", maxSandboxes: 4 },
+    boat: {
+      baseSnapshot: "base-t3",
+      defaultSize: "2gb",
+      sleepAfterSecs: 1800,
+      archiveGraceSecs: 60,
+      deleteWhen: "archived-or-settled",
+      archiveAction: "delete",
+      settleAction: "park",
+      reaperIntervalSecs: 600,
+      maxSleepingHours: 0,
+      sandboxPrefix: "t3-",
+      hostVisibility: "public",
+      injectFiles: [],
+    },
+    t3: { version: "0.1.16", channel: "stable", autoUpdateOnWake: false },
+    projects: {
+      "my-app": {
+        repo: "https://github.com/OmarAlex24/my-app.git",
+        snapshot: "env-my-app",
+        workdir: "/home/user/my-app",
+      },
+    },
+    wakePolicy: "on-connect",
+    slots: [],
+  };
+}
+
+async function openHubClient(cfg: SentinelConfig, port: number): Promise<WebSocket> {
+  const base = `http://127.0.0.1:${port}`;
+  const pairRes = await fetch(`${base}/api/pair`, {
+    method: "POST",
+    headers: { host: cfg.controlHost, authorization: `Bearer ${cfg.controlSecret}`, "content-type": "application/json" },
+    body: JSON.stringify({ slot: "hub" }),
+  });
+  expect(pairRes.status).toBe(200);
+  const { code } = (await pairRes.json()) as { code: string };
+  const tokRes = await fetch(`${base}/oauth/token`, {
+    method: "POST",
+    headers: { host: cfg.hub!.host, "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ subject_token: code, client_label: "usage-test" }),
+  });
+  expect(tokRes.status).toBe(200);
+  const { access_token: token } = (await tokRes.json()) as { access_token: string };
+  const ticketRes = await fetch(`${base}/api/auth/websocket-ticket/rpc`, {
+    method: "POST",
+    headers: { host: cfg.hub!.host, authorization: `Bearer ${token}` },
+  });
+  expect(ticketRes.status).toBe(200);
+  const { ticket } = (await ticketRes.json()) as { ticket: string };
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?wsTicket=${encodeURIComponent(ticket)}`, {
+    headers: { host: cfg.hub!.host },
+  } as unknown as string[]);
+  cleanups.push(() => ws.close());
+  await new Promise<void>((resolve, reject) => {
+    ws.addEventListener("open", () => resolve(), { once: true });
+    ws.addEventListener("error", () => reject(new Error("hub websocket failed")), { once: true });
+  });
+  return ws;
+}
+
+async function rpc(ws: WebSocket, id: string, tag: string, payload: unknown): Promise<Record<string, unknown>> {
+  const inbox: Array<Record<string, unknown>> = [];
+  const listener = (ev: MessageEvent) => inbox.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+  ws.addEventListener("message", listener);
+  try {
+    ws.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
+    const started = Date.now();
+    while (Date.now() - started < 5_000) {
+      const frame = inbox.find((row) => row._tag === "Exit" && row.requestId === id);
+      if (frame) return frame;
+      await Bun.sleep(10);
+    }
+    throw new Error(`timed out waiting for ${tag}`);
+  } finally {
+    ws.removeEventListener("message", listener);
+  }
+}
+
+describe("hub usage RPCs with no running VM", () => {
+  test("server.getUsageSummary answers from durable harvests instead of failing", async () => {
+    const dir = tempDir();
+    const seeded = new UsageHarvestStore(dir);
+    seeded.save(harvest("sb-destroyed", [record(Date.parse("2026-01-02T11:00:00.000Z"))]));
+
+    const cfg = makeHubConfig(dir);
+    const handle = createSentinelServer(cfg, new StubBoatClient() as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const ws = await openHubClient(cfg, handle.server.port!);
+    const frame = await rpc(ws, "usage-1", "server.getUsageSummary", {
+      sinceDay: "2026-01-02",
+      untilDay: "2026-01-02",
+      timeZone: "UTC",
+      resolution: "day",
+    });
+    const exit = frame.exit as { _tag: string; value?: { buckets?: Array<{ totals: { uncachedInputTokens: number } }> } };
+    expect(exit._tag).toBe("Success");
+    expect(exit.value?.buckets).toHaveLength(1);
+    expect(exit.value?.buckets?.[0]?.totals.uncachedInputTokens).toBe(1_000);
+  });
+
+  test("server.refreshUsageRates answers locally from harvested pricing when no VM runs", async () => {
+    const dir = tempDir();
+    new UsageHarvestStore(dir).save(harvest("sb-destroyed", []));
+
+    const cfg = makeHubConfig(dir);
+    const handle = createSentinelServer(cfg, new StubBoatClient() as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const ws = await openHubClient(cfg, handle.server.port!);
+    const frame = await rpc(ws, "rates-1", "server.refreshUsageRates", {});
+    const exit = frame.exit as { _tag: string; value?: { status?: string; knownModels?: number; source?: string } };
+    expect(exit._tag).toBe("Success");
+    expect(exit.value).toMatchObject({ status: "fresh", knownModels: 1, source: "test-rates" });
+  });
+});
+
+
+function compactScanCache(records: UsageRecord[]): Record<string, unknown> {
+  return {
+    version: 18,
+    models: ["claude-test"],
+    sessions: [...new Set(records.map((row) => row.sessionId))],
+    files: {
+      "/home/user/.claude/projects/chat/one.jsonl": {
+        p: "claude",
+        r: records.map((row) => [
+          row.timestampMs,
+          0,
+          row.sessionId === "session-a" ? 0 : 0,
+          row.totals.uncachedInputTokens,
+          row.totals.cachedInputTokens,
+          row.totals.cacheCreationTokens,
+          row.totals.outputTokens,
+          row.totals.reasoningTokens,
+          row.dedupeKey,
+          row.reportedCostUsd,
+          0,
+          null,
+        ]),
+        t: [],
+        mt: [],
+      },
+    },
+    sources: {
+      "claude\0/home/user/.claude/projects/chat": { dir: "/home/user/.claude/projects/chat", volumeId: "volume-a" },
+    },
+  };
+}
+
+function startUsageVm(
+  scanInputs: unknown[],
+  opts: { summaryBuckets?: Array<Record<string, unknown>>; hangUsage?: boolean } = {},
+): { server: Bun.Server<unknown>; url: string } {
+  const pricing = { status: "fresh", source: "test-rates", fetchedAt: "2026-01-02T12:00:00.000Z", knownModels: 1 };
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req, srv) {
+      if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+        return srv.upgrade(req) ? undefined : new Response("upgrade failed", { status: 500 });
+      }
+      return Response.json({ ok: true });
+    },
+    websocket: {
+      message(ws, raw) {
+        const frame = JSON.parse(String(raw)) as { _tag?: string; id?: string; tag?: string; payload?: unknown };
+        if (frame._tag === "Ping") {
+          ws.send(JSON.stringify({ _tag: "Pong" }));
+          return;
+        }
+        if (frame._tag !== "Request" || !frame.tag) return;
+        const id = frame.id!;
+        const exit = (value: unknown) => ws.send(JSON.stringify({ _tag: "Exit", requestId: id, exit: { _tag: "Success", value } }));
+        if (frame.tag === "orchestration.subscribeShell") {
+          ws.send(JSON.stringify({
+            _tag: "Chunk",
+            requestId: id,
+            values: [{ kind: "snapshot", snapshot: { schemaVersion: 2, snapshotSequence: 1, projects: [], threads: [], archivedThreads: [] } }],
+          }));
+          return;
+        }
+        if (frame.tag === "subscribeServerConfig") {
+          ws.send(JSON.stringify({ _tag: "Chunk", requestId: id, values: [{ type: "snapshot", config: { providers: [], settings: {} } }] }));
+          return;
+        }
+        if (frame.tag === "subscribeServerLifecycle") {
+          ws.send(JSON.stringify({ _tag: "Chunk", requestId: id, values: [{ version: 1, sequence: 1, type: "ready", payload: {} }] }));
+          return;
+        }
+        if (frame.tag === "server.refreshUsageRates") {
+          exit(pricing);
+          return;
+        }
+        if (frame.tag === "server.getUsageSummary") {
+          scanInputs.push(frame.payload);
+          if (opts.hangUsage) return;
+          const input = frame.payload as { sinceDay?: string; untilDay?: string; timeZone?: string };
+          exit({
+            contractVersion: 6,
+            readAt: "2026-01-02T12:00:00.000Z",
+            timeZone: input.timeZone ?? "UTC",
+            sinceDay: input.sinceDay ?? "1970-01-01",
+            untilDay: input.untilDay ?? "2100-12-31",
+            buckets: opts.summaryBuckets ?? [],
+            sources: [],
+            pricing,
+            scanDurationMs: 1,
+          });
+          return;
+        }
+        exit({ ok: true });
+      },
+    },
+  });
+  cleanups.push(() => server.stop(true));
+  return { server, url: `http://127.0.0.1:${server.port}` };
+}
+
+function seedRunningSandbox(handle: ReturnType<typeof createSentinelServer>, cfg: SentinelConfig, vmUrl: string, sandboxId = "sb-1"): void {
+  const hub = handle.state.ensureHub("Boat Cloud", Object.keys(handle.state.getAllProjects(cfg)));
+  const now = new Date().toISOString();
+  const record: HubSandboxRecord = {
+    sandboxId,
+    project: "my-app",
+    hubProjectId: hub.projectIds["my-app"]!,
+    vmProjectId: "vm-proj-my-app",
+    snapshot: "env-my-app",
+    size: "large",
+    upstreamUrl: vmUrl,
+    upstreamHeaders: null,
+    upstreamToken: "upstream-token",
+    watchdogSecret: "watchdog-secret",
+    llmToken: null,
+    klavAgentName: null,
+    threadIds: [],
+    worktreePaths: [],
+    phase: "running",
+    createdAt: now,
+    lastActiveAt: now,
+    lastHeartbeatAt: now,
+    sleepingSince: null,
+  };
+  handle.state.setHubSandbox(record);
+}
+
+describe("destroy-time usage harvesting", () => {
+  test("harvests the VM scan cache and rates before deleting the sandbox", async () => {
+    const dir = tempDir();
+    const scanInputs: unknown[] = [];
+    const vm = startUsageVm(scanInputs);
+    const usageRecord = record(Date.parse("2026-01-02T11:00:00.000Z"), { dedupeKey: "dedupe-a" });
+    const deleted: string[] = [];
+
+    class UsageBoat extends StubBoatClient {
+      async download(_id: string, remotePath: string, localPath: string): Promise<void> {
+        if (remotePath.includes("usage-scan-cache")) {
+          writeFileSync(localPath, JSON.stringify(compactScanCache([usageRecord])));
+        } else if (remotePath.includes("usage-model-rates")) {
+          writeFileSync(localPath, JSON.stringify({ fetchedAtMs: Date.parse("2026-01-02T12:00:00.000Z"), document: ratesDocument() }));
+        } else {
+          throw new Error(`unexpected download ${remotePath}`);
+        }
+      }
+      override async exec() {
+        return { exitCode: 0, stdout: "vm-host-id\n", stderr: "" };
+      }
+      override async delete(id: string): Promise<void> {
+        deleted.push(id);
+      }
+    }
+
+    const cfg = makeHubConfig(dir);
+    const boat = new UsageBoat();
+    const handle = createSentinelServer(cfg, boat as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    seedRunningSandbox(handle, cfg, vm.url, "sb-1");
+    handle.hub!.usageHarvestPersistWaitMs = 5;
+
+    await handle.hub!.destroyHubSandbox("sb-1", "test-archive");
+
+    expect(scanInputs.length).toBeGreaterThanOrEqual(1);
+    expect(scanInputs[0]).toMatchObject({
+      sinceDay: "1970-01-01",
+      untilDay: "2100-12-31",
+      timeZone: "UTC",
+      resolution: "day",
+    });
+    expect(deleted).toEqual(["sb-1"]);
+    const store = new UsageHarvestStore(dir);
+    const saved = store.load("sb-1")!;
+    expect(saved.hostId).toBe("vm-host-id");
+    expect(saved.scan?.files[0]?.records).toHaveLength(1);
+    expect(saved.scan?.files[0]?.records[0]?.dedupeKey).toBe("dedupe-a");
+    expect(saved.rates).toBeNull();
+    expect(store.loadRates()).toMatchObject({
+      fetchedAtMs: Date.parse("2026-01-02T12:00:00.000Z"),
+      document: ratesDocument(),
+    });
+    expect(saved.pricing).toMatchObject({ status: "fresh", source: "test-rates" });
+    const aggregated = aggregateHarvestedUsage({ ...saved, rates: store.loadRates() }, {
+      sinceDay: "2026-01-02",
+      untilDay: "2026-01-02",
+      timeZone: "UTC",
+      resolution: "day",
+    }, {});
+    expect(aggregated?.buckets[0]?.costUsd).toBeCloseTo(0.0015, 10);
+  });
+});
+
+describe("hub live plus persisted usage merging", () => {
+  test("answers with all running VMs and excludes their stale harvests while they answer", async () => {
+    const dir = tempDir();
+    const store = new UsageHarvestStore(dir);
+    store.save(harvest("sb-destroyed", [record(Date.parse("2026-01-02T11:00:00.000Z"))]));
+    store.save(harvest("sb-live", [record(Date.parse("2026-01-02T11:00:00.000Z"), { sessionId: "stale-live-copy" })]));
+
+    const scanInputs: unknown[] = [];
+    const vm = startUsageVm(scanInputs, { summaryBuckets: [summaryBucket(2_000, 0.2)] });
+    const cfg = makeHubConfig(dir);
+    const handle = createSentinelServer(cfg, new StubBoatClient() as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    seedRunningSandbox(handle, cfg, vm.url, "sb-live");
+    const sb = handle.state.getHubSandbox("sb-live")!;
+    await (handle.hub as unknown as { ensureBridgeOpen(sb: unknown): Promise<unknown> }).ensureBridgeOpen(sb);
+
+    const ws = await openHubClient(cfg, handle.server.port!);
+    const frame = await rpc(ws, "usage-live", "server.getUsageSummary", {
+      sinceDay: "2026-01-02",
+      untilDay: "2026-01-02",
+      timeZone: "UTC",
+      resolution: "day",
+      ifRevision: "aggregate-revision-not-valid-per-vm",
+    });
+    const exit = frame.exit as {
+      _tag: string;
+      value?: { buckets?: Array<{ totals: { uncachedInputTokens: number } }> };
+    };
+    expect(exit._tag).toBe("Success");
+    expect(exit.value?.buckets).toHaveLength(2);
+    expect(exit.value?.buckets?.reduce((sum, bucket) => sum + bucket.totals.uncachedInputTokens, 0)).toBe(3_000);
+    expect(scanInputs[0]).not.toHaveProperty("ifRevision");
+  });
+
+  test("uses a running VM's last harvest as fallback when its usage read times out", async () => {
+    const dir = tempDir();
+    new UsageHarvestStore(dir).save(
+      harvest("sb-live", [record(Date.parse("2026-01-02T11:00:00.000Z"), { sessionId: "fallback-copy" })]),
+    );
+
+    const scanInputs: unknown[] = [];
+    const vm = startUsageVm(scanInputs, { hangUsage: true });
+    const cfg = makeHubConfig(dir);
+    const handle = createSentinelServer(cfg, new StubBoatClient() as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    seedRunningSandbox(handle, cfg, vm.url, "sb-live");
+    handle.hub!.usageLiveQueryTimeoutMs = 30;
+    const sb = handle.state.getHubSandbox("sb-live")!;
+    await (handle.hub as unknown as { ensureBridgeOpen(sb: unknown): Promise<unknown> }).ensureBridgeOpen(sb);
+
+    const ws = await openHubClient(cfg, handle.server.port!);
+    const frame = await rpc(ws, "usage-timeout", "server.getUsageSummary", {
+      sinceDay: "2026-01-02",
+      untilDay: "2026-01-02",
+      timeZone: "UTC",
+      resolution: "day",
+    });
+    const exit = frame.exit as {
+      _tag: string;
+      value?: { buckets?: Array<{ totals: { uncachedInputTokens: number } }> };
+    };
+    expect(exit._tag).toBe("Success");
+    expect(exit.value?.buckets).toHaveLength(1);
+    expect(exit.value?.buckets?.[0]?.totals.uncachedInputTokens).toBe(1_000);
+  });
+});
+
+describe("parked VM usage backfill", () => {
+  test("wakes a parked VM, harvests it once, and parks it again", async () => {
+    const dir = tempDir();
+    const scanInputs: unknown[] = [];
+    const vm = startUsageVm(scanInputs);
+    const usageRecord = record(Date.parse("2026-01-02T11:00:00.000Z"), { dedupeKey: "backfill-dedupe" });
+    const events: string[] = [];
+
+    class BackfillBoat extends StubBoatClient {
+      override async hostPublic(): Promise<string> {
+        return vm.url;
+      }
+      override async resume(id: string): Promise<"resumed"> {
+        events.push(`resume:${id}`);
+        return "resumed";
+      }
+      override async stop(id: string): Promise<void> {
+        events.push(`stop:${id}`);
+      }
+      async download(_id: string, remotePath: string, localPath: string): Promise<void> {
+        if (remotePath.includes("usage-scan-cache")) {
+          writeFileSync(localPath, JSON.stringify(compactScanCache([usageRecord])));
+        } else if (remotePath.includes("usage-model-rates")) {
+          writeFileSync(localPath, JSON.stringify({ fetchedAtMs: Date.parse("2026-01-02T12:00:00.000Z"), document: ratesDocument() }));
+        } else {
+          throw new Error(`unexpected download ${remotePath}`);
+        }
+      }
+      override async exec() {
+        return { exitCode: 0, stdout: "backfill-host\n", stderr: "" };
+      }
+    }
+
+    const cfg = makeHubConfig(dir);
+    const handle = createSentinelServer(cfg, new BackfillBoat() as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    seedRunningSandbox(handle, cfg, vm.url, "sb-parked");
+    handle.state.updateHubSandbox("sb-parked", (sb) => {
+      sb.phase = "sleeping";
+      sb.sleepingSince = "2026-01-02T11:30:00.000Z";
+      sb.parkedAt = "2026-01-02T11:30:00.000Z";
+      sb.sleepReason = "settled";
+    });
+    handle.hub!.usageHarvestPersistWaitMs = 5;
+
+    const result = await handle.hub!.backfillParkedUsage();
+
+    expect(result).toMatchObject({ ok: true, total: 1, harvested: 1, reparked: 1, failed: 0 });
+    expect(events).toEqual(["resume:sb-parked", "stop:sb-parked"]);
+    expect(scanInputs.length).toBeGreaterThanOrEqual(1);
+    expect(new UsageHarvestStore(dir).load("sb-parked")?.scan?.files[0]?.records[0]?.dedupeKey).toBe("backfill-dedupe");
+    const after = handle.state.getHubSandbox("sb-parked")!;
+    expect(after.phase).toBe("sleeping");
+    expect(after.parkedAt).toBeTruthy();
+  });
+});

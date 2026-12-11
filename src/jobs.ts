@@ -4,7 +4,7 @@ export type JobStatus = "running" | "completed" | "failed";
 
 export interface JobRecord {
   id: string;
-  kind: "spawn" | "bake" | "wake" | "reset";
+  kind: "spawn" | "bake" | "wake" | "reset" | "usage-backfill";
   status: JobStatus;
   idempotencyKey?: string;
   /** Owning environment in multi-environment Sentinel processes. */

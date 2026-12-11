@@ -638,6 +638,15 @@ async function main(): Promise<void> {
       break;
     }
 
+    case "usage-backfill": {
+      if (cliArgs.length > 0) throw new Error(`Unknown arguments for usage-backfill: ${cliArgs.join(" ")}`);
+      const started = await callControlApi(localBase, config.controlSecret, apiPath("/api/usage/backfill"), { async: true });
+      console.log(`Backfilling usage from parked VMs (job ${started.jobId})...`);
+      const res = await pollControlJob(localBase, config.controlSecret, String(started.jobId));
+      console.log(JSON.stringify(res, null, 2));
+      break;
+    }
+
     case "wake": {
       const slot = cliArgs[0];
       if (!slot) throw new Error("Usage: sentinel wake <slot>");
@@ -684,7 +693,7 @@ async function main(): Promise<void> {
 
     default:
       console.error(
-        `Unknown command "${cmd}". Commands: init | serve | mcp | bake <target> | pair <slot> | boat-login | self-update | token <hub> [label] | revoke <slot> [clientId] | forget-session <instanceId> | spawn <project> [slot] | wake <slot> | sleep <slot> | reset <slot> | status`,
+        `Unknown command "${cmd}". Commands: init | serve | mcp | bake <target> | pair <slot> | boat-login | self-update | token <hub> [label] | revoke <slot> [clientId] | forget-session <instanceId> | spawn <project> [slot] | usage-backfill | wake <slot> | sleep <slot> | reset <slot> | status`,
       );
       process.exit(1);
   }

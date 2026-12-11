@@ -34,6 +34,7 @@ const ENV_BODY_EXACT_ENDPOINTS = new Set([
   "/api/projects",
   "/api/revoke",
   "/api/forget-session",
+  "/api/usage/backfill",
   "/api/boat/oauth/start",
   "/api/boat/oauth/org",
   "/api/boat/oauth/disconnect",
@@ -504,6 +505,22 @@ export class ControlPlane {
         }
         const slot = await lifecycle.destroy(body.slot, "api-reset");
         return Response.json({ ok: true, slot: slot.name, phase: slot.phase });
+      }
+
+      if (req.method === "POST" && path === "/api/usage/backfill") {
+        if (!hub) return Response.json({ ok: false, error: "Hub is not enabled in sentinel.yaml" }, { status: 400 });
+        let body: { async?: boolean; idempotencyKey?: string } = {};
+        try {
+          body = (await req.json()) as { async?: boolean; idempotencyKey?: string };
+        } catch {
+          body = {};
+        }
+        const run = () => hub.backfillParkedUsage();
+        if (body.async !== false) {
+          const job = this.jobs.start("usage-backfill", run, body.idempotencyKey, env.id);
+          return Response.json({ ok: true, jobId: job.id, status: job.status }, { status: 202 });
+        }
+        return Response.json(await run());
       }
 
       if (req.method === "POST" && path === "/api/pair") {
