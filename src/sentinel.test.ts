@@ -7725,8 +7725,11 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
   describe("persisted provider sessions (Antigravity sign-in sync)", () => {
     const AG_HASH = createHash("sha256").update("antigravity").digest("hex");
     const AG_STAGED = `~/.t3-sentinel/provider-sessions/.t3/userdata/providers/antigravity/${AG_HASH}/antigravity-acp/antigravity-oauth-token`;
-    const agToken = (access: string, expiry: string) =>
-      JSON.stringify({ token: { access_token: access, refresh_token: "1//refresh-SECRET", expiry } });
+    const agToken = (access: string, expiry: string, email?: string) =>
+      JSON.stringify({
+        token: { access_token: access, refresh_token: "1//refresh-SECRET", expiry },
+        ...(email ? { id_token_email: email } : {}),
+      });
     const agProviders = (status: string) => [
       { instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, installed: true },
       { instanceId: "antigravity", driver: "antigravity", enabled: true, installed: true, auth: { status } },
@@ -7766,6 +7769,82 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
         await new Promise((r) => setTimeout(r, 20));
       }
     }
+
+    test("backfills Antigravity's stored account email into usage-limit provider statuses", async () => {
+      const email = "person@example.com";
+      const checkedAt = new Date().toISOString();
+      const limits = {
+        checkedAt,
+        windows: [{ id: "gemini-5h", kind: "session", label: "Gemini · 5-hour", usedPercent: 97 }],
+      };
+      const antigravity = {
+        instanceId: "antigravity",
+        driver: "antigravity",
+        enabled: true,
+        installed: true,
+        status: "ready",
+        auth: { status: "authenticated", type: "oauth-personal", label: "Google account" },
+        models: [],
+        usageLimits: limits,
+      };
+      const vm = startFakeVmT3Server("vm-ag-identity", {
+        configSnapshot: { providers: [agProviders("unauthenticated")[0], antigravity], settings: {} },
+      });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, dir } = await startHubWithVm(vm, "t3-sentinel-ag-identity-", {
+        persistProviderSessions: ["antigravity"],
+      });
+      mkdirSync(dirname(storedPath(dir)), { recursive: true, mode: 0o700 });
+      writeFileSync(storedPath(dir), agToken("ya29.IDENTITY-SECRET", "2026-12-01T00:00:00Z", email), { mode: 0o600 });
+      const client = await connectHubClient(handle, cfg);
+      client.request("cfg", "subscribeServerConfig", {});
+      await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "cfg");
+      await launchThreadOnHub(client, "thread-ag-identity");
+      const agEmail = () =>
+        (providerById(handle.state.getHub()?.serverConfig?.providers, "antigravity") as
+          | { auth?: { email?: unknown } }
+          | undefined)?.auth?.email;
+
+      await waitFor(() => agEmail() === email);
+
+      handle.state.updateHub((h) => {
+        if (h.serverConfig && typeof h.serverConfig === "object") {
+          h.serverConfig = { ...h.serverConfig, providers: [agProviders("unauthenticated")[0], antigravity] };
+        }
+      });
+      client.request("get-config", "server.getConfig", {});
+      const configExit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "get-config");
+      const config = (configExit.exit as { value?: { providers?: unknown[] } }).value;
+      expect((providerById(config?.providers, "antigravity") as { auth?: { email?: unknown } } | undefined)?.auth?.email).toBe(email);
+
+      vm.pushConfigItems([
+        {
+          version: 1,
+          type: "providerStatuses",
+          payload: {
+            providers: [
+              agProviders("unauthenticated")[0],
+              { ...antigravity, usageLimits: { checkedAt, windows: [], needsUsageAccess: true } },
+            ],
+          },
+        },
+      ]);
+      await waitFor(() => agEmail() === undefined);
+
+      vm.pushConfigItems([
+        {
+          version: 1,
+          type: "providerStatuses",
+          payload: {
+            providers: [
+              agProviders("unauthenticated")[0],
+              { ...antigravity, auth: { ...antigravity.auth, email: "upstream@example.com" } },
+            ],
+          },
+        },
+      ]);
+      await waitFor(() => agEmail() === "upstream@example.com");
+    });
 
     test("captures an authenticated sign-in once at 0600, keeps it on unauthenticated, pulls before teardown, never into state.json", async () => {
       const vm = startFakeVmT3Server("vm-ag-capture", {

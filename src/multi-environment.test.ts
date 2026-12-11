@@ -510,7 +510,10 @@ describe("multi-environment Sentinel runtime", () => {
       providers: { boat: boatProvider, instabox: instaProvider },
     });
     cleanups.push(() => handle.stop());
-    const token = JSON.stringify({ token: { access_token: "ya29.SHARED-SECRET", expiry: "2027-01-01T00:00:00Z" } });
+    const token = JSON.stringify({
+      token: { access_token: "ya29.SHARED-SECRET", expiry: "2027-01-01T00:00:00Z" },
+      id_token_email: "person@example.com",
+    });
     boatProvider.credentialContent = token;
     const boatSessions = handle.environments.get("boat")!.lifecycle.providerSessions;
     const instaSessions = handle.environments.get("instabox")!.lifecycle.providerSessions;
@@ -519,6 +522,8 @@ describe("multi-environment Sentinel runtime", () => {
     const rootFile = join(cfg.stateDir, "credentials", "antigravity", "antigravity-oauth-token");
     expect(readFileSync(rootFile, "utf8")).toBe(token);
     expect(existsSync(join(cfg.stateDir, "environments", "instabox", "credentials", "antigravity", "antigravity-oauth-token"))).toBe(false);
+    expect(boatSessions.storedAccountEmail("antigravity")).toBe("person@example.com");
+    expect(instaSessions.storedAccountEmail("antigravity")).toBe("person@example.com");
     const stagedOnInsta = instaSessions.stagedCredentials();
     expect(stagedOnInsta.map((cred) => cred.localPath)).toEqual([rootFile]);
     expect(stagedOnInsta[0].remotePath).toContain("antigravity-oauth-token");

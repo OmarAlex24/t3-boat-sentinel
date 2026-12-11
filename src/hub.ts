@@ -2385,6 +2385,7 @@ export class HubServer {
             };
       return {
         ...cached,
+        ...(Array.isArray(cached.providers) ? { providers: this.withProviderAccountEmails(cached.providers) } : {}),
         environment: desc,
         auth: cachedAuth,
         // A bake can seed the non-settings parts before its T3 settings capture is usable;
@@ -8150,9 +8151,33 @@ export class HubServer {
     this.observeProviderSessions(sb, providers);
   }
 
+  private withProviderAccountEmails(providers: unknown[]): unknown[] {
+    let changed = false;
+    const next = providers.map((raw) => {
+      if (!raw || typeof raw !== "object") return raw;
+      const provider = raw as {
+        instanceId?: unknown;
+        driver?: unknown;
+        auth?: unknown;
+        usageLimits?: unknown;
+      };
+      if (provider.driver !== "antigravity" || typeof provider.instanceId !== "string") return raw;
+      if (!provider.auth || typeof provider.auth !== "object") return raw;
+      const auth = provider.auth as Record<string, unknown>;
+      if (auth.status !== "authenticated" || (typeof auth.email === "string" && auth.email.trim())) return raw;
+      if (!provider.usageLimits || typeof provider.usageLimits !== "object") return raw;
+      if ((provider.usageLimits as { needsUsageAccess?: unknown }).needsUsageAccess === true) return raw;
+      const email = this.lifecycle.providerSessions.storedAccountEmail(provider.instanceId);
+      if (!email) return raw;
+      changed = true;
+      return { ...(raw as Record<string, unknown>), auth: { ...auth, email } };
+    });
+    return changed ? next : providers;
+  }
+
   /** Records a VM's provider list and returns it merged with what other live VMs confirmed. */
   private mergeVmProviders(sandboxId: string, providers: unknown[]): unknown[] {
-    return this.providerBook.merge(sandboxId, providers, (id) => this.isLiveSandbox(id));
+    return this.providerBook.merge(sandboxId, this.withProviderAccountEmails(providers), (id) => this.isLiveSandbox(id));
   }
 
   /** Feeds a booted VM's provider list to the session store (capture on `authenticated`). */
