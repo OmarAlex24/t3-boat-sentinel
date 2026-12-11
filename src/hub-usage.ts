@@ -15,11 +15,13 @@ export const USAGE_SCAN_CACHE_FILE_NAME = "usage-scan-cache-v18.json";
 export const USAGE_MODEL_RATES_FILE_NAME = "usage-model-rates.json";
 export const USAGE_OPENCODE_CACHE_FILE_NAME = "usage-opencode-cache-v1.json";
 export const USAGE_CURSOR_CACHE_FILE_NAME = "usage-cursor-account-cache-v2.json";
+export const USAGE_ANTIGRAVITY_CACHE_FILE_NAME = "usage-antigravity-cache-v1.json";
 export const USAGE_HOST_ID_PATH = "/home/user/.t3/usage-host-id";
 export const VM_USAGE_SCAN_CACHE_PATH = `/home/user/.t3/userdata/${USAGE_SCAN_CACHE_FILE_NAME}`;
 export const VM_USAGE_MODEL_RATES_PATH = `/home/user/.t3/userdata/${USAGE_MODEL_RATES_FILE_NAME}`;
 export const VM_USAGE_OPENCODE_CACHE_PATH = `/home/user/.t3/userdata/${USAGE_OPENCODE_CACHE_FILE_NAME}`;
 export const VM_USAGE_CURSOR_CACHE_PATH = `/home/user/.t3/userdata/${USAGE_CURSOR_CACHE_FILE_NAME}`;
+export const VM_USAGE_ANTIGRAVITY_CACHE_PATH = `/home/user/.t3/userdata/${USAGE_ANTIGRAVITY_CACHE_FILE_NAME}`;
 export const USAGE_RATES_SOURCE =
   "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 
@@ -483,6 +485,304 @@ export function decodeCursorUsageCache(document: unknown): UsageScanData | null 
   }
   const merged = [...byAccount.values()];
   return { files: merged.map((entry) => entry.file), sources: merged.map((entry) => entry.source) };
+}
+
+// Offline fallback for records without names. New names are learned from the scanned metadata.
+const ANTIGRAVITY_MODEL_IDS: Record<number, string> = {
+  246: "gemini-2.5-pro",
+  312: "gemini-2.5-flash",
+  313: "gemini-2.5-flash-thinking",
+  329: "gemini-2.5-flash-thinking",
+  330: "gemini-2.5-flash-lite",
+  281: "claude-sonnet-4",
+  282: "claude-sonnet-4",
+  290: "claude-opus-4",
+  291: "claude-opus-4",
+  333: "claude-sonnet-4-5",
+  334: "claude-sonnet-4-5",
+  340: "claude-haiku-4-5",
+  341: "claude-haiku-4-5",
+  342: "gpt-oss-120b-medium",
+  1026: "claude-opus-4-6",
+  1035: "claude-sonnet-4-6",
+  1016: "gemini-3.1-pro",
+  1036: "gemini-3.1-pro",
+  1037: "gemini-3.1-pro",
+  1018: "gemini-3-flash-preview",
+  1084: "gemini-3-flash-preview",
+  1047: "gemini-3-flash-preview",
+  1020: "gemini-3.5-flash-medium",
+  1021: "gemini-3.1-flash-image",
+  1050: "gemini-3.1-flash-lite",
+  1071: "gemini-3.6-flash-high",
+  1072: "gemini-3.6-flash-medium",
+  1073: "gemini-3.6-flash-low",
+  1132: "gemini-3.5-flash-high",
+  1133: "gemini-3.5-flash-high",
+  1187: "gemini-3.5-flash-extra-low",
+  1196: "gemini-3.6-flash",
+  1266: "gemini-3.6-flash",
+  1298: "gemini-3.7-flash-high",
+  1299: "gemini-3.7-flash-medium",
+  1300: "gemini-3.7-flash-low",
+  1301: "gemini-3.7-flash-tiered",
+  1318: "gemini-3.8-flash-high",
+  1319: "gemini-3.8-flash-medium",
+  1320: "gemini-3.8-flash-low",
+  1322: "gemini-3.8-flash-tiered",
+  1402: "claude-opus-5-5",
+  1417: "gemini-4-argon",
+  1418: "gemini-4-argon",
+  1419: "gemini-4-argon",
+  1427: "gemini-4-carbon",
+  1437: "gemini-4-carbon",
+  1525: "gemini-4-hydrogen",
+  1526: "gemini-4-hydrogen",
+  1527: "gemini-4-hydrogen",
+  1532: "gemini-4-neon",
+  1533: "gemini-4-neon",
+  1537: "gemini-pro-orchestrator-neon",
+  1667: "gemini-pro-orchestrator",
+  1669: "gemini-4-hydrogen-orchestrator",
+  1681: "gemini-pro-orchestrator-argon",
+};
+
+interface AntigravityUsageCandidate {
+  record: UsageRecord;
+  modelId: number;
+  modelQuality: number;
+  keys: readonly string[];
+  timestampQuality: number;
+}
+
+function rememberAntigravityModel(models: Map<number, string | null>, id: number, model: string | null): void {
+  const previous = models.get(id);
+  if (previous === undefined) {
+    models.set(id, model);
+    return;
+  }
+  if (
+    previous !== model &&
+    (previous === null ||
+      model === null ||
+      providerRateModel("antigravity", previous) !== providerRateModel("antigravity", model))
+  ) {
+    models.set(id, null);
+  }
+}
+
+/**
+ * Decodes Antigravity's database cache and resolves the duplicate candidate rows T3 keeps for
+ * one generation across SQLite databases. T3 uses the best model/timestamp evidence and the
+ * maximum token channels, while the earliest database copy remains the session/identity owner.
+ */
+export function decodeAntigravityUsageCache(document: unknown): UsageScanData | null {
+  if (typeof document !== "object" || document === null) return null;
+  const root = document as { version?: unknown; strings?: unknown; databases?: unknown };
+  if (
+    root.version !== 1 ||
+    !Array.isArray(root.strings) ||
+    !root.strings.every((value): value is string => typeof value === "string") ||
+    typeof root.databases !== "object" ||
+    root.databases === null
+  ) {
+    return null;
+  }
+  const strings = root.strings;
+  const stringAt = (index: unknown): string | undefined => (typeof index === "number" ? strings[index] : undefined);
+  const pending: Array<{ path: string; candidates: AntigravityUsageCandidate[]; modelRows: Array<[number, string | null]> }> = [];
+
+  for (const [canonical, raw] of Object.entries(root.databases as Record<string, unknown>)) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const entry = raw as { f?: unknown; n?: unknown; m?: unknown; c?: unknown };
+    if (typeof entry.f !== "string" || entry.n === true) continue;
+    if (!Array.isArray(entry.m) || !Array.isArray(entry.c)) continue;
+    const modelRows: Array<[number, string | null]> = [];
+    const candidates: AntigravityUsageCandidate[] = [];
+    let valid = true;
+    for (const row of entry.m) {
+      if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== "number" || !Number.isSafeInteger(row[0]) || row[0] < 0) {
+        valid = false;
+        break;
+      }
+      const value = row[1] === null ? null : stringAt(row[1]);
+      if (row[1] !== null && value === undefined) {
+        valid = false;
+        break;
+      }
+      modelRows.push([row[0], value ?? null]);
+    }
+    if (!valid) continue;
+    for (const row of entry.c) {
+      if (!Array.isArray(row) || row.length !== 13) {
+        valid = false;
+        break;
+      }
+      const [
+        timestampMs,
+        modelIndex,
+        sessionIndex,
+        uncachedInputTokens,
+        cachedInputTokens,
+        cacheCreationTokens,
+        outputTokens,
+        reasoningTokens,
+        dedupeKey,
+        modelId,
+        modelQuality,
+        timestampQuality,
+        keys,
+      ] = row as readonly unknown[];
+      const model = stringAt(modelIndex);
+      const sessionId = stringAt(sessionIndex);
+      const isNonNegativeInt = (value: unknown): value is number =>
+        typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+      if (
+        typeof timestampMs !== "number" ||
+        !Number.isFinite(timestampMs) ||
+        model === undefined ||
+        sessionId === undefined ||
+        !isNonNegativeInt(uncachedInputTokens) ||
+        !isNonNegativeInt(cachedInputTokens) ||
+        !isNonNegativeInt(cacheCreationTokens) ||
+        !isNonNegativeInt(outputTokens) ||
+        !isNonNegativeInt(reasoningTokens) ||
+        (dedupeKey !== null && typeof dedupeKey !== "string") ||
+        !isNonNegativeInt(modelId) ||
+        !isNonNegativeInt(modelQuality) ||
+        !isNonNegativeInt(timestampQuality) ||
+        !Array.isArray(keys) ||
+        !keys.every((key): key is string => typeof key === "string")
+      ) {
+        valid = false;
+        break;
+      }
+      candidates.push({
+        record: {
+          provider: "antigravity",
+          sessionId,
+          timestampMs,
+          model,
+          totals: {
+            uncachedInputTokens,
+            cachedInputTokens,
+            cacheCreationTokens,
+            outputTokens,
+            reasoningTokens,
+          },
+          reportedCostUsd: null,
+          speed: "standard",
+          dedupeKey,
+        },
+        modelId,
+        modelQuality,
+        keys,
+        timestampQuality,
+      });
+    }
+    if (!valid) continue;
+    pending.push({ path: canonical, candidates, modelRows });
+  }
+  if (pending.length === 0) return null;
+
+  const models = new Map<number, string | null>();
+  for (const { modelRows } of pending) {
+    for (const [id, model] of modelRows) rememberAntigravityModel(models, id, model);
+  }
+  const files: UsageScanFile[] = pending.map(({ path }) => ({ path, provider: "antigravity", records: [], malformedRecords: [] }));
+  type Group = AntigravityUsageCandidate & { parent: number; size: number; owner: number; fileIndex: number };
+  const groups: Group[] = [];
+  const identities = new Map<string, number>();
+  const find = (index: number): number => {
+    let rootIndex = index;
+    while (groups[rootIndex]!.parent !== rootIndex) rootIndex = groups[rootIndex]!.parent;
+    while (index !== rootIndex) {
+      const parent = groups[index]!.parent;
+      groups[index]!.parent = rootIndex;
+      index = parent;
+    }
+    return rootIndex;
+  };
+  const mergeGroups = (left: number, right: number): number => {
+    let a = find(left);
+    let b = find(right);
+    if (a === b) return a;
+    if (groups[a]!.size < groups[b]!.size) [a, b] = [b, a];
+    const target = groups[a]!;
+    const source = groups[b]!;
+    const first = target.owner < source.owner ? target : source;
+    const bestModel =
+      source.modelQuality === target.modelQuality ? first : source.modelQuality > target.modelQuality ? source : target;
+    const bestTime =
+      source.timestampQuality > target.timestampQuality ||
+      (source.timestampQuality === target.timestampQuality && source.record.timestampMs < target.record.timestampMs)
+        ? source
+        : target;
+    const x = target.record.totals;
+    const y = source.record.totals;
+    target.record = {
+      ...first.record,
+      model: bestModel.record.model,
+      timestampMs: bestTime.record.timestampMs,
+      totals: {
+        uncachedInputTokens: Math.max(x.uncachedInputTokens, y.uncachedInputTokens),
+        cachedInputTokens: Math.max(x.cachedInputTokens, y.cachedInputTokens),
+        cacheCreationTokens: Math.max(x.cacheCreationTokens, y.cacheCreationTokens),
+        outputTokens: Math.max(x.outputTokens, y.outputTokens),
+        reasoningTokens: Math.max(x.reasoningTokens, y.reasoningTokens),
+      },
+    };
+    target.timestampQuality = bestTime.timestampQuality;
+    target.modelQuality = bestModel.modelQuality;
+    target.owner = first.owner;
+    target.fileIndex = first.fileIndex;
+    target.size += source.size;
+    source.parent = a;
+    return a;
+  };
+  const append = (candidate: AntigravityUsageCandidate, fileIndex: number): void => {
+    const index = groups.length;
+    groups.push({ ...candidate, parent: index, size: 1, owner: index, fileIndex });
+    for (const key of candidate.keys) {
+      const existing = identities.get(key);
+      if (existing !== undefined) mergeGroups(index, existing);
+      identities.set(key, index);
+    }
+  };
+  for (const [fileIndex, database] of pending.entries()) {
+    for (const candidate of database.candidates) {
+      const learned = models.get(candidate.modelId);
+      const fallback = learned === null ? undefined : ANTIGRAVITY_MODEL_IDS[candidate.modelId];
+      const model =
+        (candidate.modelQuality === 4 ? candidate.record.model : "") ||
+        learned ||
+        fallback ||
+        candidate.record.model ||
+        (candidate.modelId > 0 ? `antigravity-model-${candidate.modelId}` : "antigravity-unknown");
+      append(
+        {
+          ...candidate,
+          record: { ...candidate.record, model },
+          modelQuality: candidate.modelQuality === 4 ? 4 : learned ? 3 : fallback ? 2 : candidate.modelQuality,
+        },
+        fileIndex,
+      );
+    }
+  }
+  for (const [index, group] of groups.entries()) {
+    if (group.parent !== index) continue;
+    const rateModel = providerRateModel("antigravity", group.record.model);
+    files[group.fileIndex]!.records.push(
+      rateModel === undefined || rateModel === group.record.model ? group.record : { ...group.record, rateModel },
+    );
+  }
+
+  const sources = new Map<string, UsageScanSource>();
+  for (const file of files) {
+    const dir = parentDir(file.path);
+    if (!sources.has(dir)) sources.set(dir, { provider: "antigravity", dir, volumeId: "" });
+  }
+  return { files, sources: [...sources.values()] };
 }
 
 /** One atomic JSON file per sandbox; saving the same sandbox replaces the prior harvest wholesale. */

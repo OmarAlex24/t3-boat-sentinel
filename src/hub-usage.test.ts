@@ -8,6 +8,7 @@ import {
   aggregateHarvestedUsage,
   buildMergedUsageSummary,
   canonicalUsageSummaryInput,
+  decodeAntigravityUsageCache,
   decodeCursorUsageCache,
   decodeOpenCodeUsageCache,
   decodeUsageScanCache,
@@ -251,6 +252,48 @@ describe("harvested T3 usage records", () => {
       rateModel: "xai/grok-4",
       dedupeKey: "cursor:event",
     });
+  });
+
+  test("decodes Antigravity cache candidates and merges duplicate database rows", () => {
+    const ts = Date.parse("2026-01-02T11:00:00.000Z");
+    const decoded = decodeAntigravityUsageCache({
+      version: 1,
+      strings: ["", "anti-session", "gemini-3.7-flash-safety-le"],
+      databases: {
+        "/home/user/.gemini/antigravity/conversations/one.db": {
+          f: "one",
+          m: [[1026, null]],
+          c: [[ts + 1_000, 0, 1, 10, 0, 0, 5, 1, "anti-a", 1026, 2, 1, ["shared-generation"]]],
+        },
+        "/home/user/.gemini/antigravity/conversations/two.db": {
+          f: "two",
+          m: [],
+          c: [[ts, 2, 1, 20, 3, 0, 8, 2, "anti-b", 1026, 4, 2, ["shared-generation"]]],
+        },
+      },
+    });
+
+    expect(decoded?.files).toHaveLength(2);
+    const records = decoded!.files.flatMap((file) => file.records);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      provider: "antigravity",
+      timestampMs: ts,
+      model: "gemini-3.7-flash-safety-le",
+      rateModel: "gemini-3.7-flash",
+      sessionId: "anti-session",
+      dedupeKey: "anti-a",
+      totals: {
+        uncachedInputTokens: 20,
+        cachedInputTokens: 3,
+        cacheCreationTokens: 0,
+        outputTokens: 8,
+        reasoningTokens: 2,
+      },
+    });
+    expect(decoded?.sources).toEqual([
+      { provider: "antigravity", dir: "/home/user/.gemini/antigravity/conversations", volumeId: "" },
+    ]);
   });
 
   test("uses broad summary buckets only for providers missing from harvested scan caches", () => {

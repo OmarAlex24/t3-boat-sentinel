@@ -132,6 +132,7 @@ import {
   USAGE_MODEL_RATES_FILE_NAME,
   USAGE_SCAN_CACHE_FILE_NAME,
   UsageHarvestStore,
+  VM_USAGE_ANTIGRAVITY_CACHE_PATH,
   VM_USAGE_CURSOR_CACHE_PATH,
   VM_USAGE_MODEL_RATES_PATH,
   VM_USAGE_OPENCODE_CACHE_PATH,
@@ -139,6 +140,7 @@ import {
   buildMergedUsageSummary,
   canonicalUsageSummaryInput,
   chooseUsagePricing,
+  decodeAntigravityUsageCache,
   decodeCursorUsageCache,
   decodeOpenCodeUsageCache,
   decodeUsageScanCache,
@@ -8947,12 +8949,18 @@ export class HubServer {
         VM_USAGE_CURSOR_CACHE_PATH,
         join(tmp, "usage-cursor-account-cache.json"),
       );
-      const [hostId, scanText, ratesText, openCodeText, cursorText] = await Promise.all([
+      const antigravityPromise = this.downloadVmTextFile(
+        sandboxId,
+        VM_USAGE_ANTIGRAVITY_CACHE_PATH,
+        join(tmp, "usage-antigravity-cache.json"),
+      );
+      const [hostId, scanText, ratesText, openCodeText, cursorText, antigravityText] = await Promise.all([
         hostPromise,
         scanPromise,
         ratesPromise,
         openCodePromise,
         cursorPromise,
+        antigravityPromise,
       ]);
       const decodePart = <T>(text: string | null, decode: (document: unknown) => T | null): T | null => {
         if (!text) return null;
@@ -8966,6 +8974,7 @@ export class HubServer {
         decodePart(scanText, decodeUsageScanCache),
         decodePart(openCodeText, decodeOpenCodeUsageCache),
         decodePart(cursorText, decodeCursorUsageCache),
+        decodePart(antigravityText, decodeAntigravityUsageCache),
       ]);
       if (!scan) {
         console.warn(`[hub] usage harvest of ${sandboxId} has no decodable usage cache; keeping only its broad summary fallback`);
