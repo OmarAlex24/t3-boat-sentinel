@@ -387,6 +387,19 @@ export class ProviderSessionStore {
     return this.enabledInstances().filter((id) => this.storedFiles(id).length > 0);
   }
 
+  storedAccountEmail(instanceId: string): string | undefined {
+    if (!this.enabled.has(instanceId) || this.specKey(instanceId) !== "antigravity") return undefined;
+    const file = this.storedFiles(instanceId).find((f) => f.spec.name === "antigravity-oauth-token");
+    if (!file) return undefined;
+    try {
+      const parsed = JSON.parse(readFileSync(file.path, "utf8")) as { id_token_email?: unknown };
+      const email = parsed?.id_token_email;
+      return typeof email === "string" && email.trim() ? email.trim() : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Stored files of an instance; empty unless at least one is a credential (not only a companion). */
   private storedFiles(instanceId: string): Array<ResolvedFile & { path: string }> {
     const spec = this.specFor(instanceId);
