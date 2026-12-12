@@ -16,12 +16,14 @@ import {
 import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, effectiveSecretsMode, secretsModeStatus, type ProjectConfig, type SentinelConfig } from "./config.ts";
 import { requestOrigin } from "./hub-mcp-oauth.ts";
 import { isChildThreadRow, parkBlocker, vmCloseBlocker } from "./hub-park-guard.ts";
+import { withStoppedRunProjection } from "./hub-placeholder.ts";
 import { repositoryIdentityFor } from "./repository-identity.ts";
 import { clientIpFromRequest, rateLimitedResponse, type AuthRateLimiter } from "./security.ts";
 import {
   buildAutoProjectConfig,
   countsTowardHubLimit,
   normalizeProjectWorkdir,
+  type HubExpiredThreadRecord,
   type HubSandboxRecord,
   type HubThreadLinkOriginRecord,
   type StateStore,
@@ -200,6 +202,16 @@ export interface HubMcpBridge {
   anyRunningSandbox: () => HubSandboxRecord | undefined;
 }
 
+interface ProjectionReadBacking {
+  hubProjectId: string;
+  createdAt: string;
+  lastActiveAt: string;
+  sandbox: Record<string, unknown> | null;
+  pauseInterrupted: boolean;
+  pauseNoticeSandbox?: HubSandboxRecord;
+  expired?: HubExpiredThreadRecord;
+}
+
 export class HubMcpToolError extends Error {
   constructor(
     public readonly code: string,
@@ -355,7 +367,8 @@ const MCP_TOOLS = [
   },
   {
     name: "t3_thread_read",
-    description: "Read a thread's state, sandbox boot progress, messages or activity timeline, and recent runs.",
+    description:
+      "Read a thread's state, sandbox boot progress, messages or activity timeline, and recent runs. With includeExpired explicitly true, a retained expired thread's cached history is served read only when available.",
     inputSchema: {
       type: "object",
       properties: {
@@ -368,6 +381,7 @@ const MCP_TOOLS = [
         runLimit: { type: "number" },
         afterPosition: { type: "number" },
         beforePosition: { type: "number" },
+        includeExpired: { type: "boolean" },
       },
       required: ["threadId"],
     },
@@ -2500,6 +2514,66 @@ export class HubMcpHandler {
     };
   }
 
+  private projectionReadBacking(sb: HubSandboxRecord): ProjectionReadBacking {
+    return {
+      hubProjectId: sb.hubProjectId,
+      createdAt: sb.createdAt,
+      lastActiveAt: sb.lastActiveAt,
+      sandbox: this.sandboxMcpView(sb),
+      pauseInterrupted: sb.phase === "sleeping" && !this.bridge.getUpsizeProgress?.(sb.sandboxId),
+      pauseNoticeSandbox: sb,
+    };
+  }
+
+  private expiredProjectionBacking(record: HubExpiredThreadRecord): ProjectionReadBacking {
+    return {
+      hubProjectId: record.hubProjectId,
+      createdAt: record.parkedAt ?? record.expiredAt,
+      lastActiveAt: record.expiredAt,
+      sandbox: null,
+      pauseInterrupted: false,
+      expired: record,
+    };
+  }
+
+  private cachedExpiredProjection(threadId: string): { projection: Record<string, unknown>; record: HubExpiredThreadRecord } | null {
+    const hub = this.state.getHub();
+    const record = hub?.expiredThreads?.[threadId];
+    if (!hub || !record || record.threadId !== threadId) return null;
+    if (hub.projectIds[record.project] !== record.hubProjectId) return null;
+    if (this.state.getHubSandbox(record.sandboxId)) return null;
+
+    const projection = this.bridge.getCachedProjection?.(threadId);
+    if (!projection || typeof projection !== "object" || Array.isArray(projection)) return null;
+    const rawThread = projection.thread;
+    if (!rawThread || typeof rawThread !== "object" || Array.isArray(rawThread)) return null;
+    const thread = rawThread as Record<string, unknown>;
+    const projectionThreadId =
+      typeof thread.id === "string" ? thread.id : typeof thread.threadId === "string" ? thread.threadId : null;
+    if (projectionThreadId !== threadId || thread.projectId !== record.hubProjectId) return null;
+
+    const isMessage = (entry: unknown) => {
+      if (!entry || typeof entry !== "object") return false;
+      const message = entry as Record<string, unknown>;
+      return typeof message.threadId === "string" && typeof message.id === "string" && typeof message.role === "string";
+    };
+    const isTurnItem = (entry: unknown) => {
+      if (!entry || typeof entry !== "object") return false;
+      const item = entry as Record<string, unknown>;
+      return typeof item.threadId === "string" && typeof item.id === "string" && typeof item.type === "string";
+    };
+    const isVisibleTurnItem = (entry: unknown) =>
+      !!entry && typeof entry === "object" && isTurnItem((entry as Record<string, unknown>).item);
+    if (
+      !(Array.isArray(projection.messages) && projection.messages.some(isMessage)) &&
+      !(Array.isArray(projection.turnItems) && projection.turnItems.some(isTurnItem)) &&
+      !(Array.isArray(projection.visibleTurnItems) && projection.visibleTurnItems.some(isVisibleTurnItem))
+    ) {
+      return null;
+    }
+    return { projection: withStoppedRunProjection(projection), record };
+  }
+
   private async toolThreadRead(args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const threadId = requireString(args.threadId, "threadId");
     const view = args.view === "activity" ? "activity" : "messages";
@@ -2527,14 +2601,14 @@ export class HubMcpHandler {
     if (sb && sb.phase === "running") {
       const res = await this.bridge.callVmUnary(sb.sandboxId, "orchestration.getThreadProjection", { threadId }, 12_000);
       if (res._tag === "Success" && res.value && typeof res.value === "object") {
-        return this.mapProjectionToThreadRead(res.value as Record<string, unknown>, sb, readOpts);
+        return this.mapProjectionToThreadRead(res.value as Record<string, unknown>, this.projectionReadBacking(sb), readOpts);
       }
       if (pending && pending.phase !== "error") {
         return this.buildPendingReadResult(pending);
       }
       const cached = this.bridge.getCachedProjection?.(threadId);
       if (cached) {
-        return this.mapProjectionToThreadRead(cached, sb, readOpts);
+        return this.mapProjectionToThreadRead(cached, this.projectionReadBacking(sb), readOpts);
       }
       const shell = this.bridge.getThreadShell(threadId);
       if (shell) {
@@ -2546,10 +2620,17 @@ export class HubMcpHandler {
     if (sb && sb.phase === "sleeping") {
       const cached = this.bridge.getCachedProjection?.(threadId);
       if (cached) {
-        return this.mapProjectionToThreadRead(cached, sb, readOpts);
+        return this.mapProjectionToThreadRead(cached, this.projectionReadBacking(sb), readOpts);
       }
       const shell = this.bridge.getThreadShell(threadId);
       return this.buildFallbackShellReadResult(threadId, shell, sb, readOpts);
+    }
+
+    if (args.includeExpired === true) {
+      const expired = this.cachedExpiredProjection(threadId);
+      if (expired) {
+        return this.mapProjectionToThreadRead(expired.projection, this.expiredProjectionBacking(expired.record), readOpts);
+      }
     }
 
     const destroyed = this.destroyedThreads.get(threadId);
@@ -2565,7 +2646,7 @@ export class HubMcpHandler {
 
   private mapProjectionToThreadRead(
     projection: Record<string, unknown>,
-    sb: HubSandboxRecord,
+    backing: ProjectionReadBacking,
     opts: {
       view: "messages" | "activity";
       limit: number;
@@ -2600,7 +2681,7 @@ export class HubMcpHandler {
     const pendingRequests = rawRequests.filter((r) => r && r.status === "pending");
     const pendingUserInput = pendingRequests.filter((r) => r.kind === "user_input");
     const { pullRequests, linkedPullRequest, openPullRequestCount } = extractPullRequests(
-      sb.hubProjectId,
+      backing.hubProjectId,
       projection,
       rawThread,
     );
@@ -2622,19 +2703,15 @@ export class HubMcpHandler {
       status = latestRun.status;
     }
     const latestRunId = latestRun ? String(latestRun.id ?? latestRun.runId ?? "") || null : null;
-    const pausedMidRun =
-      sb.phase === "sleeping" &&
-      !this.bridge.getUpsizeProgress?.(sb.sandboxId) &&
-      latestRun !== undefined &&
-      this.runStoppedByPause(latestRun.status);
+    const pausedMidRun = backing.pauseInterrupted && latestRun !== undefined && this.runStoppedByPause(latestRun.status);
     if (pausedMidRun) status = "interrupted";
 
     const threadModelSel = normalizeModelSelection(rawThread.modelSelection);
     const threadProviderId =
       validProviderSlug(threadModelSel?.instanceId ?? rawThread.providerInstanceId) ?? DEFAULT_PROVIDER_INSTANCE_ID;
     const threadModel = threadModelSel?.model ?? DEFAULT_MODEL_SLUG;
-    const threadCreatedAt = validIsoDateTime(rawThread.createdAt, sb.createdAt ?? now);
-    const threadUpdatedAt = validIsoDateTime(rawThread.updatedAt ?? rawThread.createdAt, sb.lastActiveAt ?? threadCreatedAt);
+    const threadCreatedAt = validIsoDateTime(rawThread.createdAt, backing.createdAt);
+    const threadUpdatedAt = validIsoDateTime(rawThread.updatedAt ?? rawThread.createdAt, backing.lastActiveAt);
 
     // Map providerTurns by attemptId for executedModel
     const executedModelByAttempt = new Map<string, string>();
@@ -2778,8 +2855,8 @@ export class HubMcpHandler {
       }
     }
 
-    if (pausedMidRun && latestRunId && opts.itemId === null) {
-      const notice = this.syntheticPauseNotice(threadId, sb, latestRunId);
+    if (pausedMidRun && latestRunId && opts.itemId === null && backing.pauseNoticeSandbox) {
+      const notice = this.syntheticPauseNotice(threadId, backing.pauseNoticeSandbox, latestRunId);
       if (notice && !fullTimeline.some((entry) => entry.itemId === notice.itemId)) {
         fullTimeline.push(notice as unknown as TimelineEntry);
       }
@@ -2926,7 +3003,7 @@ export class HubMcpHandler {
     return {
       thread: {
         threadId,
-        projectId: sb.hubProjectId,
+        projectId: backing.hubProjectId,
         title: String(rawThread.title ?? "Untitled thread"),
         link: this.threadLink(threadId),
         createdBy: validActor(rawThread.createdBy, "user"),
@@ -2962,8 +3039,20 @@ export class HubMcpHandler {
         pendingBackgroundTasks: Array.isArray(rawThread.pendingBackgroundTasks) ? rawThread.pendingBackgroundTasks : [],
         createdAt: threadCreatedAt,
         updatedAt: threadUpdatedAt,
-        sandbox: this.sandboxMcpView(sb),
+        ...(backing.expired ? { readOnly: true } : {}),
+        sandbox: backing.sandbox,
       },
+      ...(backing.expired
+        ? {
+            readOnly: true,
+            expired: {
+              reason: backing.expired.reason,
+              expiredAt: backing.expired.expiredAt,
+              parkedAt: backing.expired.parkedAt,
+              ...(backing.expired.ttlHours !== undefined ? { ttlHours: backing.expired.ttlHours } : {}),
+            },
+          }
+        : {}),
       items: page,
       recentRuns,
       nextPosition,

@@ -4748,6 +4748,206 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(handle2.state.getHub()?.expiredThreads?.["thread-p"]).toBeUndefined();
     });
 
+    test("t3_thread_read includeExpired serves an expired chat's cached history read only", async () => {
+      const { boat, handle, cfg, vm, sandboxId } = await parkedChat("park-expired-mcp");
+      handle.state.updateHubSandbox(sandboxId, (s) => {
+        s.sleepingSince = new Date(Date.now() - 48 * 3600_000 - 60_000).toISOString();
+      });
+      expect(await handle.hub!.expireParkedSandboxes()).toBe(1);
+      expect(boat.deleted).toEqual([sandboxId]);
+      const seenAfterExpire = vm.seenMethods.length;
+
+      const withoutFlag = await mcpTool(handle, cfg, "history", "t3_thread_read", { threadId: "thread-p" });
+      expect(withoutFlag.result.isError).toBe(true);
+      expect(withoutFlag.result.structuredContent).toMatchObject({ code: "sandbox_destroyed" });
+      const explicitFalse = await mcpTool(handle, cfg, "history", "t3_thread_read", { threadId: "thread-p", includeExpired: false });
+      expect(explicitFalse.result.isError).toBe(true);
+      expect(explicitFalse.result.structuredContent).toMatchObject({ code: "sandbox_destroyed" });
+      const nonBoolean = await mcpTool(handle, cfg, "history", "t3_thread_read", { threadId: "thread-p", includeExpired: "true" });
+      expect(nonBoolean.result.isError).toBe(true);
+      expect(nonBoolean.result.structuredContent).toMatchObject({ code: "sandbox_destroyed" });
+
+      const read = await mcpTool(handle, cfg, "history", "t3_thread_read", {
+        threadId: "thread-p",
+        includeExpired: true,
+        view: "messages",
+        limit: 10,
+      });
+      expect(read.result.isError).toBeUndefined();
+      const data = read.result.structuredContent;
+      expect(data.thread).toMatchObject({
+        threadId: "thread-p",
+        projectId: hubProjectIdOf(handle),
+        readOnly: true,
+        sandbox: null,
+      });
+      expect(data.readOnly).toBe(true);
+      expect(data.expired).toMatchObject({ reason: "parked-ttl", ttlHours: 48 });
+      if (t3Contracts?.exported("OrchestratorMcpThreadReadResult")) {
+        const decoded = t3Contracts.decodeWith("OrchestratorMcpThreadReadResult", data);
+        expect(decoded.error ?? "").toBe("");
+      }
+      const messageItem = (data.items as Array<Record<string, unknown>>).find((item) => item.text === "What we said before");
+      expect(messageItem).toBeDefined();
+
+      const truncated = await mcpTool(handle, cfg, "history", "t3_thread_read", {
+        threadId: "thread-p",
+        includeExpired: true,
+        view: "messages",
+        limit: 1,
+        maxCharsPerItem: 5,
+      });
+      expect(truncated.result.isError).toBeUndefined();
+      const truncatedItem = (truncated.result.structuredContent.items as Array<Record<string, unknown>>)[0];
+      expect(truncatedItem).toMatchObject({ itemId: messageItem!.itemId, text: "What ", textTruncated: true, nextTextOffset: 5 });
+      const continued = await mcpTool(handle, cfg, "history", "t3_thread_read", {
+        threadId: "thread-p",
+        includeExpired: true,
+        itemId: String(messageItem!.itemId),
+        textOffset: 5,
+      });
+      expect(continued.result.isError).toBeUndefined();
+      expect((continued.result.structuredContent.items as Array<Record<string, unknown>>)[0]).toMatchObject({ text: "we said before" });
+
+      const activity = await mcpTool(handle, cfg, "history", "t3_thread_read", {
+        threadId: "thread-p",
+        includeExpired: true,
+        view: "activity",
+        limit: 10,
+      });
+      expect(activity.result.isError).toBeUndefined();
+      expect((activity.result.structuredContent.items as Array<{ text?: string }>).some((item) => item.text === "What we said before")).toBe(true);
+
+      const readerProbe = await mcpTool(handle, cfg, "reader", "t3_environment_read", {});
+      handle.state.updateHub((h) => {
+        const c = h.clients.find((x) => x.label === "reader");
+        if (c) c.access = "read-only";
+      });
+      const readerRead = await mcpTool(handle, cfg, "reader", "t3_thread_read", { threadId: "thread-p", includeExpired: true }, readerProbe.token);
+      expect(readerRead.result.isError).toBeUndefined();
+      expect(readerRead.result.structuredContent.thread).toMatchObject({ readOnly: true, sandbox: null });
+
+      expect(boat.resumed).toEqual([]);
+      expect(vm.seenMethods.slice(seenAfterExpire).some((m) => m.tag === "orchestration.getThreadProjection")).toBe(false);
+
+      const send = await mcpTool(handle, cfg, "history", "t3_thread_send", { threadId: "thread-p", message: "Again" });
+      expect(send.result.isError).toBe(true);
+      expect(send.result.structuredContent).toMatchObject({ code: "sandbox_destroyed" });
+      expect(boat.resumed).toEqual([]);
+    });
+
+    test("t3_thread_read includeExpired requires the expired record and its matching non-empty cache", async () => {
+      const { boat, handle, cfg, sandboxId, dir } = await parkedChat("park-expired-cache-guard");
+      handle.state.updateHubSandbox(sandboxId, (s) => {
+        s.sleepingSince = new Date(Date.now() - 48 * 3600_000 - 60_000).toISOString();
+      });
+      expect(await handle.hub!.expireParkedSandboxes()).toBe(1);
+      expect(boat.deleted).toEqual([sandboxId]);
+
+      handle.stop();
+      const handle2 = createSentinelServer(cfg, boat, { startBackgroundLoops: false });
+      cleanups.push(() => handle2.stop());
+      const withoutFlag = await mcpTool(handle2, cfg, "history-guard", "t3_thread_read", { threadId: "thread-p" });
+      expect(withoutFlag.result.isError).toBe(true);
+      expect(withoutFlag.result.structuredContent).toMatchObject({ code: "thread_not_found" });
+
+      const readExpired = () => mcpTool(handle2, cfg, "history-guard", "t3_thread_read", { threadId: "thread-p", includeExpired: true });
+      const expectReadError = async () => {
+        const res = await readExpired();
+        expect(res.result.isError).toBe(true);
+        expect(res.result.structuredContent).toMatchObject({ code: "thread_not_found" });
+      };
+      const first = await readExpired();
+      expect(first.result.isError).toBeUndefined();
+      expect(first.result.structuredContent.thread).toMatchObject({ readOnly: true, sandbox: null });
+
+      const expiredRecord = handle2.state.getHub()?.expiredThreads?.["thread-p"];
+      if (!expiredRecord) throw new Error("missing expired thread record");
+      const cacheFile = join(dir, "hub-thread-cache", "thread-p.json");
+      const validCacheText = readFileSync(cacheFile, "utf8");
+      const validProjection = JSON.parse(validCacheText) as Record<string, unknown>;
+      const validThread = (validProjection.thread ?? {}) as Record<string, unknown>;
+      const memoryCache = (handle2.hub as unknown as { projectionCache: Map<string, Record<string, unknown>> }).projectionCache;
+
+      rmSync(cacheFile, { force: true });
+      memoryCache.delete("thread-p");
+      await expectReadError();
+
+      writeFileSync(
+        cacheFile,
+        JSON.stringify({ ...validProjection, thread: { ...validThread, projectId: "another-environment-project" } }),
+        { mode: 0o600 },
+      );
+      memoryCache.delete("thread-p");
+      await expectReadError();
+
+      writeFileSync(
+        cacheFile,
+        JSON.stringify({ ...validProjection, thread: { ...validThread, id: "thread-from-another-environment" } }),
+        { mode: 0o600 },
+      );
+      memoryCache.delete("thread-p");
+      await expectReadError();
+
+      writeFileSync(
+        cacheFile,
+        JSON.stringify({ ...validProjection, messages: [], turnItems: [], visibleTurnItems: [] }),
+        { mode: 0o600 },
+      );
+      memoryCache.delete("thread-p");
+      await expectReadError();
+
+      writeFileSync(
+        cacheFile,
+        JSON.stringify({ ...validProjection, messages: [{}], turnItems: [{}], visibleTurnItems: [{ item: {} }] }),
+        { mode: 0o600 },
+      );
+      memoryCache.delete("thread-p");
+      await expectReadError();
+
+      writeFileSync(cacheFile, validCacheText, { mode: 0o600 });
+      memoryCache.delete("thread-p");
+      handle2.state.updateHub((h) => {
+        const { "thread-p": _gone, ...rest } = h.expiredThreads ?? {};
+        if (Object.keys(rest).length > 0) h.expiredThreads = rest;
+        else delete h.expiredThreads;
+      });
+      await expectReadError();
+
+      handle2.state.updateHub((h) => {
+        h.expiredThreads = { ...(h.expiredThreads ?? {}), "thread-p": expiredRecord };
+      });
+      memoryCache.delete("thread-p");
+      const restored = await readExpired();
+      expect(restored.result.isError).toBeUndefined();
+      expect(restored.result.structuredContent.thread).toMatchObject({ readOnly: true, sandbox: null });
+
+      const now = new Date().toISOString();
+      writeFileSync(
+        cacheFile,
+        JSON.stringify({
+          ...validProjection,
+          thread: { ...validThread, status: "running", activeRunId: "run-deleted-vm", activityRunStatus: "running", updatedAt: now },
+          runs: [{ id: "run-deleted-vm", ordinal: 1, status: "running", requestedAt: now, startedAt: now, completedAt: null }],
+        }),
+        { mode: 0o600 },
+      );
+      memoryCache.delete("thread-p");
+      const stopped = await readExpired();
+      expect(stopped.result.isError).toBeUndefined();
+      expect(stopped.result.structuredContent.thread).toMatchObject({ status: "interrupted", activeRunId: null, readOnly: true, sandbox: null });
+      expect((stopped.result.structuredContent.recentRuns as Array<Record<string, unknown>>)[0]).toMatchObject({ status: "interrupted" });
+
+      const client2: HubClient = await connectHubClient(handle2, cfg);
+      dispatch(client2, "archive-expired", "thread-p", "thread.archive");
+      expect(exitOf(await exitFrame(client2, "archive-expired"))._tag).toBe("Success");
+      expect(handle2.state.getHub()?.expiredThreads?.["thread-p"]).toBeUndefined();
+      expect(existsSync(cacheFile)).toBe(false);
+      memoryCache.delete("thread-p");
+      await expectReadError();
+      expect(boat.resumed).toEqual([]);
+    });
+
     test("custom boat.parkedTtlHours controls when parked VMs expire and formats the notice", async () => {
       const { boat, handle, client, sandboxId } = await parkedChat("park-custom-ttl", { parkedTtlHours: 12 });
       handle.state.updateHubSandbox(sandboxId, (s) => {
