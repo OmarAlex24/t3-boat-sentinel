@@ -380,6 +380,61 @@ describe("multi-environment config", () => {
     expect(resolved[1].config.hub?.maxSandboxes).toBe(7);
   });
 
+  function projectRoutes(routes: string) {
+    return baseYaml(validEnvironments.replace("    host: instabox.example.com", `    host: instabox.example.com
+    projectGitProfiles: ${routes}`)).replace("projects: {}", `klav: { mode: proxy, issuerAgent: issuer }
+projects:
+  app: { repo: https://github.com/org/app, snapshot: app, workdir: /home/user/app, klav: { profiles: [build], ttl: 1h } }
+  other: { repo: https://github.com/org/other, snapshot: other, workdir: /home/user/other }`);
+  }
+
+  test("project Git routing only changes the selected environment and keeps snapshot and Klav settings", () => {
+    const config = loadConfig(writeYaml(projectRoutes("{ app: github-git }")));
+    const [boat, instabox] = resolveEnvironmentConfigs(config);
+    expect(instabox.config.projects.app.klav).toEqual({ profiles: ["build"], ttl: "1h", gitProfile: "github-git" });
+    expect(instabox.config.projects.app.snapshot).toBe(namespacedProjectSnapshotName("instabox", "app", "app"));
+    expect(instabox.config.projects.other.klav).toBeUndefined();
+    expect(boat.config.projects.app.klav).toEqual({ profiles: ["build"], ttl: "1h" });
+    expect(config.projects.app.klav).toEqual(boat.config.projects.app.klav);
+    const defaultOverride = loadConfig(writeYaml(
+      projectRoutes("{ app: github-git }").replace("    default: true\n", "").replace("    host: instabox", "    default: true\n    host: instabox"),
+    ));
+    const [secondary, primary] = resolveEnvironmentConfigs(defaultOverride);
+    expect(secondary.config.projects.app.klav?.gitProfile).toBeUndefined();
+    expect(primary.config.projects.app.klav?.gitProfile).toBe("github-git");
+    expect(defaultOverride.projects.app.klav?.gitProfile).toBeUndefined();
+  });
+
+  test("project Git routing honors custom hosts and takes precedence over inherited routes", () => {
+    const yaml = projectRoutes("{ app: team-git }")
+      .replace("issuerAgent: issuer", "gitHosts: [git.example.org]")
+      .replace("github.com/org/app", "git.example.org/org/app");
+    expect(loadConfig(writeYaml(yaml)).klav?.gitHosts).toEqual(["git.example.org"]);
+    const [boat, instabox] = resolveEnvironmentConfigs(loadConfig(writeYaml(yaml.replace("profiles: [build]", "gitProfile: default-git"))));
+    expect(boat.config.projects.app.klav?.gitProfile).toBe("default-git");
+    expect(instabox.config.projects.app.klav?.gitProfile).toBe("team-git");
+  });
+
+  test("project Git routing never grants an inherited profile to a different repository with the same name", () => {
+    const [, { config }] = resolveEnvironmentConfigs(loadConfig(writeYaml(projectRoutes("{ app: github-git }"))));
+    const store = new StateStore(tempDir(), config, { projectSnapshotNamespace: "instabox" });
+    store.addDynamicProject("app", config.projects.other);
+    expect(store.getAllProjects(config).app.klav).toBeUndefined();
+    store.removeDynamicProject("app");
+    expect(store.getAllProjects(config).app.klav?.gitProfile).toBe("github-git");
+  });
+
+  test("project Git routing rejects invalid profiles, projects, modes and remotes at config load", () => {
+    const load = (yaml: string) => () => loadConfig(writeYaml(yaml));
+    const yaml = projectRoutes("{ app: github-git }");
+    expect(load(projectRoutes("[]"))).toThrow(/projectGitProfiles/);
+    expect(load(projectRoutes("{ absent: github-git }"))).toThrow(/absent/);
+    expect(load(projectRoutes("{ app: bad/profile }"))).toThrow(/profile name/);
+    expect(load(yaml.replace("klav: { mode: proxy, issuerAgent: issuer }", "").replace(", klav: { profiles: [build], ttl: 1h }", ""))).toThrow(/proxy mode/);
+    expect(load(yaml.replace("github.com/org/app", "other.example.com/org/app"))).toThrow(/HTTPS URL/);
+    expect(load(yaml.replace("https://github.com/org/app", "git@github.com:org/app"))).toThrow(/HTTPS URL/);
+  });
+
   test("a singleton config resolves as exactly the legacy root environment", () => {
     const config = loadConfig(writeYaml(baseYaml("provider: { type: boat }\n")));
     const resolved = resolveEnvironmentConfigs(config);
