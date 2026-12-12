@@ -168,6 +168,28 @@ describe("dashboard environment switcher (DOM)", () => {
     expect(html).not.toMatch(/onclick="(bake|removeProject|act|pair)\(/);
   });
 
+  test("displays partial usage and scopes the Git profile to the selected environment", async () => {
+    const ui = await mountDashboard(await renderedHtml(), "http://ctrl.example.com/", scriptedBackend(ENVS, {
+      "/api/status": call => {
+        const status = statusFor(envOf(call) ?? "boat");
+        Object.assign(status.hub.sandboxes[0], { usage: { source: "turns", devin: true } });
+        return { body: { ...status, gitProxy: { defaultProfile: "org" } } };
+      },
+    }));
+    await until(() => ui.activeTab() === "boat");
+    expect(ui.$("#hub")!.textContent).toContain("Saved turns");
+    expect(ui.$("#hub")!.textContent).toContain("Devin");
+    const input = ui.$("#repoGitProfile") as unknown as HTMLInputElement;
+    input.value = "first";
+    ui.tab("instabox")!.click();
+    await until(() => ui.$("#hub")!.textContent!.includes("InstaBox Hub"));
+    expect(input.value).toBe("");
+    input.value = "github-git";
+    (ui.$("#repoInput") as unknown as HTMLInputElement).value = "acme/app";
+    await ui.page().addRepo();
+    expect(ui.calls.find(c => c.path === "/api/projects")?.body).toMatchObject({ env: "instabox", klavGitProfile: "github-git" });
+  });
+
   test("single environment keeps the switcher hidden and sends no env on actions", async () => {
     const single = [{ ...ENVS[0], id: "default", label: "Default" }];
     const ui = await mountDashboard(await renderedHtml(), "http://ctrl.example.com/", scriptedBackend(single));

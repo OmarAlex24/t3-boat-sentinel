@@ -148,6 +148,7 @@ import {
   mergeUsageScanData,
   namespaceUsagePartForSandbox,
   usagePartFromHarvest,
+  usageFromProjections,
   validateUsageSummaryInput,
   type UsageHarvest,
   type UsagePricing,
@@ -1130,8 +1131,8 @@ function parkSleepReason(request: HubParkRequest): string {
   return request.trigger.startsWith("MCP t3_thread_organize") ? MCP_SETTLED_PARK_SLEEP_REASON : SETTLED_PARK_SLEEP_REASON;
 }
 
-interface HubParkedState {
-  parkedAt: string;
+interface HubSleepState {
+  parkedAt: string | null;
   sleepingSince: string | null;
   sleepReason: string | null;
 }
@@ -1479,6 +1480,7 @@ export class HubServer {
         sleepSandbox: (sandboxId, reason) => this.sleepHubSandbox(sandboxId, reason ? { reason } : {}),
         parkSandbox: (sandboxId, request) => this.parkHubSandbox(sandboxId, request),
         getUpsizeProgress: (sandboxId) => this.upsizeProgress.get(sandboxId),
+        getUsageStatus: (sb) => this.usageStatus(sb),
         getVmHealth: (sandboxId) => this.vmHealthStatus(sandboxId),
         readVmThreads: async (sandboxId) => {
           const sb = this.state.getHubSandbox(sandboxId);
@@ -1537,6 +1539,16 @@ export class HubServer {
     if (config.hub) {
       this.state.ensureHub(config.hub.label, Object.keys(this.state.getAllProjects(config)));
       this.restoreLiveSandboxes();
+      const missing = new Map<string, string[]>();
+      for (const { sandboxId, threadId } of Object.values(this.state.getHub()?.expiredThreads ?? {})) {
+        const ids = missing.get(sandboxId) ?? [];
+        ids.push(threadId);
+        missing.set(sandboxId, ids);
+      }
+      for (const sb of this.state.listHubSandboxes()) {
+        if (sb.phase === "sleeping") missing.set(sb.sandboxId, sb.threadIds);
+      }
+      for (const [id, ids] of missing) this.recoverCachedUsage(id, ids);
       // Before the launches and deliveries they resume: their messages' uploads come back first
       this.restoreStagedAttachments();
       this.restorePendingLaunches();
@@ -1551,6 +1563,7 @@ export class HubServer {
 
   /** Non-null reason when the Hub is mid-spawn or mid-wake (used to defer automatic Sentinel self-updates). */
   hasInFlightActivity(): string | null {
+    if (this.usageBackfillPromise) return "Hub usage backfill in progress";
     if (this.inFlightSpawns.size > 0) return `${this.inFlightSpawns.size} Hub VM spawn(s) in flight`;
     if (this.inFlightWakes.size > 0) return `${this.inFlightWakes.size} Hub VM wake(s) in flight`;
     if (this.destroyingSandboxes.size > 0) return `${this.destroyingSandboxes.size} Hub VM teardown(s) in flight`;
@@ -1615,6 +1628,32 @@ export class HubServer {
       const title = this.threadShells.get(threadId)?.title;
       return typeof title === "string" ? title : null;
     });
+  }
+
+  /** No VM wake, projection edits or additional cache of full conversations. A native scan replaces the fallback. */
+  private recoverCachedUsage(sandboxId: string, threadIds: string[]): void {
+    if (this.usageStore.load(sandboxId)) return;
+    try {
+      const recovered = usageFromProjections(sandboxId, threadIds.map(id => this.readProjectionCache(id, false)));
+      if (recovered) this.usageStore.save(recovered);
+    } catch (err) {
+      console.warn(`[hub] usage recovery of ${sandboxId} failed: ${redactForLog(err)}`);
+    }
+  }
+
+  usageStatus(sb: HubSandboxRecord) {
+    const saved = this.usageStore.load(sb.sandboxId);
+    const hasRecords = saved?.scan?.files.some(file => file.records.length) || saved?.summary?.buckets.length;
+    const devin = sb.threadIds.some(id => {
+      const instance = this.threadShells.get(id)?.providerInstanceId;
+      return typeof instance === "string" && this.lifecycle.providerSessions.isDevinAcpInstance(instance);
+    });
+    return {
+      source: saved?.fromTurns ? "turns" : hasRecords ? "scan" : saved ? "empty" : "missing",
+      savedAt: saved?.harvestedAt ?? null,
+      devin,
+      needsAccess: Boolean(saved?.summary?.accessRequests?.length),
+    };
   }
 
   private restoreLiveSandboxes(): void {
@@ -1701,6 +1740,14 @@ export class HubServer {
   }
 
   private setThreadShell(threadId: string, row: Record<string, unknown>): void {
+    const previous = this.threadShells.get(threadId);
+    const sandboxId = this.threadToSandbox.get(threadId);
+    if (
+      sandboxId && previous && isLiveThreadRow(previous) && !isLiveThreadRow(row) &&
+      !this.vmHealthBusy(sandboxId) && this.state.getHubSandbox(sandboxId)?.phase === "running"
+    ) {
+      this.scheduleUsageHarvest(sandboxId, "turn");
+    }
     this.threadShells.set(threadId, row);
     this.shellStore.save(threadId, row);
     this.mcp.notifyThreadChanged(threadId);
@@ -5383,32 +5430,36 @@ export class HubServer {
     return bridge.readShellThreads(this.parkCheckTimeoutMs);
   }
 
-  private async restoreParkedSandboxAfterBackfill(sandboxId: string, parkedState: HubParkedState): Promise<boolean> {
+  private async restoreSleepAfterBackfill(sandboxId: string, sleepState: HubSleepState): Promise<boolean> {
     const current = this.state.getHubSandbox(sandboxId);
     if (!current || this.destroyingSandboxes.has(sandboxId)) return false;
+    if (current.phase === "running" && current.threadIds.some(id => {
+      const row = this.threadShells.get(id);
+      return row && isLiveThreadRow(row);
+    })) return false;
     if (current.phase === "running" || (current.phase === "sleeping" && current.wakeFailure?.vmPaused === false)) {
       await this.inFlightWakes.get(sandboxId)?.catch(() => {});
       try {
-        await this.sleepHubSandbox(sandboxId, { restoreParkedState: parkedState });
+        await this.sleepHubSandbox(sandboxId, { restoreSleepState: sleepState });
       } catch (err) {
-        console.warn(`[hub] could not restore parked sandbox ${sandboxId} after usage backfill: ${redactForLog(err)}`);
+        console.warn(`[hub] could not restore sleeping sandbox ${sandboxId} after usage backfill: ${redactForLog(err)}`);
         return false;
       }
     }
     const after = this.state.getHubSandbox(sandboxId);
     if (after?.phase !== "sleeping") return false;
     this.state.updateHubSandbox(sandboxId, (s) => {
-      s.parkedAt = parkedState.parkedAt;
-      s.sleepingSince = parkedState.sleepingSince;
-      s.sleepReason = parkedState.sleepReason;
+      s.parkedAt = sleepState.parkedAt;
+      s.sleepingSince = sleepState.sleepingSince;
+      s.sleepReason = sleepState.sleepReason;
     });
     const restored = this.state.getHubSandbox(sandboxId);
     const ok =
       restored?.phase === "sleeping" &&
       restored.wakeFailure?.vmPaused !== false &&
-      restored.parkedAt === parkedState.parkedAt &&
-      restored.sleepingSince === parkedState.sleepingSince &&
-      (restored.sleepReason ?? null) === parkedState.sleepReason;
+      restored.parkedAt === sleepState.parkedAt &&
+      restored.sleepingSince === sleepState.sleepingSince &&
+      (restored.sleepReason ?? null) === sleepState.sleepReason;
     if (ok) {
       this.unparkedAt.delete(sandboxId);
       this.pushSleepingSandboxViews(sandboxId);
@@ -5417,29 +5468,30 @@ export class HubServer {
   }
 
   /**
-   * Manual parked-VM usage backfill: wake each parked VM, replace its harvest, then restore the exact
-   * park state it had before the wake. Runs sequentially because every temporary wake consumes a normal
-   * Hub capacity slot.
+   * Refresh parked VMs and fill idle sleepers missing a scan. Restore the prior sleep state.
+   * Each temporary wake consumes a Hub capacity slot, so process them sequentially.
    */
-  async backfillParkedUsage(): Promise<HubUsageBackfillResult> {
+  async backfillSleepingUsage(): Promise<HubUsageBackfillResult> {
     if (this.usageBackfillPromise) return this.usageBackfillPromise;
     const task = (async (): Promise<HubUsageBackfillResult> => {
-      const targets = this.liveParkedSandboxes();
+      const targets = this.state.listHubSandboxes().filter(sb =>
+        sb.phase === "sleeping" && (sb.parkedAt || !this.usageStore.load(sb.sandboxId)),
+      );
       const results: HubUsageBackfillResult["results"] = [];
       for (const target of targets) {
         const sandboxId = target.sandboxId;
         let harvested = false;
         let reparked = false;
         let error: string | null = null;
-        let parkedState: HubParkedState | null = null;
+        let sleepState: HubSleepState | null = null;
         try {
           const current = this.state.getHubSandbox(sandboxId);
-          if (!current || current.phase !== "sleeping" || !current.parkedAt) {
+          if (!current || current.phase !== "sleeping" || this.vmHealthBusy(sandboxId)) {
             results.push({ sandboxId, harvested, reparked: true, error: null });
             continue;
           }
-          parkedState = {
-            parkedAt: current.parkedAt,
+          sleepState = {
+            parkedAt: current.parkedAt ?? null,
             sleepingSince: current.sleepingSince,
             sleepReason: current.sleepReason ?? null,
           };
@@ -5447,16 +5499,16 @@ export class HubServer {
           harvested = await this.harvestHubSandboxUsage(sandboxId);
           const afterHarvest = this.state.getHubSandbox(sandboxId);
           if (afterHarvest && (afterHarvest.phase === "running" || afterHarvest.phase === "sleeping")) {
-            reparked = await this.restoreParkedSandboxAfterBackfill(sandboxId, parkedState);
+            reparked = await this.restoreSleepAfterBackfill(sandboxId, sleepState);
           }
           if (!harvested) error = "usage harvest did not complete";
-          if (!reparked) error = error ? `${error}; VM was not re-parked` : "VM was not re-parked";
+          if (!reparked) error = error ? `${error}; VM was not returned to sleep` : "VM was not returned to sleep";
         } catch (err) {
           error = redactForLog(err);
-          if (parkedState) {
+          if (sleepState) {
             // Best effort: never leave a VM running only because the harvest or park step failed.
-            reparked = await this.restoreParkedSandboxAfterBackfill(sandboxId, parkedState).catch(() => false);
-            if (!reparked) error = `${error}; VM was not re-parked`;
+            reparked = await this.restoreSleepAfterBackfill(sandboxId, sleepState).catch(() => false);
+            if (!reparked) error = `${error}; VM was not returned to sleep`;
           }
         }
         results.push({ sandboxId, harvested, reparked, error });
@@ -5827,14 +5879,14 @@ export class HubServer {
     return join(this.config.stateDir, "hub-thread-cache", `${encodeURIComponent(threadId)}.json`);
   }
 
-  private readProjectionCache(threadId: string): Record<string, unknown> | null {
+  private readProjectionCache(threadId: string, cache = true): Record<string, unknown> | null {
     const hit = this.projectionCache.get(threadId);
     if (hit) return hit;
     const file = this.projectionCacheFile(threadId);
     if (!existsSync(file)) return null;
     try {
       const projection = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-      this.projectionCache.set(threadId, projection);
+      if (cache) this.projectionCache.set(threadId, projection);
       return projection;
     } catch {
       return null;
@@ -7524,7 +7576,7 @@ export class HubServer {
 
   async sleepHubSandbox(
     sandboxId: string,
-    opts: { park?: HubParkRequest; reason?: string; restoreParkedState?: HubParkedState } = {},
+    opts: { park?: HubParkRequest; reason?: string; restoreSleepState?: HubSleepState } = {},
   ): Promise<void> {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb) return;
@@ -7539,7 +7591,7 @@ export class HubServer {
     if (this.inFlightWakes.has(sandboxId)) return;
     const existing = this.inFlightSleeps.get(sandboxId);
     if (existing) return existing;
-    const promise = this.doSleepHubSandbox(sandboxId, opts.park ?? null, opts.reason, opts.restoreParkedState ?? null).finally(() => {
+    const promise = this.doSleepHubSandbox(sandboxId, opts.park ?? null, opts.reason, opts.restoreSleepState ?? null).finally(() => {
       this.inFlightSleeps.delete(sandboxId);
       const after = this.state.getHubSandbox(sandboxId);
       if (after?.phase === "running") {
@@ -7556,14 +7608,14 @@ export class HubServer {
     sandboxId: string,
     park: HubParkRequest | null,
     reason?: string,
-    restoreParkedState: HubParkedState | null = null,
+    restoreSleepState: HubSleepState | null = null,
   ): Promise<void> {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb || sb.phase !== "running" || !this.boat.pause) return;
-    const resolvedReason = restoreParkedState
-      ? restoreParkedState.sleepReason
+    const resolvedReason = restoreSleepState
+      ? restoreSleepState.sleepReason
       : (reason ?? (park ? parkSleepReason(park) : IDLE_SLEEP_REASON));
-    if (!park && !restoreParkedState) console.log(`[hub] pausing idle sandbox ${sandboxId} (${sb.project})`);
+    if (!park && !restoreSleepState) console.log(`[hub] pausing idle sandbox ${sandboxId} (${sb.project})`);
     if (park) {
       // Checked before caching every chat's history (a refused park should cost little)...
       const early = this.parkRefusal(sb, park, await this.readVmThreadRows(sandboxId));
@@ -7575,7 +7627,7 @@ export class HubServer {
     // Usage records live only inside the VM. Let a final harvest overlap the thread/session capture
     // below whenever this VM already has a bridge; do not open one merely for the opportunistic scan.
     // Parked VMs may never wake again, and destroy-time harvest is the last retry.
-    if (park || this.bridges.get(sandboxId)?.isOpen()) {
+    if (!restoreSleepState && (park || this.bridges.get(sandboxId)?.isOpen())) {
       this.scheduleUsageHarvest(sandboxId, park ? "park" : "sleep");
     }
     await this.cacheThreadProjections(sb).catch(() => {});
@@ -7656,10 +7708,11 @@ export class HubServer {
       s.phase = "sleeping";
       s.llmToken = null;
       s.mcpToken = null; // immediately revoke LLM token while sleeping
-      s.sleepingSince = restoreParkedState ? restoreParkedState.sleepingSince : now;
+      s.sleepingSince = restoreSleepState ? restoreSleepState.sleepingSince : now;
       s.sleepReason = resolvedReason;
-      s.parkedAt = restoreParkedState ? restoreParkedState.parkedAt : park ? now : null;
+      s.parkedAt = restoreSleepState ? restoreSleepState.parkedAt : park ? now : null;
     });
+    this.recoverCachedUsage(sandboxId, sb.threadIds);
     this.announceStoppedRuns(sandboxId);
     for (const tid of sb.threadIds) this.mcp.notifyThreadChanged(tid);
   }
@@ -8908,7 +8961,10 @@ export class HubServer {
 
   /** Starts a harvest without blocking the lifecycle path that triggered it. Lifecycle scans are always forced: a merely recent harvest can predate the last turns before sleep. */
   private scheduleUsageHarvest(sandboxId: string, reason: string): void {
-    void this.requestUsageHarvest(sandboxId, true).then((ok) => {
+    void this.requestUsageHarvest(sandboxId, true).then(async (ok) => {
+      if (!ok && reason === "turn" && !this.vmHealthBusy(sandboxId) && this.state.getHubSandbox(sandboxId)?.phase === "running") {
+        ok = await this.requestUsageHarvest(sandboxId, false);
+      }
       if (!ok) console.warn(`[hub] opportunistic usage harvest of ${sandboxId} did not complete (${reason})`);
     });
   }
@@ -8979,7 +9035,7 @@ export class HubServer {
       return false;
     }
     const summary = scanExit.value as UsageSummary;
-    if (!Array.isArray(summary.buckets) || !summary.pricing) return false;
+    if (!Array.isArray(summary.buckets) || !Array.isArray(summary.sources) || !summary.pricing) return false;
     const refreshedPricing =
       refreshExit?._tag === "Success" && refreshExit.value && typeof refreshExit.value === "object"
         ? (refreshExit.value as UsagePricing)
@@ -9055,6 +9111,12 @@ export class HubServer {
         decodePart(cursorText, decodeCursorUsageCache),
         decodePart(antigravityText, decodeAntigravityUsageCache),
       ]);
+      // A transient empty response or missing download must not erase an earlier usable scan.
+      const previous = this.usageStore.load(sandboxId);
+      if (
+        previous && !summary.buckets.length && !scan?.files.some(file => file.records.length) &&
+        (previous.summary?.buckets.length || previous.scan?.files.some(file => file.records.length))
+      ) return false;
       if (!scan) {
         console.warn(`[hub] usage harvest of ${sandboxId} has no decodable usage cache; keeping only its broad summary fallback`);
       }

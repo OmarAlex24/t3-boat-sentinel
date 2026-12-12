@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AuthMcpClientAccess, ClientCredentialRecord } from "./auth.ts";
-import { namespacedProjectSnapshotName, parseGitIdentityConfig, validateKlavProfileName, type ProjectConfig, type ResolvedAutoKillRunawayConfig, type SentinelConfig } from "./config.ts";
+import { KLAV_DEFAULT_GIT_HOSTS, namespacedProjectSnapshotName, parseGitIdentityConfig, validateKlavProfileName, type ProjectConfig, type ResolvedAutoKillRunawayConfig, type SentinelConfig } from "./config.ts";
 import type { HubQueuedCommand } from "./hub-asleep-commands.ts";
 import { normalizeSettingsOverlay, type HubSettingsOverlay } from "./hub-settings.ts";
 import type { SyncedFilesManifest } from "./sync-dirs.ts";
@@ -594,6 +594,7 @@ export interface AutoProjectInput {
   klavTtl?: string;
   klavAnthropicProfile?: string;
   klavOpenaiProfile?: string;
+  klavGitProfile?: unknown;
   /** Per-project git identity (`projects.<name>.git`); validated like the config file's. */
   git?: unknown;
   defaultProvider?: string;
@@ -645,7 +646,10 @@ export function normalizeProjectWorkdir(input: string): string {
   return path;
 }
 
-export function buildAutoProjectConfig(input: AutoProjectInput): { name: string; project: ProjectConfig } {
+export function buildAutoProjectConfig(
+  input: AutoProjectInput,
+  klav?: Pick<NonNullable<SentinelConfig["klav"]>, "mode" | "gitHosts">,
+): { name: string; project: ProjectConfig } {
   const { remoteUrl, derivedName } = normalizeGitRepo(input.repo);
   const name = (input.name?.trim() || derivedName)
     .toLowerCase()
@@ -677,7 +681,14 @@ export function buildAutoProjectConfig(input: AutoProjectInput): { name: string;
     ? validateKlavProfileName(input.klavAnthropicProfile, "klavAnthropicProfile")
     : undefined;
   const klavOpenaiProfile = input.klavOpenaiProfile ? validateKlavProfileName(input.klavOpenaiProfile, "klavOpenaiProfile") : undefined;
-  const hasKlavConfig = klavProfiles.length > 0 || !!input.klavTtl || !!klavAnthropicProfile || !!klavOpenaiProfile;
+  const gitProfile = input.klavGitProfile === undefined ? undefined : validateKlavProfileName(input.klavGitProfile, "klavGitProfile");
+  if (gitProfile) {
+    if (klav?.mode !== "proxy") throw new Error("A Git profile requires Klav proxy mode in this environment.");
+    if (!(klav.gitHosts ?? KLAV_DEFAULT_GIT_HOSTS).some(host => remoteUrl.startsWith(`https://${host}/`))) {
+      throw new Error("Use an HTTPS URL on a host listed in klav.gitHosts (default github.com).");
+    }
+  }
+  const hasKlavConfig = !!gitProfile || klavProfiles.length > 0 || !!input.klavTtl || !!klavAnthropicProfile || !!klavOpenaiProfile;
   const project: ProjectConfig = {
     snapshot: `env-${name}`,
     repo: remoteUrl,
@@ -690,6 +701,7 @@ export function buildAutoProjectConfig(input: AutoProjectInput): { name: string;
     ...(hasKlavConfig
       ? {
           klav: {
+            ...(gitProfile ? { gitProfile } : {}),
             ...(klavProfiles.length > 0 ? { profiles: klavProfiles } : {}),
             ...(input.klavTtl ? { ttl: input.klavTtl } : {}),
             ...(klavAnthropicProfile ? { anthropicProfile: klavAnthropicProfile } : {}),

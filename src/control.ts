@@ -1,7 +1,7 @@
 import type { AgentConfigSync } from "./agent-config-sync.ts";
 import { extractBearer, safeEqual } from "./auth.ts";
 import type { BoatOAuthManager } from "./boat-oauth.ts";
-import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, effectiveSecretsMode, secretsModeStatus, type SentinelConfig } from "./config.ts";
+import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, KLAV_DEFAULT_GIT_HOSTS, resolveKlavRouting, effectiveSecretsMode, secretsModeStatus, type SentinelConfig } from "./config.ts";
 import type { DashboardAuth } from "./dashboard-auth.ts";
 import type { EnvironmentRuntime } from "./environment.ts";
 import type { HubServer } from "./hub.ts";
@@ -313,12 +313,15 @@ export class ControlPlane {
         const allProjects = state.getAllProjects(config);
         const projects = Object.entries(allProjects).map(([name, p]) => {
           const bake = state.getBake(name);
+          const gitProfile = config.klav?.mode === "proxy" ? resolveKlavRouting(config.klav, p.klav).gitProfile : null;
           return {
             name,
             repo: p.repo ?? null,
             workdir: p.workdir,
             size: p.size ?? config.boat.defaultSize,
             snapshot: p.snapshot,
+            gitProfile: gitProfile && (config.klav?.gitHosts ?? KLAV_DEFAULT_GIT_HOSTS).some(host => p.repo?.startsWith(`https://${host}/`))
+              ? gitProfile : null,
             klavProject: p.klav?.project ?? (p.klav?.profiles ? p.klav.profiles.join(",") : null),
             dynamic: !Object.prototype.hasOwnProperty.call(config.projects, name),
             lastBakeAt: bake?.bakedAt ?? null,
@@ -345,6 +348,7 @@ export class ControlPlane {
                   project: sb.project,
                   phase: sb.phase,
                   threadIds: sb.threadIds,
+                  usage: hub?.usageStatus(sb),
                   klavAgent: sb.klavAgentName,
                   createdAt: sb.createdAt,
                   lastHeartbeatAt: sb.lastHeartbeatAt,
@@ -358,6 +362,7 @@ export class ControlPlane {
         const secretsMode = effectiveSecretsMode(config);
         return Response.json({
           activeEnvironmentId: env.id,
+          gitProxy: config.klav?.mode === "proxy" ? { defaultProfile: config.klav.gitProfile ?? null } : null,
           environments: this.environmentSummary(),
           secretsMode,
           secrets: secretsModeStatus(config),
@@ -515,7 +520,7 @@ export class ControlPlane {
         } catch {
           body = {};
         }
-        const run = () => hub.backfillParkedUsage();
+        const run = () => hub.backfillSleepingUsage();
         if (body.async !== false) {
           const job = this.jobs.start("usage-backfill", run, body.idempotencyKey, env.id);
           return Response.json({ ok: true, jobId: job.id, status: job.status }, { status: 202 });
@@ -593,12 +598,13 @@ export class ControlPlane {
           klavTtl?: string;
           klavAnthropicProfile?: string;
           klavOpenaiProfile?: string;
+          klavGitProfile?: string;
           git?: { userName?: string; userEmail?: string };
           defaultProvider?: string;
           defaultModel?: string;
           bake?: boolean;
         };
-        const { name, project } = buildAutoProjectConfig(body);
+        const { name, project } = buildAutoProjectConfig(body, config.klav);
         const storedProject = state.addDynamicProject(name, project);
         hub?.notifyProjectAdded(name);
         if (body.bake !== false) {
@@ -821,7 +827,7 @@ function renderDashboardHtml(config: SentinelConfig): string {
     .badge.sleeping { border-color: var(--accent); color: var(--accent); }
     .badge.provisioning { border-color: var(--blue); color: var(--blue); }
     .badge.empty { color: var(--muted); }
-    .meta { color: var(--muted); font-size: 0.8rem; margin-top: 4px; word-break: break-all; }
+    .meta { color: var(--muted); font-size: 0.8rem; margin-top: 4px; overflow-wrap: anywhere; }
     .toast { margin: 10px 0; padding: 10px 12px; border-radius: 8px; background: #1e293b; font-size: 0.85rem; white-space: pre-wrap; overflow-wrap: anywhere; display: none; }
     .toast.show { display: block; }
     label.chk { display: inline-flex; align-items: center; gap: 6px; font-size: 0.82rem; color: var(--muted); cursor: pointer; }
@@ -902,9 +908,14 @@ function renderDashboardHtml(config: SentinelConfig): string {
           <option value="medium">medium</option>
           <option value="large">large</option>
         </select>
-        <button class="primary" onclick="addRepo()">Add &amp; Bake</button>
+        <button class="primary" id="addRepoButton" onclick="addRepo()">Add &amp; Bake</button>
       </div>
-      <label class="chk"><input id="repoBake" type="checkbox" checked /> <span id="repoBakeText">Immediately bake immutable <code>env-&lt;repo&gt;</code> snapshot</span></label>
+      <label class="row-left" id="repoGit" hidden style="margin-bottom:10px;display:none">
+        <span>Git via Klav</span>
+        <input type="text" id="repoGitProfile" placeholder="Optional profile name" autocomplete="off" spellcheck="false" />
+        <span class="meta" style="margin:0">For private HTTPS repos. Use a profile name only.</span>
+      </label>
+      <label class="chk"><input id="repoBake" type="checkbox" checked onchange="document.getElementById('addRepoButton').textContent = this.checked ? 'Add &amp; Bake' : 'Add Repo'" /> <span id="repoBakeText">Immediately bake immutable <code>env-&lt;repo&gt;</code> snapshot</span></label>
     </div>
 
     <div id="projects"></div>
@@ -1116,6 +1127,7 @@ function renderDashboardHtml(config: SentinelConfig): string {
     }
     function selectEnv(id) {
       if (!id || id === selectedEnvId) return;
+      document.getElementById('repoGitProfile').value = '';
       selectedEnvId = id;
       explicitEnvSelection = true;
       envSwitchCount++;
@@ -1125,6 +1137,16 @@ function renderDashboardHtml(config: SentinelConfig): string {
       document.getElementById('pairBanner').innerHTML = '';
       document.getElementById('envScoped').classList.add('switching');
       load();
+    }
+    function usageLabel(sb) {
+      if (!sb.usage) return '';
+      const labels = { scan: 'Scan saved', turns: 'Saved turns · partial', empty: 'No tokens reported', missing: sb.phase === 'running' ? 'Awaiting first scan' : 'No saved scan' };
+      const label = labels[sb.usage.source];
+      if (!label) return '';
+      const notes = [label];
+      if (sb.usage.needsAccess) notes.push('Review agent access in T3 Usage');
+      if (sb.usage.devin) notes.push('Devin does not report token totals');
+      return '<div class="meta">Usage · ' + notes.join(' · ') + '</div>';
     }
     async function load(opts) {
       if (!authState.user && !tokenEl.value.trim()) return;
@@ -1143,6 +1165,12 @@ function renderDashboardHtml(config: SentinelConfig): string {
         fallbackAttemptedForEnv = null;
         environments = Array.isArray(data.environments) ? data.environments : [];
         selectedEnvId = data.activeEnvironmentId || requestedEnv;
+        const gitInput = document.getElementById('repoGitProfile');
+        if (gitInput.dataset.env !== selectedEnvId) gitInput.value = '';
+        gitInput.dataset.env = selectedEnvId;
+        gitInput.placeholder = data.gitProxy?.defaultProfile ? 'Default · ' + data.gitProxy.defaultProfile : 'Optional profile name';
+        document.getElementById('repoGit').hidden = !data.gitProxy;
+        document.getElementById('repoGit').style.display = data.gitProxy ? 'flex' : 'none';
         document.getElementById('repoSize').options[0].textContent = 'Size: ' + (data.defaultSize || 'default') + ' (default)';
         document.getElementById('envScoped').classList.remove('switching');
         renderEnvSwitcher();
@@ -1238,6 +1266,7 @@ function renderDashboardHtml(config: SentinelConfig): string {
                       </div>
                       <button class="danger sm" data-action="reset" data-slot="hub:\${esc(sb.sandboxId)}">Destroy</button>
                     </div>
+                    \${usageLabel(sb)}
                     <div class="meta">threads: \${(sb.threadIds || []).length}\${sb.klavAgent ? ' · klav: ' + esc(sb.klavAgent) : ''} · created: \${sb.createdAt ? new Date(sb.createdAt).toLocaleTimeString() : '-'}</div>
                   </div>
                 \`).join('')}
@@ -1270,6 +1299,7 @@ function renderDashboardHtml(config: SentinelConfig): string {
                     \${p.dynamic ? \`<button class="danger sm" data-action="remove-project" data-name="\${esc(p.name)}">Remove</button>\` : ''}
                   </div>
                 </div>
+                \${p.repo ? '<div class="meta">' + (p.gitProfile ? 'Git via Klav · ' + esc(p.gitProfile) : 'Provider Git access · private repos need a credential source') + '</div>' : ''}
                 <div class="meta">\${p.repo ? esc(p.repo) + ' · ' : ''}last bake: \${p.lastBakeAt ? new Date(p.lastBakeAt).toLocaleString() : 'not baked yet'}\${p.klavProject ? ' · klav: ' + esc(p.klavProject) : ''}</div>
               </div>
             \`).join('')}
@@ -1324,12 +1354,16 @@ function renderDashboardHtml(config: SentinelConfig): string {
       const repo = document.getElementById('repoInput').value.trim();
       const size = document.getElementById('repoSize').value || undefined;
       const bakeNow = document.getElementById('repoBake').checked;
+      const gitInput = document.getElementById('repoGitProfile');
+      const klavGitProfile = gitInput.value.trim() || undefined;
+      if (klavGitProfile && !/^[a-z0-9-]+$/.test(klavGitProfile)) return toast('Enter a Klav profile name using lowercase letters, digits and hyphens.');
       if (!repo) return toast('Enter owner/repo or git URL first.');
       const env = isMultiEnv() ? activeEnv() : null;
       const where = env ? ' to ' + (env.label || env.id) : '';
       toast('Adding ' + repo + where + (bakeNow ? ' and baking immutable snapshot (1-3 min)...' : '...'));
       try {
-        const res = await api('/api/projects', withEnv({ repo, size, bake: bakeNow }));
+        const res = await api('/api/projects', withEnv({ repo, size, klavGitProfile, bake: bakeNow }));
+        gitInput.value = '';
         document.getElementById('repoInput').value = '';
         load();
         if (res.jobId) {
