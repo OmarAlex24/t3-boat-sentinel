@@ -32,6 +32,7 @@ import { SelfUpdater, type CmdRunner } from "./self-update.ts";
 import type { WebSocketUpgradeServer } from "./ws-upgrade.ts";
 import { isVcsRefsResult, type SharedProjectTemplateLookup } from "./vcs-refs.ts";
 import { StateStore } from "./state.ts";
+import type { UsageHarvestStore } from "./hub-usage.ts";
 
 export type ServerWsData = WsData | HubSocketData | PortGatewayWsData;
 
@@ -86,6 +87,7 @@ export function createSentinelServer(
   providerOrLegacy?: SandboxProvider | LegacyBoatClient,
   opts: {
     startBackgroundLoops?: boolean;
+    usageArchive?: UsageHarvestStore[];
     klav?: KlavClient;
     boatOAuth?: BoatOAuthManager;
     dashboardAuth?: DashboardAuth;
@@ -96,6 +98,9 @@ export function createSentinelServer(
     providers?: Record<string, SandboxProvider | LegacyBoatClient>;
   } = {},
 ): SentinelServerHandle {
+  if (opts.usageArchive && (config.listenHost !== "127.0.0.1" || config.hub?.host !== "127.0.0.1")) {
+    throw new Error("The usage archive only serves loopback");
+  }
   const resolved = resolveEnvironmentConfigs(config);
   const boatApiEnvs = resolved.filter((env) => env.config.provider?.type === "boat-api");
   const primaryBoatApiEnv = boatApiEnvs.find((env) => env.isDefault) ?? boatApiEnvs[0];
@@ -181,6 +186,7 @@ export function createSentinelServer(
     const hub = entry.config.hub
       ? new HubServer(entry.config, state, provider, lifecycle, klav, rateLimiter, {
           previewSlugSalt: multiEnvironment ? entry.id : undefined,
+          usageArchive: opts.usageArchive,
           envId: multiEnvironment ? entry.id : undefined,
           findSharedProjectTemplate: (repo) => findSharedProjectTemplate(repo, entry.id),
         })
@@ -259,7 +265,7 @@ export function createSentinelServer(
   }
   const mcpProxy = config.mcpProxy ? new UpstreamMcpProxy(config.mcpProxy, tokenState, rateLimiter) : null;
 
-  if (opts.startBackgroundLoops !== false) {
+  if (!opts.usageArchive && opts.startBackgroundLoops !== false) {
     for (const env of environments.values()) {
       env.lifecycle.startBackgroundLoops();
       env.hub?.startBackgroundLoops();
@@ -302,6 +308,14 @@ export function createSentinelServer(
     idleTimeout: 255,
     fetch(req) {
       const host = (req.headers.get("host") ?? "").split(":")[0].toLowerCase();
+      if (opts.usageArchive) {
+        const path = new URL(req.url).pathname;
+        if (host === config.controlHost && path === "/api/pair" && req.method === "POST") return control.handle(req);
+        if (host !== "127.0.0.1" || ![
+          "/health", "/.well-known/t3/environment", "/oauth/token", "/api/auth/session",
+          "/api/auth/websocket-ticket/rpc", "/api/auth/websocket-ticket", "/api/orchestration/shell", "/ws",
+        ].includes(path)) return new Response("Not found", { status: 404 });
+      }
       const matchedLlmProxy = llmProxies.get(host);
       if (matchedLlmProxy) {
         return matchedLlmProxy.handle(req);
