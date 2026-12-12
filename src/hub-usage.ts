@@ -171,6 +171,8 @@ export interface UsageScanData {
 
 export interface UsageHarvest {
   version: 1;
+  /** Main-agent counters recovered from a saved thread when the VM scan was missing. */
+  fromTurns?: boolean;
   sandboxId: string;
   harvestedAt: string;
   hostId: string | null;
@@ -317,6 +319,57 @@ export function decodeUsageScanCache(document: unknown): UsageScanData | null {
     }
   }
   return { files, sources };
+}
+
+/** A fallback for pre-harvest VMs. Context size is not usage and input already includes cache. */
+export function usageFromProjections(sandboxId: string, projections: Array<Record<string, unknown> | null>): UsageHarvest | null {
+  const files = new Map<string, UsageScanFile>();
+  const seen = new Set<string>();
+  for (const projection of projections) {
+    if (!Array.isArray(projection?.providerThreads) || !Array.isArray(projection.providerTurns)) continue;
+    const providers = new Map<string, string>();
+    for (const thread of projection.providerThreads) {
+      if (!text(thread?.id)) continue;
+      const driver = thread.driver ?? thread.providerInstanceId;
+      const provider = driver === "claudeAgent" ? "claude" : driver;
+      if (USAGE_PROVIDER_KINDS.has(provider)) providers.set(thread.id, provider);
+    }
+    for (const turn of projection.providerTurns) {
+      const u = turn?.turnTokenUsage;
+      if (u?.usageStatus !== "complete" || u.usageScope !== "main_agent" || u.localCommand) continue;
+      const provider = providers.get(turn.providerThreadId);
+      const timestampMs = Date.parse(turn.completedAt);
+      if (!provider || !Number.isFinite(timestampMs) || !text(turn.id) || seen.has(turn.id)) continue;
+      const { inputTokens, outputTokens, cachedInputTokens = 0, cacheCreationTokens = 0, reasoningTokens = 0 } = u;
+      if (![inputTokens, outputTokens, cachedInputTokens, cacheCreationTokens, reasoningTokens]
+        .every(n => Number.isSafeInteger(n) && n >= 0)) continue;
+      const uncachedInputTokens = inputTokens - cachedInputTokens - cacheCreationTokens;
+      if (uncachedInputTokens < 0 || reasoningTokens > outputTokens || inputTokens + outputTokens === 0) continue;
+      seen.add(turn.id);
+      const model = Array.isArray(u.models) && u.models.length === 1 ? text(u.models[0]) :
+        u.models?.length ? null : text(turn.model);
+      const path = `/turns/${provider}/usage`;
+      let file = files.get(provider);
+      if (!file) {
+        file = { path, provider, records: [], malformedRecords: [] };
+        files.set(provider, file);
+      }
+      file.records.push({
+        provider, timestampMs, model: model ?? "unknown", sessionId: turn.providerThreadId,
+        totals: { uncachedInputTokens, cachedInputTokens, cacheCreationTokens, outputTokens, reasoningTokens },
+        speed: "standard", reportedCostUsd: null, dedupeKey: turn.id,
+      });
+    }
+  }
+  if (!files.size) return null;
+  return {
+    version: 1, sandboxId, fromTurns: true, harvestedAt: new Date().toISOString(), hostId: null,
+    scan: {
+      files: [...files.values()],
+      sources: [...files.keys()].map(provider => ({ provider, dir: `/turns/${provider}`, volumeId: "" })),
+    },
+    rates: null, pricing: null, summary: null,
+  };
 }
 
 function parentDir(filePath: string): string {

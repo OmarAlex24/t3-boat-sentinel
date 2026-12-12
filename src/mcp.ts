@@ -37,6 +37,7 @@ const TOOLS = [
         repo: { type: "string", description: "GitHub shorthand `owner/repo` or full git clone URL." },
         name: { type: "string", description: "Optional short project slug (defaults to repo name)." },
         size: { type: "string", description: "Optional sandbox size override (e.g. default, medium, large)." },
+        klavGitProfile: { type: "string", description: "Klav Git proxy profile for cloning and fetching this HTTPS repository." },
         klavProfiles: {
           type: "array",
           items: { type: "string" },
@@ -218,6 +219,7 @@ async function dispatchTool(
         repo: String(args.repo),
         ...(args.name ? { name: String(args.name) } : {}),
         ...(args.size ? { size: String(args.size) } : {}),
+        ...(args.klavGitProfile !== undefined ? { klavGitProfile: args.klavGitProfile } : {}),
         ...(Array.isArray(args.klavProfiles) ? { klavProfiles: args.klavProfiles.map(String) } : {}),
         ...(args.bake !== undefined ? { bake: Boolean(args.bake) } : {}),
       });

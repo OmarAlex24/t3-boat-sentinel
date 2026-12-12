@@ -490,12 +490,22 @@ InstaBox sizes are explicit `{ vcpus, memMiB }` machine specs; `provider.sizeMap
 
 ---
 
+## Usage history and private repositories
+
+Open **Usage** in T3 Code and select the environments to include. Sentinel saves each VM's usage after a run ends and during lifecycle transitions. It serves live data or the last saved copy for each VM. An empty scan cannot erase a previous nonempty history. Each environment keeps its own records under `<stateDir>/hub-usage`. T3 Code and its SQLite database need no changes.
+
+When a sleeping or expired VM has no saved scan, Sentinel looks for complete main-agent counters in its cached chats at startup. This recovery never starts a VM. It attributes the whole turn to its completion time and omits partial counts, local commands and context size. A later native scan replaces that recovery. The dashboard marks this history as partial. A missing chat cache or a provider that supplies no counters (including Devin ACP) leaves a gap. If the dashboard reports pending access, review the selected environment in T3 Usage.
+
+For private repos, configure the Git profile on the Klav issuer and use **Git via Klav** when adding a repository in proxy mode. API and MCP clients can pass `klavGitProfile` to override the environment default. For a project defined in YAML use `projects.<name>.klav.gitProfile`. Use an HTTPS remote covered by `klav.gitHosts` (defaults to GitHub). The profile name is safe to configure here. Keep the credential in Klav. Confirm the bake succeeds before relying on that environment. Listing remote branches can succeed even if the proxy cuts off a large clone.
+
 ## CLI & MCP Usage
 
 ### CLI (talks to the running daemon)
 ```bash
 bun run sentinel status
 bun run sentinel status --env instabox  # target a non-default environment
+# Optional, billable: wakes parked VMs and idle sleepers missing saved usage one at a time.
+bun run sentinel usage-backfill --env boat
 bun run sentinel pair hub               # pairing link for T3 Desktop / Mobile
 bun run sentinel bake base              # refresh base-t3 golden snapshot
 bun run sentinel bake my-app            # refresh env-my-app from base-t3

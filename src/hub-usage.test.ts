@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SentinelConfig } from "./config.ts";
@@ -12,6 +12,7 @@ import {
   decodeCursorUsageCache,
   decodeOpenCodeUsageCache,
   decodeUsageScanCache,
+  usageFromProjections,
   dedupeSharedAccountUsageParts,
   namespaceUsagePartForSandbox,
   usagePartFromHarvest,
@@ -118,6 +119,24 @@ function hourlyInput(): UsageSummaryInput {
 }
 
 describe("harvested T3 usage records", () => {
+  test("recovers complete main-agent turns once, without counting context, local commands or cache twice", () => {
+    const counts = { usageScope: "main_agent", usageStatus: "complete", inputTokens: 120, cachedInputTokens: 20,
+      cacheCreationTokens: 10, outputTokens: 50, reasoningTokens: 5, models: ["claude-test"] };
+    const turn = { id: "t1", completedAt: "2026-01-02T11:40:00Z", providerThreadId: "claude", turnTokenUsage: counts };
+    const projection = {
+      providerThreads: [{ id: "claude", providerInstanceId: "claudeAgent" }, { id: "swe", providerInstanceId: "acpRegistry_devin" }],
+      providerTurns: [turn, { ...turn, id: "local", turnTokenUsage: { ...counts, localCommand: true } },
+        { ...turn, id: "incomplete", turnTokenUsage: { ...counts, usageStatus: "partial" } },
+        { ...turn, id: "swe-turn", providerThreadId: "swe", turnTokenUsage: { usageStatus: "unavailable" }, tokenUsage: { usedTokens: 9000 } }],
+    };
+    const recovered = usageFromProjections("gone", [projection, projection, null])!;
+    const part = usagePartFromHarvest(recovered, hourlyInput(), {});
+    expect(part.buckets).toHaveLength(1);
+    expect(part.buckets[0]).toMatchObject({ provider: "claude", model: "claude-test", records: 1,
+      totals: { uncachedInputTokens: 90, cachedInputTokens: 20, cacheCreationTokens: 10, outputTokens: 50, reasoningTokens: 5 } });
+    expect(usageFromProjections("empty", [null, { providerTurns: [], providerThreads: null }])).toBeNull();
+  });
+
   test("canonicalizes model filters before deriving a summary revision", () => {
     const base: UsageSummaryInput = {
       sinceDay: "2026-01-02",
@@ -610,6 +629,38 @@ async function rpc(ws: WebSocket, id: string, tag: string, payload: unknown): Pr
 }
 
 describe("hub usage RPCs with no running VM", () => {
+  test("recovers an expired VM at startup without waking it or appending duplicate counts on restart", async () => {
+    const dir = tempDir();
+    const cfg = makeHubConfig(dir);
+    const seed = createSentinelServer(cfg, new StubBoatClient() as never, { startBackgroundLoops: false });
+    const at = "2026-01-02T12:00:00Z";
+    seed.state.updateHub(h => {
+      h.expiredThreads = { t: { threadId: "t", hubProjectId: "p", sandboxId: "gone", project: "my-app",
+        expiredAt: at, parkedAt: at, reason: "parked-ttl" } };
+    });
+    seed.stop();
+    mkdirSync(join(dir, "hub-thread-cache"), { recursive: true });
+    writeFileSync(join(dir, "hub-thread-cache", "t.json"), JSON.stringify({
+      thread: { id: "t" }, providerThreads: [{ id: "a", driver: "antigravity" }],
+      providerTurns: [{ id: "turn", providerThreadId: "a", completedAt: at, model: "gemini",
+        turnTokenUsage: { usageStatus: "complete", usageScope: "main_agent", inputTokens: 42, outputTokens: 7 } }],
+    }));
+    for (let restart = 0; restart < 2; restart++) {
+      const handle = createSentinelServer(cfg, new StubBoatClient() as never, { startBackgroundLoops: false });
+      try {
+        const ws = await openHubClient(cfg, handle.server.port!);
+        const frame = await rpc(ws, "recovered", "server.getUsageSummary", hourlyInput());
+        expect((frame.exit as { value: { buckets: unknown[] } }).value.buckets).toMatchObject([
+          { provider: "antigravity", records: 1, totals: { uncachedInputTokens: 42, outputTokens: 7 } },
+        ]);
+        expect(handle.state.listHubSandboxes()).toEqual([]);
+        ws.close();
+      } finally {
+        handle.stop();
+      }
+    }
+  });
+
   test("server.getUsageSummary answers from durable harvests instead of failing", async () => {
     const dir = tempDir();
     const seeded = new UsageHarvestStore(dir);
@@ -979,6 +1030,66 @@ describe("parked VM usage backfill", () => {
     return parkedState;
   }
 
+  test("a completed run saves a scan before sleep and ignores repeated updates", async () => {
+    const dir = tempDir();
+    const cfg = makeHubConfig(dir);
+    const scans: unknown[] = [];
+    const vm = startUsageVm(scans);
+    const boat = backfillBoat(vm, [], record(Date.now()));
+    const handle = createSentinelServer(cfg, boat as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    seedRunningSandbox(handle, cfg, vm.url);
+    handle.hub!.usageHarvestPersistWaitMs = 1;
+    const hub = handle.hub as unknown as {
+      handleVmShellItems(id: string, items: unknown[]): void;
+      usageHarvests: Map<string, Promise<boolean>>;
+    };
+    const update = (status: string) => hub.handleVmShellItems("sb-1", [
+      { kind: "thread.updated", thread: { id: "t", status, providerInstanceId: "claudeAgent" } },
+    ]);
+    update("running");
+    expect(scans).toHaveLength(0);
+    update("completed");
+    update("completed");
+    expect(await hub.usageHarvests.get("sb-1")).toBe(true);
+    expect(scans).toHaveLength(1);
+    const before = new UsageHarvestStore(dir).load("sb-1");
+    expect(before?.scan?.files).toHaveLength(1);
+  });
+
+  test("an empty read with no usable cache preserves the last nonempty scan", async () => {
+    const dir = tempDir();
+    const cfg = makeHubConfig(dir);
+    const before = harvest("sb-1", [record(Date.now())]);
+    new UsageHarvestStore(dir).save(before);
+    const vm = startUsageVm([]);
+    const handle = createSentinelServer(cfg, new StubBoatClient() as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    seedRunningSandbox(handle, cfg, vm.url);
+    handle.hub!.usageHarvestPersistWaitMs = 1;
+    expect(await handle.hub!.harvestHubSandboxUsage("sb-1")).toBe(false);
+    expect(new UsageHarvestStore(dir).load("sb-1")).toEqual(before);
+  });
+
+  test("includes missing idle sleepers and restores their original timestamp without parking them", async () => {
+    const dir = tempDir();
+    const vm = startUsageVm([]);
+    const events: string[] = [];
+    const cfg = makeHubConfig(dir);
+    new UsageHarvestStore(dir).save(harvest("covered", [record(Date.now())]));
+    const handle = createSentinelServer(cfg, backfillBoat(vm, events, record(Date.now())) as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const before = { phase: "sleeping" as const, sleepingSince: "2026-01-02T12:04:00Z", parkedAt: null, sleepReason: "idle" };
+    for (const id of ["idle", "covered"]) {
+      seedRunningSandbox(handle, cfg, vm.url, id);
+      handle.state.updateHubSandbox(id, sb => Object.assign(sb, before));
+    }
+    handle.hub!.usageHarvestPersistWaitMs = 5;
+    expect(await handle.hub!.backfillSleepingUsage()).toMatchObject({ total: 1, harvested: 1, failed: 0 });
+    expect(events).toEqual(["resume:idle", "stop:idle"]);
+    expect(handle.state.getHubSandbox("idle")).toMatchObject(before);
+  });
+
   test("wakes a parked VM, harvests it once, and parks it again", async () => {
     const dir = tempDir();
     const scanInputs: unknown[] = [];
@@ -998,7 +1109,7 @@ describe("parked VM usage backfill", () => {
     });
     handle.hub!.usageHarvestPersistWaitMs = 5;
 
-    const result = await handle.hub!.backfillParkedUsage();
+    const result = await handle.hub!.backfillSleepingUsage();
 
     expect(result).toMatchObject({ ok: true, total: 1, harvested: 1, reparked: 1, failed: 0 });
     expect(events).toEqual(["resume:sb-parked", "stop:sb-parked"]);
@@ -1022,7 +1133,7 @@ describe("parked VM usage backfill", () => {
     const parkedState = seedDelegatedParkedSandbox(handle, cfg, vm.url, "sb-delegated-parked");
     handle.hub!.usageHarvestPersistWaitMs = 5;
 
-    const result = await handle.hub!.backfillParkedUsage();
+    const result = await handle.hub!.backfillSleepingUsage();
 
     expect(result).toMatchObject({ ok: true, total: 1, harvested: 1, reparked: 1, failed: 0 });
     expect(events).toEqual(["resume:sb-delegated-parked", "stop:sb-delegated-parked"]);
@@ -1054,7 +1165,7 @@ describe("parked VM usage backfill", () => {
       throw new Error("harvest exploded");
     };
 
-    const result = await handle.hub!.backfillParkedUsage();
+    const result = await handle.hub!.backfillSleepingUsage();
 
     expect(result).toMatchObject({ ok: false, total: 1, harvested: 0, reparked: 1, failed: 1 });
     expect(result.results[0]).toMatchObject({ sandboxId: "sb-throwing-parked", harvested: false, reparked: true, error: "harvest exploded" });

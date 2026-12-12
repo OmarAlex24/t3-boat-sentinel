@@ -1155,7 +1155,7 @@ export class LifecycleManager {
           await execOk(project.bakeCmd, 900);
         } catch (err) {
           bakeFailed = true;
-          bakeFailure = err;
+          bakeFailure = gitSetupError(err, bakeGitProfile);
         }
         if (bakeKlavSandbox) {
           try {
@@ -1676,7 +1676,7 @@ export class LifecycleManager {
           sandboxId,
           `rm -rf ${shellQuote(project.workdir)} ~/.bun/install/cache && mkdir -p "$(dirname ${shellQuote(project.workdir)})" && git clone ${shellQuote(project.repo)} ${shellQuote(project.workdir)}`,
           180,
-        );
+        ).catch(err => { throw gitSetupError(err, klavRouting?.gitProfile); });
       } else {
         await this.boat.execOk(sandboxId, `mkdir -p ${shellQuote(project.workdir)}`, 15);
       }
@@ -1687,7 +1687,9 @@ export class LifecycleManager {
     await waitForBeforeBoot();
 
     if (project?.bootCmd && !(repoSync?.status === "synced" && isRedundantAutoGitFetchBootCmd(project.bootCmd, project.workdir))) {
-      await this.boat.execOk(sandboxId, project.bootCmd, 180);
+      await this.boat.execOk(sandboxId, project.bootCmd, 180).catch(err => {
+        throw gitSetupError(err, klavRouting?.gitProfile);
+      });
     }
 
     const resolvedT3Version = await this.provisionT3Version();
@@ -2245,6 +2247,20 @@ export function defaultPreviewAllowedHosts(config: SentinelConfig): string | nul
 
 function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+export function gitSetupError(error: unknown, profile?: string): unknown {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/fatal: (?:could not read (?:Username|Password)|Authentication failed)/i.test(message)) {
+    return new Error(profile
+      ? `Git authentication failed. Check repository access for Klav profile "${profile}" and the HTTPS host in klav.gitHosts.`
+      : "Git authentication failed. For a private HTTPS repo, set the project's Klav Git profile (klav.gitProfile) or connect Git on the provider.", { cause: error });
+  }
+  if (/fatal: early EOF|error: RPC failed.*curl 18/i.test(message)) {
+    const route = profile ? ` through Klav profile "${profile}"` : "";
+    return new Error(`Git transfer interrupted${route} (early EOF). Verify the proxy can stream the full repository.`, { cause: error });
+  }
+  return error;
 }
 
 /**

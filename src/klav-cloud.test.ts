@@ -17,7 +17,7 @@ import {
   type KlavSandboxTransport,
   type KlavT3McpServerEntry,
 } from "./klav.ts";
-import { buildClaudeSettingsJson } from "./lifecycle.ts";
+import { buildClaudeSettingsJson, gitSetupError } from "./lifecycle.ts";
 import { buildAutoProjectConfig } from "./state.ts";
 import { hubT3VersionWarning } from "./index.ts";
 
@@ -234,6 +234,18 @@ describe("Klav Cloud proxy configuration", () => {
     expect(effectiveProjectKlav({ mode: "agent" }, { klav: agentOwn })).toBe(agentOwn);
   });
 
+  test("dynamic private repos route Git only through an explicit HTTPS proxy profile", () => {
+    const proxy = { mode: "proxy" as const, gitProfile: "org" };
+    const input = { repo: "acme/app", klavGitProfile: "github-git" };
+    const { project } = buildAutoProjectConfig(input, proxy);
+    expect(project.klav).toEqual({ gitProfile: "github-git" });
+    expect(resolveKlavRouting(proxy, project.klav).profiles).toEqual(["github-git"]);
+    expect(() => buildAutoProjectConfig(input)).toThrow(/proxy/);
+    expect(() => buildAutoProjectConfig({ ...input, repo: "git@github.com:acme/app" }, proxy)).toThrow(/HTTPS/);
+    expect(() => buildAutoProjectConfig(input, { ...proxy, gitHosts: ["example.org"] })).toThrow(/gitHosts/);
+    expect(() => buildAutoProjectConfig({ ...input, klavGitProfile: "Bad_Profile" }, proxy)).toThrow(/profile name/);
+  });
+
   test("dynamic projects accept and validate LLM profile names", () => {
     const { project } = buildAutoProjectConfig({
       repo: "o/r",
@@ -252,6 +264,16 @@ describe("Klav Cloud proxy configuration", () => {
 });
 
 describe("Klav structured errors", () => {
+  test("distinguishes Git auth failures from a truncated pack without echoing the remote", () => {
+    const auth = new Error("fatal: could not read Username for 'https://github.com'");
+    expect(String(gitSetupError(auth))).toContain("klav.gitProfile");
+    expect(String(gitSetupError(auth, "github-git"))).toContain("github-git");
+    const cut = new Error("error: RPC failed; curl 18 transfer closed\nfatal: early EOF");
+    expect(String(gitSetupError(cut, "github-git"))).toContain("transfer interrupted");
+    const other = new Error("bun install failed");
+    expect(gitSetupError(other)).toBe(other);
+  });
+
   test("parses error/message/next, redacts sandbox packages, and adds hosted-proxy guidance", () => {
     const secret = "ksb1_secret-package-material";
     const err = formatKlavCommandFailure(

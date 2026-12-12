@@ -40,9 +40,10 @@ Long operations (`sentinel_add_project` with `bake: true`, `sentinel_bake`, `sen
 2. Summarize active Hub sandboxes (`hub.sandboxes`: `sandboxId`, `project`, `phase`, `threadIds.length`, `klavAgent`), active/max capacity, provider, and project snapshot freshness.
 
 ### 2. Add a new GitHub repo automatically
-1. Call `sentinel_add_project({ repo: "owner/repo", bake: true })` (optionally pass `env`, `size`, or `klavProfiles`).
+1. Call `sentinel_add_project({ repo: "owner/repo", bake: true })` (optionally pass `env`, `size`, `klavProfiles`, or `klavGitProfile` for private HTTPS Git).
 2. Poll `sentinel_job({ jobId, env: "<id>" })` until `status === "completed"`.
-3. Confirm the repo is live in T3 Code Desktop & Mobile and its immutable `env-<name>` snapshot is ready when the provider supports snapshots.
+3. Confirm the target environment finished its bake. A registered project or a successful branch listing alone does not prove the clone succeeded. For a missing Git username check the project Git profile and issuer access. For early EOF check the full transfer through the proxy. Keep credentials out of the sandbox.
+4. Confirm the repo is live in T3 Code Desktop & Mobile and its immutable `env-<name>` snapshot is ready when the provider supports snapshots.
 
 ### 3. Refresh an immutable golden snapshot
 1. Call `sentinel_bake({ target: "<project>" })` (or `target: "base"` first when updating `t3` / base tooling), passing `env` when needed.

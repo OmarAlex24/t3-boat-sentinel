@@ -163,6 +163,7 @@ export interface HubMcpBridge {
   sleepSandbox: (sandboxId: string, reason?: string) => Promise<void>;
   /** In-flight in-place resize metadata, while `t3_thread_wait` must keep waiting instead of reporting `interrupted`. */
   getUpsizeProgress?: (sandboxId: string) => { fromSize: string; toSize: string; trigger: string } | undefined;
+  getUsageStatus?: (sb: HubSandboxRecord) => Record<string, unknown>;
   /** Observational VM health of a running VM (classes, pressure, redacted commands), or null. */
   getVmHealth?: (sandboxId: string) => Record<string, unknown> | null;
   /**
@@ -619,6 +620,7 @@ const MCP_TOOLS = [
         name: { type: "string" },
         workdir: { type: "string" },
         size: { type: "string" },
+        klavGitProfile: { type: "string", description: "Klav Git proxy profile for this HTTPS repository." },
         klavProfiles: { type: "array", items: { type: "string" } },
         klavTtl: { type: "string" },
         git: {
@@ -4283,7 +4285,8 @@ export class HubMcpHandler {
         : undefined,
       klavTtl: typeof args.klavTtl === "string" ? args.klavTtl : undefined,
       git: args.git,
-    });
+      klavGitProfile: args.klavGitProfile,
+    }, this.config.klav);
 
     const storedProject = this.state.addDynamicProject(name, project);
     const projectId = this.bridge.ensureHubProjectId(name);
@@ -4333,6 +4336,7 @@ export class HubMcpHandler {
         parkedAt: s.parkedAt ?? null,
         createdAt: s.createdAt,
         lastHeartbeatAt: s.lastHeartbeatAt,
+        usage: this.bridge.getUsageStatus?.(s),
         ...(s.phase === "running" ? { health: this.bridge.getVmHealth?.(s.sandboxId) ?? null } : {}),
       })),
       projects: this.toolProjectList({}).projects,

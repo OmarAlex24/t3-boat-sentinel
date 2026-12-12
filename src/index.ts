@@ -641,7 +641,7 @@ async function main(): Promise<void> {
     case "usage-backfill": {
       if (cliArgs.length > 0) throw new Error(`Unknown arguments for usage-backfill: ${cliArgs.join(" ")}`);
       const started = await callControlApi(localBase, config.controlSecret, apiPath("/api/usage/backfill"), { async: true });
-      console.log(`Backfilling usage from parked VMs (job ${started.jobId})...`);
+      console.log(`Backfilling usage from parked and unrecorded sleeping VMs (job ${started.jobId})...`);
       const res = await pollControlJob(localBase, config.controlSecret, String(started.jobId));
       console.log(JSON.stringify(res, null, 2));
       break;
