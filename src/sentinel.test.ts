@@ -7419,6 +7419,79 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       return exit.exit as { _tag: string; value?: Record<string, unknown>; cause?: unknown };
     };
 
+    test("usage access: reconcile saved and newly granted permissions while asleep, then show live limits", async () => {
+      const checkedAt = "2026-12-12T15:38:26.000Z";
+      const pending = { checkedAt, windows: [], needsUsageAccess: true };
+      const [claude, oc] = baseProviders();
+      const ag = { ...oc, instanceId: "antigravity", driver: "antigravity" };
+      const actual = { checkedAt, windows: [{ id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 30 }] };
+      const providers = [
+        { ...claude, usageLimits: actual },
+        { ...oc, usageLimits: pending },
+        { ...ag, usageLimits: pending },
+        { ...oc, instanceId: "oc_work", usageLimits: pending },
+      ];
+      const settings = baseSettings();
+      const vm = startFakeVmT3Server("vm-usage-access", {
+        configSnapshot: { providers, settings },
+        applySettings: true,
+        updateProviderProviders: providers,
+        refreshProviders: [{ ...oc, usageLimits: actual }],
+      });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-usage-access-");
+      handle.state.updateHub((h) => {
+        h.serverConfig = {
+          providers,
+          settings: {
+            ...settings,
+            providerInstances: {
+              ...settings.providerInstances,
+              antigravity: { driver: "antigravity", usageAccess: "allowed" },
+              oc_work: { driver: "opencode", usageAccess: "denied" },
+            },
+          },
+        };
+      });
+      const client = await connectHubClient(handle, cfg);
+      client.request("cfg", "subscribeServerConfig");
+      const snapshot = await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "cfg");
+      const initial = (snapshot.values as Array<{ config: { providers: unknown[] } }>)[0].config.providers;
+      expect(initial).toEqual([providers[0], providers[1], ag, providers[3]]);
+
+      const update = await updateExit(client, "allow", {
+        patch: {},
+        providerInstanceMutation: { operation: "upsert", instanceId: "opencode", instance: { driver: "opencode", usageAccess: "allowed" } },
+      });
+      expect(update._tag).toBe("Success");
+      const expected = [providers[0], oc, ag, providers[3]];
+      const pushed = await client.waitForFrame(configChunk("cfg", "providerStatuses"));
+      expect((pushed.values as Array<{ payload: { providers: unknown[] } }>)[0].payload.providers).toEqual(expected);
+      const refresh = async (id: string) => {
+        client.request(id, "server.refreshProviders", { instanceId: "opencode" });
+        const reply = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === id);
+        return (reply.exit as { value: { providers: unknown[] } }).value.providers;
+      };
+      expect(await refresh("asleep")).toEqual(expected);
+      const revoke = await updateExit(client, "deny", {
+        patch: {},
+        providerInstanceMutation: { operation: "upsert", instanceId: "antigravity", instance: { driver: "antigravity", usageAccess: "denied" } },
+      });
+      expect(revoke._tag).toBe("Success");
+      const revoked = await client.waitForFrame(configChunk("cfg", "providerStatuses"));
+      const afterRevoke = [providers[0], oc, providers[2], providers[3]];
+      expect((revoked.values as Array<{ payload: { providers: unknown[] } }>)[0].payload.providers).toEqual(afterRevoke);
+      expect(vm.seenMethods).toHaveLength(0);
+
+      await launchThreadOnHub(client, "thread-usage-access");
+      expect(opencodeOf(vm.getSettings())).toEqual({ driver: "opencode", usageAccess: "allowed" });
+      // The first report may predate settings replay. It must not bring the prompt back.
+      client.request("stale", "server.updateProvider", { provider: "opencode" });
+      const stale = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "stale");
+      expect((stale.exit as { value: { providers: unknown[] } }).value.providers).toEqual(afterRevoke);
+      expect(await refresh("awake")).toEqual([{ ...oc, usageLimits: actual }]);
+    });
+
     test("with no VM: applies the patch with T3's semantics, notifies other clients, fails like T3, logs no values, and persists the overlay", async () => {
       const vm = startFakeVmT3Server("vm-settings-local");
       cleanups.push(() => vm.server.stop(true));

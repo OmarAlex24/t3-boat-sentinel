@@ -899,6 +899,23 @@ export function rewriteProjectIdsAndKeys(val: unknown, fromId: string | undefine
   return val;
 }
 
+/** A VM may have reported this prompt before the Hub recorded consent, including while asleep. */
+export function hasStaleUsagePrompt(provider: unknown, settings: unknown): boolean {
+  if (!isObject(provider) || typeof provider.instanceId !== "string" || !isObject(provider.usageLimits)) return false;
+  if (provider.usageLimits.needsUsageAccess !== true || !isObject(settings) || !isObject(settings.providerInstances)) return false;
+  const instance = settings.providerInstances[provider.instanceId];
+  return isObject(instance) && instance.driver === provider.driver && instance.usageAccess === "allowed";
+}
+
+/** Keep the VM report intact for revocation. Absent limits mean no reading yet, not zero usage. */
+export function providersWithCurrentUsageAccess(providers: unknown[], settings: unknown): unknown[] {
+  return providers.map((provider) => {
+    if (!hasStaleUsagePrompt(provider, settings)) return provider;
+    const { usageLimits, ...rest } = provider as Obj;
+    return rest;
+  });
+}
+
 /**
  * The cached provider status after a provider instance is turned on or off with no VM to ask, as a
  * T3 server reports it right away: `disabled` when off, `warning` (being checked) when back on.

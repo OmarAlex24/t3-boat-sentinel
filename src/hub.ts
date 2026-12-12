@@ -180,10 +180,12 @@ import {
   applySettingsUpdate,
   describeSettingsUpdate,
   forwardableSettingsUpdate,
+  hasStaleUsagePrompt,
   isEmptySettingsOverlay,
   isFullServerSettings,
   overlayReplayCalls,
   parseSettingsUpdate,
+  providersWithCurrentUsageAccess,
   providersWithInstanceEnabled,
   recordSettingsUpdate,
   rewriteProjectIdsAndKeys,
@@ -2479,6 +2481,8 @@ export class HubServer {
       : applySettingsOverlay(fallbackSettings, hub.settingsOverlay);
     const cached = hub.serverConfig;
     if (cached && typeof cached === "object") {
+      // A bake can seed providers before its settings capture is usable.
+      const settings = isFullServerSettings(cached.settings) ? cached.settings : effectiveFallbackSettings;
       const cachedAuth =
         cached.auth && typeof cached.auth === "object"
           ? {
@@ -2494,12 +2498,12 @@ export class HubServer {
             };
       return {
         ...cached,
-        ...(Array.isArray(cached.providers) ? { providers: this.withProviderAccountEmails(cached.providers) } : {}),
+        ...(Array.isArray(cached.providers)
+          ? { providers: providersWithCurrentUsageAccess(this.withProviderAccountEmails(cached.providers), settings) }
+          : {}),
         environment: desc,
         auth: cachedAuth,
-        // A bake can seed the non-settings parts before its T3 settings capture is usable;
-        // keep the Hub's complete fallback visible instead of exposing `{}` or no settings at all.
-        settings: isFullServerSettings(cached.settings) ? cached.settings : effectiveFallbackSettings,
+        settings,
       };
     }
     return {
@@ -8497,7 +8501,7 @@ export class HubServer {
     let value = res.value;
     if (value && typeof value === "object" && Array.isArray((value as { providers?: unknown }).providers)) {
       const merged = this.mergeVmProviders(primary.bridge.sandbox.sandboxId, (value as { providers: unknown[] }).providers);
-      if (merged !== (value as { providers: unknown[] }).providers) value = { ...(value as Record<string, unknown>), providers: merged };
+      value = { ...value, providers: providersWithCurrentUsageAccess(merged, this.state.getHub()?.serverConfig?.settings) };
       this.applyProviderStatuses(merged);
     }
     sendRpcExitSuccess(ws, reqId, value);
@@ -8556,7 +8560,7 @@ export class HubServer {
     // An empty reply (omitProviders / modelCatalogOnly) and per-cwd snapshots are not the machine list
     if (Array.isArray(raw) && raw.length > 0 && input.cwd === undefined) {
       const replied = this.mergeVmProviders(sandboxId, raw);
-      if (replied !== raw) value = { ...value, providers: replied };
+      value = { ...value, providers: providersWithCurrentUsageAccess(replied, this.state.getHub()?.serverConfig?.settings) };
       const cached = this.state.getHub()?.serverConfig?.providers;
       let next: unknown[] = replied;
       if (typeof input.instanceId === "string" && Array.isArray(cached)) {
@@ -8780,17 +8784,21 @@ export class HubServer {
       }
     });
     console.log(`[hub] settings update ${summary} applied (${applyLocally ? "Hub copy only, no VM" : `${calls.length} VM(s)`})`);
-    if (applyLocally) {
-      // No VM reports provider status: show the switch's effect right away, as T3 does
-      const providers = providersWithInstanceEnabled(this.state.getHub()?.serverConfig?.providers, mutation);
-      if (providers) this.applyProviderStatuses(providers);
-    }
-    this.broadcastSettings(settings!);
+    const cached = this.state.getHub()?.serverConfig?.providers;
+    const providers = applyLocally ? providersWithInstanceEnabled(cached, mutation) : null;
+    if (providers) this.applyProviderStatuses(providers);
+    this.broadcastSettings(settings!, providers ? undefined : before);
     sendRpcExitSuccess(ws, reqId, settings);
   }
 
   /** Sends `settingsUpdated` to every client subscribed to `subscribeServerConfig`, as T3 does. */
-  private broadcastSettings(settings: Record<string, unknown>): void {
+  private broadcastSettings(settings: Record<string, unknown>, previous?: unknown): void {
+    // A harvest or an enabled switch already pushed the providers. Otherwise a change
+    // in consent alone can change what clients should see, even without a VM report.
+    const cached = this.state.getHub()?.serverConfig?.providers;
+    if (previous && Array.isArray(cached) && cached.some((p) => hasStaleUsagePrompt(p, previous) !== hasStaleUsagePrompt(p, settings))) {
+      this.broadcastProviderStatuses();
+    }
     for (const client of this.clients) {
       for (const [, sub] of client.data.localStreams) {
         if (sub.tag === "subscribeServerConfig") {
@@ -9243,10 +9251,11 @@ export class HubServer {
       }
       this.replayedSettings.set(sandboxId, settings);
       // A harvest that lands later uses this too, instead of the VM's pre-replay snapshot
+      const previous = this.state.getHub()?.serverConfig?.settings;
       this.state.updateHub((h) => {
         if (h.serverConfig && typeof h.serverConfig === "object") h.serverConfig = { ...h.serverConfig, settings };
       });
-      this.broadcastSettings(settings);
+      this.broadcastSettings(settings, previous);
     });
     this.settingsQueue = run.catch(() => {});
     this.settingsReplays.set(
