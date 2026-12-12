@@ -183,6 +183,10 @@ export interface UsageHarvest {
   pricing: UsagePricing | null;
 }
 
+export function hasUsageRecords(item: Pick<UsageHarvest, "summary" | "scan">): boolean {
+  return Boolean(item.summary?.buckets.length || item.scan?.files.some(file => file.records.length));
+}
+
 const SPEEDS: readonly UsageSpeed[] = ["standard", "fast", "ultrafast"];
 const USAGE_PROVIDER_KINDS = new Set(["claude", "codex", "grok", "cursor", "opencode", "antigravity", "pi", "muse"]);
 const DAY_MS = 24 * 60 * 60 * 1000;

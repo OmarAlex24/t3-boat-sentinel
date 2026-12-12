@@ -496,6 +496,22 @@ Open **Usage** in T3 Code and select the environments to include. Sentinel saves
 
 When a sleeping or expired VM has no saved scan, Sentinel looks for complete main-agent counters in its cached chats at startup. This recovery never starts a VM. It attributes the whole turn to its completion time and omits partial counts, local commands and context size. A later native scan replaces that recovery. The dashboard marks this history as partial. A missing chat cache or a provider that supplies no counters (including Devin ACP) leaves a gap. If the dashboard reports pending access, review the selected environment in T3 Usage.
 
+### Keep a copy on a Mac
+
+**Sentinel History** is an optional read-only T3 environment on `127.0.0.1:47361`. It lets the Mac keep showing saved usage after a remote environment is removed. It never launches sandboxes. It uses your existing noninteractive SSH configuration and Python 3 on the Sentinel host. Run from this checkout with Bun installed. Supply the SSH destination, absolute Sentinel state directory and environment IDs, default first. For a Proxmox container, prefix the install command with `SENTINEL_CT=101` and use the Proxmox SSH destination.
+
+```sh
+bun install --frozen-lockfile
+bash scripts/install-usage-archive.sh my-host /opt/t3-boat-sentinel/data boat instabox
+"$HOME/Library/Application Support/T3 Sentinel History/Pair.command"
+```
+
+Confirm the loopback address in T3 Code once. Leave **Sentinel History** selected in **Usage**. T3 counts matching sources once, preferring a newer live reading. The environment menu may list those shared sources. The archive keeps the last nonempty snapshot per sandbox. It cannot recover activity that never reached Sentinel or a final change made between syncs.
+
+The per-user LaunchAgent starts at login and checks every five minutes while awake. Only changed usage records and pricing data are copied. The private directory above contains the local pairing state, `sources`, `last-sync.json` and `errors.log`. Verify the last successful sync and the archive total before decommissioning a host. Rerun the installer with the same environment IDs to update the service. To stop it without deleting history, run `launchctl bootout "gui/$(id -u)/dev.t3-sentinel.history"` and move `~/Library/LaunchAgents/dev.t3-sentinel.history.plist` out of LaunchAgents.
+
+### Private repositories
+
 For private repos, configure the Git profile on the Klav issuer and use **Git via Klav** when adding a repository in proxy mode. API and MCP clients can pass `klavGitProfile` to override the environment default. For a project defined in YAML use `projects.<name>.klav.gitProfile`. Use an HTTPS remote covered by `klav.gitHosts` (defaults to GitHub). The profile name is safe to configure here. Keep the credential in Klav. Confirm the bake succeeds before relying on that environment. Listing remote branches can succeed even if the proxy cuts off a large clone.
 
 See the dashboard on [desktop](docs/sentinel-usage-git-800.png) or [mobile](docs/sentinel-usage-git-390.png).
