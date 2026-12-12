@@ -498,6 +498,8 @@ When a sleeping or expired VM has no saved scan, Sentinel looks for complete mai
 
 For private repos, configure the Git profile on the Klav issuer and use **Git via Klav** when adding a repository in proxy mode. API and MCP clients can pass `klavGitProfile` to override the environment default. For a project defined in YAML use `projects.<name>.klav.gitProfile`. Use an HTTPS remote covered by `klav.gitHosts` (defaults to GitHub). The profile name is safe to configure here. Keep the credential in Klav. Confirm the bake succeeds before relying on that environment. Listing remote branches can succeed even if the proxy cuts off a large clone.
 
+See the dashboard on [desktop](docs/sentinel-usage-git-800.png) or [mobile](docs/sentinel-usage-git-390.png).
+
 ## CLI & MCP Usage
 
 ### CLI (talks to the running daemon)
