@@ -202,6 +202,17 @@ export function validateKlavProfileName(value: unknown, name: string): string {
 /** Git HTTPS hosts routed through a Klav profile when `gitProfile` is set. */
 export const KLAV_DEFAULT_GIT_HOSTS: readonly string[] = ["github.com"];
 
+/** Shared validation for new repositories and environment overrides. */
+export function validateKlavGitRemote(
+  klav: Pick<KlavGlobalConfig, "mode" | "gitHosts"> | undefined,
+  repo: string | undefined,
+): void {
+  if (klav?.mode !== "proxy") throw new Error("A Git profile requires Klav proxy mode in this environment.");
+  if (!(klav.gitHosts ?? KLAV_DEFAULT_GIT_HOSTS).some(host => repo?.startsWith(`https://${host}/`))) {
+    throw new Error("Use an HTTPS URL on a host listed in klav.gitHosts (default github.com).");
+  }
+}
+
 /** Bare DNS hostnames only: no scheme, credentials, port, path, whitespace or quotes. */
 export function validateKlavGitHost(value: unknown, name: string): string {
   const host = requireString(value, name).toLowerCase();
@@ -624,6 +635,8 @@ export interface BoatConfig {
 export type VmHealthConfig = Partial<VmHealthThresholds>;
 
 export interface EnvironmentEntryConfig {
+  /** Override Git for named YAML projects in this environment only. */
+  projectGitProfiles?: Record<string, string>;
   /** Mark as default environment (inherits root `stateDir` so existing Boat deployments need zero migration). */
   default?: boolean;
   /** Public hostname for this environment's T3 Hub (e.g. "instabox.example.com"). */
@@ -1387,7 +1400,12 @@ function parseEnvironmentsConfig(
       throw new Error(`Config "${path}.autoArchiveOnLimit" must be true or false`);
     }
 
+    const projectGitProfiles = raw.projectGitProfiles === undefined ? undefined : Object.fromEntries(
+      Object.entries(configObject(raw.projectGitProfiles, `${path}.projectGitProfiles`)).map(([name, profile]) =>
+        [name, validateKlavProfileName(profile, `${path}.projectGitProfiles.${name}`)]),
+    );
     const entry: EnvironmentEntryConfig = {
+      ...(projectGitProfiles ? { projectGitProfiles } : {}),
       ...(raw.default === true ? { default: true } : {}),
       host,
       ...(label ? { label } : {}),
@@ -1485,7 +1503,7 @@ function namespaceProjectsForEnvironment(
   rootBaseSnapshot: string,
   envBaseSnapshot: string,
 ): Record<string, ProjectConfig> {
-  if (isDefault) return projects;
+  if (isDefault) return { ...projects };
   return Object.fromEntries(
     Object.entries(projects).map(([name, project]) => [
       name,
@@ -1659,6 +1677,15 @@ export function resolveEnvironmentConfigs(config: SentinelConfig): ResolvedEnvir
       if (entry.boat?.sandboxPrefix === undefined) boat.sandboxPrefix = `t3-${id}-`;
       if (entry.boat?.baseSnapshot === undefined) boat.baseSnapshot = `base-t3-${id}`;
     }
+    const projects = namespaceProjectsForEnvironment(rootProjects, id, isDefault, rootBoat.baseSnapshot, boat.baseSnapshot);
+    for (const [name, gitProfile] of Object.entries(entry.projectGitProfiles ?? {})) {
+      if (!Object.hasOwn(projects, name)) {
+        throw new Error(`Config "environments.${id}.projectGitProfiles.${name}" requires a project in projects.`);
+      }
+      const project = projects[name];
+      validateKlavGitRemote(config.klav, project.repo);
+      projects[name] = { ...project, klav: { ...project.klav, gitProfile } };
+    }
     const envConfig: SentinelConfig = {
       ...inherited,
       stateDir,
@@ -1667,7 +1694,7 @@ export function resolveEnvironmentConfigs(config: SentinelConfig): ResolvedEnvir
       hub,
       provider: entry.provider,
       slots: isDefault ? rootSlots : [],
-      projects: namespaceProjectsForEnvironment(rootProjects, id, isDefault, rootBoat.baseSnapshot, boat.baseSnapshot),
+      projects,
     };
     return {
       id,
@@ -2037,9 +2064,10 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     klav?.mode === "proxy" &&
     parsed.klav?.gitHosts !== undefined &&
     !klav.gitProfile &&
-    !Object.values(projects).some((proj) => proj.klav?.gitProfile)
+    !Object.values(projects).some((proj) => proj.klav?.gitProfile) &&
+    !Object.values(environments ?? {}).some((env) => Object.keys(env.projectGitProfiles ?? {}).length)
   ) {
-    throw new Error('Config "klav.gitHosts" requires klav.gitProfile or at least one projects.<name>.klav.gitProfile');
+    throw new Error('Config "klav.gitHosts" requires klav.gitProfile, projects.<name>.klav.gitProfile or environments.<id>.projectGitProfiles');
   }
 
   const resolvedConfig: SentinelConfig = {

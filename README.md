@@ -514,6 +514,8 @@ The per-user LaunchAgent starts at login and checks every five minutes while awa
 
 For private repos, configure the Git profile on the Klav issuer and use **Git via Klav** when adding a repository in proxy mode. API and MCP clients can pass `klavGitProfile` to override the environment default. For a project defined in YAML use `projects.<name>.klav.gitProfile`. Use an HTTPS remote covered by `klav.gitHosts` (defaults to GitHub). The profile name is safe to configure here. Keep the credential in Klav. Confirm the bake succeeds before relying on that environment. Listing remote branches can succeed even if the proxy cuts off a large clone.
 
+If a shared YAML project uses provider Git access on Boat and needs Klav on InstaBox, set `environments.instabox.projectGitProfiles.my-app: github-git` for that project. This takes precedence over the project's Git profile and the global default in InstaBox alone. Omit the entry to restore inheritance. Projects added through the dashboard keep their own settings.
+
 See the dashboard on [desktop](docs/sentinel-usage-git-800.png) or [mobile](docs/sentinel-usage-git-390.png).
 
 ## CLI & MCP Usage

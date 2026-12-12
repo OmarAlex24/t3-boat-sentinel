@@ -148,6 +148,9 @@ hub:
 #   instabox:
 #     host: instabox.example.com
 #     label: InstaBox
+#     # Optional Git profile for one shared YAML project, only in this environment.
+#     # projectGitProfiles:
+#     #   my-app: github-git
 #     provider:
 #       type: instabox
 #       apiKey: ${INSTABOX_API_KEY}
