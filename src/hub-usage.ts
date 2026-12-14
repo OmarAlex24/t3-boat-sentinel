@@ -897,7 +897,10 @@ function retainUsageRecords(previous: UsageScanData | null, next: UsageScanData 
 
 // Compare reports for the same VM and window before namespacing. A complete live
 // bucket supersedes its saved counterpart even when the provider corrected it down.
-export function withSavedUsage(current: UsageSummary, saved: Pick<UsageSummary, "sources" | "buckets">): UsageSummary {
+export function withSavedUsage(
+  current: UsageSummary,
+  saved: Pick<UsageSummary, "sources" | "buckets"> & { utcDaily?: UsageBucket[] },
+): UsageSummary {
   const sourceKey = (s: UsageSource) => s.fingerprint.provider + "\0" + s.fingerprint.resolvedHomePath;
   const sources = new Map(saved.sources.map(s => [sourceKey(s), s]));
   const weak = new Set<string>();
@@ -917,7 +920,21 @@ export function withSavedUsage(current: UsageSummary, saved: Pick<UsageSummary, 
   const source = (b: UsageBucket) => b.provider + "\0" + (b.sourcePath ?? paths.get(b.provider) ?? "");
   const period = (b: UsageBucket) => b.provider + "\0" + (b.hourStart ?? b.day);
   const key = (b: UsageBucket) => [period(b), b.model, source(b)].join("\0");
+  // A UTC-only total can overlap two local days. A live reading for either
+  // day must not be added to that total. Exact events are already rebucketed.
+  const overlap = new Map<UsageBucket, string>();
   const previous = new Map(saved.buckets.map(b => [key(b), b]));
+  if (current.timeZone !== "UTC" && saved.utcDaily?.length) {
+    const localDay = makeDayFormatter(current.timeZone);
+    for (const bucket of saved.utcDaily) {
+      const start = Date.parse(bucket.day);
+      const day = localDay(start) === bucket.day ? localDay(start + DAY_MS - 1) : localDay(start);
+      if (!day || day === bucket.day) continue;
+      const adjacent = key({ ...bucket, day });
+      overlap.set(bucket, adjacent);
+      if (!previous.has(adjacent)) previous.set(adjacent, bucket);
+    }
+  }
   const buckets = current.buckets.filter(b => {
     const prior = previous.get(key(b));
     return !prior || (!weak.has(source(b)) && b.records >= prior.records);
@@ -926,6 +943,8 @@ export function withSavedUsage(current: UsageSummary, saved: Pick<UsageSummary, 
   const native = new Set(buckets.map(period));
   for (const b of saved.buckets) {
     if (b.sourcePath?.startsWith("/turns/") ? native.has(period(b)) : covered.has(key(b))) continue;
+    const adjacent = overlap.get(b);
+    if (adjacent && covered.has(adjacent)) continue;
     buckets.push(b);
   }
   return { ...current, sources: [...sources.values()], buckets };
@@ -1996,7 +2015,7 @@ export function usagePartFromHarvest(
   input: UsageSummaryInput,
   settings: unknown,
   sharedRates: UsageHarvest["rates"] = null,
-): { buckets: UsageBucket[]; sources: UsageSource[]; pricing: UsagePricing; accessRequests?: UsageAccessRequest[] } {
+): { buckets: UsageBucket[]; sources: UsageSource[]; pricing: UsagePricing; accessRequests?: UsageAccessRequest[]; utcDaily?: UsageBucket[] } {
   const effectiveHarvest = harvest.rates === null && sharedRates !== null ? { ...harvest, rates: sharedRates } : harvest;
   const summary = harvest.summary;
   const coverage = summary?.buckets.length && harvest.scan && input.resolution !== "hour"
@@ -2005,12 +2024,14 @@ export function usagePartFromHarvest(
   const raw = aggregateHarvestedUsage(coverage ? { ...effectiveHarvest, scan: coverage.scan } : effectiveHarvest, input, settings);
   if (harvest.summary) {
     const fallbackBuckets = filterFallbackBuckets(coverage?.buckets ?? harvest.summary.buckets, input);
+    const utcDaily = input.resolution !== "hour" && input.timeZone !== "UTC" ? fallbackBuckets : undefined;
     const fallbackSources = harvest.summary.sources.filter(source => !raw?.sources.some(s =>
       s.fingerprint.provider === source.fingerprint.provider &&
       s.fingerprint.resolvedHomePath === source.fingerprint.resolvedHomePath));
     if (raw) {
       return {
         buckets: [...raw.buckets, ...fallbackBuckets],
+        utcDaily,
         sources: [...raw.sources, ...fallbackSources],
         pricing: betterPricing(raw.pricing, harvest.summary.pricing) ?? raw.pricing,
         ...(harvest.summary.accessRequests ? { accessRequests: harvest.summary.accessRequests } : {}),
@@ -2018,6 +2039,7 @@ export function usagePartFromHarvest(
     }
     return {
       buckets: fallbackBuckets,
+      utcDaily,
       sources: harvest.summary.sources,
       pricing: harvest.summary.pricing,
       ...(harvest.summary.accessRequests ? { accessRequests: harvest.summary.accessRequests } : {}),

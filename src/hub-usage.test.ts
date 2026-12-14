@@ -1055,6 +1055,30 @@ describe("destroy-time usage harvesting", () => {
 });
 
 describe("hub live plus persisted usage merging", () => {
+  test.each([false, true])("a live local day does not double-count an overlapping saved UTC report (mixed=%s)", async mixed => {
+    const dir = tempDir();
+    const item = harvest("live", mixed ? [record(Date.parse("2026-01-05T11:00:00Z"))] : []);
+    if (!mixed) item.scan = null;
+    item.summary = {
+      contractVersion: 6, readAt: item.harvestedAt, timeZone: "UTC", sinceDay: "2026-01-01", untilDay: "2026-01-05",
+      sources: [], pricing: item.pricing!, scanDurationMs: 0,
+      buckets: [summaryBucket(1000), { ...summaryBucket(700), day: "2026-01-04" }],
+    };
+    new UsageHarvestStore(dir).save(item);
+    // The event at 02:00 UTC is on the previous local day in Mexico City.
+    const vm = startUsageVm([], { summaryBuckets: [{ ...summaryBucket(1000), day: "2026-01-01" }] });
+    const cfg = makeHubConfig(dir);
+    const handle = createSentinelServer(cfg, new StubBoatClient() as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    seedRunningSandbox(handle, cfg, vm.url, "live");
+    const ws = await openHubClient(cfg, handle.server.port!);
+    const { exit } = await rpc(ws, "local-day", "server.getUsageSummary", {
+      sinceDay: "2026-01-01", untilDay: "2026-01-04", timeZone: "America/Mexico_City", resolution: "day",
+    });
+    const buckets = (exit as { value: UsageSummary }).value.buckets;
+    expect(buckets.map(b => [b.day, b.totals.uncachedInputTokens])).toEqual([["2026-01-01", 1000], ["2026-01-04", 700]]);
+  });
+
   test("keeps the last reading while a running VM returns an empty result for the same window", async () => {
     const dir = tempDir();
     new UsageHarvestStore(dir).save(harvest("live", [record(Date.parse("2026-01-02T11:00:00Z"))]));
