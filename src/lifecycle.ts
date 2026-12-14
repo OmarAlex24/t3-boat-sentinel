@@ -71,6 +71,10 @@ const WATCHDOG_SCRIPT = join(SCRIPTS_DIR, "watchdog.mjs");
 const DEVIN_AUTH_OPENER_SCRIPT = join(SCRIPTS_DIR, "devin-auth-xdg-open.mjs");
 /** Bundle group of the staged provider sign-ins: all or none land in the VM. */
 const SESSIONS_GROUP = "provider-sessions";
+/** A project bake may clone a large repository and install its dependencies; boot reuse of that path gets the same budget. */
+const BAKE_CMD_TIMEOUT_SECS = 900;
+/** Ordinary bootCmds are small warm-start hooks and stay deliberately short. */
+const BOOT_CMD_TIMEOUT_SECS = 180;
 
 export interface WatchdogEventPayload {
   slot: string;
@@ -386,6 +390,7 @@ export class LifecycleManager {
       const supportsSnapshots = hasCapability(this.boat, "snapshots") && typeof this.boat.listSnapshots === "function";
       let snapshotToUse: string | undefined = supportsSnapshots ? project.snapshot : undefined;
       let effectiveProject: ProjectConfig = project;
+      let coldBakeBoot = false;
       if (supportsSnapshots) {
         // Fail fast if snapshot is missing (refresh cache once on miss; do NOT swallow listing errors!)
         let snapshots = await this.boat.listSnapshots!();
@@ -400,6 +405,7 @@ export class LifecycleManager {
           );
         }
       } else if (project.bakeCmd) {
+        coldBakeBoot = true;
         effectiveProject = {
           ...project,
           bootCmd: project.bootCmd ? `${project.bakeCmd}\n${project.bootCmd}` : project.bakeCmd,
@@ -465,6 +471,7 @@ export class LifecycleManager {
             !supportsSnapshots,
             klavTask ?? undefined,
             perSandboxMcpToken,
+            { coldBakeBoot },
           );
 
           const endpoint = await this.boat.exposePort(sandboxId, 3773, {
@@ -660,7 +667,7 @@ export class LifecycleManager {
             false,
             undefined,
             null,
-            true,
+            { skipSyncDirs: true },
           );
         }
 
@@ -1153,7 +1160,7 @@ export class LifecycleManager {
         let bakeFailed = false;
         try {
           console.log(`[bake] running bakeCmd for ${target}...`);
-          await execOk(project.bakeCmd, 900);
+          await execOk(project.bakeCmd, BAKE_CMD_TIMEOUT_SECS);
         } catch (err) {
           bakeFailed = true;
           bakeFailure = gitSetupError(err, bakeGitProfile);
@@ -1507,6 +1514,11 @@ export class LifecycleManager {
     installDevinAuthOpener?: boolean;
     /** Omit syncDirs from this provisioning pass (wake paths refresh them separately as non-fatal). */
     skipSyncDirs?: boolean;
+    /**
+     * The caller composed `project.bakeCmd` into `project.bootCmd` because no project snapshot is
+     * available. That exact cold-boot command gets the bake budget; ordinary bootCmds never do.
+     */
+    coldBakeBoot?: boolean;
   }): Promise<{
     descriptor?: Record<string, unknown>;
     authSession?: Record<string, unknown>;
@@ -1671,13 +1683,13 @@ export class LifecycleManager {
     if (repoSync?.status === "skipped" && (repoSync.reason === "no-workdir" || lostCheckout) && project) {
       if (project.repo) {
         console.warn(
-          `[sync] ${projectName} on ${sandboxId}: ${project.workdir} ${lostCheckout ? "is not a git repository" : "missing"} in snapshot; cloning ${project.repo} as fallback`,
+          `[sync] ${projectName} on ${sandboxId}: ${project.workdir} ${lostCheckout ? "is not a git repository" : "missing"} in snapshot; cloning the project repository as fallback`,
         );
         await this.boat.execOk(
           sandboxId,
           `rm -rf ${shellQuote(project.workdir)} ~/.bun/install/cache && mkdir -p "$(dirname ${shellQuote(project.workdir)})" && git clone ${shellQuote(project.repo)} ${shellQuote(project.workdir)}`,
-          180,
-        ).catch(err => { throw gitSetupError(err, klavRouting?.gitProfile); });
+          BAKE_CMD_TIMEOUT_SECS,
+        ).catch(err => { throw gitRecoverySetupError(err, klavRouting?.gitProfile, BAKE_CMD_TIMEOUT_SECS); });
       } else {
         await this.boat.execOk(sandboxId, `mkdir -p ${shellQuote(project.workdir)}`, 15);
       }
@@ -1688,8 +1700,12 @@ export class LifecycleManager {
     await waitForBeforeBoot();
 
     if (project?.bootCmd && !(repoSync?.status === "synced" && isRedundantAutoGitFetchBootCmd(project.bootCmd, project.workdir))) {
-      await this.boat.execOk(sandboxId, project.bootCmd, 180).catch(err => {
-        throw gitSetupError(err, klavRouting?.gitProfile);
+      const coldBakeBoot = opts.coldBakeBoot === true;
+      const bootTimeoutSecs = coldBakeBoot ? BAKE_CMD_TIMEOUT_SECS : BOOT_CMD_TIMEOUT_SECS;
+      await this.boat.execOk(sandboxId, project.bootCmd, bootTimeoutSecs).catch(err => {
+        throw coldBakeBoot
+          ? gitRecoverySetupError(err, klavRouting?.gitProfile, bootTimeoutSecs)
+          : gitSetupError(err, klavRouting?.gitProfile);
       });
     }
 
@@ -2132,7 +2148,7 @@ export class LifecycleManager {
     installProviderRuntimes = false,
     beforeBoot?: Promise<unknown>,
     mcpToken: string | null = null,
-    skipSyncDirs = false,
+    options: { skipSyncDirs?: boolean; coldBakeBoot?: boolean } = {},
   ): Promise<void> {
     const slot = this.state.getSlot(slotName)!;
     const parsed = await this.provisionStandaloneVm({
@@ -2150,7 +2166,8 @@ export class LifecycleManager {
       installProviderRuntimes,
       ...(beforeBoot ? { beforeBoot } : {}),
       autoKillRunaway: resolveAutoKillRunawayConfig(this.config, project) ?? false,
-      ...(skipSyncDirs ? { skipSyncDirs } : {}),
+      ...(options.skipSyncDirs ? { skipSyncDirs: true } : {}),
+      ...(options.coldBakeBoot ? { coldBakeBoot: true } : {}),
     });
 
     this.state.updateSlot(slotName, (s) => {
@@ -2242,6 +2259,29 @@ export function gitSetupError(error: unknown, profile?: string): unknown {
     return new Error(`Git transfer interrupted${route} (early EOF). Verify the proxy can stream the full repository.`, { cause: error });
   }
   return error;
+}
+
+function isCommandTimeout(message: string): boolean {
+  return /timed out after\s+\d+\s*(?:s|seconds?)?\b/i.test(message)
+    || /\bcommand timed out\b/i.test(message)
+    || /\bexec(?:\w*)?\s+timed out\b/i.test(message)
+    || /\bexit(?:\s+code)?\s+124\b/i.test(message);
+}
+
+/**
+ * Cold clone/recovery timeouts get a fixed actionable message: provider stderr can echo the clone
+ * command, a credentialed remote, or proxy details. Auth and truncated-pack failures keep their own
+ * `gitSetupError` diagnoses; every other error is returned unchanged.
+ */
+function gitRecoverySetupError(error: unknown, profile: string | undefined, timeoutSecs: number): unknown {
+  const classified = gitSetupError(error, profile);
+  if (classified !== error) return classified;
+  const message = error instanceof Error ? error.message : String(error);
+  if (!isCommandTimeout(message)) return error;
+  const route = profile ? ` through Klav profile "${profile}"` : "";
+  return new Error(
+    `Git repository recovery${route} timed out after ${timeoutSecs} seconds. Check network/proxy throughput for a full clone, then retry; if the problem persists, run \`sentinel bake <project>\` when the repository is reachable.`,
+  );
 }
 
 /**

@@ -82,6 +82,7 @@ class MockBoat implements BoatClient {
   resumed: string[] = [];
   savedSnapshots: Array<{ id: string; name: string }> = [];
   execScripts: string[] = [];
+  execCalls: Array<{ id: string; script: string; timeout?: number }> = [];
   upstreamBaseUrl: string | null = null;
   onBeforeBakeStop?: (tempId: string) => Promise<void>;
   /** While set, `create` waits on it (a VM that is still booting). */
@@ -159,8 +160,9 @@ class MockBoat implements BoatClient {
     return this.upstreamBaseUrl ?? `https://${id}.boat.test`;
   }
 
-  async exec(id: string, script: string): Promise<BoatExecResult> {
+  async exec(id: string, script: string, timeout?: number): Promise<BoatExecResult> {
     this.execScripts.push(script);
+    this.execCalls.push({ id, script, timeout });
     const hooked = this.execHook?.(id, script);
     if (hooked) return hooked;
     if (script.includes("t3s_place()")) {
@@ -241,8 +243,8 @@ class MockBoat implements BoatClient {
     return { exitCode: 0, stdout: "", stderr: "" };
   }
 
-  async execOk(id: string, script: string): Promise<string> {
-    const r = await this.exec(id, script);
+  async execOk(id: string, script: string, timeout?: number): Promise<string> {
+    const r = await this.exec(id, script, timeout);
     if (r.exitCode !== 0) throw new Error(r.stderr);
     return r.stdout;
   }
@@ -730,7 +732,11 @@ describe("LifecycleManager hardening", () => {
       const res = await lifecycle.spawn("my-app", { slot: "boat-1" });
       expect(res.slot.phase).toBe("running");
       const provision = execs.find((e) => e.script.includes("bash ~/.t3-sentinel/provision-base.sh"))!;
-      return { uploads, provision, execs, provisionStdout, downloads: boat.downloads.map((d) => d.remotePath) };
+      const bakeCmd = cfg.projects["my-app"]!.bakeCmd!;
+      const bootCmd = cfg.projects["my-app"]!.bootCmd!;
+      const coldBoot = execs.find((e) => e.script === `${bakeCmd}\n${bootCmd}`);
+      const warmBoot = execs.find((e) => e.script === bootCmd);
+      return { uploads, provision, execs, coldBoot, warmBoot, provisionStdout, downloads: boat.downloads.map((d) => d.remotePath) };
     };
 
     // Celesto-like: no snapshots, no download
@@ -739,6 +745,9 @@ describe("LifecycleManager hardening", () => {
     expect(celestoLike.provision.script).toContain("T3_PREPARE_ACP_AGENTS='devin'");
     expect(celestoLike.provision.script).toContain("T3_INSTALL_PROVIDERS='antigravity'");
     expect(celestoLike.provision.timeout).toBe(900);
+    // Without snapshots the composed bake+boot clone/install path gets the same budget as a bake.
+    expect(celestoLike.coldBoot?.timeout).toBe(900);
+    expect(celestoLike.warmBoot).toBeUndefined();
     // Providers without file transfer explicitly opt into the legacy stdout token path.
     expect(celestoLike.provision.script).toContain("UPSTREAM_TOKEN_STDOUT_FALLBACK=1");
     expect(celestoLike.provisionStdout).toContain(`"upstreamToken":"${MOCK_UPSTREAM_TOKEN}"`);
@@ -758,6 +767,9 @@ describe("LifecycleManager hardening", () => {
     expect(boatLike.provision.script).not.toContain("T3_INSTALL_PROVIDERS");
     expect(boatLike.provision.script).not.toContain("T3_PREPARE_ACP_AGENTS");
     expect(boatLike.provision.timeout).toBe(300);
+    // With its snapshot present the ordinary custom boot hook keeps the short warm-start budget.
+    expect(boatLike.warmBoot?.timeout).toBe(180);
+    expect(boatLike.coldBoot).toBeUndefined();
   });
 
   test("t3.version latest: exact version for providers without snapshots, unchanged with snapshots", async () => {
@@ -9589,6 +9601,52 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     expect(clone.boat.execScripts.some((s) => s.includes(REPO_SYNC_MARKER))).toBe(false);
   });
 
+  test("a missing project snapshot boots its bake/clone with the bake timeout after Klav is ready", async () => {
+    const vm = startFakeVmT3Server("vm-cold-clone-timeout");
+    cleanups.push(() => vm.server.stop(true));
+    const auto = buildAutoProjectConfig({ repo: "acme/my-app", klavGitProfile: "github-git" }, { mode: "proxy" });
+    let releaseKlav!: () => void;
+    const klavReady = new Promise<void>((resolve) => {
+      releaseKlav = resolve;
+    });
+    const events: string[] = [];
+    const orderingKlav: KlavClient = {
+      async provisionForSandbox(_boat, sandboxId) {
+        events.push("klav:start");
+        await klavReady;
+        events.push("klav:done");
+        return { agentName: `ksb-${sandboxId}`, project: "github-git" };
+      },
+      async revokeForSandbox() {},
+    };
+    const { handle, boat } = await startHubWithVm(vm, "t3-sentinel-hub-cold-clone-timeout-", {
+      klav: orderingKlav,
+      patchConfig: (c) => ({
+        ...c,
+        klav: { mode: "proxy" as const, defaultTtl: "8h", defaultAllow: [], defaultDeny: [], defaultExpires: "8h" },
+        projects: { "my-app": auto.project },
+      }),
+    });
+    boat.snapshots.delete("env-my-app"); // falls back to base-t3 + bakeCmd at boot
+    boat.execHook = (_id, script) => {
+      if (script.includes("git clone")) events.push("git:clone");
+      return undefined;
+    };
+
+    const booting = handle.hub!.spawnSandboxForThread("my-app", "thread-cold-clone-timeout");
+    for (let i = 0; i < 100 && !events.includes("klav:start"); i++) await Bun.sleep(10);
+    expect(events).toContain("klav:start");
+    await Bun.sleep(50);
+    expect(events).not.toContain("git:clone");
+    releaseKlav();
+    await booting;
+
+    const bakeBoot = boat.execCalls.find(({ script }) => script.startsWith(auto.project.bakeCmd!));
+    expect(bakeBoot?.timeout).toBe(900);
+    expect(events.indexOf("klav:done")).toBeGreaterThanOrEqual(0);
+    expect(events.indexOf("klav:done")).toBeLessThan(events.indexOf("git:clone"));
+  });
+
   test("a fresh chat VM whose snapshot kept the workdir but lost its .git re-clones the project's repo before bootCmd and T3", async () => {
     const vm = startFakeVmT3Server("vm-reclone");
     cleanups.push(() => vm.server.stop(true));
@@ -13699,6 +13757,122 @@ describe("repo sync to remote (fresh chat VMs)", () => {
     expect(existsSync(join(vmHome, ".bun", "install", "cache"))).toBe(false);
     // A later sync sees a healthy checkout
     expect(runSync(workdir).result).toMatchObject({ status: "synced", to: originHead, branch: "main" });
+  });
+
+  test("checkout recovery uses the bake allowance, keeps full history, and leaves warm/custom timeouts short", async () => {
+    const { root, origin, pushNew } = setupRepos();
+    pushNew("v2\n");
+    const originCount = git(origin, "rev-list", "--count", "main");
+    const workdir = join(root, "vm", "my-app");
+    const vmHome = join(root, "vm-home");
+
+    const config = makeTestConfig();
+    const state = new StateStore(config.stateDir, config);
+    const boat = new MockBoat();
+    // The sync and repair run for real against disposable local repositories; everything else is mocked.
+    boat.execHook = (_id, script) => {
+      if (!script.includes(workdir) || script.includes(RUN_PROVISION)) return undefined;
+      const r = Bun.spawnSync(["bash", "-c", script], { env: { ...gitEnv, HOME: vmHome } });
+      return Promise.resolve({ exitCode: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() });
+    };
+    const lifecycle = new LifecycleManager(config, state, boat);
+    await lifecycle.provisionStandaloneVm({
+      sandboxId: "sb-cold-recovery",
+      watchdogSlotKey: "hub:sb-cold-recovery",
+      environmentId: "env",
+      label: "Boat",
+      projectName: "my-app",
+      project: { snapshot: "env-my-app", repo: origin, workdir, bootCmd: "echo ordinary-boot" },
+      watchdogSecret: "w",
+      llmToken: null,
+      mintToken: false,
+      syncRepoToRemote: true,
+    });
+
+    const syncCall = boat.execCalls.find(({ script }) => script.includes(REPO_SYNC_MARKER));
+    const cloneCall = boat.execCalls.find(({ script }) => script.includes("git clone") && script.includes(workdir));
+    const bootCall = boat.execCalls.find(({ script }) => script === "echo ordinary-boot");
+    expect(syncCall?.timeout).toBe(40);
+    expect(cloneCall?.timeout).toBe(900);
+    expect(bootCall?.timeout).toBe(180);
+    expect(git(workdir, "rev-list", "--count", "HEAD")).toBe(originCount);
+    expect(existsSync(join(workdir, ".git", "shallow"))).toBe(false);
+  });
+
+  test("a checkout recovery timeout is actionable and never echoes the remote or credentials", async () => {
+    const { root, origin } = setupRepos();
+    const workdir = join(root, "vm", "timeout-app");
+    const config = makeTestConfig();
+    const state = new StateStore(config.stateDir, config);
+    const boat = new MockBoat();
+    const secretUrl = "https://x-access-token:ghs_secret@example.com/acme/timeout-app.git";
+    boat.execHook = (_id, script) => {
+      if (!script.includes("git clone") || !script.includes(workdir)) return undefined;
+      return Promise.resolve({
+        exitCode: null,
+        stdout: "",
+        stderr: `fatal: unable to access '${secretUrl}/': connection stalled\n[instabox] command timed out after 900s`,
+      });
+    };
+    const lifecycle = new LifecycleManager(config, state, boat);
+
+    const runRecovery = async (): Promise<unknown> => {
+      try {
+        await lifecycle.provisionStandaloneVm({
+          sandboxId: "sb-recovery-timeout",
+          watchdogSlotKey: "hub:sb-recovery-timeout",
+          environmentId: "env",
+          label: "Boat",
+          projectName: "my-app",
+          project: { snapshot: "env-my-app", repo: origin, workdir },
+          watchdogSecret: "w",
+          llmToken: null,
+          mintToken: false,
+          syncRepoToRemote: true,
+        });
+        return null;
+      } catch (err) {
+        return err;
+      }
+    };
+
+    const thrown = await runRecovery();
+    expect(thrown).toBeInstanceOf(Error);
+    const message = thrown instanceof Error ? thrown.message : String(thrown);
+    expect(message).toContain("Git repository recovery timed out after 900 seconds");
+    expect(message).toContain("network/proxy throughput");
+    expect(message).toContain("sentinel bake <project>");
+    expect(message).not.toContain("ghs_secret");
+    expect(message).not.toContain("x-access-token");
+    expect(message).not.toContain("https://");
+    expect((thrown as Error).cause).toBeUndefined();
+
+    // GNU `timeout` (used by the detached provider paths) reports the budget as exit 124.
+    boat.execHook = (_id, script) => {
+      if (!script.includes("git clone") || !script.includes(workdir)) return undefined;
+      return Promise.resolve({ exitCode: 124, stdout: "", stderr: `remote command failed (exit 124): fatal: unable to access '${secretUrl}/': connection stalled` });
+    };
+    const exit124 = await runRecovery();
+    const exit124Message = exit124 instanceof Error ? exit124.message : String(exit124);
+    expect(exit124Message).toContain("Git repository recovery timed out after 900 seconds");
+    expect(exit124Message).not.toContain("ghs_secret");
+    expect(exit124Message).not.toContain("https://");
+
+    for (const [stderr, expected] of [
+      [`fatal: could not read Username for '${secretUrl}'`, "Git authentication failed"],
+      [`error: RPC failed; curl 18 transfer closed\nfatal: early EOF\n${secretUrl}`, "Git transfer interrupted"],
+    ]) {
+      boat.execHook = (_id, script) => {
+        if (!script.includes("git clone") || !script.includes(workdir)) return undefined;
+        return Promise.resolve({ exitCode: 128, stdout: "", stderr });
+      };
+      const classified = await runRecovery();
+      const classifiedMessage = classified instanceof Error ? classified.message : String(classified);
+      expect(classifiedMessage).toContain(expected);
+      expect(classifiedMessage).not.toContain("Git repository recovery timed out");
+      expect(classifiedMessage).not.toContain("ghs_secret");
+      expect(classifiedMessage).not.toContain("x-access-token");
+    }
   });
 
   test("unexpected output is a failure, never a throw", () => {

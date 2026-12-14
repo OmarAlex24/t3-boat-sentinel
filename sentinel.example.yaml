@@ -436,6 +436,8 @@ projects:
     # fetches origin and resets the workdir to origin/<default branch>, discarding what the bake left
     # (lockfiles, stray files). Ignored files (node_modules, build caches) are kept. Resumed VMs are never
     # touched. If the fetch fails or takes over 40s, the chat starts on the snapshot's code.
+    # If the snapshot or checkout is missing (or the checkout has no .git), the cold clone/recovery
+    # path may take up to 15 minutes like a project bake; bootCmd alone remains a 3-minute warm hook.
     # syncToRemoteOnStart: true
     # Optional Klav proxy profiles granted to this repo's VMs. Effective anthropicProfile/openaiProfile/gitProfile
     # names are automatically added to `profiles` passed to `klav sandbox start`.
