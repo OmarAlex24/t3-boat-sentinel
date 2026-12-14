@@ -86,6 +86,8 @@ export interface HubSandboxRecord {
   lastActiveAt: string;
   lastHeartbeatAt: string | null;
   sleepingSince: string | null;
+  /** Retry a failed final usage read before automatic idle deletion. */
+  usageCaptureFailed?: boolean;
   /** Human-readable reason this VM entered `sleeping` (idle, parked, scaling, external stop...); cleared by the next successful wake. */
   sleepReason?: string | null;
   /** Last failed wake of this sleeping VM; cleared by the next successful wake. Holds no secrets. */

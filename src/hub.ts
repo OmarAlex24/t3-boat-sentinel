@@ -129,7 +129,6 @@ import { HubPortGateway, PREVIEW_BOOTSTRAP_PATH, parseLoopbackPreviewUrl } from 
 import { HubTunnelProxy, PREVIEW_TUNNEL_PATH, type HubTunnelWsData } from "./hub-tunnel.ts";
 import {
   USAGE_HOST_ID_PATH,
-  USAGE_MODEL_RATES_FILE_NAME,
   UsageHarvestStore,
   VM_USAGE_ANTIGRAVITY_CACHE_PATH,
   VM_USAGE_CURSOR_CACHE_PATH,
@@ -144,7 +143,6 @@ import {
   decodeOpenCodeUsageCache,
   decodeUsageScanCache,
   dedupeSharedAccountUsageParts,
-  hasUsageRecords,
   mergeUsageScanData,
   namespaceUsagePartForSandbox,
   usagePartFromHarvest,
@@ -1353,8 +1351,6 @@ export class HubServer {
   usageHarvestTransferTimeoutSecs = 30;
   /** T3 persists scan-cache updates about two seconds after a scan; tests can shorten this. */
   usageHarvestPersistWaitMs = 2_500;
-  /** A harvest normally overlaps thread/session capture; this caps only the extra wait before pause. */
-  usageSleepHarvestWaitMs = 10_000;
   /** Attachment ids a VM issued when the Hub replayed a staged upload into it -> that VM. */
   private readonly attachmentToSandbox = new Map<string, string>();
   private readonly worktreeSetupSnapshots = new Map<string, WorktreeSetupSnapshotState>();
@@ -1644,10 +1640,17 @@ export class HubServer {
 
   /** No VM wake, projection edits or additional cache of full conversations. A native scan replaces the fallback. */
   private recoverCachedUsage(sandboxId: string, threadIds: string[]): void {
-    if (this.usageStore.load(sandboxId)) return;
+    const source = this.usageStore.source(sandboxId);
+    if (source === "scan" || source === "daily") return;
     try {
       const recovered = usageFromProjections(sandboxId, threadIds.map(id => this.readProjectionCache(id, false)));
-      if (recovered) this.usageStore.save(recovered);
+      if (!recovered) return;
+      const previous = this.usageStore.load(sandboxId);
+      if (previous?.fromTurns) {
+        const seen = new Set(previous.scan?.files.flatMap(f => f.records.map(r => r.dedupeKey)));
+        if (recovered.scan?.files.every(f => f.records.every(r => seen.has(r.dedupeKey)))) return;
+      }
+      this.usageStore.save(recovered);
     } catch (err) {
       console.warn(`[hub] usage recovery of ${sandboxId} failed: ${redactForLog(err)}`);
     }
@@ -1655,13 +1658,13 @@ export class HubServer {
 
   usageStatus(sb: HubSandboxRecord) {
     const saved = this.usageStore.load(sb.sandboxId);
-    const hasRecords = saved && hasUsageRecords(saved);
     const devin = sb.threadIds.some(id => {
       const instance = this.threadShells.get(id)?.providerInstanceId;
       return typeof instance === "string" && this.lifecycle.providerSessions.isDevinAcpInstance(instance);
     });
     return {
-      source: saved?.fromTurns ? "turns" : hasRecords ? "scan" : saved ? "empty" : "missing",
+      source: this.usageStore.source(sb.sandboxId),
+      captureFailed: !!sb.usageCaptureFailed,
       savedAt: saved?.harvestedAt ?? null,
       devin,
       needsAccess: Boolean(saved?.summary?.accessRequests?.length),
@@ -3974,6 +3977,7 @@ export class HubServer {
           sb.sandboxId !== excludeSandboxId &&
           sb.phase === "sleeping" &&
           !sb.parkedAt &&
+          !sb.usageCaptureFailed &&
           !this.inFlightWakes.has(sb.sandboxId) &&
           !this.inFlightSleeps.has(sb.sandboxId) &&
           !this.destroyingSandboxes.has(sb.sandboxId) &&
@@ -5488,14 +5492,14 @@ export class HubServer {
   }
 
   /**
-   * Refresh parked VMs and fill idle sleepers missing a scan. Restore the prior sleep state.
+   * Only wake sleepers with missing or partial usage. Restore the prior sleep state.
    * Each temporary wake consumes a Hub capacity slot, so process them sequentially.
    */
   async backfillSleepingUsage(): Promise<HubUsageBackfillResult> {
     if (this.usageBackfillPromise) return this.usageBackfillPromise;
     const task = (async (): Promise<HubUsageBackfillResult> => {
       const targets = this.state.listHubSandboxes().filter(sb =>
-        sb.phase === "sleeping" && (sb.parkedAt || !this.usageStore.load(sb.sandboxId)),
+        sb.phase === "sleeping" && (sb.usageCaptureFailed || this.usageStore.source(sb.sandboxId) !== "scan"),
       );
       const results: HubUsageBackfillResult["results"] = [];
       for (const target of targets) {
@@ -5517,6 +5521,7 @@ export class HubServer {
           };
           await this.wakeHubSandbox(sandboxId);
           harvested = await this.harvestHubSandboxUsage(sandboxId);
+          if (harvested) this.state.updateHubSandbox(sandboxId, s => { delete s.usageCaptureFailed; });
           const afterHarvest = this.state.getHubSandbox(sandboxId);
           if (afterHarvest && (afterHarvest.phase === "running" || afterHarvest.phase === "sleeping")) {
             reparked = await this.restoreSleepAfterBackfill(sandboxId, sleepState);
@@ -5617,6 +5622,7 @@ export class HubServer {
     if (!sb || this.destroyingSandboxes.has(sandboxId)) return;
     this.destroyingSandboxes.add(sandboxId);
     try {
+      this.recoverCachedUsage(sandboxId, sb.threadIds);
       const kept = new Set(this.openTopLevelThreads(sb));
       const expiredAt = new Date().toISOString();
       console.log(
@@ -5806,6 +5812,7 @@ export class HubServer {
   announceStoppedRuns(sandboxId: string): void {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb || sb.phase !== "sleeping") return;
+    this.recoverCachedUsage(sandboxId, sb.threadIds);
     for (const threadId of sb.threadIds) {
       const row = this.threadShells.get(threadId);
       if (!row || !wasStoppedMidRun(row)) continue;
@@ -7644,12 +7651,16 @@ export class HubServer {
         return;
       }
     }
-    // Usage records live only inside the VM. Let a final harvest overlap the thread/session capture
-    // below whenever this VM already has a bridge; do not open one merely for the opportunistic scan.
-    // Parked VMs may never wake again, and destroy-time harvest is the last retry.
-    if (!restoreSleepState && (park || this.bridges.get(sandboxId)?.isOpen())) {
-      this.scheduleUsageHarvest(sandboxId, park ? "park" : "sleep");
-    }
+    // Opening a new bridge during pause would replay the shell and replace live chat
+    // rows. With no active connection, salvage the VM's existing cache directly.
+    const canScan = this.bridges.get(sandboxId)?.isOpen() || this.usageHarvests.has(sandboxId);
+    const harvest = restoreSleepState ? null
+      : canScan
+        ? this.harvestHubSandboxUsage(sandboxId, { force: true })
+        : this.persistUsageCaches(sandboxId, null).catch(err => {
+            console.warn(`[hub] usage cache read of ${sandboxId} failed: ${redactForLog(err)}`);
+            return false;
+          });
     await this.cacheThreadProjections(sb).catch(() => {});
     if (park) {
       // ...and again last before the stop: a chat may have started meanwhile
@@ -7676,20 +7687,11 @@ export class HubServer {
       console.warn(`[sessions] pre-sleep credential capture failed for ${sandboxId}: ${redactForLog(err)}`);
     });
 
-    // The harvest began before history/session capture so it usually is already done. Give a cold
-    // scan a bounded final window rather than pausing immediately and making the disk unreachable.
-    const harvest = this.usageHarvests.get(sandboxId);
-    if (harvest) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        harvest,
-        new Promise<boolean>((resolve) => {
-          timer = setTimeout(() => resolve(false), this.usageSleepHarvestWaitMs);
-          (timer as { unref?: () => void }).unref?.();
-        }),
-      ]);
-      clearTimeout(timer);
-    }
+    // The scan and transfers already have their own deadlines. Cutting the scan
+    // off at a shorter sleep timeout used to destroy the last chance to save it.
+    const unused = !canScan && !sb.threadIds.length && !sb.usageCaptureFailed && !this.usageStore.load(sandboxId);
+    const captured = harvest ? (await harvest || unused) : !sb.usageCaptureFailed;
+    if (!captured) console.warn(`[hub] final usage read failed for ${sandboxId}; retry with usage-backfill before idle auto-archive`);
 
     this.bridges.get(sandboxId)?.stop();
     this.bridges.delete(sandboxId);
@@ -7728,11 +7730,12 @@ export class HubServer {
       s.phase = "sleeping";
       s.llmToken = null;
       s.mcpToken = null; // immediately revoke LLM token while sleeping
+      if (captured) delete s.usageCaptureFailed;
+      else s.usageCaptureFailed = true;
       s.sleepingSince = restoreSleepState ? restoreSleepState.sleepingSince : now;
       s.sleepReason = resolvedReason;
       s.parkedAt = restoreSleepState ? restoreSleepState.parkedAt : park ? now : null;
     });
-    this.recoverCachedUsage(sandboxId, sb.threadIds);
     this.announceStoppedRuns(sandboxId);
     for (const tid of sb.threadIds) this.mcp.notifyThreadChanged(tid);
   }
@@ -7804,6 +7807,7 @@ export class HubServer {
     const worktreePaths = [...current.worktreePaths];
     const klavAgent = current.klavAgentName ?? null;
 
+    this.recoverCachedUsage(sandboxId, threadIds);
     this.state.removeHubSandbox(sandboxId);
     this.mcp.recordThreadsDestroyed(threadIds, reason);
     for (const tid of threadIds) {
@@ -8997,18 +9001,19 @@ export class HubServer {
 
   /** Starts a harvest without blocking the lifecycle path that triggered it. Lifecycle scans are always forced: a merely recent harvest can predate the last turns before sleep. */
   private scheduleUsageHarvest(sandboxId: string, reason: string): void {
-    void this.requestUsageHarvest(sandboxId, true).then(async (ok) => {
+    void this.harvestHubSandboxUsage(sandboxId, { force: true }).then(async (ok) => {
       if (!ok && reason === "turn" && !this.vmHealthBusy(sandboxId) && this.state.getHubSandbox(sandboxId)?.phase === "running") {
-        ok = await this.requestUsageHarvest(sandboxId, false);
+        ok = await this.harvestHubSandboxUsage(sandboxId);
       }
       if (!ok) console.warn(`[hub] opportunistic usage harvest of ${sandboxId} did not complete (${reason})`);
-    });
+    }).catch(err => console.warn(`[hub] usage harvest of ${sandboxId} failed (${reason}): ${redactForLog(err)}`));
   }
 
-  private requestUsageHarvest(sandboxId: string, force: boolean): Promise<boolean> {
+  /** At most one scan and one queued final read per VM. */
+  harvestHubSandboxUsage(sandboxId: string, opts: { force?: boolean } = {}): Promise<boolean> {
     const running = this.usageHarvests.get(sandboxId);
     if (running !== undefined) {
-      if (!force || this.usageForcedHarvests.has(running)) return running;
+      if (!opts.force || this.usageForcedHarvests.has(running)) return running;
       // A scan already in flight may have read the transcript before the user's latest turn.
       // Chain one final scan after it instead of treating that early snapshot as the sleep harvest.
       const chained = (async () => {
@@ -9030,27 +9035,27 @@ export class HubServer {
     return task;
   }
 
-  /**
-   * Replaces the durable usage harvest of one running VM. The scan RPC is asked for a deliberately
-   * broad UTC/day window only to force a complete transcript scan; the timestamped scan cache it
-   * persists is what the Hub reaggregates into each client's exact day/hour window later.
-   */
-  async harvestHubSandboxUsage(sandboxId: string, opts: { force?: boolean } = {}): Promise<boolean> {
-    return this.requestUsageHarvest(sandboxId, opts.force === true);
-  }
-
   private async performUsageHarvest(sandboxId: string): Promise<boolean> {
+    const sb = this.state.getHubSandbox(sandboxId);
+    if (!sb || sb.phase !== "running") return false;
     try {
-      return await this.doHarvestHubSandboxUsage(sandboxId);
+      const summary = await this.scanVmUsage(sb).catch(err => {
+        console.warn(`[hub] usage scan of ${sandboxId} failed: ${redactForLog(err)}`);
+        return null;
+      });
+      // A failed RPC can still leave a usable file. Salvage it without calling
+      // that stale copy a successful final scan or releasing the idle disk.
+      const saved = await this.persistUsageCaches(sandboxId, summary);
+      return saved && !!summary;
     } catch (err) {
       console.warn(`[hub] usage harvest of ${sandboxId} failed: ${redactForLog(err)}`);
       return false;
     }
   }
 
-  private async doHarvestHubSandboxUsage(sandboxId: string): Promise<boolean> {
-    const sb = this.state.getHubSandbox(sandboxId);
-    if (!sb || sb.phase !== "running") return false;
+  /** Force a broad scan. Its timestamped cache supports exact client windows later. */
+  private async scanVmUsage(sb: HubSandboxRecord): Promise<UsageSummary | null> {
+    const { sandboxId } = sb;
     const bridge = await this.ensureBridgeOpen(sb, Math.min(10_000, this.usageHarvestScanTimeoutMs));
     const scanInput: UsageSummaryInput = {
       sinceDay: "1970-01-01",
@@ -9065,27 +9070,52 @@ export class HubServer {
     const scanExit = await bridge.callUnary("server.getUsageSummary", scanInput, this.usageHarvestScanTimeoutMs);
     if (scanExit._tag !== "Success" || !scanExit.value || typeof scanExit.value !== "object") {
       if (scanExit._tag === "Failure") console.warn(`[hub] usage harvest scan of ${sandboxId} failed: ${formatRpcFailure(scanExit.cause)}`);
-      return false;
+      return null;
     }
     const summary = scanExit.value as UsageSummary;
-    if (!Array.isArray(summary.buckets) || !Array.isArray(summary.sources) || !summary.pricing) return false;
+    if (!Array.isArray(summary.buckets) || !Array.isArray(summary.sources) || !summary.pricing) return null;
+    return summary;
+  }
+
+  private async persistUsageCaches(sandboxId: string, summary: UsageSummary | null): Promise<boolean> {
+    if (!summary && !this.boat.download) return false;
     const sharedRatesBefore = this.usageStore.loadRates();
-    const scanRatesAtMs = Date.parse(summary.pricing.fetchedAt ?? "");
+    const scanRatesAtMs = Date.parse(summary?.pricing.fetchedAt ?? "");
     // The rate document is several MB and prices history identically across VMs. Download it only
     // when this VM reports a newer fetch than the shared copy (or when there is no shared copy yet).
     const shouldDownloadRates =
       sharedRatesBefore === null || (Number.isFinite(scanRatesAtMs) && scanRatesAtMs > sharedRatesBefore.fetchedAtMs);
 
+    // One budget across every cache version, even if the provider ignores its
+    // timeout. A best-effort salvage during deletion shares the teardown bound.
+    const budget = !summary && this.destroyingSandboxes.has(sandboxId)
+      ? this.lifecycle.providerSessions.teardownTimeoutMs
+      : this.usageHarvestTransferTimeoutSecs * 1000;
     const tmp = mkdtempSync(join(tmpdir(), "t3-usage-harvest-"));
+    let timer: ReturnType<typeof setTimeout>;
+    const timeout = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), budget); });
+    const deadline = Date.now() + budget;
+    const download = async (remote: string): Promise<string | null> => {
+      const remaining = deadline - Date.now();
+      if (!this.boat.download || remaining <= 0) return null;
+      const local = join(tmp, basename(remote));
+      try {
+        const copy = this.boat.download(sandboxId, remote, local, Math.ceil(remaining / 1000));
+        if (await Promise.race([copy, timeout]) === null) return null;
+        return readFileSync(local, "utf8");
+      } catch {
+        return null;
+      }
+    };
     try {
       const hostPromise = this.boat
         .exec(sandboxId, `cat ${USAGE_HOST_ID_PATH} 2>/dev/null || true`, 5)
         .then((res) => (res.exitCode === 0 ? res.stdout.trim() || null : null))
         .catch(() => null);
       // T3 writes scan-cache updates on a short debounce after the scan completes.
-      await Bun.sleep(this.usageHarvestPersistWaitMs);
+      if (summary && this.boat.download) await Bun.sleep(this.usageHarvestPersistWaitMs);
       const readCache = async (remotePath: string, decode: typeof decodeUsageScanCache) => {
-        const data = await this.downloadVmTextFile(sandboxId, remotePath, join(tmp, basename(remotePath)));
+        const data = await download(remotePath);
         if (!data) return null;
         try {
           return decode(JSON.parse(data));
@@ -9101,10 +9131,10 @@ export class HubServer {
         return null;
       })();
       const ratesPromise = shouldDownloadRates
-        ? this.downloadVmTextFile(sandboxId, VM_USAGE_MODEL_RATES_PATH, join(tmp, USAGE_MODEL_RATES_FILE_NAME))
+        ? download(VM_USAGE_MODEL_RATES_PATH)
         : Promise.resolve(null);
       const [hostId, ratesText, ...caches] = await Promise.all([
-        hostPromise,
+        Promise.race([hostPromise, timeout]),
         ratesPromise,
         scanPromise,
         readCache(VM_USAGE_OPENCODE_CACHE_PATH, decodeOpenCodeUsageCache),
@@ -9112,6 +9142,7 @@ export class HubServer {
         readCache(VM_USAGE_ANTIGRAVITY_CACHE_PATH, decodeAntigravityUsageCache),
       ]);
       const scan = mergeUsageScanData(caches);
+      if (!summary && !scan?.files.some(f => f.records.length)) return false;
       if (!scan) {
         console.warn(`[hub] usage harvest of ${sandboxId} has no decodable usage cache; keeping only its broad summary fallback`);
       }
@@ -9140,7 +9171,7 @@ export class HubServer {
           console.warn(`[hub] shared usage-rate cache could not be saved for ${sandboxId}: ${redactForLog(err)}`);
         }
       }
-      return this.usageStore.save({
+      const saved = this.usageStore.save({
         version: 1,
         sandboxId,
         harvestedAt: new Date().toISOString(),
@@ -9148,20 +9179,17 @@ export class HubServer {
         scan,
         rates: sharedRates ? null : rates,
         summary,
-        pricing: summary.pricing,
+        pricing: summary?.pricing ?? null,
       });
+      // A malformed line may leave a source permanently partial. If this
+      // capture saved its events, another wake cannot fix that line.
+      return saved && !summary?.sources.some(s =>
+        s.status === "failed" || s.refreshing ||
+        (s.status === "partial" && !scan?.files.some(f => f.provider === s.fingerprint.provider && f.records.length)),
+      );
     } finally {
+      clearTimeout(timer!);
       rmSync(tmp, { recursive: true, force: true });
-    }
-  }
-
-  private async downloadVmTextFile(sandboxId: string, remotePath: string, localPath: string): Promise<string | null> {
-    if (!this.boat.download) return null;
-    try {
-      await this.boat.download(sandboxId, remotePath, localPath, this.usageHarvestTransferTimeoutSecs);
-      return readFileSync(localPath, "utf8");
-    } catch {
-      return null;
     }
   }
 

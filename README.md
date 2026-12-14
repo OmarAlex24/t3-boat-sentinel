@@ -524,7 +524,7 @@ See the dashboard on [desktop](docs/sentinel-usage-git-800.png) or [mobile](docs
 ```bash
 bun run sentinel status
 bun run sentinel status --env instabox  # target a non-default environment
-# Optional, billable: wakes parked VMs and idle sleepers missing saved usage one at a time.
+# Optional, billable: wakes sleeping VMs with missing, incomplete or failed usage reads one at a time.
 bun run sentinel usage-backfill --env boat
 bun run sentinel pair hub               # pairing link for T3 Desktop / Mobile
 bun run sentinel bake base              # refresh base-t3 golden snapshot
