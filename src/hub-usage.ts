@@ -917,8 +917,11 @@ export function withSavedUsage(current: UsageSummary, saved: Pick<UsageSummary, 
   const source = (b: UsageBucket) => b.provider + "\0" + (b.sourcePath ?? paths.get(b.provider) ?? "");
   const period = (b: UsageBucket) => b.provider + "\0" + (b.hourStart ?? b.day);
   const key = (b: UsageBucket) => [period(b), b.model, source(b)].join("\0");
-  const previous = new Set(saved.buckets.map(key));
-  const buckets = current.buckets.filter(b => !(weak.has(source(b)) && previous.has(key(b))));
+  const previous = new Map(saved.buckets.map(b => [key(b), b]));
+  const buckets = current.buckets.filter(b => {
+    const prior = previous.get(key(b));
+    return !prior || (!weak.has(source(b)) && b.records >= prior.records);
+  });
   const covered = new Set(buckets.map(key));
   const native = new Set(buckets.map(period));
   for (const b of saved.buckets) {
@@ -1924,7 +1927,7 @@ export function unavailablePricing(knownModels = 0, fetchedAtMs: number | null =
   };
 }
 
-function filterFallbackBuckets(summary: UsageSummary, input: UsageSummaryInput): UsageBucket[] {
+function filterFallbackBuckets(buckets: UsageBucket[], input: UsageSummaryInput): UsageBucket[] {
   const inWindow = (bucket: UsageBucket) => {
     if (input.resolution === "hour") {
       if (!bucket.hourStart) return false;
@@ -1937,12 +1940,54 @@ function filterFallbackBuckets(summary: UsageSummary, input: UsageSummaryInput):
   };
   const matches = (selector: UsageModelSelector, bucket: UsageBucket) =>
     selector.model === bucket.model && (selector.provider === undefined || selector.provider === bucket.provider);
-  return summary.buckets.filter(
+  return buckets.filter(
     (bucket) =>
       inWindow(bucket) &&
       (input.modelFilter?.include?.some((selector) => matches(selector, bucket)) ?? true) &&
       !(input.modelFilter?.exclude?.some((selector) => matches(selector, bucket)) ?? false),
   );
+}
+
+// A broad UTC summary can arrive before T3 flushes the matching files. Compare
+// record counts per home, model and day. Never distribute a daily total over hours.
+function dailyCoverage(scan: UsageScanData, summary: UsageSummary, aliases: ReadonlyMap<string, string>) {
+  const homes = new Map<string, Set<string>>();
+  for (const { fingerprint: { provider, resolvedHomePath } } of summary.sources) {
+    if (!homes.has(provider)) homes.set(provider, new Set());
+    homes.get(provider)!.add(resolvedHomePath);
+  }
+  const key = (provider: string, path: string | undefined, model: string, ms: number) =>
+    [usageDay(provider, ms), (homes.get(provider)?.size ?? 0) > 1 ? path : "", model].join("\0");
+  const recordKey = (r: UsageRecord, path: string) => key(r.provider, path, aliases.get(r.model) ?? r.model, r.timestampMs);
+  const counts = new Map<string, number>();
+  for (const file of scan.files) {
+    const { dir } = sourceForFile(file.path, file.provider, scan.sources);
+    for (const r of file.records) {
+      if (dir.startsWith("/turns/")) continue;
+      const k = recordKey(r, dir);
+      counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+  }
+  const replaced = new Set<string>();
+  const buckets = summary.buckets.filter(b => {
+    const k = key(b.provider, b.sourcePath, b.model, Date.parse(b.day));
+    const n = counts.get(k) ?? 0;
+    if (!n) return true;
+    if (n >= b.records) return false;
+    replaced.add(k);
+    return true;
+  });
+  // Complete VM summaries supersede reconstructed turns even if model names differ.
+  if (!replaced.size && !scan.files.some(f => f.path.startsWith("/turns/"))) return { scan, buckets };
+  const nativeDays = new Set(buckets.map(b => usageDay(b.provider, Date.parse(b.day))));
+  const files = scan.files.map(file => {
+    const { dir } = sourceForFile(file.path, file.provider, scan.sources);
+    const records = file.records.filter(r => dir.startsWith("/turns/")
+      ? !nativeDays.has(usageDay(r.provider, r.timestampMs))
+      : !replaced.has(recordKey(r, dir)));
+    return { ...file, records };
+  });
+  return { scan: { ...scan, files }, buckets };
 }
 
 /** Persisted usage for one sandbox in the client's exact window, preferring timestamped scan records. */
@@ -1953,14 +1998,13 @@ export function usagePartFromHarvest(
   sharedRates: UsageHarvest["rates"] = null,
 ): { buckets: UsageBucket[]; sources: UsageSource[]; pricing: UsagePricing; accessRequests?: UsageAccessRequest[] } {
   const effectiveHarvest = harvest.rates === null && sharedRates !== null ? { ...harvest, rates: sharedRates } : harvest;
-  const raw = aggregateHarvestedUsage(effectiveHarvest, input, settings);
+  const summary = harvest.summary;
+  const coverage = summary?.buckets.length && harvest.scan && input.resolution !== "hour"
+    ? dailyCoverage(harvest.scan, summary, resolveModelAliases((settings as { usageModelAliases?: unknown } | null)?.usageModelAliases))
+    : null;
+  const raw = aggregateHarvestedUsage(coverage ? { ...effectiveHarvest, scan: coverage.scan } : effectiveHarvest, input, settings);
   if (harvest.summary) {
-    // Only actual events cover a day. An empty source descriptor is not evidence
-    // of consumption. Compare in UTC before applying the client's filter or zone.
-    const days = scanDays(harvest.scan);
-    const fallbackBuckets = filterFallbackBuckets(harvest.summary, input).filter(
-      bucket => !days.has(usageDay(bucket.provider, Date.parse(bucket.day))),
-    );
+    const fallbackBuckets = filterFallbackBuckets(coverage?.buckets ?? harvest.summary.buckets, input);
     const fallbackSources = harvest.summary.sources.filter(source => !raw?.sources.some(s =>
       s.fingerprint.provider === source.fingerprint.provider &&
       s.fingerprint.resolvedHomePath === source.fingerprint.resolvedHomePath));
@@ -1973,7 +2017,7 @@ export function usagePartFromHarvest(
       };
     }
     return {
-      buckets: filterFallbackBuckets(harvest.summary, input),
+      buckets: fallbackBuckets,
       sources: harvest.summary.sources,
       pricing: harvest.summary.pricing,
       ...(harvest.summary.accessRequests ? { accessRequests: harvest.summary.accessRequests } : {}),

@@ -412,6 +412,31 @@ describe("UsageHarvestStore", () => {
     expect(usagePartFromHarvest(item, { ...daily, modelFilter: { exclude: [{ model: "claude-test" }] } }, {}).buckets).toEqual([]);
   });
 
+  test("a newer daily report fills missing events and distinct homes without inventing hours", () => {
+    const store = new UsageHarvestStore(tempDir());
+    const original = harvest("s", [record(Date.parse("2026-01-02T11:00:00Z"))]);
+    store.save(original);
+    const home = original.scan!.sources[0].dir;
+    const summary: UsageSummary = {
+      contractVersion: 6, readAt: original.harvestedAt, timeZone: "UTC", sinceDay: "2026-01-02", untilDay: "2026-01-03",
+      sources: [home, "/other"].map(resolvedHomePath => ({
+        fingerprint: { hostId: "host-s", provider: "claude", resolvedHomePath, volumeId: "v" },
+        status: "ok", scannedFiles: 1, skippedFiles: 0, malformedRecords: 0, distinctSessions: 1, message: null,
+      })),
+      pricing: original.pricing!, scanDurationMs: 0,
+      buckets: [{ ...summaryBucket(2300), records: 2, sourcePath: home }, { ...summaryBucket(700), sourcePath: "/other" }],
+    };
+    store.save(harvest("s", [], { summary, scan: null }));
+    const daily = { ...hourlyInput(), resolution: "day" as const };
+    const totals = (input: UsageSummaryInput) => usagePartFromHarvest(store.load("s")!, input, {}).buckets.map(b => b.totals.uncachedInputTokens);
+    expect(totals(daily)).toEqual([2300, 700]);
+    expect(totals(hourlyInput())).toEqual([1000]);
+    store.save(harvest("s", [], { summary: { ...summary, buckets: [{ ...summaryBucket(250), sourcePath: home }] } }));
+    expect(totals(daily)).toEqual([2300, 700]);
+    store.save(harvest("s", [], { summary: { ...summary, buckets: [{ ...summaryBucket(2200), records: 2, sourcePath: home }] } }));
+    expect(totals(daily)).toEqual([2200, 700]);
+  });
+
   test("preserves unkeyed occurrences but accepts corrected readings and a native replacement for turns", () => {
     const store = new UsageHarvestStore(tempDir());
     const time = Date.parse("2026-01-02T11:00:00Z");
