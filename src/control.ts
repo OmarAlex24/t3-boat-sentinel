@@ -1,7 +1,7 @@
 import type { AgentConfigSync } from "./agent-config-sync.ts";
 import { extractBearer, safeEqual } from "./auth.ts";
 import type { BoatOAuthManager } from "./boat-oauth.ts";
-import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, KLAV_DEFAULT_GIT_HOSTS, resolveKlavRouting, effectiveSecretsMode, secretsModeStatus, type SentinelConfig } from "./config.ts";
+import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, isKlavGitRemoteAllowed, resolveKlavRouting, effectiveSecretsMode, secretsModeStatus, type SentinelConfig } from "./config.ts";
 import type { DashboardAuth } from "./dashboard-auth.ts";
 import type { EnvironmentRuntime } from "./environment.ts";
 import type { HubServer } from "./hub.ts";
@@ -320,7 +320,7 @@ export class ControlPlane {
             workdir: p.workdir,
             size: p.size ?? config.boat.defaultSize,
             snapshot: p.snapshot,
-            gitProfile: gitProfile && (config.klav?.gitHosts ?? KLAV_DEFAULT_GIT_HOSTS).some(host => p.repo?.startsWith(`https://${host}/`))
+            gitProfile: gitProfile && isKlavGitRemoteAllowed(config.klav, p.repo)
               ? gitProfile : null,
             klavProject: p.klav?.project ?? (p.klav?.profiles ? p.klav.profiles.join(",") : null),
             dynamic: !Object.prototype.hasOwnProperty.call(config.projects, name),

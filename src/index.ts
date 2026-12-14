@@ -4,9 +4,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AgentConfigSync } from "./agent-config-sync.ts";
 import {
-  CELESTO_MISSING_KEY_MESSAGE,
-  INSTABOX_MISSING_KEY_MESSAGE,
   asSandboxProvider,
+  assertRequiredProviderApiKey,
   createSandboxProvider,
   type LegacyBoatClient,
   type SandboxProvider,
@@ -35,6 +34,10 @@ import { StateStore } from "./state.ts";
 import type { UsageHarvestStore } from "./hub-usage.ts";
 
 export type ServerWsData = WsData | HubSocketData | PortGatewayWsData;
+
+type ServerWsHandlers = Pick<Bun.WebSocketHandler<ServerWsData>, "open" | "message" | "close">;
+type ServerWsRoute = "hub" | "hub-media" | "hub-tunnel" | "port-gateway";
+type ServerWsHandlerMap = Partial<Record<ServerWsRoute, ServerWsHandlers>> & { proxy: ServerWsHandlers };
 
 export type { EnvironmentRuntime } from "./environment.ts";
 
@@ -282,18 +285,56 @@ export function createSentinelServer(
         data: { ...options.data, envId } as unknown as ServerWsData,
       }),
   });
-  const wsHandlersByEnv = new Map(
-    Array.from(environments.values()).map((env) => [
-      env.id,
-      {
-        proxy: env.proxy.wsHandlers(),
-        portGateway: env.hub?.portGateway?.wsHandlers(),
-      },
-    ]),
+  const adaptWsHandlers = <T extends object>(handlers: Bun.WebSocketHandler<T>): ServerWsHandlers => ({
+    open: (ws) => {
+      handlers.open?.(ws as Bun.ServerWebSocket<T>);
+    },
+    message: (ws, msg) => {
+      handlers.message?.(ws as Bun.ServerWebSocket<T>, msg);
+    },
+    close: (ws, code, reason) => {
+      handlers.close?.(ws as Bun.ServerWebSocket<T>, code, reason);
+    },
+  });
+  const wsHandlersByEnv = new Map<string, ServerWsHandlerMap>(
+    Array.from(environments.values()).map((env): [string, ServerWsHandlerMap] => {
+      const hub = env.hub;
+      return [
+        env.id,
+        {
+          proxy: adaptWsHandlers(env.proxy.wsHandlers()),
+          ...(hub
+            ? {
+                hub: adaptWsHandlers<HubWsData>({
+                  open: (socket) => hub.onWsOpen(socket),
+                  message: (socket, msg) => hub.onWsMessage(socket, msg),
+                  close: (socket, code, reason) => hub.onWsClose(socket, code, reason),
+                }),
+                "hub-media": adaptWsHandlers<HubMediaWsData>({
+                  open: (socket) => hub.onMediaOpen(socket),
+                  message: (socket, msg) => hub.onMediaMessage(socket, msg),
+                  close: (socket, code, reason) => hub.onMediaClose(socket, code, reason),
+                }),
+                "hub-tunnel": adaptWsHandlers<HubTunnelWsData>({
+                  open: (socket) => hub.onTunnelOpen(socket),
+                  message: (socket, msg) => hub.onTunnelMessage(socket, msg),
+                  close: (socket, code, reason) => hub.onTunnelClose(socket, code, reason),
+                }),
+              }
+            : {}),
+          ...(hub?.portGateway ? { "port-gateway": adaptWsHandlers(hub.portGateway.wsHandlers()) } : {}),
+        },
+      ];
+    }),
   );
   const environmentForWs = (data: ServerWsData): EnvironmentRuntime => {
     const envId = (data as { envId?: unknown }).envId;
     return typeof envId === "string" ? (environments.get(envId) ?? defaultEnv) : defaultEnv;
+  };
+  const wsHandlersFor = (data: ServerWsData): ServerWsHandlers | undefined => {
+    const handlers = wsHandlersByEnv.get(environmentForWs(data).id);
+    if (!handlers) return undefined;
+    return handlers["kind" in data ? data.kind : "proxy"] ?? handlers.proxy;
   };
 
   const hubByHost = new Map<string, EnvironmentRuntime>();
@@ -350,49 +391,13 @@ export function createSentinelServer(
       sendPings: true,
       idleTimeout: 120,
       open(ws) {
-        const env = environmentForWs(ws.data);
-        const hub = env.hub;
-        if (hub && "kind" in ws.data && ws.data.kind === "hub") {
-          hub.onWsOpen(ws as Bun.ServerWebSocket<HubWsData>);
-        } else if (hub && "kind" in ws.data && ws.data.kind === "hub-media") {
-          hub.onMediaOpen(ws as Bun.ServerWebSocket<HubMediaWsData>);
-        } else if (hub && "kind" in ws.data && ws.data.kind === "hub-tunnel") {
-          hub.onTunnelOpen(ws as Bun.ServerWebSocket<HubTunnelWsData>);
-        } else if (env.hub?.portGateway && "kind" in ws.data && ws.data.kind === "port-gateway") {
-          wsHandlersByEnv.get(env.id)?.portGateway?.open?.(ws as Bun.ServerWebSocket<PortGatewayWsData>);
-        } else {
-          wsHandlersByEnv.get(env.id)?.proxy.open?.(ws as Bun.ServerWebSocket<WsData>);
-        }
+        wsHandlersFor(ws.data)?.open?.(ws);
       },
       message(ws, msg) {
-        const env = environmentForWs(ws.data);
-        const hub = env.hub;
-        if (hub && "kind" in ws.data && ws.data.kind === "hub") {
-          hub.onWsMessage(ws as Bun.ServerWebSocket<HubWsData>, msg);
-        } else if (hub && "kind" in ws.data && ws.data.kind === "hub-media") {
-          hub.onMediaMessage(ws as Bun.ServerWebSocket<HubMediaWsData>, msg);
-        } else if (hub && "kind" in ws.data && ws.data.kind === "hub-tunnel") {
-          hub.onTunnelMessage(ws as Bun.ServerWebSocket<HubTunnelWsData>, msg);
-        } else if (env.hub?.portGateway && "kind" in ws.data && ws.data.kind === "port-gateway") {
-          wsHandlersByEnv.get(env.id)?.portGateway?.message?.(ws as Bun.ServerWebSocket<PortGatewayWsData>, msg);
-        } else {
-          wsHandlersByEnv.get(env.id)?.proxy.message?.(ws as Bun.ServerWebSocket<WsData>, msg);
-        }
+        wsHandlersFor(ws.data)?.message?.(ws, msg);
       },
       close(ws, code, reason) {
-        const env = environmentForWs(ws.data);
-        const hub = env.hub;
-        if (hub && "kind" in ws.data && ws.data.kind === "hub") {
-          hub.onWsClose(ws as Bun.ServerWebSocket<HubWsData>, code, reason);
-        } else if (hub && "kind" in ws.data && ws.data.kind === "hub-media") {
-          hub.onMediaClose(ws as Bun.ServerWebSocket<HubMediaWsData>, code, reason);
-        } else if (hub && "kind" in ws.data && ws.data.kind === "hub-tunnel") {
-          hub.onTunnelClose(ws as Bun.ServerWebSocket<HubTunnelWsData>, code, reason);
-        } else if (env.hub?.portGateway && "kind" in ws.data && ws.data.kind === "port-gateway") {
-          wsHandlersByEnv.get(env.id)?.portGateway?.close?.(ws as Bun.ServerWebSocket<PortGatewayWsData>, code, reason);
-        } else {
-          wsHandlersByEnv.get(env.id)?.proxy.close?.(ws as Bun.ServerWebSocket<WsData>, code, reason);
-        }
+        wsHandlersFor(ws.data)?.close?.(ws, code, reason);
       },
     },
   });
@@ -545,12 +550,7 @@ async function main(): Promise<void> {
       if (cliArgs.length > 0) throw new Error(`Unknown arguments for serve: ${cliArgs.join(" ")}`);
       // The daemon reaches every configured provider on its own (reaper, chats), so keys are required from the start.
       for (const env of resolveEnvironmentConfigs(config)) {
-        if (env.config.provider?.type === "celesto" && !env.config.provider.apiKey) {
-          throw new Error(CELESTO_MISSING_KEY_MESSAGE);
-        }
-        if (env.config.provider?.type === "instabox" && !env.config.provider.apiKey) {
-          throw new Error(INSTABOX_MISSING_KEY_MESSAGE);
-        }
+        assertRequiredProviderApiKey(env.config.provider);
       }
       const versionWarning = hubT3VersionWarning(config);
       if (versionWarning) console.warn(versionWarning);

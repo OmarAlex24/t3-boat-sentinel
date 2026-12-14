@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomToken } from "./auth.ts";
+import { defaultPreviewAllowedHosts } from "./providers/index.ts";
 import {
   asSandboxProvider,
   hasCapability,
@@ -2223,26 +2224,6 @@ async function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
-}
-
-export function defaultPreviewAllowedHosts(config: SentinelConfig): string | null {
-  if (config.hub?.preview?.mode !== "desktop-proxy") return null;
-  const provider = config.provider;
-  if (!provider || provider.type === "boat" || provider.type === "boat-api") return ".on.boat.dev";
-  if (provider.type === "celesto") return ".celesto.ai";
-  if (provider.type === "instabox") return ".instabox.tech";
-  if (provider.type === "sandbox-sdk") {
-    const known: Record<string, string> = {
-      e2b: ".e2b.app",
-      daytona: ".daytona.works",
-      modal: ".modal.run",
-      railway: ".up.railway.app",
-      vercel: ".vercel.run",
-      freestyle: ".freestyle.sh",
-    };
-    return known[provider.adapter.toLowerCase()] ?? `.${config.domain}`;
-  }
-  return null;
 }
 
 function shellQuote(s: string): string {
