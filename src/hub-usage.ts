@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFile
 import { join } from "node:path";
 
 /**
- * T3 Code 0.1.16 usage harvesting and merging.
+ * T3 Code usage harvesting and merging.
  *
  * The summary RPC is already grouped, so it cannot be rebucketed into the Usage panel's rolling
  * 24-hour window. The hub therefore persists T3's scan cache (individual timestamped usage records)
@@ -11,13 +11,13 @@ import { join } from "node:path";
  */
 
 export const USAGE_CONTRACT_VERSION = 6;
-export const USAGE_SCAN_CACHE_FILE_NAME = "usage-scan-cache-v18.json";
+const SCAN_CACHE_VERSIONS = [19, 18, 17, 16, 15];
 export const USAGE_MODEL_RATES_FILE_NAME = "usage-model-rates.json";
 export const USAGE_OPENCODE_CACHE_FILE_NAME = "usage-opencode-cache-v1.json";
 export const USAGE_CURSOR_CACHE_FILE_NAME = "usage-cursor-account-cache-v2.json";
 export const USAGE_ANTIGRAVITY_CACHE_FILE_NAME = "usage-antigravity-cache-v1.json";
 export const USAGE_HOST_ID_PATH = "/home/user/.t3/usage-host-id";
-export const VM_USAGE_SCAN_CACHE_PATH = `/home/user/.t3/userdata/${USAGE_SCAN_CACHE_FILE_NAME}`;
+export const VM_USAGE_SCAN_CACHE_PATHS = SCAN_CACHE_VERSIONS.map(version => `/home/user/.t3/userdata/usage-scan-cache-v${version}.json`);
 export const VM_USAGE_MODEL_RATES_PATH = `/home/user/.t3/userdata/${USAGE_MODEL_RATES_FILE_NAME}`;
 export const VM_USAGE_OPENCODE_CACHE_PATH = `/home/user/.t3/userdata/${USAGE_OPENCODE_CACHE_FILE_NAME}`;
 export const VM_USAGE_CURSOR_CACHE_PATH = `/home/user/.t3/userdata/${USAGE_CURSOR_CACHE_FILE_NAME}`;
@@ -207,7 +207,7 @@ function text(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
-/** Decodes the compact rows of T3's usage scan cache (versions 4 through 18) into plain records. */
+/** Older payloads may also be present in a cache migrated by T3. */
 export function decodeUsageScanCache(document: unknown): UsageScanData | null {
   if (typeof document !== "object" || document === null) return null;
   const root = document as {
@@ -218,7 +218,7 @@ export function decodeUsageScanCache(document: unknown): UsageScanData | null {
     sources?: unknown;
   };
   const version = root.version;
-  if (typeof version !== "number" || version < 4 || version > 18) return null;
+  if (typeof version !== "number" || !Number.isInteger(version) || version < 4 || version > SCAN_CACHE_VERSIONS[0]) return null;
   if (!Array.isArray(root.models) || !root.models.every((v) => typeof v === "string")) return null;
   if (!Array.isArray(root.sessions) || !root.sessions.every((v) => typeof v === "string")) return null;
   if (typeof root.files !== "object" || root.files === null) return null;
