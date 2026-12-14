@@ -148,6 +148,7 @@ import {
   mergeUsageScanData,
   namespaceUsagePartForSandbox,
   usagePartFromHarvest,
+  withSavedUsage,
   usageFromProjections,
   validateUsageSummaryInput,
   type UsageHarvest,
@@ -8879,20 +8880,20 @@ export class HubServer {
       sharedAccountPriority?: number;
     }> = [];
     const liveRows = await livePromise;
-    const liveAnsweredIds = new Set(liveRows.map((row) => row.sandboxId));
+    const live = new Map(liveRows.map(row => [row.sandboxId, row.summary]));
     let lastHarvest = 0;
     for (const store of this.usageArchive ?? [this.usageStore]) {
       for (const harvest of store.list()) {
-        // A live VM's successful answer is cumulative since boot; adding its pre-park harvest again
-        // would double count it. When that VM times out or fails, its last harvest is the best fallback.
-        if (liveAnsweredIds.has(harvest.sandboxId)) continue;
         try {
-          parts.push(
-            namespaceUsagePartForSandbox(harvest.sandboxId, {
-              ...usagePartFromHarvest(harvest, canonicalInput, settings, store.loadRates()),
-              sharedAccountPriority: 0,
-            }),
-          );
+          const saved = usagePartFromHarvest(harvest, canonicalInput, settings, store.loadRates());
+          const current = live.get(harvest.sandboxId);
+          if (current) {
+            live.set(harvest.sandboxId, withSavedUsage(current, saved));
+          } else {
+            parts.push(namespaceUsagePartForSandbox(harvest.sandboxId, {
+              ...saved, sharedAccountPriority: 0, harvestedAt: harvest.harvestedAt,
+            }));
+          }
           if (this.usageArchive) lastHarvest = Math.max(lastHarvest, Date.parse(harvest.harvestedAt) || 0);
         } catch (err) {
           console.warn(`[hub] usage harvest for ${harvest.sandboxId} could not be aggregated: ${redactForLog(err)}`);
@@ -8908,7 +8909,7 @@ export class HubServer {
         }
       }
     }
-    for (const { sandboxId, summary } of liveRows) {
+    for (const [sandboxId, summary] of live) {
       parts.push(
         namespaceUsagePartForSandbox(sandboxId, {
           buckets: summary.buckets,
@@ -9111,9 +9112,6 @@ export class HubServer {
         readCache(VM_USAGE_ANTIGRAVITY_CACHE_PATH, decodeAntigravityUsageCache),
       ]);
       const scan = mergeUsageScanData(caches);
-      // A transient empty response or missing download must not erase an earlier usable scan.
-      const previous = this.usageStore.load(sandboxId);
-      if (previous && !hasUsageRecords({ scan, summary }) && hasUsageRecords(previous)) return false;
       if (!scan) {
         console.warn(`[hub] usage harvest of ${sandboxId} has no decodable usage cache; keeping only its broad summary fallback`);
       }
@@ -9142,7 +9140,7 @@ export class HubServer {
           console.warn(`[hub] shared usage-rate cache could not be saved for ${sandboxId}: ${redactForLog(err)}`);
         }
       }
-      this.usageStore.save({
+      return this.usageStore.save({
         version: 1,
         sandboxId,
         harvestedAt: new Date().toISOString(),
@@ -9152,7 +9150,6 @@ export class HubServer {
         summary,
         pricing: summary.pricing,
       });
-      return true;
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

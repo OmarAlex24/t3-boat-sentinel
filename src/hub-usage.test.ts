@@ -19,6 +19,7 @@ import {
   usageSummaryRevision,
   type UsageHarvest,
   type UsageRecord,
+  type UsageSummary,
   type UsageSummaryInput,
 } from "./hub-usage.ts";
 import { createSentinelServer } from "./index.ts";
@@ -68,7 +69,7 @@ function ratesDocument(): Record<string, unknown> {
   };
 }
 
-function summaryBucket(tokens: number, costUsd = 0): Record<string, unknown> {
+function summaryBucket(tokens: number, costUsd = 0) {
   return {
     day: "2026-01-02",
     provider: "claude",
@@ -82,7 +83,7 @@ function summaryBucket(tokens: number, costUsd = 0): Record<string, unknown> {
     },
     costUsd,
     cacheSavingsUsd: 0,
-    costSource: "modelPriced",
+    costSource: "modelPriced" as const,
     records: 1,
     unpricedRecords: 0,
     sessions: 1,
@@ -388,22 +389,86 @@ describe("harvested T3 usage records", () => {
 });
 
 describe("UsageHarvestStore", () => {
-  test("replaces a sandbox harvest wholesale, making repeated harvests idempotent", () => {
+  test("persists the exact hours through a summary-only scan and keeps uncovered daily usage", () => {
+    const dir = tempDir();
+    const store = new UsageHarvestStore(dir);
+    const time = Date.parse("2026-01-02T11:00:00Z");
+    const original = harvest("sb-1", [record(time), record(time + 100)]);
+    store.save(original);
+    const partial = harvest("sb-1", []);
+    partial.summary = {
+      contractVersion: 6, readAt: partial.harvestedAt, timeZone: "UTC", sinceDay: "2026-01-02", untilDay: "2026-01-03",
+      sources: [], pricing: partial.pricing!, scanDurationMs: 0,
+      buckets: [summaryBucket(300), { ...summaryBucket(700), day: "2026-01-03" }],
+    };
+    store.save(partial);
+    const item = new UsageHarvestStore(dir).load("sb-1")!;
+    const hourly = usagePartFromHarvest(item, hourlyInput(), {});
+    expect(hourly.buckets.map(b => b.totals.uncachedInputTokens)).toEqual([2000]);
+    const daily = { ...hourlyInput(), resolution: "day" as const };
+    expect(usagePartFromHarvest(item, daily, {}).buckets.map(b => b.totals.uncachedInputTokens)).toEqual([2000, 700]);
+    expect(usagePartFromHarvest(partial, daily, {}).buckets.map(b => b.totals.uncachedInputTokens)).toEqual([300, 700]);
+    expect(usagePartFromHarvest(partial, hourlyInput(), {}).buckets).toEqual([]);
+    expect(usagePartFromHarvest(item, { ...daily, modelFilter: { exclude: [{ model: "claude-test" }] } }, {}).buckets).toEqual([]);
+  });
+
+  test("a newer daily report fills missing events and distinct homes without inventing hours", () => {
+    const store = new UsageHarvestStore(tempDir());
+    const original = harvest("s", [record(Date.parse("2026-01-02T11:00:00Z"))]);
+    store.save(original);
+    const home = original.scan!.sources[0].dir;
+    const summary: UsageSummary = {
+      contractVersion: 6, readAt: original.harvestedAt, timeZone: "UTC", sinceDay: "2026-01-02", untilDay: "2026-01-03",
+      sources: [home, "/other"].map(resolvedHomePath => ({
+        fingerprint: { hostId: "host-s", provider: "claude", resolvedHomePath, volumeId: "v" },
+        status: "ok", scannedFiles: 1, skippedFiles: 0, malformedRecords: 0, distinctSessions: 1, message: null,
+      })),
+      pricing: original.pricing!, scanDurationMs: 0,
+      buckets: [{ ...summaryBucket(2300), records: 2, sourcePath: home }, { ...summaryBucket(700), sourcePath: "/other" }],
+    };
+    store.save(harvest("s", [], { summary, scan: null }));
+    const daily = { ...hourlyInput(), resolution: "day" as const };
+    const totals = (input: UsageSummaryInput) => usagePartFromHarvest(store.load("s")!, input, {}).buckets.map(b => b.totals.uncachedInputTokens);
+    expect(totals(daily)).toEqual([2300, 700]);
+    expect(totals(hourlyInput())).toEqual([1000]);
+    store.save(harvest("s", [], { summary: { ...summary, buckets: [{ ...summaryBucket(250), sourcePath: home }] } }));
+    expect(totals(daily)).toEqual([2300, 700]);
+    store.save(harvest("s", [], { summary: { ...summary, buckets: [{ ...summaryBucket(2200), records: 2, sourcePath: home }] } }));
+    expect(totals(daily)).toEqual([2200, 700]);
+  });
+
+  test("preserves unkeyed occurrences but accepts corrected readings and a native replacement for turns", () => {
+    const store = new UsageHarvestStore(tempDir());
+    const time = Date.parse("2026-01-02T11:00:00Z");
+    const r = record(time);
+    const projected = harvest("s", [r], { fromTurns: true });
+    projected.scan!.files[0].path = "/turns/claude/usage";
+    projected.scan!.sources[0].dir = "/turns/claude";
+    store.save(projected);
+    store.save(harvest("s", [r, r]));
+    store.save(harvest("s", [record(time, { totals: { ...r.totals, uncachedInputTokens: 75 } })]));
+    const saved = store.load("s")!;
+    expect(saved.fromTurns).toBeUndefined();
+    expect(usagePartFromHarvest(saved, hourlyInput(), {}).buckets.map(b => b.totals.uncachedInputTokens)).toEqual([1075]);
+  });
+
+  test("retains events from truncated and repeated scans without inflating totals", () => {
     const dir = tempDir();
     const store = new UsageHarvestStore(dir);
     const first = harvest("sb-1", [record(Date.parse("2026-01-02T11:00:00.000Z"))]);
     const second = harvest("sb-1", [record(Date.parse("2026-01-02T12:00:00.000Z"), { sessionId: "replacement" })]);
     store.save(first);
     store.save(second);
+    store.save(second);
 
     expect(store.list()).toHaveLength(1);
     const loaded = store.load("sb-1")!;
-    expect(loaded.scan?.files[0]?.records).toHaveLength(1);
+    expect(loaded.scan?.files[0]?.records).toHaveLength(2);
     expect(loaded.scan?.files[0]?.records[0]?.sessionId).toBe("replacement");
 
     const reloaded = new UsageHarvestStore(dir);
     expect(reloaded.list()).toHaveLength(1);
-    expect(reloaded.load("sb-1")?.scan?.files[0]?.records[0]?.sessionId).toBe("replacement");
+    expect(reloaded.load("sb-1")?.scan?.files[0]?.records.map(r => r.sessionId)).toEqual(["replacement", "session-a"]);
   });
 
   test("keeps one shared rate document and only replaces it with a newer fetch", () => {
@@ -513,6 +578,17 @@ describe("merged environment usage summaries", () => {
     expect(deduped[0]?.sources).toEqual([]);
     expect(deduped[1]?.buckets).toHaveLength(1);
     expect(deduped[1]?.sources).toHaveLength(1);
+
+    const older = { ...harvested, harvestedAt: "2026-01-02T11:00:00Z" };
+    const latest = { ...harvested, harvestedAt: "2026-01-02T12:00:00Z",
+      buckets: [{ ...bucket, totals: { ...bucket.totals, uncachedInputTokens: 75 } }] };
+    const failed = { ...live, sources: [{ ...source, status: "failed" as const }], buckets: [] };
+    const local = { ...live, sources: [], buckets: [{ ...bucket, sourcePath: "/local" }] };
+    const otherDay = { ...older, buckets: [{ ...bucket, day: "2026-01-01" }] };
+    for (const parts of [[older, latest], [latest, older]]) {
+      const rows = dedupeSharedAccountUsageParts([...parts, failed, otherDay, local]).flatMap(p => p.buckets);
+      expect(rows).toEqual([...latest.buckets, ...otherDay.buckets, ...local.buckets]);
+    }
 
     const namespaced = namespaceUsagePartForSandbox("sb-live", deduped[1]!);
     expect(namespaced.sources[0]?.fingerprint.hostId).toBe("cursor.com");
@@ -979,6 +1055,47 @@ describe("destroy-time usage harvesting", () => {
 });
 
 describe("hub live plus persisted usage merging", () => {
+  test.each([false, true])("a live local day does not double-count an overlapping saved UTC report (mixed=%s)", async mixed => {
+    const dir = tempDir();
+    const item = harvest("live", mixed ? [record(Date.parse("2026-01-05T11:00:00Z"))] : []);
+    if (!mixed) item.scan = null;
+    item.summary = {
+      contractVersion: 6, readAt: item.harvestedAt, timeZone: "UTC", sinceDay: "2026-01-01", untilDay: "2026-01-05",
+      sources: [], pricing: item.pricing!, scanDurationMs: 0,
+      buckets: [summaryBucket(1000), { ...summaryBucket(700), day: "2026-01-04" }],
+    };
+    new UsageHarvestStore(dir).save(item);
+    // The event at 02:00 UTC is on the previous local day in Mexico City.
+    const vm = startUsageVm([], { summaryBuckets: [{ ...summaryBucket(1000), day: "2026-01-01" }] });
+    const cfg = makeHubConfig(dir);
+    const handle = createSentinelServer(cfg, new StubBoatClient() as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    seedRunningSandbox(handle, cfg, vm.url, "live");
+    const ws = await openHubClient(cfg, handle.server.port!);
+    const { exit } = await rpc(ws, "local-day", "server.getUsageSummary", {
+      sinceDay: "2026-01-01", untilDay: "2026-01-04", timeZone: "America/Mexico_City", resolution: "day",
+    });
+    const buckets = (exit as { value: UsageSummary }).value.buckets;
+    expect(buckets.map(b => [b.day, b.totals.uncachedInputTokens])).toEqual([["2026-01-01", 1000], ["2026-01-04", 700]]);
+  });
+
+  test("keeps the last reading while a running VM returns an empty result for the same window", async () => {
+    const dir = tempDir();
+    new UsageHarvestStore(dir).save(harvest("live", [record(Date.parse("2026-01-02T11:00:00Z"))]));
+    const vm = startUsageVm([]);
+    const cfg = makeHubConfig(dir);
+    const handle = createSentinelServer(cfg, new StubBoatClient() as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    seedRunningSandbox(handle, cfg, vm.url, "live");
+    const ws = await openHubClient(cfg, handle.server.port!);
+    const read = async (id: string, input: UsageSummaryInput) => {
+      const { exit } = await rpc(ws, id, "server.getUsageSummary", input);
+      return (exit as { value: UsageSummary }).value.buckets;
+    };
+    expect((await read("same", hourlyInput())).map(b => b.totals.uncachedInputTokens)).toEqual([1000]);
+    expect(await read("other", { sinceDay: "2026-01-05", untilDay: "2026-01-05", timeZone: "UTC" })).toEqual([]);
+  });
+
   test("answers with all running VMs and excludes their stale harvests while they answer", async () => {
     const dir = tempDir();
     const store = new UsageHarvestStore(dir);

@@ -842,7 +842,115 @@ export function decodeAntigravityUsageCache(document: unknown): UsageScanData | 
   return { files, sources: [...sources.values()] };
 }
 
-/** One atomic JSON file per sandbox; saving the same sandbox replaces the prior harvest wholesale. */
+function usageDay(provider: string, timestampMs: number): string {
+  return provider + "\0" + Math.floor(timestampMs / DAY_MS);
+}
+
+function scanDays(scan: UsageScanData | null): Set<string> {
+  const days = new Set<string>();
+  for (const file of scan?.files ?? []) {
+    for (const r of file.records) days.add(usageDay(r.provider, r.timestampMs));
+  }
+  return days;
+}
+
+// T3 returns cumulative files. An interrupted download, rotation or a partial scan can
+// omit previous events. Match repeated unkeyed calls by occurrence within the same file.
+function retainUsageRecords(previous: UsageScanData | null, next: UsageScanData | null): UsageScanData | null {
+  if (!previous || !next) return next ?? previous;
+  const files = new Map<string, UsageScanFile>();
+  const combined = mergeUsageScanData([previous, next])!;
+  for (const file of combined.files) {
+    const key = file.provider + "\0" + file.path;
+    const old = files.get(key);
+    if (!old?.records.length) {
+      files.set(key, file);
+      continue;
+    }
+    const id = (r: UsageRecord) => r.dedupeKey ?? JSON.stringify([r.sessionId, r.timestampMs, r.model]);
+    const counts = new Map<string, number>();
+    for (const r of file.records) counts.set(id(r), (counts.get(id(r)) ?? 0) + 1);
+    const retained = old.records.filter(r => {
+      const k = id(r);
+      const remaining = counts.get(k) ?? 0;
+      if (!remaining) return true;
+      counts.set(k, remaining - 1);
+      return false;
+    });
+    files.set(key, { ...file, records: [...file.records, ...retained] });
+  }
+  // Recovered turn counters and native events use different ids. Never sum both for
+  // the same provider and UTC day. Keep old days when a VM returns only recent files.
+  const native = [...files.values()].filter(f => !f.path.startsWith("/turns/"));
+  if (native.length !== files.size) {
+    const days = scanDays({ files: native, sources: [] });
+    for (const [key, file] of files) {
+      if (!file.path.startsWith("/turns/")) continue;
+      const records = file.records.filter(r => !days.has(usageDay(r.provider, r.timestampMs)));
+      if (records.length) files.set(key, { ...file, records });
+      else files.delete(key);
+    }
+    combined.sources = combined.sources.filter(s => !s.dir.startsWith("/turns/") || files.has(s.provider + "\0" + s.dir + "/usage"));
+  }
+  return { files: [...files.values()], sources: combined.sources };
+}
+
+// Compare reports for the same VM and window before namespacing. A complete live
+// bucket supersedes its saved counterpart even when the provider corrected it down.
+export function withSavedUsage(
+  current: UsageSummary,
+  saved: Pick<UsageSummary, "sources" | "buckets"> & { utcDaily?: UsageBucket[] },
+): UsageSummary {
+  const sourceKey = (s: UsageSource) => s.fingerprint.provider + "\0" + s.fingerprint.resolvedHomePath;
+  const sources = new Map(saved.sources.map(s => [sourceKey(s), s]));
+  const weak = new Set<string>();
+  for (const s of current.sources) {
+    const key = sourceKey(s);
+    if (s.status !== "ok" || s.refreshing) weak.add(key);
+    sources.set(key, s);
+  }
+  // A VM may omit sourcePath when a provider has just one home. The recovery
+  // paths are synthetic, so never count them alongside the native home.
+  const paths = new Map<string, string | null>();
+  for (const s of sources.values()) {
+    const { provider, resolvedHomePath: path } = s.fingerprint;
+    if (path.startsWith("/turns/")) continue;
+    paths.set(provider, paths.has(provider) ? null : path);
+  }
+  const source = (b: UsageBucket) => b.provider + "\0" + (b.sourcePath ?? paths.get(b.provider) ?? "");
+  const period = (b: UsageBucket) => b.provider + "\0" + (b.hourStart ?? b.day);
+  const key = (b: UsageBucket) => [period(b), b.model, source(b)].join("\0");
+  // A UTC-only total can overlap two local days. A live reading for either
+  // day must not be added to that total. Exact events are already rebucketed.
+  const overlap = new Map<UsageBucket, string>();
+  const previous = new Map(saved.buckets.map(b => [key(b), b]));
+  if (current.timeZone !== "UTC" && saved.utcDaily?.length) {
+    const localDay = makeDayFormatter(current.timeZone);
+    for (const bucket of saved.utcDaily) {
+      const start = Date.parse(bucket.day);
+      const day = localDay(start) === bucket.day ? localDay(start + DAY_MS - 1) : localDay(start);
+      if (!day || day === bucket.day) continue;
+      const adjacent = key({ ...bucket, day });
+      overlap.set(bucket, adjacent);
+      if (!previous.has(adjacent)) previous.set(adjacent, bucket);
+    }
+  }
+  const buckets = current.buckets.filter(b => {
+    const prior = previous.get(key(b));
+    return !prior || (!weak.has(source(b)) && b.records >= prior.records);
+  });
+  const covered = new Set(buckets.map(key));
+  const native = new Set(buckets.map(period));
+  for (const b of saved.buckets) {
+    if (b.sourcePath?.startsWith("/turns/") ? native.has(period(b)) : covered.has(key(b))) continue;
+    const adjacent = overlap.get(b);
+    if (adjacent && covered.has(adjacent)) continue;
+    buckets.push(b);
+  }
+  return { ...current, sources: [...sources.values()], buckets };
+}
+
+/** One atomic file per sandbox. Keep the last usable records through incomplete scans. */
 export class UsageHarvestStore {
   private readonly dir: string;
   private readonly loaded = new Map<string, UsageHarvest | null>();
@@ -895,13 +1003,28 @@ export class UsageHarvestStore {
     return rates;
   }
 
-  save(harvest: UsageHarvest): void {
+  save(harvest: UsageHarvest): boolean {
+    const previous = this.load(harvest.sandboxId);
+    if (previous && hasUsageRecords(previous)) {
+      if (!hasUsageRecords(harvest)) return false;
+      const scan = retainUsageRecords(previous.scan, harvest.scan);
+      harvest = {
+        ...harvest,
+        scan,
+        fromTurns: scan?.files.some(file => file.path.startsWith("/turns/")) || undefined,
+        hostId: harvest.hostId ?? previous.hostId,
+        pricing: harvest.pricing ?? previous.pricing,
+        rates: harvest.rates ?? (this.loadRates() ? null : previous.rates),
+        summary: harvest.summary && previous.summary ? withSavedUsage(harvest.summary, previous.summary) : harvest.summary ?? previous.summary,
+      };
+    }
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const file = this.file(harvest.sandboxId);
     const tmp = `${file}.tmp`;
     writeFileSync(tmp, JSON.stringify(harvest), { mode: 0o600 });
     renameSync(tmp, file);
     this.loaded.set(harvest.sandboxId, harvest);
+    return true;
   }
 
   load(sandboxId: string): UsageHarvest | null {
@@ -1823,7 +1946,7 @@ export function unavailablePricing(knownModels = 0, fetchedAtMs: number | null =
   };
 }
 
-function filterFallbackBuckets(summary: UsageSummary, input: UsageSummaryInput): UsageBucket[] {
+function filterFallbackBuckets(buckets: UsageBucket[], input: UsageSummaryInput): UsageBucket[] {
   const inWindow = (bucket: UsageBucket) => {
     if (input.resolution === "hour") {
       if (!bucket.hourStart) return false;
@@ -1836,12 +1959,54 @@ function filterFallbackBuckets(summary: UsageSummary, input: UsageSummaryInput):
   };
   const matches = (selector: UsageModelSelector, bucket: UsageBucket) =>
     selector.model === bucket.model && (selector.provider === undefined || selector.provider === bucket.provider);
-  return summary.buckets.filter(
+  return buckets.filter(
     (bucket) =>
       inWindow(bucket) &&
       (input.modelFilter?.include?.some((selector) => matches(selector, bucket)) ?? true) &&
       !(input.modelFilter?.exclude?.some((selector) => matches(selector, bucket)) ?? false),
   );
+}
+
+// A broad UTC summary can arrive before T3 flushes the matching files. Compare
+// record counts per home, model and day. Never distribute a daily total over hours.
+function dailyCoverage(scan: UsageScanData, summary: UsageSummary, aliases: ReadonlyMap<string, string>) {
+  const homes = new Map<string, Set<string>>();
+  for (const { fingerprint: { provider, resolvedHomePath } } of summary.sources) {
+    if (!homes.has(provider)) homes.set(provider, new Set());
+    homes.get(provider)!.add(resolvedHomePath);
+  }
+  const key = (provider: string, path: string | undefined, model: string, ms: number) =>
+    [usageDay(provider, ms), (homes.get(provider)?.size ?? 0) > 1 ? path : "", model].join("\0");
+  const recordKey = (r: UsageRecord, path: string) => key(r.provider, path, aliases.get(r.model) ?? r.model, r.timestampMs);
+  const counts = new Map<string, number>();
+  for (const file of scan.files) {
+    const { dir } = sourceForFile(file.path, file.provider, scan.sources);
+    for (const r of file.records) {
+      if (dir.startsWith("/turns/")) continue;
+      const k = recordKey(r, dir);
+      counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+  }
+  const replaced = new Set<string>();
+  const buckets = summary.buckets.filter(b => {
+    const k = key(b.provider, b.sourcePath, b.model, Date.parse(b.day));
+    const n = counts.get(k) ?? 0;
+    if (!n) return true;
+    if (n >= b.records) return false;
+    replaced.add(k);
+    return true;
+  });
+  // Complete VM summaries supersede reconstructed turns even if model names differ.
+  if (!replaced.size && !scan.files.some(f => f.path.startsWith("/turns/"))) return { scan, buckets };
+  const nativeDays = new Set(buckets.map(b => usageDay(b.provider, Date.parse(b.day))));
+  const files = scan.files.map(file => {
+    const { dir } = sourceForFile(file.path, file.provider, scan.sources);
+    const records = file.records.filter(r => dir.startsWith("/turns/")
+      ? !nativeDays.has(usageDay(r.provider, r.timestampMs))
+      : !replaced.has(recordKey(r, dir)));
+    return { ...file, records };
+  });
+  return { scan: { ...scan, files }, buckets };
 }
 
 /** Persisted usage for one sandbox in the client's exact window, preferring timestamped scan records. */
@@ -1850,28 +2015,31 @@ export function usagePartFromHarvest(
   input: UsageSummaryInput,
   settings: unknown,
   sharedRates: UsageHarvest["rates"] = null,
-): { buckets: UsageBucket[]; sources: UsageSource[]; pricing: UsagePricing; accessRequests?: UsageAccessRequest[] } {
+): { buckets: UsageBucket[]; sources: UsageSource[]; pricing: UsagePricing; accessRequests?: UsageAccessRequest[]; utcDaily?: UsageBucket[] } {
   const effectiveHarvest = harvest.rates === null && sharedRates !== null ? { ...harvest, rates: sharedRates } : harvest;
-  const raw = aggregateHarvestedUsage(effectiveHarvest, input, settings);
+  const summary = harvest.summary;
+  const coverage = summary?.buckets.length && harvest.scan && input.resolution !== "hour"
+    ? dailyCoverage(harvest.scan, summary, resolveModelAliases((settings as { usageModelAliases?: unknown } | null)?.usageModelAliases))
+    : null;
+  const raw = aggregateHarvestedUsage(coverage ? { ...effectiveHarvest, scan: coverage.scan } : effectiveHarvest, input, settings);
   if (harvest.summary) {
-    // Scan-backed providers are not all in the transcript cache. Use exact timestamped records for
-    // providers whose caches were harvested and the broad scan's buckets only for the rest; mixing
-    // both for one provider would double count it.
-    const harvestedProviders = new Set(
-      (harvest.scan?.sources ?? []).map((source) => source.provider).concat((harvest.scan?.files ?? []).map((file) => file.provider)),
-    );
-    const fallbackBuckets = filterFallbackBuckets(harvest.summary, input).filter((bucket) => !harvestedProviders.has(bucket.provider));
-    const fallbackSources = harvest.summary.sources.filter((source) => !harvestedProviders.has(source.fingerprint.provider));
+    const fallbackBuckets = filterFallbackBuckets(coverage?.buckets ?? harvest.summary.buckets, input);
+    const utcDaily = input.resolution !== "hour" && input.timeZone !== "UTC" ? fallbackBuckets : undefined;
+    const fallbackSources = harvest.summary.sources.filter(source => !raw?.sources.some(s =>
+      s.fingerprint.provider === source.fingerprint.provider &&
+      s.fingerprint.resolvedHomePath === source.fingerprint.resolvedHomePath));
     if (raw) {
       return {
         buckets: [...raw.buckets, ...fallbackBuckets],
+        utcDaily,
         sources: [...raw.sources, ...fallbackSources],
         pricing: betterPricing(raw.pricing, harvest.summary.pricing) ?? raw.pricing,
         ...(harvest.summary.accessRequests ? { accessRequests: harvest.summary.accessRequests } : {}),
       };
     }
     return {
-      buckets: filterFallbackBuckets(harvest.summary, input),
+      buckets: fallbackBuckets,
+      utcDaily,
       sources: harvest.summary.sources,
       pricing: harvest.summary.pricing,
       ...(harvest.summary.accessRequests ? { accessRequests: harvest.summary.accessRequests } : {}),
@@ -1920,58 +2088,53 @@ type MergeableUsagePart = {
   accessRequests?: UsageAccessRequest[];
   scanDurationMs?: number;
   sharedAccountPriority?: number;
+  harvestedAt?: string;
 };
 
 function cursorSourceKey(source: UsageSource): string {
   return `${source.fingerprint.resolvedHomePath}\0${source.fingerprint.volumeId}`;
 }
 
-function cursorBucketKey(part: MergeableUsagePart, bucket: UsageBucket): string | null {
-  if (bucket.sourcePath !== undefined) {
-    return isCursorAccountSource(bucket.provider, bucket.sourcePath) ? bucket.sourcePath : null;
-  }
-  const sources = part.sources.filter((source) => source.fingerprint.provider === "cursor");
-  return sources.length === 1 ? cursorSourceKey(sources[0]!).split("\0")[0]! : null;
-}
-
-/**
- * Cursor usage is account-wide rather than VM-local. Several Boat VMs signed into the same account
- * can read the same rows, so keep one winning copy of each account before concatenating VM parts.
- */
+/** A shared Cursor account can have older days in one VM and newer days in another.
+ * Choose one reading per account and period, leaving local transcript sources alone. */
 export function dedupeSharedAccountUsageParts(parts: readonly MergeableUsagePart[]): MergeableUsagePart[] {
-  const winners = new Map<string, { index: number; score: number }>();
+  const winners = new Map<string, { index: number; quality: number; at: number; tokens: number }>();
+  const keys = new Map<UsageBucket, string>();
+  const accounts = new Map<string, number>();
   for (const [index, part] of parts.entries()) {
-    for (const source of part.sources) {
-      if (!isCursorAccountSource(source.fingerprint.provider, source.fingerprint.resolvedHomePath)) continue;
-      const key = cursorSourceKey(source);
-      const statusScore = source.status === "ok" ? 2 : source.status === "partial" ? 1 : 0;
-      const score = (part.sharedAccountPriority ?? 0) * 10 + statusScore;
+    const cursor = part.sources.filter(s => s.fingerprint.provider === "cursor");
+    if (!cursor.length) continue;
+    for (const source of cursor) {
+      if (isCursorAccountSource("cursor", source.fingerprint.resolvedHomePath)) {
+        const key = cursorSourceKey(source);
+        if (!accounts.has(key)) accounts.set(key, index);
+      }
+    }
+    for (const bucket of part.buckets) {
+      if (bucket.provider !== "cursor") continue;
+      const source = bucket.sourcePath === undefined
+        ? cursor.length === 1 ? cursor[0] : undefined
+        : cursor.find(s => s.fingerprint.resolvedHomePath === bucket.sourcePath);
+      if (!source || !isCursorAccountSource("cursor", source.fingerprint.resolvedHomePath)) continue;
+      const key = [cursorSourceKey(source), bucket.hourStart ?? bucket.day, bucket.model].join("\0");
+      keys.set(bucket, key);
+      const quality = source.status === "ok" && !source.refreshing ? 2 : source.status === "partial" || source.refreshing ? 1 : 0;
+      const at = part.sharedAccountPriority ? Infinity : Date.parse(part.harvestedAt ?? "") || 0;
+      const tokens = promptTokens(bucket.totals) + bucket.totals.outputTokens;
       const held = winners.get(key);
-      if (held === undefined || score > held.score) winners.set(key, { index, score });
+      if (!held || quality > held.quality || (quality === held.quality && (at > held.at || (at === held.at && tokens > held.tokens)))) {
+        winners.set(key, { index, quality, at, tokens });
+        accounts.set(cursorSourceKey(source), index);
+      }
     }
   }
-  if (winners.size === 0) return [...parts];
-  return parts.map((part, index) => {
-    const cursorSources = part.sources.filter((source) =>
-      isCursorAccountSource(source.fingerprint.provider, source.fingerprint.resolvedHomePath),
-    );
-    if (cursorSources.length === 0 && !part.buckets.some((bucket) => bucket.provider === "cursor")) return part;
-    const keepSource = (source: UsageSource) => {
-      if (!isCursorAccountSource(source.fingerprint.provider, source.fingerprint.resolvedHomePath)) return true;
-      return winners.get(cursorSourceKey(source))?.index === index;
-    };
-    return {
-      ...part,
-      sources: part.sources.filter(keepSource),
-      buckets: part.buckets.filter((bucket) => {
-        if (bucket.provider !== "cursor") return true;
-        const key = cursorBucketKey(part, bucket);
-        if (key === null) return false;
-        const sourceKey = `${key}\0${part.sources.find((source) => source.fingerprint.resolvedHomePath === key)?.fingerprint.volumeId ?? ""}`;
-        return winners.get(sourceKey)?.index === index;
-      }),
-    };
-  });
+  if (!accounts.size) return [...parts];
+  return parts.map((part, index) => ({
+    ...part,
+    sources: part.sources.filter(source => !isCursorAccountSource(source.fingerprint.provider, source.fingerprint.resolvedHomePath)
+      || accounts.get(cursorSourceKey(source)) === index),
+    buckets: part.buckets.filter(bucket => !keys.has(bucket) || winners.get(keys.get(bucket)!)?.index === index),
+  }));
 }
 
 /**
