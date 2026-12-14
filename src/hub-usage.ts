@@ -1003,6 +1003,15 @@ export class UsageHarvestStore {
     return rates;
   }
 
+  source(sandboxId: string) {
+    const saved = this.load(sandboxId);
+    if (!saved) return "missing";
+    if (!hasUsageRecords(saved)) return "empty";
+    if (saved.fromTurns) return "turns";
+    const providers = new Set(saved.scan?.files.filter(f => f.records.length).map(f => f.provider));
+    return saved.summary?.buckets.some(b => !providers.has(b.provider)) ? "daily" : "scan";
+  }
+
   save(harvest: UsageHarvest): boolean {
     const previous = this.load(harvest.sandboxId);
     if (previous && hasUsageRecords(previous)) {
