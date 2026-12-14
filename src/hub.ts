@@ -129,7 +129,6 @@ import { HubPortGateway, PREVIEW_BOOTSTRAP_PATH, parseLoopbackPreviewUrl } from 
 import { HubTunnelProxy, PREVIEW_TUNNEL_PATH, type HubTunnelWsData } from "./hub-tunnel.ts";
 import {
   USAGE_HOST_ID_PATH,
-  USAGE_MODEL_RATES_FILE_NAME,
   UsageHarvestStore,
   VM_USAGE_ANTIGRAVITY_CACHE_PATH,
   VM_USAGE_CURSOR_CACHE_PATH,
@@ -9085,7 +9084,27 @@ export class HubServer {
     const shouldDownloadRates =
       sharedRatesBefore === null || (Number.isFinite(scanRatesAtMs) && scanRatesAtMs > sharedRatesBefore.fetchedAtMs);
 
+    // One budget across every cache version, even if the provider ignores its
+    // timeout. A best-effort salvage during deletion shares the teardown bound.
+    const budget = !summary && this.destroyingSandboxes.has(sandboxId)
+      ? this.lifecycle.providerSessions.teardownTimeoutMs
+      : this.usageHarvestTransferTimeoutSecs * 1000;
     const tmp = mkdtempSync(join(tmpdir(), "t3-usage-harvest-"));
+    let timer: ReturnType<typeof setTimeout>;
+    const timeout = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), budget); });
+    const deadline = Date.now() + budget;
+    const download = async (remote: string): Promise<string | null> => {
+      const remaining = deadline - Date.now();
+      if (!this.boat.download || remaining <= 0) return null;
+      const local = join(tmp, basename(remote));
+      try {
+        const copy = this.boat.download(sandboxId, remote, local, Math.ceil(remaining / 1000));
+        if (await Promise.race([copy, timeout]) === null) return null;
+        return readFileSync(local, "utf8");
+      } catch {
+        return null;
+      }
+    };
     try {
       const hostPromise = this.boat
         .exec(sandboxId, `cat ${USAGE_HOST_ID_PATH} 2>/dev/null || true`, 5)
@@ -9094,7 +9113,7 @@ export class HubServer {
       // T3 writes scan-cache updates on a short debounce after the scan completes.
       if (summary && this.boat.download) await Bun.sleep(this.usageHarvestPersistWaitMs);
       const readCache = async (remotePath: string, decode: typeof decodeUsageScanCache) => {
-        const data = await this.downloadVmTextFile(sandboxId, remotePath, join(tmp, basename(remotePath)));
+        const data = await download(remotePath);
         if (!data) return null;
         try {
           return decode(JSON.parse(data));
@@ -9110,10 +9129,10 @@ export class HubServer {
         return null;
       })();
       const ratesPromise = shouldDownloadRates
-        ? this.downloadVmTextFile(sandboxId, VM_USAGE_MODEL_RATES_PATH, join(tmp, USAGE_MODEL_RATES_FILE_NAME))
+        ? download(VM_USAGE_MODEL_RATES_PATH)
         : Promise.resolve(null);
       const [hostId, ratesText, ...caches] = await Promise.all([
-        hostPromise,
+        Promise.race([hostPromise, timeout]),
         ratesPromise,
         scanPromise,
         readCache(VM_USAGE_OPENCODE_CACHE_PATH, decodeOpenCodeUsageCache),
@@ -9161,17 +9180,8 @@ export class HubServer {
         pricing: summary?.pricing ?? null,
       });
     } finally {
+      clearTimeout(timer!);
       rmSync(tmp, { recursive: true, force: true });
-    }
-  }
-
-  private async downloadVmTextFile(sandboxId: string, remotePath: string, localPath: string): Promise<string | null> {
-    if (!this.boat.download) return null;
-    try {
-      await this.boat.download(sandboxId, remotePath, localPath, this.usageHarvestTransferTimeoutSecs);
-      return readFileSync(localPath, "utf8");
-    } catch {
-      return null;
     }
   }
 

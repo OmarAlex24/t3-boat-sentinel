@@ -1243,6 +1243,23 @@ describe("parked VM usage backfill", () => {
     expect(new UsageHarvestStore(cfg.stateDir).source("sb-1")).toBe("scan");
   });
 
+  test("a stalled rate download cannot block sleep or discard a completed scan", async () => {
+    const cfg = makeHubConfig(tempDir());
+    const vm = startUsageVm([]);
+    const boat = backfillBoat(vm, [], record(Date.now())) as StubBoatClient & {
+      download(id: string, path: string, local: string): Promise<void>;
+    };
+    const download = boat.download.bind(boat);
+    boat.download = (id, path, local) => path.includes("usage-model-rates") ? new Promise(() => {}) : download(id, path, local);
+    const handle = createSentinelServer(cfg, boat as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    seedRunningSandbox(handle, cfg, vm.url);
+    handle.hub!.usageHarvestTransferTimeoutSecs = 0.1;
+    await handle.hub!.sleepHubSandbox("sb-1");
+    expect(handle.state.getHubSandbox("sb-1")?.phase).toBe("sleeping");
+    expect(new UsageHarvestStore(cfg.stateDir).source("sb-1")).toBe("scan");
+  });
+
   test("a timed-out final scan salvages the existing file and still leaves the disk eligible for retry", async () => {
     const cfg = makeHubConfig(tempDir());
     const vm = startUsageVm([], { hangUsage: true });
