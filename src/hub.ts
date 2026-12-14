@@ -6783,10 +6783,21 @@ export class HubServer {
     const allProjects = this.state.getAllProjects(this.config);
     const project = allProjects[projectKey];
     if (!project) throw new Error(`Unknown project "${projectKey}"`);
+    const hub = this.state.ensureHub(this.config.hub?.label ?? "Boat", Object.keys(allProjects));
+    const hubProjectId = hub.projectIds[projectKey] ?? randomUUID();
+    if (!hub.projectIds[projectKey]) {
+      this.state.updateHub((h) => {
+        h.projectIds[projectKey] = hubProjectId;
+      });
+    }
+    // Reserve in launch order. Capacity checks, snapshot lookups and VM creation can finish out of order.
+    const checkoutAttempt = this.state.reserveHubGitCheckoutAttempt();
     const limitErr = await this.ensureHubCapacityForLaunch();
     if (limitErr) {
       throw new Error(limitErr);
     }
+
+    this.state.beginHubGitCheckoutAttempt(hubProjectId, checkoutAttempt);
 
     // Per-phase boot times, logged when the VM is ready or fails
     const phaseMs: Record<string, number> = {};
@@ -6839,13 +6850,6 @@ export class HubServer {
       };
     }
 
-    const hub = this.state.ensureHub(this.config.hub?.label ?? "Boat", Object.keys(allProjects));
-    const hubProjectId = hub.projectIds[projectKey] ?? randomUUID();
-    if (!hub.projectIds[projectKey]) {
-      this.state.updateHub((h) => {
-        h.projectIds[projectKey] = hubProjectId;
-      });
-    }
     const size = project.size ?? this.config.boat.defaultSize;
     const shortThread = threadId.replace(/[^a-z0-9]/gi, "").slice(0, 6).toLowerCase() || "chat";
     const sandboxName = `${this.config.boat.sandboxPrefix}hub-${shortThread}-${Date.now().toString(36)}`;
@@ -6864,11 +6868,8 @@ export class HubServer {
       gitProfile: checkoutGitProfile,
       syncEnabled: project.syncToRemoteOnStart !== false,
     });
-    let checkoutAttempt: number | null = null;
     const recordGitCheckout = (outcome: GitCheckoutOutcome) => {
-      if (checkoutAttempt !== null) {
-        this.state.recordHubGitCheckout(projectKey, hubProjectId, checkoutFingerprint, checkoutAttempt, outcome);
-      }
+      this.state.recordHubGitCheckout(projectKey, hubProjectId, checkoutFingerprint, checkoutAttempt, outcome);
     };
 
     let sandboxId: string | null = null;
@@ -7024,7 +7025,6 @@ export class HubServer {
           : `Starting T3 Code server & watchdog inside ${sandboxId}...`,
       );
       const autoKillRunaway = resolveAutoKillRunawayConfig(this.config, effectiveProject) ?? false;
-      checkoutAttempt = this.state.beginHubGitCheckoutAttempt(hubProjectId);
       const provisioned = await this.lifecycle.provisionStandaloneVm({
         sandboxId,
         watchdogSlotKey: `hub:${sandboxId}`,
@@ -7147,7 +7147,7 @@ export class HubServer {
       console.log(`[hub] sandbox ${sandboxId} ready for thread=${threadId} (project=${projectKey}): ${timings()}`);
       return record;
     } catch (err) {
-      if (checkoutAttempt !== null && this.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.attempt !== checkoutAttempt) {
+      if (this.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.attempt !== checkoutAttempt) {
         // The fresh boot produced no Git evidence at all (for example upload or Klav failed before the sync).
         // Do not leave an older success standing as if it described this attempt.
         recordGitCheckout({ status: "failed", reason: "no-result" });

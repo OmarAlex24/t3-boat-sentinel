@@ -414,21 +414,22 @@ export class StateStore {
           !Number.isNaN(Date.parse(raw.at)) &&
           typeof raw.fingerprint === "string" &&
           /^[0-9a-f]{64}$/.test(raw.fingerprint) &&
-          Number.isSafeInteger(raw.attempt) &&
-          (raw.attempt ?? 0) > 0
+          raw.attempt !== undefined &&
+          raw.attempt === projectGitCheckoutAttempts[projectId]
         ) {
           projectGitCheckouts[projectId] = {
             ...outcome,
             at: raw.at,
             fingerprint: raw.fingerprint,
-            attempt: raw.attempt!,
+            attempt: raw.attempt,
           };
         }
       }
-      const gitCheckoutSequence =
-        Number.isSafeInteger(prevHub?.gitCheckoutSequence) && (prevHub?.gitCheckoutSequence ?? 0) > 0
-          ? prevHub!.gitCheckoutSequence!
-          : Math.max(0, ...Object.values(projectGitCheckoutAttempts), ...Object.values(projectGitCheckouts).map((r) => r.attempt));
+      const gitCheckoutSequence = Math.max(
+        0,
+        Number.isSafeInteger(prevHub?.gitCheckoutSequence) ? prevHub!.gitCheckoutSequence! : 0,
+        ...Object.values(projectGitCheckoutAttempts),
+      );
       hub = {
         environmentId: prevHub?.environmentId ?? randomUUID(),
         label: config.hub?.label ?? prevHub?.label ?? "Boat",
@@ -571,12 +572,17 @@ export class StateStore {
     return hub;
   }
 
-  /** Allocates the newest fresh-VM Git checkout attempt for a Hub project in this environment. */
-  beginHubGitCheckoutAttempt(projectId: string): number {
+  /** Reserve launch order without replacing a checkout if capacity rejects this request. */
+  reserveHubGitCheckoutAttempt(): number {
     const hub = this.ensureHub();
-    const attempt = (hub.gitCheckoutSequence ?? 0) + 1;
-    hub.gitCheckoutSequence = attempt;
+    hub.gitCheckoutSequence = (hub.gitCheckoutSequence ?? 0) + 1;
+    return hub.gitCheckoutSequence;
+  }
+
+  beginHubGitCheckoutAttempt(projectId: string, attempt = this.reserveHubGitCheckoutAttempt()): number {
+    const hub = this.ensureHub();
     hub.projectGitCheckoutAttempts ??= {};
+    if ((hub.projectGitCheckoutAttempts[projectId] ?? 0) >= attempt) return attempt;
     hub.projectGitCheckoutAttempts[projectId] = attempt;
     if (hub.projectGitCheckouts?.[projectId]) delete hub.projectGitCheckouts[projectId];
     this.save();

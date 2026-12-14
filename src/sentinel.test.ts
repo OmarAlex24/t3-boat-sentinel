@@ -9779,6 +9779,18 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const restarted = createSentinelServer(cfg, restartedBoat, { startBackgroundLoops: false });
       cleanups.push(() => restarted.stop());
       expect((await projectStatus(cfg, restarted)).lastGitCheckout).toEqual(checkout);
+
+      // A reused snapshot can point at a different origin even when the workdir and commit match.
+      restarted.stop();
+      const other = join(root, "other.git");
+      git(root, "clone", "-q", "--bare", origin, other);
+      git(workdir, "remote", "set-url", "origin", other);
+      const mismatch = createSentinelServer(cfg, boat, { startBackgroundLoops: false });
+      cleanups.push(() => mismatch.stop());
+      await mismatch.hub!.spawnSandboxForThread("my-app", "thread-checkout-wrong-origin");
+      const result = (await projectStatus(cfg, mismatch)).lastGitCheckout;
+      expect(result).toMatchObject({ status: "unverified", reason: "origin-unverified" });
+      expect(result).not.toHaveProperty("sha");
     });
 
     test("new failures and missing results replace stale successes; repository or Git-profile changes hide old outcomes", async () => {
@@ -9952,6 +9964,37 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect((await projectStatus(cfg, handle)).lastGitCheckout).not.toHaveProperty("sha");
     });
 
+    test("a slow VM creation cannot make an older boot the newest checkout", async () => {
+      const vm = startFakeVmT3Server("vm-checkout-slow-create");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-checkout-slow-create-");
+      let release!: () => void;
+      boat.createGate = new Promise<void>((resolve) => { release = resolve; });
+      let creating = false;
+      const first = handle.hub!.spawnSandboxForThread("my-app", "thread-slow", (update) => {
+        if (update.phase === "booting") creating = true;
+      });
+      let calls = 0;
+      boat.execHook = (_id, script) => {
+        if (!script.includes(REPO_SYNC_MARKER)) return undefined;
+        const result = ++calls === 1
+          ? { status: "failed", reason: "fetch-failed" }
+          : { status: "synced", to: "d".repeat(40), branch: "main" };
+        return Promise.resolve({ exitCode: 0, stdout: JSON.stringify(result), stderr: "" });
+      };
+      try {
+        await until(() => creating);
+        boat.createGate = null;
+        await handle.hub!.spawnSandboxForThread("my-app", "thread-fast");
+        expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "failed", reason: "fetch-failed" });
+      } finally {
+        release();
+        await first;
+      }
+      expect(calls).toBe(2);
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "failed", reason: "fetch-failed" });
+    });
+
     test("dynamic project recreation gets a new identity and cannot inherit the old checkout outcome", async () => {
       const cfg = makeTestConfig();
       const state = new StateStore(cfg.stateDir, cfg);
@@ -9959,7 +10002,9 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const project = { snapshot: "env-recreated", workdir: "/home/user/recreated" };
       state.addDynamicProject("recreated", project);
       const firstId = state.getHub()!.projectIds.recreated!;
+      const waitingForCapacity = state.reserveHubGitCheckoutAttempt();
       const firstAttempt = state.beginHubGitCheckoutAttempt(firstId);
+      state.beginHubGitCheckoutAttempt(firstId, waitingForCapacity);
       expect(
         state.recordHubGitCheckout("recreated", firstId, "a".repeat(64), firstAttempt, {
           status: "skipped",
@@ -10032,6 +10077,14 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(JSON.stringify(projectBody.lastGitCheckout)).not.toContain("private-checkout");
       handle.stop();
 
+      seed.getHub()!.projectGitCheckoutAttempts![projectId] = attempt + 1;
+      seed.save();
+      const stale = createSentinelServer(cfg, new MockBoat(), { startBackgroundLoops: false });
+      cleanups.push(() => stale.stop());
+      expect((await projectStatus(cfg, stale)).lastGitCheckout).toBeNull();
+      stale.stop();
+
+      seed.getHub()!.projectGitCheckoutAttempts![projectId] = attempt;
       stored.status = "unexpected-status";
       stored.sha = "0123456nothex";
       seed.save();
@@ -14257,6 +14310,16 @@ describe("repo sync to remote (fresh chat VMs)", () => {
       expect(classifiedMessage).not.toContain("ghs_secret");
       expect(classifiedMessage).not.toContain("x-access-token");
     }
+  });
+
+  test("origin verification keeps URLs out of the script and requires explicit evidence", () => {
+    const script = buildRepoSyncScript("/work", 30, [], "https://test:example-secret@private.invalid/team/repo?query-secret");
+    expect(script).not.toContain("private.invalid");
+    expect(script).not.toContain("example-secret");
+    expect(script).not.toContain("query-secret");
+    const synced = { status: "synced", to: "a".repeat(40), branch: "main" };
+    expect(parseRepoSyncOutput(JSON.stringify(synced), true)).toMatchObject({ originVerified: false });
+    expect(parseRepoSyncOutput(JSON.stringify({ ...synced, originVerified: "true" }), true)).toMatchObject({ originVerified: false });
   });
 
   test("unexpected output is a failure, never a throw", () => {

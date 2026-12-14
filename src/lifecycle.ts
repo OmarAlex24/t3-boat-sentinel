@@ -2119,6 +2119,7 @@ export class LifecycleManager {
       project.workdir,
       Math.max(1, Math.floor(ms / 1000) - 5),
       this.config.boat.injectFiles.map((f) => f.to),
+      project.repo,
     );
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timedOut = new Promise<RepoSyncResult>((resolve) => {
@@ -2126,7 +2127,7 @@ export class LifecycleManager {
     });
     const run = this.boat
       .exec(sandboxId, script, Math.ceil(ms / 1000))
-      .then((r): RepoSyncResult => (r.exitCode === 0 ? parseRepoSyncOutput(r.stdout) : { status: "failed", reason: "exec-failed" }))
+      .then((r): RepoSyncResult => (r.exitCode === 0 ? parseRepoSyncOutput(r.stdout, !!project.repo) : { status: "failed", reason: "exec-failed" }))
       // Never log the provider's message: it can echo the script or git's output
       .catch((): RepoSyncResult => ({ status: "failed", reason: "exec-failed" }));
     const result = await Promise.race([run, timedOut]);
