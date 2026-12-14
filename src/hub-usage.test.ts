@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { multiConfig } from "./testing/multi-env-config.ts";
 import type { SentinelConfig } from "./config.ts";
 import {
   UsageHarvestStore,
@@ -665,9 +666,9 @@ function makeHubConfig(stateDir: string): SentinelConfig {
   };
 }
 
-async function openHubClient(cfg: SentinelConfig, port: number): Promise<WebSocket> {
+async function openHubClient(cfg: SentinelConfig, port: number, env?: string): Promise<WebSocket> {
   const base = `http://127.0.0.1:${port}`;
-  const pairRes = await fetch(`${base}/api/pair`, {
+  const pairRes = await fetch(`${base}/api/pair${env ? "?env=" + encodeURIComponent(env) : ""}`, {
     method: "POST",
     headers: { host: cfg.controlHost, authorization: `Bearer ${cfg.controlSecret}`, "content-type": "application/json" },
     body: JSON.stringify({ slot: "hub" }),
@@ -717,6 +718,39 @@ async function rpc(ws: WebSocket, id: string, tag: string, payload: unknown): Pr
 }
 
 describe("hub usage RPCs with no running VM", () => {
+  test("the same VM id in two Hubs keeps separate usage and pairing identities when the default changes", async () => {
+    const cfg = multiConfig(tempDir());
+    const boot = () => createSentinelServer(cfg, undefined, {
+      providers: { boat: new StubBoatClient() as never, instabox: new StubBoatClient() as never },
+      startBackgroundLoops: false,
+    });
+    const first = boot();
+    const owners = new Map<string, string>();
+    const tokens = { boat: 120, instabox: 800 };
+    try {
+      for (const [id, env] of first.environments) {
+        owners.set(id, env.state.getHub()!.environmentId);
+        const event = record(Date.parse("2026-01-02T11:00:00Z"));
+        event.totals.uncachedInputTokens = tokens[id as keyof typeof tokens];
+        new UsageHarvestStore(env.config.stateDir).save(harvest("same-id", [event]));
+      }
+    } finally {
+      first.stop();
+    }
+    cfg.environments!.boat.default = false;
+    cfg.environments!.instabox.default = true;
+    const restarted = boot();
+    cleanups.push(() => restarted.stop());
+    expect(restarted.defaultEnvironmentId).toBe("instabox");
+    for (const [id, env] of restarted.environments) {
+      const ws = await openHubClient(env.config, restarted.server.port!, id);
+      const { exit } = await rpc(ws, "usage-" + id, "server.getUsageSummary", hourlyInput());
+      const buckets = (exit as { value: UsageSummary }).value.buckets;
+      expect(buckets.map(b => b.totals.uncachedInputTokens)).toEqual([tokens[id as keyof typeof tokens]]);
+      expect(env.state.getHub()?.environmentId).toBe(owners.get(id));
+    }
+  });
+
   test("restores the old Mac backup layout to a normal Hub with rates, source identity and exact hours", async () => {
     const source = join(tempDir(), "sources", "boat");
     const store = new UsageHarvestStore(source);

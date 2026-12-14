@@ -95,7 +95,7 @@ export function createSentinelServer(
     providers?: Record<string, SandboxProvider | LegacyBoatClient>;
   } = {},
 ): SentinelServerHandle {
-  const resolved = resolveEnvironmentConfigs(config);
+  const resolved = resolveEnvironmentConfigs(config, { initializeState: true });
   const boatApiEnvs = resolved.filter((env) => env.config.provider?.type === "boat-api");
   const primaryBoatApiEnv = boatApiEnvs.find((env) => env.isDefault) ?? boatApiEnvs[0];
   const boatOAuthByEnv = new Map<string, BoatOAuthManager>();
@@ -168,8 +168,8 @@ export function createSentinelServer(
     const envOAuth = boatOAuthByEnv.get(entry.id);
     const provider = override ? asSandboxProvider(override) : createSandboxProvider(entry.config, { boatOAuth: envOAuth });
     const state = new StateStore(entry.config.stateDir, entry.config, {
-      projectSnapshotNamespace: entry.isDefault ? undefined : entry.id,
-      rootBaseSnapshot: entry.isDefault ? undefined : config.boat.baseSnapshot,
+      projectSnapshotNamespace: entry.usesRootNamespace ? undefined : entry.id,
+      rootBaseSnapshot: entry.usesRootNamespace ? undefined : config.boat.baseSnapshot,
     });
     const lifecycle = new LifecycleManager(entry.config, state, provider, klav, {
       isExternalSandboxOwner: (sandbox) => externalSandboxOwner(entry.id, sandbox),

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import YAML from "yaml";
@@ -644,13 +644,13 @@ export type VmHealthConfig = Partial<VmHealthThresholds>;
 export interface EnvironmentEntryConfig {
   /** Override Git for named YAML projects in this environment only. */
   projectGitProfiles?: Record<string, string>;
-  /** Mark as default environment (inherits root `stateDir` so existing Boat deployments need zero migration). */
+  /** Default control target. The initial default inherits the legacy state and snapshot namespace. */
   default?: boolean;
   /** Public hostname for this environment's T3 Hub (e.g. "instabox.example.com"). */
   host: string;
   /** Display label shown in T3 Code & Dashboard (defaults to key). */
   label?: string;
-  /** Optional explicit state directory. Default env uses root `config.stateDir`; others default to `join(config.stateDir, "environments", id)`. */
+  /** Optional explicit state directory. Other environments use environments/<id> under the root. */
   stateDir?: string;
   /** Sandbox provider backend for this environment (boat, boat-api, instabox, celesto, sandbox-sdk). */
   provider: SandboxProviderConfig;
@@ -671,6 +671,7 @@ export interface ResolvedEnvironmentConfig {
   label: string;
   host: string | null;
   isDefault: boolean;
+  usesRootNamespace: boolean;
   config: SentinelConfig;
 }
 
@@ -1313,7 +1314,6 @@ function parseBoatOverride(raw: unknown, pathPrefix: string, base: BoatConfig): 
 function parseEnvironmentsConfig(
   rawValue: unknown,
   ctx: {
-    stateDir: string;
     controlHost: string;
     llmProxy?: LlmProxyConfig;
     extraLlmProxies?: LlmProxyConfig[];
@@ -1344,7 +1344,6 @@ function parseEnvironmentsConfig(
   if (explicitDefaults.length > 1) {
     throw new Error('Config invalid: at most one environment may set default: true');
   }
-  const defaultId = explicitDefaults[0]?.[0] ?? entries[0][0];
 
   const reservedHosts = new Map<string, string>();
   reservedHosts.set(ctx.controlHost.replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase(), "controlHost");
@@ -1353,7 +1352,6 @@ function parseEnvironmentsConfig(
   ctx.extraLlmProxies?.forEach((proxy, i) => reservedHosts.set(proxy.host, `extraLlmProxies[${i}].host`));
 
   const hosts = new Map<string, string>();
-  const stateDirs = new Map<string, string>();
   const out: Record<string, EnvironmentEntryConfig> = {};
   for (const [id, rawEntry] of entries) {
     const path = `environments.${id}`;
@@ -1428,12 +1426,6 @@ function parseEnvironmentsConfig(
       ...(raw.t3 !== undefined ? { t3: parseT3Override(raw.t3, `${path}.t3`, ctx.rootT3)! } : {}),
     };
 
-    const resolvedStateDir = entry.stateDir ?? (id === defaultId ? ctx.stateDir : join(ctx.stateDir, "environments", id));
-    const stateOwner = stateDirs.get(resolvedStateDir);
-    if (stateOwner) {
-      throw new Error(`Config invalid: ${path} resolves stateDir "${resolvedStateDir}" duplicating ${stateOwner}`);
-    }
-    stateDirs.set(resolvedStateDir, path);
     out[id] = entry;
   }
   return out;
@@ -1506,11 +1498,11 @@ export function namespacedProjectSnapshotName(envId: string, projectName: string
 function namespaceProjectsForEnvironment(
   projects: Record<string, ProjectConfig>,
   envId: string,
-  isDefault: boolean,
+  usesRootNamespace: boolean,
   rootBaseSnapshot: string,
   envBaseSnapshot: string,
 ): Record<string, ProjectConfig> {
-  if (isDefault) return { ...projects };
+  if (usesRootNamespace) return { ...projects };
   return Object.fromEntries(
     Object.entries(projects).map(([name, project]) => [
       name,
@@ -1589,10 +1581,10 @@ function disambiguateAutoSandboxPrefixes(
   resolved: ResolvedEnvironmentConfig[],
   entries: Array<readonly [string, EnvironmentEntryConfig]>,
 ): void {
-  const explicitDefaultId = entries.find(([, entry]) => entry.default === true)?.[0] ?? entries[0]?.[0];
+  const rootId = resolved.find(env => env.usesRootNamespace)?.id;
   const autoPrefix = new Map(
     entries
-      .filter(([id, entry]) => id !== explicitDefaultId && entry.boat?.sandboxPrefix === undefined)
+      .filter(([id, entry]) => id !== rootId && entry.boat?.sandboxPrefix === undefined)
       .map(([id]) => [id, resolved.find((env) => env.id === id)!]),
   );
   if (autoPrefix.size === 0) return;
@@ -1627,11 +1619,23 @@ function disambiguateAutoSandboxPrefixes(
   }
 }
 
+// The routing default can change. The legacy state, VM prefixes and snapshot
+// namespace must stay with their original environment across restarts.
+const ownerFile = (dir: string) => join(dir, "environment-owner");
+
+function stateOwner(dir: string): string | undefined {
+  const file = ownerFile(dir);
+  if (!existsSync(file)) return undefined;
+  const owner = readFileSync(file, "utf8").trim();
+  if (!ENVIRONMENT_ID_RE.test(owner)) throw new Error(`Invalid environment owner in ${file}`);
+  return owner;
+}
+
 /**
  * Resolves the isolated environment configs hosted by one Sentinel process.
  * Without `environments`, the single returned environment is exactly the legacy root config.
  */
-export function resolveEnvironmentConfigs(config: SentinelConfig): ResolvedEnvironmentConfig[] {
+export function resolveEnvironmentConfigs(config: SentinelConfig, opts: { initializeState?: boolean } = {}): ResolvedEnvironmentConfig[] {
   if (!config.environments) {
     return [
       {
@@ -1639,6 +1643,7 @@ export function resolveEnvironmentConfigs(config: SentinelConfig): ResolvedEnvir
         label: config.hub?.label ?? "Boat",
         host: config.hub?.host ?? null,
         isDefault: true,
+        usesRootNamespace: true,
         config,
       },
     ];
@@ -1646,9 +1651,30 @@ export function resolveEnvironmentConfigs(config: SentinelConfig): ResolvedEnvir
 
   const entries = Object.entries(config.environments);
   const defaultId = entries.find(([, entry]) => entry.default === true)?.[0] ?? entries[0]?.[0] ?? "default";
+  const root = resolve(config.stateDir);
+  const secondaryDir = (id: string) => join(root, "environments", id);
+  const owner = stateOwner(root);
+  const explicitRoot = entries.find(([, e]) => e.stateDir && resolve(e.stateDir) === root)?.[0];
+  // A pre-upgrade secondary already has its own history. Never take over
+  // the legacy root when the operator switches defaults during that upgrade.
+  if (!owner && !explicitRoot && !config.environments[defaultId]?.stateDir &&
+      ["state.json", "hub-usage"].some(name => existsSync(join(secondaryDir(defaultId), name)))) {
+    throw new Error("Existing secondary state for the default environment. Start once with the original default or set its original owner's stateDir explicitly.");
+  }
+  const rootId = owner ?? explicitRoot ?? defaultId;
+  if (rootId !== defaultId && config.slots.length) {
+    throw new Error("Changing the default while classic slots are configured would move slot ownership. Keep the original default for those slots.");
+  }
+  const owners = new Map([[root, rootId]]);
   const resolved = entries.map(([id, entry]) => {
     const isDefault = id === defaultId;
-    const stateDir = entry.stateDir ?? (isDefault ? config.stateDir : join(config.stateDir, "environments", id));
+    const usesRootNamespace = id === rootId;
+    const stateDir = entry.stateDir ? resolve(entry.stateDir) : usesRootNamespace ? root : secondaryDir(id);
+    const assigned = owners.get(stateDir) ?? stateOwner(stateDir);
+    if (assigned && assigned !== id) {
+      throw new Error(`Config invalid: environments.${id}.stateDir "${stateDir}" already belongs to ${assigned}`);
+    }
+    owners.set(stateDir, id);
     const rootHub = config.hub;
     const autoArchiveAfterHours = entry.autoArchiveAfterHours ?? rootHub?.autoArchiveAfterHours ?? 0;
     const vmHealth = {
@@ -1677,14 +1703,14 @@ export function resolveEnvironmentConfigs(config: SentinelConfig): ResolvedEnvir
       ...inherited
     } = config;
     const boat = mergeDefined(rootBoat, entry.boat);
-    if (!isDefault) {
+    if (!usesRootNamespace) {
       // Shared provider accounts make prefix inheritance actively dangerous: even "t3s-<env>-" still
-      // starts with the legacy default "t3s-". Non-default environments therefore get independent
+      // starts with the legacy default "t3s-". Secondary environments therefore get independent
       // namespaces unless the operator explicitly overrides them (validated for overlap below).
       if (entry.boat?.sandboxPrefix === undefined) boat.sandboxPrefix = `t3-${id}-`;
       if (entry.boat?.baseSnapshot === undefined) boat.baseSnapshot = `base-t3-${id}`;
     }
-    const projects = namespaceProjectsForEnvironment(rootProjects, id, isDefault, rootBoat.baseSnapshot, boat.baseSnapshot);
+    const projects = namespaceProjectsForEnvironment(rootProjects, id, usesRootNamespace, rootBoat.baseSnapshot, boat.baseSnapshot);
     for (const [name, gitProfile] of Object.entries(entry.projectGitProfiles ?? {})) {
       if (!Object.hasOwn(projects, name)) {
         throw new Error(`Config "environments.${id}.projectGitProfiles.${name}" requires a project in projects.`);
@@ -1708,11 +1734,21 @@ export function resolveEnvironmentConfigs(config: SentinelConfig): ResolvedEnvir
       label: hub.label,
       host: hub.host,
       isDefault,
+      usesRootNamespace,
       config: envConfig,
     } satisfies ResolvedEnvironmentConfig;
   });
   disambiguateAutoSandboxPrefixes(resolved, entries);
   validateEnvironmentAccountIsolation(resolved);
+  // Config validation and CLI reads stay read-only. Bind only after every
+  // environment is validated, before any StateStore can open another Hub.
+  if (opts.initializeState) {
+    for (const [dir, id] of owners) {
+      if (stateOwner(dir) === id) continue;
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(ownerFile(dir), id + "\n", { mode: 0o600, flag: "wx" });
+    }
+  }
   return resolved;
 }
 
@@ -1899,7 +1935,6 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
 
   const provider = parseProviderConfig(parsed.provider, "provider");
   const environments = parseEnvironmentsConfig((parsed as Record<string, unknown>).environments, {
-    stateDir,
     controlHost,
     llmProxy,
     extraLlmProxies,
