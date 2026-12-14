@@ -4,9 +4,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AgentConfigSync } from "./agent-config-sync.ts";
 import {
-  CELESTO_MISSING_KEY_MESSAGE,
-  INSTABOX_MISSING_KEY_MESSAGE,
   asSandboxProvider,
+  assertRequiredProviderApiKey,
   createSandboxProvider,
   type LegacyBoatClient,
   type SandboxProvider,
@@ -16,7 +15,7 @@ import { effectiveSecretsMode, loadConfig, resolveEnvironmentConfigs, type Senti
 import { ControlPlane } from "./control.ts";
 import { DashboardAuth } from "./dashboard-auth.ts";
 import type { EnvironmentRuntime } from "./environment.ts";
-import { HubServer, type HubMediaWsData, type HubSocketData, type HubTunnelWsData, type HubWsData } from "./hub.ts";
+import { HubServer, type HubSocketData } from "./hub.ts";
 import type { PortGatewayWsData } from "./hub-port-gateway.ts";
 import { JobManager } from "./jobs.ts";
 import { KlavCliProvider, type KlavClient } from "./klav.ts";
@@ -276,18 +275,29 @@ export function createSentinelServer(
         data: { ...options.data, envId } as unknown as ServerWsData,
       }),
   });
-  const wsHandlersByEnv = new Map(
-    Array.from(environments.values()).map((env) => [
-      env.id,
-      {
-        proxy: env.proxy.wsHandlers(),
-        portGateway: env.hub?.portGateway?.wsHandlers(),
-      },
-    ]),
-  );
-  const environmentForWs = (data: ServerWsData): EnvironmentRuntime => {
-    const envId = (data as { envId?: unknown }).envId;
-    return typeof envId === "string" ? (environments.get(envId) ?? defaultEnv) : defaultEnv;
+  const wsHandlersByEnv = new Map(Array.from(environments.values(), ({ id, proxy, hub }) => [id, {
+    proxy: proxy.wsHandlers(),
+    "port-gateway": hub?.portGateway?.wsHandlers(),
+    hub: hub && {
+      open: hub.onWsOpen.bind(hub),
+      message: hub.onWsMessage.bind(hub),
+      close: hub.onWsClose.bind(hub),
+    },
+    "hub-media": hub && {
+      open: hub.onMediaOpen.bind(hub),
+      message: hub.onMediaMessage.bind(hub),
+      close: hub.onMediaClose.bind(hub),
+    },
+    "hub-tunnel": hub && {
+      open: hub.onTunnelOpen.bind(hub),
+      message: hub.onTunnelMessage.bind(hub),
+      close: hub.onTunnelClose.bind(hub),
+    },
+  }] as const));
+  const wsHandlersFor = (data: ServerWsData) => {
+    const handlers = wsHandlersByEnv.get(data.envId ?? defaultEnv.id) ?? wsHandlersByEnv.get(defaultEnv.id)!;
+    // The upgrade attaches the socket's environment and kind together.
+    return (handlers["kind" in data ? data.kind : "proxy"] ?? handlers.proxy) as Bun.WebSocketHandler<ServerWsData>;
   };
 
   const hubByHost = new Map<string, EnvironmentRuntime>();
@@ -336,49 +346,13 @@ export function createSentinelServer(
       sendPings: true,
       idleTimeout: 120,
       open(ws) {
-        const env = environmentForWs(ws.data);
-        const hub = env.hub;
-        if (hub && "kind" in ws.data && ws.data.kind === "hub") {
-          hub.onWsOpen(ws as Bun.ServerWebSocket<HubWsData>);
-        } else if (hub && "kind" in ws.data && ws.data.kind === "hub-media") {
-          hub.onMediaOpen(ws as Bun.ServerWebSocket<HubMediaWsData>);
-        } else if (hub && "kind" in ws.data && ws.data.kind === "hub-tunnel") {
-          hub.onTunnelOpen(ws as Bun.ServerWebSocket<HubTunnelWsData>);
-        } else if (env.hub?.portGateway && "kind" in ws.data && ws.data.kind === "port-gateway") {
-          wsHandlersByEnv.get(env.id)?.portGateway?.open?.(ws as Bun.ServerWebSocket<PortGatewayWsData>);
-        } else {
-          wsHandlersByEnv.get(env.id)?.proxy.open?.(ws as Bun.ServerWebSocket<WsData>);
-        }
+        wsHandlersFor(ws.data).open?.(ws);
       },
       message(ws, msg) {
-        const env = environmentForWs(ws.data);
-        const hub = env.hub;
-        if (hub && "kind" in ws.data && ws.data.kind === "hub") {
-          hub.onWsMessage(ws as Bun.ServerWebSocket<HubWsData>, msg);
-        } else if (hub && "kind" in ws.data && ws.data.kind === "hub-media") {
-          hub.onMediaMessage(ws as Bun.ServerWebSocket<HubMediaWsData>, msg);
-        } else if (hub && "kind" in ws.data && ws.data.kind === "hub-tunnel") {
-          hub.onTunnelMessage(ws as Bun.ServerWebSocket<HubTunnelWsData>, msg);
-        } else if (env.hub?.portGateway && "kind" in ws.data && ws.data.kind === "port-gateway") {
-          wsHandlersByEnv.get(env.id)?.portGateway?.message?.(ws as Bun.ServerWebSocket<PortGatewayWsData>, msg);
-        } else {
-          wsHandlersByEnv.get(env.id)?.proxy.message?.(ws as Bun.ServerWebSocket<WsData>, msg);
-        }
+        wsHandlersFor(ws.data).message?.(ws, msg);
       },
       close(ws, code, reason) {
-        const env = environmentForWs(ws.data);
-        const hub = env.hub;
-        if (hub && "kind" in ws.data && ws.data.kind === "hub") {
-          hub.onWsClose(ws as Bun.ServerWebSocket<HubWsData>, code, reason);
-        } else if (hub && "kind" in ws.data && ws.data.kind === "hub-media") {
-          hub.onMediaClose(ws as Bun.ServerWebSocket<HubMediaWsData>, code, reason);
-        } else if (hub && "kind" in ws.data && ws.data.kind === "hub-tunnel") {
-          hub.onTunnelClose(ws as Bun.ServerWebSocket<HubTunnelWsData>, code, reason);
-        } else if (env.hub?.portGateway && "kind" in ws.data && ws.data.kind === "port-gateway") {
-          wsHandlersByEnv.get(env.id)?.portGateway?.close?.(ws as Bun.ServerWebSocket<PortGatewayWsData>, code, reason);
-        } else {
-          wsHandlersByEnv.get(env.id)?.proxy.close?.(ws as Bun.ServerWebSocket<WsData>, code, reason);
-        }
+        wsHandlersFor(ws.data).close?.(ws, code, reason);
       },
     },
   });
@@ -531,12 +505,7 @@ async function main(): Promise<void> {
       if (cliArgs.length > 0) throw new Error(`Unknown arguments for serve: ${cliArgs.join(" ")}`);
       // The daemon reaches every configured provider on its own (reaper, chats), so keys are required from the start.
       for (const env of resolveEnvironmentConfigs(config)) {
-        if (env.config.provider?.type === "celesto" && !env.config.provider.apiKey) {
-          throw new Error(CELESTO_MISSING_KEY_MESSAGE);
-        }
-        if (env.config.provider?.type === "instabox" && !env.config.provider.apiKey) {
-          throw new Error(INSTABOX_MISSING_KEY_MESSAGE);
-        }
+        assertRequiredProviderApiKey(env.config.provider);
       }
       const versionWarning = hubT3VersionWarning(config);
       if (versionWarning) console.warn(versionWarning);

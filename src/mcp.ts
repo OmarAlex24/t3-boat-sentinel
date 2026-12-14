@@ -17,13 +17,18 @@ export interface McpApiClient {
   call(path: string, body?: Record<string, unknown>): Promise<Record<string, unknown>>;
 }
 
+const ENV_PARAM = {
+  type: "string",
+  description: "Optional environment id to target in a multi-environment Sentinel.",
+} as const;
+
 const TOOLS = [
   {
     name: "sentinel_status",
     description:
       "List the Hub environment (live per-chat sandbox VMs), any legacy slots, configured & dynamically added projects, and golden snapshot freshness.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    inputSchema: { type: "object", properties: { env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." } } },
+    inputSchema: { type: "object", properties: { env: ENV_PARAM } },
   },
   {
     name: "sentinel_add_project",
@@ -33,7 +38,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." },
+        env: ENV_PARAM,
         repo: { type: "string", description: "GitHub shorthand `owner/repo` or full git clone URL." },
         name: { type: "string", description: "Optional short project slug (defaults to repo name)." },
         size: { type: "string", description: "Optional sandbox size override (e.g. default, medium, large)." },
@@ -55,7 +60,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." },
+        env: ENV_PARAM,
         jobId: { type: "string", description: "The jobId returned by sentinel_spawn, sentinel_wake, or sentinel_bake." },
       },
       required: ["jobId"],
@@ -69,7 +74,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." },
+        env: ENV_PARAM,
         project: { type: "string", description: "Configured project name (e.g. my-app, scratch)." },
         slot: { type: "string", description: "Optional explicit slot name (e.g. boat-1). Picks a free slot if omitted." },
         replace: { type: "boolean", description: "Must be true to destroy and replace an occupied slot. Default false." },
@@ -94,7 +99,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." },
+        env: ENV_PARAM,
         slot: { type: "string" },
       },
       required: ["slot"],
@@ -107,7 +112,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." },
+        env: ENV_PARAM,
         slot: { type: "string" },
       },
       required: ["slot"],
@@ -121,7 +126,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." },
+        env: ENV_PARAM,
         slot: { type: "string" },
       },
       required: ["slot"],
@@ -135,7 +140,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        env: { type: "string", description: "Optional environment id to target in a multi-environment Sentinel." },
+        env: ENV_PARAM,
         target: { type: "string", description: "`base` or a configured project name." },
         idempotencyKey: { type: "string" },
       },
