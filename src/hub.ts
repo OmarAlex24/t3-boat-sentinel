@@ -7014,6 +7014,7 @@ export class HubServer {
         installProviderRuntimes: !supportsSnapshots,
         // A fallback clone is already fresh; a project snapshot is as old as its bake
         syncRepoToRemote: !fallbackCloning && project.syncToRemoteOnStart !== false,
+        ...(fallbackCloning ? { coldBakeBoot: true } : {}),
         autoUpsize: this.autoUpsizeConfigForSize(projectKey, size),
         autoKillRunaway,
         installDevinAuthOpener: true,
