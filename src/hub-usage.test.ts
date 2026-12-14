@@ -430,6 +430,7 @@ describe("UsageHarvestStore", () => {
     const daily = { ...hourlyInput(), resolution: "day" as const };
     const totals = (input: UsageSummaryInput) => usagePartFromHarvest(store.load("s")!, input, {}).buckets.map(b => b.totals.uncachedInputTokens);
     expect(totals(daily)).toEqual([2300, 700]);
+    expect(store.source("s")).toBe("mixed");
     expect(totals(hourlyInput())).toEqual([1000]);
     store.save(harvest("s", [], { summary: { ...summary, buckets: [{ ...summaryBucket(250), sourcePath: home }] } }));
     expect(totals(daily)).toEqual([2300, 700]);
@@ -1240,6 +1241,19 @@ describe("parked VM usage backfill", () => {
     await handle.hub!.sleepHubSandbox("sb-1");
     expect(events).toEqual(["stop:sb-1"]);
     expect(new UsageHarvestStore(cfg.stateDir).source("sb-1")).toBe("scan");
+  });
+
+  test("a timed-out final scan salvages the existing file and still leaves the disk eligible for retry", async () => {
+    const cfg = makeHubConfig(tempDir());
+    const vm = startUsageVm([], { hangUsage: true });
+    const handle = createSentinelServer(cfg, backfillBoat(vm, [], record(Date.now())) as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    seedRunningSandbox(handle, cfg, vm.url);
+    await (handle.hub as unknown as { ensureBridgeOpen(sb: unknown): Promise<unknown> }).ensureBridgeOpen(handle.state.getHubSandbox("sb-1"));
+    handle.hub!.usageHarvestScanTimeoutMs = 100;
+    await handle.hub!.sleepHubSandbox("sb-1");
+    expect(new UsageHarvestStore(cfg.stateDir).source("sb-1")).toBe("scan");
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ phase: "sleeping", usageCaptureFailed: true });
   });
 
   test("a failed scan cannot silently auto-archive the only disk, including after restart", async () => {

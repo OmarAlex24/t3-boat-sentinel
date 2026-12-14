@@ -7656,7 +7656,7 @@ export class HubServer {
     // rows. With no active connection, salvage the VM's existing cache directly.
     const harvest = restoreSleepState ? null
       : this.bridges.get(sandboxId)?.isOpen() || this.usageHarvests.has(sandboxId)
-        ? this.requestUsageHarvest(sandboxId, true)
+        ? this.harvestHubSandboxUsage(sandboxId, { force: true })
         : this.persistUsageCaches(sandboxId, null).catch(err => {
             console.warn(`[hub] usage cache read of ${sandboxId} failed: ${redactForLog(err)}`);
             return false;
@@ -9000,18 +9000,19 @@ export class HubServer {
 
   /** Starts a harvest without blocking the lifecycle path that triggered it. Lifecycle scans are always forced: a merely recent harvest can predate the last turns before sleep. */
   private scheduleUsageHarvest(sandboxId: string, reason: string): void {
-    void this.requestUsageHarvest(sandboxId, true).then(async (ok) => {
+    void this.harvestHubSandboxUsage(sandboxId, { force: true }).then(async (ok) => {
       if (!ok && reason === "turn" && !this.vmHealthBusy(sandboxId) && this.state.getHubSandbox(sandboxId)?.phase === "running") {
-        ok = await this.requestUsageHarvest(sandboxId, false);
+        ok = await this.harvestHubSandboxUsage(sandboxId);
       }
       if (!ok) console.warn(`[hub] opportunistic usage harvest of ${sandboxId} did not complete (${reason})`);
-    });
+    }).catch(err => console.warn(`[hub] usage harvest of ${sandboxId} failed (${reason}): ${redactForLog(err)}`));
   }
 
-  private requestUsageHarvest(sandboxId: string, force: boolean): Promise<boolean> {
+  /** At most one scan and one queued final read per VM. */
+  harvestHubSandboxUsage(sandboxId: string, opts: { force?: boolean } = {}): Promise<boolean> {
     const running = this.usageHarvests.get(sandboxId);
     if (running !== undefined) {
-      if (!force || this.usageForcedHarvests.has(running)) return running;
+      if (!opts.force || this.usageForcedHarvests.has(running)) return running;
       // A scan already in flight may have read the transcript before the user's latest turn.
       // Chain one final scan after it instead of treating that early snapshot as the sleep harvest.
       const chained = (async () => {
@@ -9033,27 +9034,27 @@ export class HubServer {
     return task;
   }
 
-  /**
-   * Replaces the durable usage harvest of one running VM. The scan RPC is asked for a deliberately
-   * broad UTC/day window only to force a complete transcript scan; the timestamped scan cache it
-   * persists is what the Hub reaggregates into each client's exact day/hour window later.
-   */
-  async harvestHubSandboxUsage(sandboxId: string, opts: { force?: boolean } = {}): Promise<boolean> {
-    return this.requestUsageHarvest(sandboxId, opts.force === true);
-  }
-
   private async performUsageHarvest(sandboxId: string): Promise<boolean> {
+    const sb = this.state.getHubSandbox(sandboxId);
+    if (!sb || sb.phase !== "running") return false;
     try {
-      return await this.doHarvestHubSandboxUsage(sandboxId);
+      const summary = await this.scanVmUsage(sb).catch(err => {
+        console.warn(`[hub] usage scan of ${sandboxId} failed: ${redactForLog(err)}`);
+        return null;
+      });
+      // A failed RPC can still leave a usable file. Salvage it without calling
+      // that stale copy a successful final scan or releasing the idle disk.
+      const saved = await this.persistUsageCaches(sandboxId, summary);
+      return saved && !!summary && !summary.sources.some(s => s.status === "failed" || s.status === "partial" || s.refreshing);
     } catch (err) {
       console.warn(`[hub] usage harvest of ${sandboxId} failed: ${redactForLog(err)}`);
       return false;
     }
   }
 
-  private async doHarvestHubSandboxUsage(sandboxId: string): Promise<boolean> {
-    const sb = this.state.getHubSandbox(sandboxId);
-    if (!sb || sb.phase !== "running") return false;
+  /** Force a broad scan. Its timestamped cache supports exact client windows later. */
+  private async scanVmUsage(sb: HubSandboxRecord): Promise<UsageSummary | null> {
+    const { sandboxId } = sb;
     const bridge = await this.ensureBridgeOpen(sb, Math.min(10_000, this.usageHarvestScanTimeoutMs));
     const scanInput: UsageSummaryInput = {
       sinceDay: "1970-01-01",
@@ -9068,11 +9069,11 @@ export class HubServer {
     const scanExit = await bridge.callUnary("server.getUsageSummary", scanInput, this.usageHarvestScanTimeoutMs);
     if (scanExit._tag !== "Success" || !scanExit.value || typeof scanExit.value !== "object") {
       if (scanExit._tag === "Failure") console.warn(`[hub] usage harvest scan of ${sandboxId} failed: ${formatRpcFailure(scanExit.cause)}`);
-      return false;
+      return null;
     }
     const summary = scanExit.value as UsageSummary;
-    if (!Array.isArray(summary.buckets) || !Array.isArray(summary.sources) || !summary.pricing) return false;
-    return this.persistUsageCaches(sandboxId, summary);
+    if (!Array.isArray(summary.buckets) || !Array.isArray(summary.sources) || !summary.pricing) return null;
+    return summary;
   }
 
   private async persistUsageCaches(sandboxId: string, summary: UsageSummary | null): Promise<boolean> {

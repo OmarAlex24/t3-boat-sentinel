@@ -1003,13 +1003,18 @@ export class UsageHarvestStore {
     return rates;
   }
 
+  private readonly mixed = new WeakMap<UsageHarvest, boolean>();
+
   source(sandboxId: string) {
     const saved = this.load(sandboxId);
     if (!saved) return "missing";
     if (!hasUsageRecords(saved)) return "empty";
     if (saved.fromTurns) return "turns";
-    const providers = new Set(saved.scan?.files.filter(f => f.records.length).map(f => f.provider));
-    return saved.summary?.buckets.some(b => !providers.has(b.provider)) ? "daily" : "scan";
+    if (!saved.scan?.files.some(f => f.records.length)) return "daily";
+    if (!saved.summary?.buckets.length) return "scan";
+    // The dashboard polls frequently. Inspect each immutable capture just once.
+    if (!this.mixed.has(saved)) this.mixed.set(saved, dailyCoverage(saved.scan, saved.summary, new Map()).buckets.length > 0);
+    return this.mixed.get(saved) ? "mixed" : "scan";
   }
 
   save(harvest: UsageHarvest): boolean {
