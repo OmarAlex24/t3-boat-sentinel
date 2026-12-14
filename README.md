@@ -494,21 +494,30 @@ InstaBox sizes are explicit `{ vcpus, memMiB }` machine specs; `provider.sizeMap
 
 Open **Usage** in T3 Code and select the environments to include. Sentinel saves each VM's usage after a run ends and during lifecycle transitions. It serves live data or the last saved copy for each VM. An empty scan cannot erase a previous nonempty history. Each environment keeps its own records under `<stateDir>/hub-usage`. T3 Code and its SQLite database need no changes.
 
+If a final usage read fails, the VM can still sleep. Automatic idle archiving skips that disk until a successful retry. The normal parked retention limits and manual deletes still apply. Use the optional, billable `usage-backfill` command below to retry incomplete captures. A daily-only report cannot reconstruct exact hours.
+
 When a sleeping or expired VM has no saved scan, Sentinel looks for complete main-agent counters in its cached chats at startup. This recovery never starts a VM. It attributes the whole turn to its completion time and omits partial counts, local commands and context size. A later native scan replaces that recovery. The dashboard marks this history as partial. A missing chat cache or a provider that supplies no counters (including Devin ACP) leaves a gap. If the dashboard reports pending access, review the selected environment in T3 Usage.
 
-### Keep a copy on a Mac
+### Back up and restore usage
 
-**Sentinel History** is an optional read-only T3 environment on `127.0.0.1:47361`. It lets the Mac keep showing saved usage after a remote environment is removed. It never launches sandboxes. It uses your existing noninteractive SSH configuration and Python 3 on the Sentinel host. Run from this checkout with Bun installed. Supply the SSH destination, absolute Sentinel state directory and environment IDs, default first. For a Proxmox container, prefix the install command with `SENTINEL_CT=101` and use the Proxmox SSH destination.
+Usage belongs to the Hub environment. Keep its entire `hub-usage/` directory, including `rates/`, in your normal off-host backups. No extra T3 environment or agent is needed. Use each environment's effective `stateDir`, including any custom paths. Keep the environment ID with the backup. A usage-only backup does not contain the Hub's pairing credentials or restore chats. Keep your regular server backup as well.
+
+For example, on the Sentinel host, use a consistent filesystem snapshot or stop Sentinel during the copy. Replace the paths and ID below. Use a private backup location outside the state directory.
 
 ```sh
-bun install --frozen-lockfile
-bash scripts/install-usage-archive.sh my-host /opt/t3-boat-sentinel/data boat instabox
-"$HOME/Library/Application Support/T3 Sentinel History/Pair.command"
+set -eu
+umask 077
+state=/path/to/boat-state
+backup=$(mktemp -d /path/to/backups/boat.XXXXXX)
+tar -czf "$backup/usage.tar.gz" -C "$state" hub-usage
+mkdir "$backup/check"
+tar -xzf "$backup/usage.tar.gz" -C "$backup/check"
+diff -qr "$state/hub-usage" "$backup/check/hub-usage"
 ```
 
-Confirm the loopback address in T3 Code once. Leave **Sentinel History** selected in **Usage**. T3 counts matching sources once, preferring a newer live reading. The environment menu may list those shared sources. The archive keeps the last nonempty snapshot per sandbox. It cannot recover activity that never reached Sentinel or a final change made between syncs.
+To restore, unpack the trusted archive into an empty staging directory. With Sentinel stopped, copy the verified `hub-usage/` into the matching environment's state directory **only if that directory has no existing hub-usage**. Preserve ownership and private permissions. Never overlay a newer history with an older snapshot. If both contain usage, keep both copies and compare per-sandbox timestamps and coverage before reconciling. Start Sentinel and check the same dates, models, totals and hourly detail in T3 Usage before retiring the original. A backup can only recover records it contains.
 
-The per-user LaunchAgent starts at login and checks every five minutes while awake. Only changed usage records and pricing data are copied. The private directory above contains the local pairing state, `sources`, `last-sync.json` and `errors.log`. Verify the last successful sync and the archive total before decommissioning a host. Rerun the installer with the same environment IDs to update the service. To stop it without deleting history, run `launchctl bootout "gui/$(id -u)/dev.t3-sentinel.history"` and move `~/Library/LaunchAgents/dev.t3-sentinel.history.plist` out of LaunchAgents.
+**Migrating from Sentinel History on macOS.** Existing installations and files are left alone. The old `~/Library/Application Support/T3 Sentinel History/sources/<environment-id>/hub-usage` directories are directly usable as backups. Keep them until the restored history is verified. Check the last sync time in `last-sync.json`. Once verified, select the normal environments in T3 Usage and remove the local Sentinel History connection in T3. To retire the old background service without deleting the backup, run `launchctl bootout "gui/$(id -u)/dev.t3-sentinel.history"` and move `~/Library/LaunchAgents/dev.t3-sentinel.history.plist` out of LaunchAgents. Without that viewer, reading history while the original host is offline requires a restored Hub.
 
 ### Private repositories
 

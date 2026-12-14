@@ -1162,12 +1162,6 @@ export interface HubUsageBackfillResult {
   }>;
 }
 
-const ARCHIVE_READS = new Set([
-  "server.getConfig", "server.getSettings", "server.probe", "server.getUsageSummary", "server.refreshUsageRates", "server.refreshProviders",
-  "server.reportClientActivity", "subscribeServerConfig", "subscribeServerLifecycle", "orchestration.subscribeShell",
-  "orchestration.getArchivedShellSnapshot", "subscribeTerminalMetadata", "subscribeWorktreeSetup", "subscribeProjectClones",
-]);
-
 export class HubServer {
   private readonly auth = new SlotAuth();
   private readonly bridges = new Map<string, HubVmBridge>();
@@ -1340,7 +1334,6 @@ export class HubServer {
   private readonly stagedStore: HubStagedAttachmentStore;
   /** Durable per-sandbox timestamped usage records, retained after the VM is deleted. */
   private readonly usageStore: UsageHarvestStore;
-  private readonly usageArchive?: UsageHarvestStore[];
   private readonly usageHarvests = new Map<string, Promise<boolean>>();
   private readonly usageForcedHarvests = new WeakSet<Promise<boolean>>();
   private usageBackfillPromise: Promise<HubUsageBackfillResult> | null = null;
@@ -1412,7 +1405,6 @@ export class HubServer {
     private readonly rateLimiter?: AuthRateLimiter,
     opts: {
       previewSlugSalt?: string;
-      usageArchive?: UsageHarvestStore[];
       envId?: string;
       findSharedProjectTemplate?: SharedProjectTemplateLookup;
     } = {},
@@ -1456,7 +1448,6 @@ export class HubServer {
     this.readStore = new ThreadReadStore(config.stateDir);
     this.stagedStore = new HubStagedAttachmentStore(config.stateDir);
     this.usageStore = new UsageHarvestStore(config.stateDir);
-    this.usageArchive = opts.usageArchive;
     this.mcp = new HubMcpHandler(
       config,
       state,
@@ -2312,8 +2303,7 @@ export class HubServer {
   createPairingLink(): { url: string; code: string; expiresAt: string } {
     if (!this.config.hub) throw new Error("Hub is not configured in sentinel.yaml");
     const { code, expiresAt } = this.auth.newPairingCode();
-    const origin = this.usageArchive ? `http://127.0.0.1:${this.config.listenPort}` : `https://${this.config.hub.host}`;
-    const url = `${origin}/pair#token=${encodeURIComponent(code)}`;
+    const url = `https://${this.config.hub.host}/pair#token=${encodeURIComponent(code)}`;
     return { url, code, expiresAt };
   }
 
@@ -2471,12 +2461,11 @@ export class HubServer {
       ...base,
       authenticated: true,
       auth: authDesc,
-      scopes: this.usageArchive
-        ? ["orchestration:read"]
-        : Array.isArray(base.scopes) && base.scopes.length > 0 ? base.scopes : [...DEFAULT_T3_SCOPES],
-      permissions: this.usageArchive
-        ? ["orchestration:read", "diagnostics:read"]
-        : Array.isArray(base.permissions) && base.permissions.length > 0 ? base.permissions : [...DEFAULT_T3_PERMISSIONS],
+      scopes: Array.isArray(base.scopes) && base.scopes.length > 0 ? base.scopes : [...DEFAULT_T3_SCOPES],
+      permissions:
+        Array.isArray(base.permissions) && base.permissions.length > 0
+          ? base.permissions
+          : [...DEFAULT_T3_PERMISSIONS],
       sessionMethod: "bearer-access-token",
       expiresAt,
     };
@@ -2486,7 +2475,7 @@ export class HubServer {
     const hub = this.state.ensureHub(this.config.hub?.label ?? "Boat", Object.keys(this.state.getAllProjects(this.config)));
     const desc = this.buildDescriptor();
     // Fallback before first VM/bake harvests the real ServerConfig
-    const fallbackSettings = this.usageArchive ? { providerInstances: {} } : {
+    const fallbackSettings = {
       providerInstances: {
         claudeAgent: { driver: "claudeAgent", enabled: true },
       },
@@ -2533,7 +2522,7 @@ export class HubServer {
       keybindingsConfigPath: "/home/user/.t3/userdata/keybindings.json",
       keybindings: [],
       issues: [],
-      providers: this.usageArchive ? [] : [
+      providers: [
         {
           instanceId: "claudeAgent",
           driver: "claudeAgent",
@@ -3140,10 +3129,6 @@ export class HubServer {
     const payload = frame.payload;
     const headers = frame.headers ?? [];
 
-    if (this.usageArchive && !ARCHIVE_READS.has(tag)) {
-      sendRpcExitFailure(ws, reqId, "This environment only serves archived usage.");
-      return;
-    }
     // 1. Environment-level Hub RPCs
     if (tag === "server.getConfig") {
       sendRpcExitSuccess(ws, reqId, this.buildHubServerConfig());
@@ -8885,31 +8870,27 @@ export class HubServer {
     }> = [];
     const liveRows = await livePromise;
     const live = new Map(liveRows.map(row => [row.sandboxId, row.summary]));
-    let lastHarvest = 0;
-    for (const store of this.usageArchive ?? [this.usageStore]) {
-      for (const harvest of store.list()) {
-        try {
-          const saved = usagePartFromHarvest(harvest, canonicalInput, settings, store.loadRates());
-          const current = live.get(harvest.sandboxId);
-          if (current) {
-            live.set(harvest.sandboxId, withSavedUsage(current, saved));
-          } else {
-            parts.push(namespaceUsagePartForSandbox(harvest.sandboxId, {
-              ...saved, sharedAccountPriority: 0, harvestedAt: harvest.harvestedAt,
-            }));
-          }
-          if (this.usageArchive) lastHarvest = Math.max(lastHarvest, Date.parse(harvest.harvestedAt) || 0);
-        } catch (err) {
-          console.warn(`[hub] usage harvest for ${harvest.sandboxId} could not be aggregated: ${redactForLog(err)}`);
-          if (harvest.summary) {
-            parts.push(
-              namespaceUsagePartForSandbox(harvest.sandboxId, {
-                buckets: [],
-                sources: harvest.summary.sources,
-                pricing: harvest.summary.pricing,
-              }),
-            );
-          }
+    for (const harvest of this.usageStore.list()) {
+      try {
+        const saved = usagePartFromHarvest(harvest, canonicalInput, settings, this.usageStore.loadRates());
+        const current = live.get(harvest.sandboxId);
+        if (current) {
+          live.set(harvest.sandboxId, withSavedUsage(current, saved));
+        } else {
+          parts.push(namespaceUsagePartForSandbox(harvest.sandboxId, {
+            ...saved, sharedAccountPriority: 0, harvestedAt: harvest.harvestedAt,
+          }));
+        }
+      } catch (err) {
+        console.warn(`[hub] usage harvest for ${harvest.sandboxId} could not be aggregated: ${redactForLog(err)}`);
+        if (harvest.summary) {
+          parts.push(
+            namespaceUsagePartForSandbox(harvest.sandboxId, {
+              buckets: [],
+              sources: harvest.summary.sources,
+              pricing: harvest.summary.pricing,
+            }),
+          );
         }
       }
     }
@@ -8925,11 +8906,6 @@ export class HubServer {
       );
     }
     const summary = buildMergedUsageSummary(canonicalInput, dedupeSharedAccountUsageParts(parts), Date.now() - started);
-    if (this.usageArchive) {
-      // T3 picks the newest report for a source. Reading a backup does not make it newer.
-      summary.readAt = new Date(lastHarvest).toISOString();
-      delete summary.accessRequests;
-    }
     sendRpcExitSuccess(ws, reqId, summary);
   }
 
@@ -8993,9 +8969,7 @@ export class HubServer {
         }
       }
     }
-    for (const store of this.usageArchive ?? [this.usageStore]) {
-      for (const harvest of store.list()) values.push(harvest.pricing ?? harvest.summary?.pricing ?? null);
-    }
+    for (const harvest of this.usageStore.list()) values.push(harvest.pricing ?? harvest.summary?.pricing ?? null);
     sendRpcExitSuccess(ws, reqId, chooseUsagePricing(values));
   }
 

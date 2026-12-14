@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SentinelConfig } from "./config.ts";
@@ -23,7 +23,6 @@ import {
   type UsageSummaryInput,
 } from "./hub-usage.ts";
 import { createSentinelServer } from "./index.ts";
-import { archiveConfig, archiveStores, exportScript, importHarvest } from "./usage-archive.ts";
 import { loadT3Contracts } from "./testing/t3-contracts.ts";
 import type { HubSandboxRecord } from "./state.ts";
 
@@ -718,52 +717,33 @@ async function rpc(ws: WebSocket, id: string, tag: string, payload: unknown): Pr
 }
 
 describe("hub usage RPCs with no running VM", () => {
-  test("a local archive keeps the exact source identity, survives removal and accepts newer scans only", async () => {
-    const dir = tempDir();
-    const cfg = archiveConfig(dir, 0, "0.1.16");
-    const environments = ["boat", "instabox"];
-    const stores = archiveStores(dir, environments);
-    const original = harvest("sb-1", [record(Date.parse("2026-01-02T11:00:00Z"))]);
-    const newer = { ...original, harvestedAt: "2026-01-02T13:00:00.000Z" };
-    expect(importHarvest(stores[0], original)).toBe(true);
-    expect(importHarvest(stores[0], original)).toBe(false);
-    expect(importHarvest(stores[0], newer)).toBe(true);
-    expect(importHarvest(stores[0], original)).toBe(false);
-    expect(importHarvest(stores[0], harvest("sb-1", [], { harvestedAt: "2026-01-02T14:00:00Z" }))).toBe(false);
-    const remote = tempDir();
-    const other = { ...original, sandboxId: "sb-2" };
-    new UsageHarvestStore(remote).save(newer);
-    new UsageHarvestStore(join(remote, "environments/instabox")).save(other);
-    const readChanges = () => {
-      const input = exportScript({ host: "local", stateDir: remote, environments }, stores);
-      const result = Bun.spawnSync(["python3", "-"], { stdin: Buffer.from(input) });
-      expect(result.exitCode).toBe(0);
-      return result.stdout.toString().trim();
-    };
-    expect(JSON.parse(readChanges())).toEqual([1, "usage", other]);
-    expect(importHarvest(stores[1], other)).toBe(true);
-    expect(readChanges()).toBe("");
-    rmSync(remote, { recursive: true });
-    expect(readChanges()).toBe("");
-    const archive = createSentinelServer(cfg, undefined, { usageArchive: archiveStores(dir, environments) });
-    cleanups.push(() => archive.stop());
-    const ws = await openHubClient(cfg, archive.server.port!);
+  test("restores the old Mac backup layout to a normal Hub with rates, source identity and exact hours", async () => {
+    const source = join(tempDir(), "sources", "boat");
+    const store = new UsageHarvestStore(source);
+    const item = harvest("sb-1", [record(Date.parse("2026-01-02T11:00:00Z"))]);
+    store.saveRates(item.rates!);
+    store.save({ ...item, rates: null });
+    const restored = tempDir();
+    cpSync(join(source, "hub-usage"), join(restored, "hub-usage"), { recursive: true });
+    const cfg = makeHubConfig(restored);
     const contracts = await loadT3Contracts();
-    const config = await rpc(ws, "config", "server.getConfig", {});
-    expect(config.exit).toMatchObject({ _tag: "Success", value: { providers: [], settings: { providerInstances: {} } } });
-    if (contracts) expect(contracts.decodeExit("server.getConfig", config.exit)).toEqual({ ok: true });
-    const frame = await rpc(ws, "archive", "server.getUsageSummary", hourlyInput());
-    if (contracts) expect(contracts.decodeExit("server.getUsageSummary", frame.exit)).toEqual({ ok: true });
-    const summary = (frame.exit as { value: { sources: unknown[]; buckets: unknown[]; readAt: string } }).value;
-    const expected = [newer, other].map(h =>
-      namespaceUsagePartForSandbox(h.sandboxId, usagePartFromHarvest(h, hourlyInput(), {})));
-    expect(summary.sources).toEqual(expected.flatMap(p => p.sources));
-    expect(summary.buckets).toEqual(expected.flatMap(p => p.buckets));
-    expect(summary.readAt).toBe(newer.harvestedAt);
-    expect((await rpc(ws, "launch", "orchestration.launchThread", {})).exit).toMatchObject({ _tag: "Failure" });
-    expect((await rpc(ws, "edit", "server.updateSettings", { patch: {} })).exit).toMatchObject({ _tag: "Failure" });
-    expect(archive.state.listHubSandboxes()).toEqual([]);
-    expect((await fetch(`http://127.0.0.1:${archive.server.port}/mcp`)).status).toBe(404);
+    const expected = namespaceUsagePartForSandbox(item.sandboxId, usagePartFromHarvest(item, hourlyInput(), {}));
+    for (let restart = 0; restart < 2; restart++) {
+      const handle = createSentinelServer(cfg, new StubBoatClient() as never, { startBackgroundLoops: false });
+      try {
+        const ws = await openHubClient(cfg, handle.server.port!);
+        const frame = await rpc(ws, "restored", "server.getUsageSummary", hourlyInput());
+        if (contracts) expect(contracts.decodeExit("server.getUsageSummary", frame.exit)).toEqual({ ok: true });
+        const summary = (frame.exit as { value: UsageSummary }).value;
+        expect(summary.sources).toEqual(expected.sources);
+        expect(summary.buckets).toEqual(expected.buckets);
+        expect(summary.buckets[0].costUsd).toBeGreaterThan(0);
+        expect(handle.state.listHubSandboxes()).toEqual([]);
+        ws.close();
+      } finally {
+        handle.stop();
+      }
+    }
   });
 
   test("recovers an expired VM at startup without waking it or appending duplicate counts on restart", async () => {
