@@ -251,7 +251,7 @@ A single-environment `sentinel.yaml` remains fully backwards compatible. To host
 ```yaml
 environments:
   boat:
-    default: true               # keeps the root stateDir for existing Boat installs
+    default: true               # initial default keeps the legacy Boat state
     host: boat.example.com
     label: Boat
     provider:
@@ -272,7 +272,9 @@ environments:
       mode: desktop-proxy
 ```
 
-Each key is an environment id. The default entry keeps the existing root `stateDir`; secondary environments automatically use `<stateDir>/environments/<id>` plus isolated sandbox/snapshot namespaces (`t3-<env>-`, `base-t3-<env>`) so one environment's reaper cannot touch another environment's VMs. When `environments:` is enabled, root `provider:` and root `hub.host` are rejected; root `hub:` may still carry shared defaults such as `maxSandboxes` and `preview`.
+Each key is an environment id. The initial default keeps the existing root `stateDir`. Secondary environments automatically use `<stateDir>/environments/<id>` plus isolated sandbox/snapshot namespaces (`t3-<env>-`, `base-t3-<env>`) so one environment's reaper cannot touch another environment's VMs. When `environments:` is enabled, root `provider:` and root `hub.host` are rejected; root `hub:` may still carry shared defaults such as `maxSandboxes` and `preview`.
+
+**Changing the default.** On upgrade, start once with the original default and state directories. Multi-environment startup records the original environment ID in a small `environment-owner` file in the root and each environment directory. Keep these files with your server backup. Changing `default: true` later changes the control target while each Hub keeps its pairings, usage, VM prefix and snapshot names. Keep custom paths explicit. If the original default must change during the upgrade, explicitly set the old owner's `stateDir` to its original root before starting. A conflicting directory assignment stops startup before any Hub opens. Classic slots belong to the default environment, so installations with classic slots must retain their original default to preserve their pairings.
 
 Target a non-default environment explicitly with the CLI's `--env` flag or the MCP tools' optional `env` parameter:
 

@@ -366,6 +366,43 @@ describe("multi-environment config", () => {
     provider: { type: instabox, apiKey: test-key }
 `;
 
+  test("changing the default preserves custom state directories and all snapshot and VM namespaces", () => {
+    const cfg = multiConfig(tempDir());
+    const rootMarker = join(cfg.stateDir, "environment-owner");
+    const custom = join(cfg.stateDir, "custom");
+    cfg.environments!.instabox.stateDir = custom;
+    const layout = () => resolveEnvironmentConfigs(cfg).map(({ id, config }) =>
+      [id, config.stateDir, config.boat.sandboxPrefix, config.boat.baseSnapshot, config.projects["my-app"].snapshot]);
+    const before = layout();
+    expect(existsSync(rootMarker)).toBe(false);
+    resolveEnvironmentConfigs(cfg, { initializeState: true });
+    cfg.environments!.boat.default = false;
+    cfg.environments!.instabox.default = true;
+    expect(layout()).toEqual(before);
+    expect(readFileSync(rootMarker, "utf8").trim()).toBe("boat");
+
+    delete cfg.environments!.instabox;
+    cfg.environments!.boat.stateDir = custom;
+    expect(() => layout()).toThrow(/already belongs to instabox/);
+    writeFileSync(rootMarker, "{");
+    expect(() => layout()).toThrow(/Invalid environment owner/);
+  });
+
+  test("a pre-upgrade secondary cannot silently take over the root on first launch", () => {
+    const cfg = multiConfig(tempDir());
+    const first = resolveEnvironmentConfigs(cfg);
+    for (const env of first) new StateStore(env.config.stateDir, env.config);
+    cfg.environments!.boat.default = false;
+    cfg.environments!.instabox.default = true;
+    expect(() => resolveEnvironmentConfigs(cfg, { initializeState: true })).toThrow(/original default/);
+    expect(existsSync(join(cfg.stateDir, "environment-owner"))).toBe(false);
+    cfg.environments!.boat.stateDir = cfg.stateDir;
+    const restored = resolveEnvironmentConfigs(cfg, { initializeState: true });
+    expect(restored.map(e => e.config.stateDir)).toEqual(first.map(e => e.config.stateDir));
+    cfg.slots = [{ name: "boat-1", label: "Boat One" }];
+    expect(() => resolveEnvironmentConfigs(cfg)).toThrow(/classic slots/);
+  });
+
   test("parses Boat + InstaBox environments, resolves isolated state dirs, and inherits hub defaults", () => {
     const config = loadConfig(writeYaml(baseYaml(validEnvironments)));
     expect(config.environments?.boat.host).toBe("boat.example.com");
