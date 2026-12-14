@@ -7653,8 +7653,9 @@ export class HubServer {
     }
     // Opening a new bridge during pause would replay the shell and replace live chat
     // rows. With no active connection, salvage the VM's existing cache directly.
+    const canScan = this.bridges.get(sandboxId)?.isOpen() || this.usageHarvests.has(sandboxId);
     const harvest = restoreSleepState ? null
-      : this.bridges.get(sandboxId)?.isOpen() || this.usageHarvests.has(sandboxId)
+      : canScan
         ? this.harvestHubSandboxUsage(sandboxId, { force: true })
         : this.persistUsageCaches(sandboxId, null).catch(err => {
             console.warn(`[hub] usage cache read of ${sandboxId} failed: ${redactForLog(err)}`);
@@ -7688,7 +7689,8 @@ export class HubServer {
 
     // The scan and transfers already have their own deadlines. Cutting the scan
     // off at a shorter sleep timeout used to destroy the last chance to save it.
-    const captured = harvest ? await harvest : !sb.usageCaptureFailed;
+    const unused = !canScan && !sb.threadIds.length && !sb.usageCaptureFailed && !this.usageStore.load(sandboxId);
+    const captured = harvest ? (await harvest || unused) : !sb.usageCaptureFailed;
     if (!captured) console.warn(`[hub] final usage read failed for ${sandboxId}; retry with usage-backfill before idle auto-archive`);
 
     this.bridges.get(sandboxId)?.stop();
@@ -9044,7 +9046,7 @@ export class HubServer {
       // A failed RPC can still leave a usable file. Salvage it without calling
       // that stale copy a successful final scan or releasing the idle disk.
       const saved = await this.persistUsageCaches(sandboxId, summary);
-      return saved && !!summary && !summary.sources.some(s => s.status === "failed" || s.status === "partial" || s.refreshing);
+      return saved && !!summary;
     } catch (err) {
       console.warn(`[hub] usage harvest of ${sandboxId} failed: ${redactForLog(err)}`);
       return false;
@@ -9169,7 +9171,7 @@ export class HubServer {
           console.warn(`[hub] shared usage-rate cache could not be saved for ${sandboxId}: ${redactForLog(err)}`);
         }
       }
-      return this.usageStore.save({
+      const saved = this.usageStore.save({
         version: 1,
         sandboxId,
         harvestedAt: new Date().toISOString(),
@@ -9179,6 +9181,12 @@ export class HubServer {
         summary,
         pricing: summary?.pricing ?? null,
       });
+      // A malformed line may leave a source permanently partial. If this
+      // capture saved its events, another wake cannot fix that line.
+      return saved && !summary?.sources.some(s =>
+        s.status === "failed" || s.refreshing ||
+        (s.status === "partial" && !scan?.files.some(f => f.provider === s.fingerprint.provider && f.records.length)),
+      );
     } finally {
       clearTimeout(timer!);
       rmSync(tmp, { recursive: true, force: true });

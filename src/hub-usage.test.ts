@@ -869,7 +869,7 @@ function compactScanCache(records: UsageRecord[]): Record<string, unknown> {
 
 function startUsageVm(
   scanInputs: unknown[],
-  opts: { summaryBuckets?: Array<Record<string, unknown>>; hangUsage?: boolean; threads?: Array<Record<string, unknown>> } = {},
+  opts: { sources?: UsageSummary["sources"]; summaryBuckets?: Array<Record<string, unknown>>; hangUsage?: boolean; threads?: Array<Record<string, unknown>> } = {},
 ): { server: Bun.Server<unknown>; url: string } {
   const pricing = { status: "fresh", source: "test-rates", fetchedAt: "2026-01-02T12:00:00.000Z", knownModels: 1 };
   const server = Bun.serve({
@@ -927,7 +927,7 @@ function startUsageVm(
             sinceDay: input.sinceDay ?? "1970-01-01",
             untilDay: input.untilDay ?? "2100-12-31",
             buckets: opts.summaryBuckets ?? [],
-            sources: [],
+            sources: opts.sources ?? [],
             pricing,
             scanDurationMs: 1,
           });
@@ -1271,6 +1271,35 @@ describe("parked VM usage backfill", () => {
     await handle.hub!.sleepHubSandbox("sb-1");
     expect(new UsageHarvestStore(cfg.stateDir).source("sb-1")).toBe("scan");
     expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ phase: "sleeping", usageCaptureFailed: true });
+  });
+
+  test("a partial source with saved records can still archive without a billable retry loop", async () => {
+    const cfg = makeHubConfig(tempDir());
+    cfg.hub!.autoArchiveAfterHours = 1;
+    const vm = startUsageVm([], { sources: [{
+      fingerprint: { provider: "claude", resolvedHomePath: "/home/user/.claude/projects/chat", hostId: "h", volumeId: "v" },
+      status: "partial", scannedFiles: 1, skippedFiles: 0, malformedRecords: 1, distinctSessions: 1, message: "bad line",
+    }] });
+    const handle = createSentinelServer(cfg, backfillBoat(vm, [], record(Date.now())) as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    seedRunningSandbox(handle, cfg, vm.url);
+    await (handle.hub as unknown as { ensureBridgeOpen(sb: unknown): Promise<unknown> }).ensureBridgeOpen(handle.state.getHubSandbox("sb-1"));
+    handle.hub!.usageHarvestPersistWaitMs = 1;
+    await handle.hub!.sleepHubSandbox("sb-1");
+    expect(handle.state.getHubSandbox("sb-1")?.usageCaptureFailed).toBeUndefined();
+    expect((await handle.hub!.backfillSleepingUsage()).total).toBe(0);
+    expect(await handle.hub!.autoArchiveSleepingSandboxes(Date.now() + 7200000)).toBe(1);
+    expect(new UsageHarvestStore(cfg.stateDir).source("sb-1")).toBe("scan");
+  });
+
+  test("a VM with no chats, bridge or history can sleep without blocking idle cleanup", async () => {
+    const cfg = makeHubConfig(tempDir());
+    cfg.hub!.autoArchiveAfterHours = 1;
+    const handle = createSentinelServer(cfg, new StubBoatClient() as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    seedRunningSandbox(handle, cfg, "http://127.0.0.1:1");
+    await handle.hub!.sleepHubSandbox("sb-1");
+    expect(await handle.hub!.autoArchiveSleepingSandboxes(Date.now() + 7200000)).toBe(1);
   });
 
   test("a failed scan cannot silently auto-archive the only disk, including after restart", async () => {
