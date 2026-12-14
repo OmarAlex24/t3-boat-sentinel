@@ -113,6 +113,12 @@ export interface HubSandboxRecord {
   queuedCommands?: HubQueuedCommand[];
 }
 
+/** Only fields shared by the dashboard and MCP. Never expose the whole stored record. */
+export function hubSandboxStatus(sb: HubSandboxRecord) {
+  const { sandboxId, project, phase, threadIds, parkedAt, createdAt, lastHeartbeatAt } = sb;
+  return { sandboxId, project, phase, threadIds, parkedAt: parkedAt ?? null, createdAt, lastHeartbeatAt };
+}
+
 /** True when the sandbox takes a place under `hub.maxSandboxes`: it exists and is not parked. */
 export function countsTowardHubLimit(sb: HubSandboxRecord): boolean {
   if (sb.phase === "destroying") return false;

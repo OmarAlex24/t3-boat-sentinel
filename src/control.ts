@@ -17,7 +17,7 @@ import {
   rateLimitedResponse,
   type AuthRateLimiter,
 } from "./security.ts";
-import { buildAutoProjectConfig, countsTowardHubLimit, type HubSandboxRecord, type StateStore } from "./state.ts";
+import { buildAutoProjectConfig, countsTowardHubLimit, hubSandboxStatus, type HubSandboxRecord, type StateStore } from "./state.ts";
 import type { SelfUpdater } from "./self-update.ts";
 
 export type ControlEnvironment = EnvironmentRuntime;
@@ -343,18 +343,13 @@ export class ControlPlane {
                 pairedClients: hubState.clients.map((c) => ({ id: c.id, label: c.label, pairedAt: c.pairedAt })),
                 activeCount: hubSandboxes.filter((sb) => countsTowardHubLimit(sb)).length,
                 parkedCount: hubSandboxes.filter(isParkedHubSandbox).length,
+                expiredUsage: hub?.expiredUsage(),
                 sandboxes: hubSandboxes.map((sb) => ({
-                  sandboxId: sb.sandboxId,
-                  project: sb.project,
-                  phase: sb.phase,
-                  threadIds: sb.threadIds,
+                  ...hubSandboxStatus(sb),
                   usage: hub?.usageStatus(sb),
                   klavAgent: sb.klavAgentName,
-                  createdAt: sb.createdAt,
-                  lastHeartbeatAt: sb.lastHeartbeatAt,
                   sleepingSince: sb.sleepingSince,
                   sleepReason: sb.sleepReason ?? null,
-                  parkedAt: sb.parkedAt ?? null,
                 })),
               }
             : null;
@@ -1140,13 +1135,23 @@ function renderDashboardHtml(config: SentinelConfig): string {
     }
     function usageLabel(sb) {
       if (!sb.usage) return '';
-      const labels = { scan: 'Scan saved', turns: 'Saved turns · partial', empty: 'No tokens reported', missing: sb.phase === 'running' ? 'Awaiting first scan' : 'No saved scan' };
+      const labels = { scan: 'Scan saved', turns: 'Saved turns · partial', mixed: 'Some usage lacks hourly detail', daily: 'Daily totals only · no hourly detail', empty: 'No tokens reported', missing: sb.phase === 'running' ? 'Awaiting first scan' : 'No saved scan' };
       const label = labels[sb.usage.source];
       if (!label) return '';
       const notes = [label];
+      if (sb.usage.captureFailed) notes.push('Last scan failed · check usage-backfill');
       if (sb.usage.needsAccess) notes.push('Review agent access in T3 Usage');
       if (sb.usage.devin) notes.push('Devin does not report token totals');
       return '<div class="meta">Usage · ' + notes.join(' · ') + '</div>';
+    }
+    function expiredUsageLabel(h) {
+      const count = (v) => Math.max(0, Math.floor(Number(v) || 0));
+      const total = count(h.expiredUsage?.total);
+      if (!total) return '';
+      const missing = count(h.expiredUsage.missing);
+      const partial = count(h.expiredUsage.partial);
+      const gaps = [missing ? missing + ' missing usage' : '', partial ? partial + ' partial only' : ''].filter(Boolean);
+      return '<div class="meta">Expired VMs with retained chats: ' + total + ' · ' + (gaps.length ? gaps.join(' · ') : 'all have saved scans') + '</div>';
     }
     async function load(opts) {
       if (!authState.user && !tokenEl.value.trim()) return;
@@ -1254,6 +1259,7 @@ function renderDashboardHtml(config: SentinelConfig): string {
                 </div>
               </div>
               <div class="meta">\${esc(h.url)} · default size: \${esc(data.defaultSize || '')} · channel: \${esc(data.t3?.channel || '')} · pending deletes: \${Number(data.pendingDeletes) || 0}</div>
+              \${expiredUsageLabel(h)}
               \${sbs.length === 0
                 ? '<div class="meta" style="margin-top:10px">No active sandboxes ($0/hr). Start a chat in T3 Code Desktop or Mobile to auto-spawn a fresh sandbox VM.</div>'
                 : sbs.map(sb => \`

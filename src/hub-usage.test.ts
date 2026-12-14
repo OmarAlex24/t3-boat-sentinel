@@ -746,6 +746,31 @@ describe("hub usage RPCs with no running VM", () => {
     }
   });
 
+  test("status counts expired VMs once per disk, including empty and partial history", async () => {
+    const dir = tempDir();
+    const cfg = makeHubConfig(dir);
+    const store = new UsageHarvestStore(dir);
+    const at = "2026-01-02T12:00:00Z";
+    store.save(harvest("empty", []));
+    store.save(harvest("partial", [record(Date.parse(at))], { fromTurns: true }));
+    store.save(harvest("full", [record(Date.parse(at))]));
+    const handle = createSentinelServer(cfg, new StubBoatClient() as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    handle.state.updateHub(h => {
+      h.expiredThreads = {};
+      for (const [i, sandboxId] of ["empty", "missing", "missing", "partial", "full"].entries()) {
+        const threadId = "t" + i;
+        h.expiredThreads[threadId] = { threadId, hubProjectId: "p", sandboxId, project: "my-app",
+          expiredAt: at, parkedAt: at, reason: "parked-ttl" };
+      }
+    });
+    const res = await fetch(`http://127.0.0.1:${handle.server.port}/api/status`, {
+      headers: { host: cfg.controlHost, authorization: `Bearer ${cfg.controlSecret}` },
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ hub: { expiredUsage: { total: 4, missing: 2, partial: 1 } } });
+  });
+
   test("recovers an expired VM at startup without waking it or appending duplicate counts on restart", async () => {
     const dir = tempDir();
     const cfg = makeHubConfig(dir);

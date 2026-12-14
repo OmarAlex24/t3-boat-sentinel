@@ -1479,6 +1479,7 @@ export class HubServer {
         sleepSandbox: (sandboxId, reason) => this.sleepHubSandbox(sandboxId, reason ? { reason } : {}),
         parkSandbox: (sandboxId, request) => this.parkHubSandbox(sandboxId, request),
         getUpsizeProgress: (sandboxId) => this.upsizeProgress.get(sandboxId),
+        getExpiredUsage: () => this.expiredUsage(),
         getUsageStatus: (sb) => this.usageStatus(sb),
         getVmHealth: (sandboxId) => this.vmHealthStatus(sandboxId),
         readVmThreads: async (sandboxId) => {
@@ -1645,6 +1646,19 @@ export class HubServer {
     } catch (err) {
       console.warn(`[hub] usage recovery of ${sandboxId} failed: ${redactForLog(err)}`);
     }
+  }
+
+  expiredUsage() {
+    const chats = Object.values(this.state.getHub()?.expiredThreads ?? {});
+    const ids = new Set(chats.map(chat => chat.sandboxId));
+    let missing = 0;
+    let partial = 0;
+    for (const id of ids) {
+      const source = this.usageStore.source(id);
+      if (source === "empty" || source === "missing") missing++;
+      else if (source !== "scan") partial++;
+    }
+    return { total: ids.size, missing, partial };
   }
 
   usageStatus(sb: HubSandboxRecord) {

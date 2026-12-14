@@ -190,6 +190,52 @@ describe("dashboard environment switcher (DOM)", () => {
     expect(ui.calls.find(c => c.path === "/api/projects")?.body).toMatchObject({ env: "instabox", klavGitProfile: "github-git" });
   });
 
+  test("labels daily-only usage and shows expired VM coverage only when present", async () => {
+    const expired: Record<string, unknown> = {
+      boat: { total: 5, missing: 1, partial: 2 },
+      instabox: { total: 0, missing: 0, partial: 0 },
+    };
+    let offline = false;
+    const ui = await mountDashboard(await renderedHtml(), "http://ctrl.example.com/", scriptedBackend(ENVS, {
+      "/api/status": call => {
+        if (offline) return { status: 503, body: { error: "offline" } };
+        const env = envOf(call) ?? "boat";
+        const status = statusFor(env);
+        Object.assign(status.hub.sandboxes[0], { usage: { source: env === "boat" ? "daily" : "mixed", captureFailed: true } });
+        return { body: { ...status, hub: { ...status.hub, expiredUsage: expired[env] } } };
+      },
+    }));
+    await until(() => ui.$("#hub")!.textContent!.includes("Boat Hub"));
+    const hubText = () => ui.$("#hub")!.textContent!.replace(/\s+/g, " ");
+    expect(hubText()).toContain("Usage · Daily totals only · no hourly detail · Last scan failed · check usage-backfill");
+    expect(hubText()).toContain("Expired VMs with retained chats: 5 · 1 missing usage · 2 partial only");
+
+    ui.tab("instabox")!.click();
+    await until(() => hubText().includes("InstaBox Hub"));
+    expect(hubText()).not.toContain("Expired VMs");
+    expect(hubText()).toContain("Some usage lacks hourly detail");
+
+    delete expired.instabox;
+    await ui.page().load();
+    expect(hubText()).toContain("InstaBox Hub");
+    expect(hubText()).not.toContain("Expired VMs");
+
+    expired.boat = { total: 3, missing: 0, partial: 0 };
+    ui.tab("boat")!.click();
+    await until(() => hubText().includes("Boat Hub"));
+    expect(hubText()).toContain("Expired VMs with retained chats: 3 · all have saved scans");
+
+    // Offline: the last good render stays; recovery repaints with fresh counts.
+    offline = true;
+    await ui.page().load();
+    expect(hubText()).toContain("Expired VMs with retained chats: 3");
+    offline = false;
+    expired.boat = { total: 4, missing: "<b>2</b>", partial: 1 };
+    await ui.page().load();
+    expect(hubText()).toContain("Expired VMs with retained chats: 4 · 1 partial only");
+    expect(ui.$("#hub b")).toBeNull();
+  });
+
   test("single environment keeps the switcher hidden and sends no env on actions", async () => {
     const single = [{ ...ENVS[0], id: "default", label: "Default" }];
     const ui = await mountDashboard(await renderedHtml(), "http://ctrl.example.com/", scriptedBackend(single));
