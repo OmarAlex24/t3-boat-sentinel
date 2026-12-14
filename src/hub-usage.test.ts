@@ -158,10 +158,10 @@ describe("harvested T3 usage records", () => {
     expect(usageSummaryRevision(first, [])).toBe(usageSummaryRevision(second, []));
   });
 
-  test("decodes T3's compact scan-cache rows", () => {
+  test.each([15, 16, 17, 18, 19])("decodes T3 compact scan cache v%i", (version) => {
     const ts = Date.parse("2026-01-02T11:00:00.000Z");
     const decoded = decodeUsageScanCache({
-      version: 18,
+      version,
       models: ["claude-test"],
       sessions: ["session-a"],
       files: {
@@ -186,6 +186,16 @@ describe("harvested T3 usage records", () => {
       dedupeKey: null,
     });
     expect(decoded?.sources[0]).toMatchObject({ dir: "/home/user/.claude/projects/chat", volumeId: "volume-a" });
+  });
+
+  test("reads optional v19 tail fields and rejects unknown future layouts", () => {
+    const ts = Date.parse("2026-01-02T11:00:00Z");
+    const cache = {
+      version: 19, models: ["claude-test"], sessions: ["test-session"],
+      files: { "/claude/chat": { p: "claude", r: [], t: [[ts, 0, 0, 100, 10, 30, 50, 0, "message", null, 0, null, null, 20, 3]] } },
+    };
+    expect(decodeUsageScanCache(cache)?.files[0].records[0]).toMatchObject({ cacheCreation1hTokens: 20, modelCalls: 3 });
+    expect(decodeUsageScanCache({ ...cache, version: 20 })).toBeNull();
   });
 
   test("reaggregates timestamped records into the client's exact rolling 24h window", () => {
@@ -882,17 +892,39 @@ function seedRunningSandbox(handle: ReturnType<typeof createSentinelServer>, cfg
 }
 
 describe("destroy-time usage harvesting", () => {
+  test("tries the previous cache after a truncated new file and retains the exact hour", async () => {
+    const dir = tempDir();
+    const vm = startUsageVm([]);
+    const cfg = makeHubConfig(dir);
+    class UpgradingVm extends StubBoatClient {
+      async download(_id: string, path: string, local: string) {
+        if (path.endsWith("cache-v19.json")) writeFileSync(local, "{");
+        else if (path.endsWith("cache-v18.json")) writeFileSync(local, JSON.stringify(compactScanCache([record(Date.parse("2026-01-02T11:00:00Z"))])));
+        else throw new Error("not found");
+      }
+    }
+    const handle = createSentinelServer(cfg, new UpgradingVm() as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    seedRunningSandbox(handle, cfg, vm.url);
+    handle.hub!.usageHarvestPersistWaitMs = 1;
+    await handle.hub!.destroyHubSandbox("sb-1", "archive");
+    const part = usagePartFromHarvest(new UsageHarvestStore(dir).load("sb-1")!, hourlyInput(), {});
+    expect(part.buckets[0].totals.uncachedInputTokens).toBe(1000);
+  });
+
   test("harvests the VM scan cache and rates before deleting the sandbox", async () => {
     const dir = tempDir();
     const scanInputs: unknown[] = [];
     const vm = startUsageVm(scanInputs);
     const usageRecord = record(Date.parse("2026-01-02T11:00:00.000Z"), { dedupeKey: "dedupe-a" });
     const deleted: string[] = [];
+    const scans: string[] = [];
 
     class UsageBoat extends StubBoatClient {
       async download(_id: string, remotePath: string, localPath: string): Promise<void> {
         if (remotePath.includes("usage-scan-cache")) {
-          writeFileSync(localPath, JSON.stringify(compactScanCache([usageRecord])));
+          scans.push(remotePath);
+          writeFileSync(localPath, JSON.stringify({ ...compactScanCache([usageRecord]), version: 19 }));
         } else if (remotePath.includes("usage-model-rates")) {
           writeFileSync(localPath, JSON.stringify({ fetchedAtMs: Date.parse("2026-01-02T12:00:00.000Z"), document: ratesDocument() }));
         } else {
@@ -924,6 +956,7 @@ describe("destroy-time usage harvesting", () => {
       resolution: "day",
     });
     expect(deleted).toEqual(["sb-1"]);
+    expect(scans).toEqual(["/home/user/.t3/userdata/usage-scan-cache-v19.json"]);
     const store = new UsageHarvestStore(dir);
     const saved = store.load("sb-1")!;
     expect(saved.hostId).toBe("vm-host-id");

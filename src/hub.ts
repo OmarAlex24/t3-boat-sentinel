@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { ServerWebSocket } from "bun";
 import type { WebSocketUpgradeServer } from "./ws-upgrade.ts";
@@ -130,13 +130,12 @@ import { HubTunnelProxy, PREVIEW_TUNNEL_PATH, type HubTunnelWsData } from "./hub
 import {
   USAGE_HOST_ID_PATH,
   USAGE_MODEL_RATES_FILE_NAME,
-  USAGE_SCAN_CACHE_FILE_NAME,
   UsageHarvestStore,
   VM_USAGE_ANTIGRAVITY_CACHE_PATH,
   VM_USAGE_CURSOR_CACHE_PATH,
   VM_USAGE_MODEL_RATES_PATH,
   VM_USAGE_OPENCODE_CACHE_PATH,
-  VM_USAGE_SCAN_CACHE_PATH,
+  VM_USAGE_SCAN_CACHE_PATHS,
   buildMergedUsageSummary,
   canonicalUsageSummaryInput,
   chooseUsagePricing,
@@ -9060,24 +9059,17 @@ export class HubServer {
       awaitRefresh: true,
       provisional: false,
     };
-    const refreshExitPromise = bridge.callUnary("server.refreshUsageRates", {}, this.usageRefreshTimeoutMs).catch(() => null);
+    // getUsageSummary already reports the VM's pricing revision. Only an explicit
+    // refresh from the client should force a network refresh on every running VM.
     const scanExit = await bridge.callUnary("server.getUsageSummary", scanInput, this.usageHarvestScanTimeoutMs);
-    const refreshExit = await refreshExitPromise;
-    if (refreshExit?._tag === "Failure") {
-      console.warn(`[hub] usage-rate refresh during harvest of ${sandboxId} failed: ${formatRpcFailure(refreshExit.cause)}`);
-    }
     if (scanExit._tag !== "Success" || !scanExit.value || typeof scanExit.value !== "object") {
       if (scanExit._tag === "Failure") console.warn(`[hub] usage harvest scan of ${sandboxId} failed: ${formatRpcFailure(scanExit.cause)}`);
       return false;
     }
     const summary = scanExit.value as UsageSummary;
     if (!Array.isArray(summary.buckets) || !Array.isArray(summary.sources) || !summary.pricing) return false;
-    const refreshedPricing =
-      refreshExit?._tag === "Success" && refreshExit.value && typeof refreshExit.value === "object"
-        ? (refreshExit.value as UsagePricing)
-        : null;
     const sharedRatesBefore = this.usageStore.loadRates();
-    const scanRatesAtMs = Date.parse(refreshedPricing?.fetchedAt ?? summary.pricing?.fetchedAt ?? "");
+    const scanRatesAtMs = Date.parse(summary.pricing.fetchedAt ?? "");
     // The rate document is several MB and prices history identically across VMs. Download it only
     // when this VM reports a newer fetch than the shared copy (or when there is no shared copy yet).
     const shouldDownloadRates =
@@ -9085,68 +9077,40 @@ export class HubServer {
 
     const tmp = mkdtempSync(join(tmpdir(), "t3-usage-harvest-"));
     try {
-      const scanCandidates = ["v18", "v17", "v16", "v15"].map((version) =>
-        VM_USAGE_SCAN_CACHE_PATH.replace(USAGE_SCAN_CACHE_FILE_NAME, `usage-scan-cache-${version}.json`),
-      );
       const hostPromise = this.boat
         .exec(sandboxId, `cat ${USAGE_HOST_ID_PATH} 2>/dev/null || true`, 5)
         .then((res) => (res.exitCode === 0 ? res.stdout.trim() || null : null))
         .catch(() => null);
       // T3 writes scan-cache updates on a short debounce after the scan completes.
       await Bun.sleep(this.usageHarvestPersistWaitMs);
+      const readCache = async (remotePath: string, decode: typeof decodeUsageScanCache) => {
+        const data = await this.downloadVmTextFile(sandboxId, remotePath, join(tmp, basename(remotePath)));
+        if (!data) return null;
+        try {
+          return decode(JSON.parse(data));
+        } catch {
+          return null;
+        }
+      };
       const scanPromise = (async () => {
-        if (!this.boat.download) return null;
-        for (const remotePath of scanCandidates) {
-          const localPath = join(tmp, remotePath.slice(remotePath.lastIndexOf("/") + 1));
-          try {
-            await this.boat.download(sandboxId, remotePath, localPath, this.usageHarvestTransferTimeoutSecs);
-            return readFileSync(localPath, "utf8");
-          } catch {
-            // Older T3 versions used a different cache filename; try the next one.
-          }
+        for (const path of VM_USAGE_SCAN_CACHE_PATHS) {
+          const decoded = await readCache(path, decodeUsageScanCache);
+          if (decoded) return decoded;
         }
         return null;
       })();
       const ratesPromise = shouldDownloadRates
         ? this.downloadVmTextFile(sandboxId, VM_USAGE_MODEL_RATES_PATH, join(tmp, USAGE_MODEL_RATES_FILE_NAME))
         : Promise.resolve(null);
-      const openCodePromise = this.downloadVmTextFile(
-        sandboxId,
-        VM_USAGE_OPENCODE_CACHE_PATH,
-        join(tmp, "usage-opencode-cache.json"),
-      );
-      const cursorPromise = this.downloadVmTextFile(
-        sandboxId,
-        VM_USAGE_CURSOR_CACHE_PATH,
-        join(tmp, "usage-cursor-account-cache.json"),
-      );
-      const antigravityPromise = this.downloadVmTextFile(
-        sandboxId,
-        VM_USAGE_ANTIGRAVITY_CACHE_PATH,
-        join(tmp, "usage-antigravity-cache.json"),
-      );
-      const [hostId, scanText, ratesText, openCodeText, cursorText, antigravityText] = await Promise.all([
+      const [hostId, ratesText, ...caches] = await Promise.all([
         hostPromise,
-        scanPromise,
         ratesPromise,
-        openCodePromise,
-        cursorPromise,
-        antigravityPromise,
+        scanPromise,
+        readCache(VM_USAGE_OPENCODE_CACHE_PATH, decodeOpenCodeUsageCache),
+        readCache(VM_USAGE_CURSOR_CACHE_PATH, decodeCursorUsageCache),
+        readCache(VM_USAGE_ANTIGRAVITY_CACHE_PATH, decodeAntigravityUsageCache),
       ]);
-      const decodePart = <T>(text: string | null, decode: (document: unknown) => T | null): T | null => {
-        if (!text) return null;
-        try {
-          return decode(JSON.parse(text));
-        } catch {
-          return null;
-        }
-      };
-      const scan = mergeUsageScanData([
-        decodePart(scanText, decodeUsageScanCache),
-        decodePart(openCodeText, decodeOpenCodeUsageCache),
-        decodePart(cursorText, decodeCursorUsageCache),
-        decodePart(antigravityText, decodeAntigravityUsageCache),
-      ]);
+      const scan = mergeUsageScanData(caches);
       // A transient empty response or missing download must not erase an earlier usable scan.
       const previous = this.usageStore.load(sandboxId);
       if (previous && !hasUsageRecords({ scan, summary }) && hasUsageRecords(previous)) return false;
@@ -9186,7 +9150,7 @@ export class HubServer {
         scan,
         rates: sharedRates ? null : rates,
         summary,
-        pricing: refreshedPricing ?? summary.pricing ?? null,
+        pricing: summary.pricing,
       });
       return true;
     } finally {
