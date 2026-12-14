@@ -4,8 +4,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, resolveProviderPortVisibility } from "../config.ts";
-import { defaultPreviewAllowedHosts } from "../lifecycle.ts";
-import { createSandboxProvider, InstaBoxProvider, INSTABOX_MISSING_KEY_MESSAGE } from "./index.ts";
+import { createSandboxProvider, defaultPreviewAllowedHosts, InstaBoxProvider, INSTABOX_MISSING_KEY_MESSAGE } from "./index.ts";
 
 interface Call {
   method: string;

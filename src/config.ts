@@ -202,13 +202,20 @@ export function validateKlavProfileName(value: unknown, name: string): string {
 /** Git HTTPS hosts routed through a Klav profile when `gitProfile` is set. */
 export const KLAV_DEFAULT_GIT_HOSTS: readonly string[] = ["github.com"];
 
+export function isKlavGitRemoteAllowed(
+  klav: Pick<KlavGlobalConfig, "gitHosts"> | undefined,
+  repo: string | undefined,
+): boolean {
+  return (klav?.gitHosts ?? KLAV_DEFAULT_GIT_HOSTS).some((host) => repo?.startsWith(`https://${host}/`));
+}
+
 /** Shared validation for new repositories and environment overrides. */
 export function validateKlavGitRemote(
   klav: Pick<KlavGlobalConfig, "mode" | "gitHosts"> | undefined,
   repo: string | undefined,
 ): void {
   if (klav?.mode !== "proxy") throw new Error("A Git profile requires Klav proxy mode in this environment.");
-  if (!(klav.gitHosts ?? KLAV_DEFAULT_GIT_HOSTS).some(host => repo?.startsWith(`https://${host}/`))) {
+  if (!isKlavGitRemoteAllowed(klav, repo)) {
     throw new Error("Use an HTTPS URL on a host listed in klav.gitHosts (default github.com).");
   }
 }

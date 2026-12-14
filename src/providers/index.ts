@@ -3,8 +3,8 @@ import type { BoatOAuthManager } from "../boat-oauth.ts";
 import type { SentinelConfig } from "../config.ts";
 import { BoatApiProvider } from "./boat-api.ts";
 import { BoatProvider } from "./boat.ts";
-import { CelestoProvider } from "./celesto.ts";
-import { InstaBoxProvider } from "./instabox.ts";
+import { CELESTO_MISSING_KEY_MESSAGE, CelestoProvider } from "./celesto.ts";
+import { INSTABOX_MISSING_KEY_MESSAGE, InstaBoxProvider } from "./instabox.ts";
 import { SandboxSdkProvider } from "./sandbox-sdk.ts";
 import type { SandboxProvider } from "./types.ts";
 
@@ -46,6 +46,32 @@ function isExecutableFile(path: string | undefined): path is string {
   } catch {
     return false;
   }
+}
+
+export function defaultPreviewAllowedHosts(config: SentinelConfig): string | null {
+  if (config.hub?.preview?.mode !== "desktop-proxy") return null;
+  const provider = config.provider;
+  if (!provider || provider.type === "boat" || provider.type === "boat-api") return ".on.boat.dev";
+  if (provider.type === "celesto") return ".celesto.ai";
+  if (provider.type === "instabox") return ".instabox.tech";
+  if (provider.type === "sandbox-sdk") {
+    const known: Record<string, string> = {
+      e2b: ".e2b.app",
+      daytona: ".daytona.works",
+      modal: ".modal.run",
+      railway: ".up.railway.app",
+      vercel: ".vercel.run",
+      freestyle: ".freestyle.sh",
+    };
+    return known[provider.adapter.toLowerCase()] ?? `.${config.domain}`;
+  }
+  return null;
+}
+
+/** Providers whose API keys are mandatory for `serve`; provider instances still fail lazily outside it. */
+export function assertRequiredProviderApiKey(provider: SentinelConfig["provider"]): void {
+  if (provider?.type === "celesto" && !provider.apiKey) throw new Error(CELESTO_MISSING_KEY_MESSAGE);
+  if (provider?.type === "instabox" && !provider.apiKey) throw new Error(INSTABOX_MISSING_KEY_MESSAGE);
 }
 
 /**

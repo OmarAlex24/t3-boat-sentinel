@@ -27,7 +27,7 @@ import {
   type KlavProvisionOptions,
 } from "./klav.ts";
 import { HubWakeCooldownError, redactForLog, wakeBackoffMs } from "./hub-wake.ts";
-import { BakeCancelledError, LifecycleManager, defaultPreviewAllowedHosts, gitIdentityScript, isRedundantAutoGitFetchBootCmd } from "./lifecycle.ts";
+import { BakeCancelledError, LifecycleManager, gitIdentityScript, isRedundantAutoGitFetchBootCmd } from "./lifecycle.ts";
 import { formatRpcFailure } from "./hub-mcp.ts";
 import { buildPlaceholderThread, failPlaceholderThread, placeholderInputFrom } from "./hub-placeholder.ts";
 import { chatThreadIdOf, threadGoneError } from "./hub.ts";
@@ -43,7 +43,7 @@ import {
   type SettingsUpdateInput,
 } from "./hub-settings.ts";
 import { handleMcpRequest } from "./mcp.ts";
-import { CelestoProvider, SandboxSdkProvider, createSandboxProvider, type ExternalSdkProviderLike } from "./providers/index.ts";
+import { CelestoProvider, SandboxSdkProvider, createSandboxProvider, defaultPreviewAllowedHosts, type ExternalSdkProviderLike } from "./providers/index.ts";
 import { asSandboxProvider, type CreateSandboxOptions, type ProviderCapability, type SandboxProvider } from "./providers/types.ts";
 import { PROVIDER_SESSION_TMPFS_ROOT, ProviderSessionStore, providerSessionTmpfsAuthId } from "./provider-sessions.ts";
 import { ProviderSetupRouter, ProviderStatusBook } from "./hub-providers.ts";
