@@ -659,6 +659,58 @@ describe("multi-environment Sentinel runtime", () => {
     expect(existsSync(join(cfg.stateDir, "credentials", "antigravity", "antigravity-oauth-token"))).toBe(false);
   });
 
+  test("last Git checkout status stays local to each environment", async () => {
+    const boatVm = startFakeVm("boat-checkout-env");
+    const instaVm = startFakeVm("insta-checkout-env");
+    const boatProvider = new MiniProvider("boat-checkout", boatVm.url);
+    const instaProvider = new MiniProvider("instabox-checkout", instaVm.url);
+    const boatExec = boatProvider.exec.bind(boatProvider);
+    boatProvider.exec = async (id, script) => {
+      if (script.includes(REPO_SYNC_MARKER)) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ status: "synced", reason: "", from: "a".repeat(40), to: "e".repeat(40), branch: "main", discarded: 0 }),
+          stderr: "",
+        };
+      }
+      return boatExec(id, script);
+    };
+    const cfg = multiConfig(tempDir());
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: { boat: boatProvider, instabox: instaProvider },
+    });
+    cleanups.push(() => handle.stop());
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const authHeaders = { host: cfg.controlHost, authorization: "Bearer ctrl-secret" };
+    const checkoutOf = async (env?: string) => {
+      const res = await fetch(`${base}/api/status${env ? `?env=${env}` : ""}`, { headers: authHeaders });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { projects: Array<{ name: string; lastGitCheckout?: unknown }> };
+      return body.projects.find((p) => p.name === "my-app")?.lastGitCheckout ?? null;
+    };
+
+    const boat = await pairAndConnect(handle, cfg.controlHost, "boat.test.local");
+    const boatProject = await shellProjectId(boat);
+    boat.request("launch-boat-checkout", "orchestration.launchThread", launchPayload("thread-boat-checkout", boatProject));
+    expect(((await boat.waitForFrame((f) => f._tag === "Exit" && f.requestId === "launch-boat-checkout")).exit as Record<string, unknown>)._tag).toBe("Success");
+    await until(() => boatProvider.creates.length === 1 && boatVm.seenMethods.some((m) => m.tag === "orchestration.launchThread"));
+    expect(await checkoutOf()).toMatchObject({ status: "synced", sha: "eeeeeee" });
+    expect(await checkoutOf("instabox")).toBeNull();
+
+    const insta = await pairAndConnect(handle, cfg.controlHost, "instabox.test.local", "instabox");
+    const instaProject = await shellProjectId(insta);
+    insta.request("launch-insta-checkout", "orchestration.launchThread", launchPayload("thread-insta-checkout", instaProject));
+    expect(((await insta.waitForFrame((f) => f._tag === "Exit" && f.requestId === "launch-insta-checkout")).exit as Record<string, unknown>)._tag).toBe("Success");
+    await until(() => instaProvider.creates.length === 1 && instaVm.seenMethods.some((m) => m.tag === "orchestration.launchThread"));
+
+    expect(await checkoutOf()).toMatchObject({ status: "synced", sha: "eeeeeee" });
+    expect(await checkoutOf("instabox")).toMatchObject({ status: "skipped", reason: "not-a-repository" });
+    expect(handle.environments.get("boat")!.state.getHub()!.projectIds["my-app"]).not.toBe(
+      handle.environments.get("instabox")!.state.getHub()!.projectIds["my-app"],
+    );
+  });
+
   test("routes HTTP, WebSocket RPC, watchdog, control API, and busy detection by owning environment", async () => {
     const boatVm = startFakeVm("boatvm");
     const instaVm = startFakeVm("instavm");

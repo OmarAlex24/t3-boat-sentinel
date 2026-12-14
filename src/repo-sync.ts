@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { withoutRemoteUrlCredentials } from "./repository-identity.ts";
+
 /**
  * Moves a FRESH chat VM's project checkout to the remote's current default branch before T3 starts,
  * so a chat never works on code as old as its snapshot. Only for a VM just created from a snapshot,
@@ -16,7 +19,97 @@ export type RepoSyncResult =
   | { status: "skipped"; reason: RepoSyncSkipReason }
   | { status: "failed"; reason: RepoSyncFailReason };
 
+/** Extra skip/failure reasons inferred by the Hub around the repo-sync script, never from raw Git output. */
+export type GitCheckoutSkipReason = RepoSyncSkipReason | "sync-disabled";
+export type GitCheckoutFailReason = RepoSyncFailReason | "recovery-failed";
+export type GitCheckoutUnverifiedReason = "recovery-clone-unverified" | "fallback-clone-unverified";
+export type GitCheckoutReason = GitCheckoutSkipReason | GitCheckoutFailReason | GitCheckoutUnverifiedReason;
+
+/**
+ * The safe, minimal checkout fact Sentinel may persist and expose for a fresh Hub VM. `sha` is the
+ * short form of the already validated post-sync SHA and is present only for `synced`.
+ */
+export interface GitCheckoutOutcome {
+  status: "synced" | "skipped" | "failed" | "unverified";
+  reason: GitCheckoutReason | null;
+  sha?: string;
+}
+
 const SKIP_REASONS = new Set<string>(["no-workdir", "not-a-repository", "not-repo-root", "no-origin"]);
+const CHECKOUT_SKIP_REASONS = new Set<string>([...SKIP_REASONS, "sync-disabled"]);
+const CHECKOUT_FAIL_REASONS = new Set<string>([
+  "fetch-failed",
+  "no-default-branch",
+  "out-of-time",
+  "reset-failed",
+  "exec-failed",
+  "timeout",
+  "no-result",
+  "recovery-failed",
+]);
+const CHECKOUT_UNVERIFIED_REASONS = new Set<string>(["recovery-clone-unverified", "fallback-clone-unverified"]);
+const SHORT_SHA_RE = /^[0-9a-f]{7}$/;
+
+/** Narrows a persisted/in-memory checkout outcome to the enumerated shapes the API may return. */
+export function sanitizeGitCheckoutOutcome(value: unknown): GitCheckoutOutcome | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as { status?: unknown; reason?: unknown; sha?: unknown };
+  if (raw.status === "synced") {
+    return raw.reason === null && typeof raw.sha === "string" && SHORT_SHA_RE.test(raw.sha)
+      ? { status: "synced", reason: null, sha: raw.sha }
+      : null;
+  }
+  if (raw.sha !== undefined || typeof raw.reason !== "string") return null;
+  if (raw.status === "skipped" && CHECKOUT_SKIP_REASONS.has(raw.reason)) {
+    return { status: "skipped", reason: raw.reason as GitCheckoutSkipReason };
+  }
+  if (raw.status === "failed" && CHECKOUT_FAIL_REASONS.has(raw.reason)) {
+    return { status: "failed", reason: raw.reason as GitCheckoutFailReason };
+  }
+  if (raw.status === "unverified" && CHECKOUT_UNVERIFIED_REASONS.has(raw.reason)) {
+    return { status: "unverified", reason: raw.reason as GitCheckoutUnverifiedReason };
+  }
+  return null;
+}
+
+/** Converts the repo-sync script's validated result into the minimal fact persisted for a Hub project. */
+export function gitCheckoutOutcomeFromRepoSync(result: RepoSyncResult): GitCheckoutOutcome {
+  if (result.status === "synced") return { status: "synced", reason: null, sha: result.to.slice(0, 7) };
+  return result.status === "skipped"
+    ? { status: "skipped", reason: result.reason }
+    : { status: "failed", reason: result.reason };
+}
+
+/**
+ * Unstable configuration inputs for one environment-local project identity. The hash lets Sentinel
+ * recognize when a stored checkout belongs to another repository, workdir, Git profile or project
+ * incarnation without ever persisting the repository URL or profile name in the checkout record.
+ */
+export function gitCheckoutFingerprint(input: {
+  projectKey: string;
+  projectId: string;
+  repo?: string;
+  workdir: string;
+  gitProfile?: string | null;
+  syncEnabled: boolean;
+}): string {
+  // Keep the exact repository spelling significant (only credentials/query are stripped): hashing is
+  // non-reversible, and treating two textual remotes as different is safer than retaining a stale result.
+  const fingerprintRepo = input.repo?.trim() ? withoutRemoteUrlCredentials(input.repo.trim()) : "";
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        input.projectKey,
+        input.projectId,
+        fingerprintRepo,
+        input.workdir,
+        input.gitProfile ?? "",
+        input.syncEnabled ? 1 : 0,
+      ]),
+    )
+    .digest("hex");
+}
+
 const FAIL_REASONS = new Set<string>(["fetch-failed", "no-default-branch", "out-of-time", "reset-failed"]);
 const SHA_RE = /^[0-9a-f]{7,64}$/;
 const BRANCH_RE = /^[A-Za-z0-9._/-]{1,200}$/;

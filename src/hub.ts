@@ -41,6 +41,7 @@ import {
   hasAnyLlmProxy,
   resolveAutoKillRunawayConfig,
   resolveAutoUpsizeConfig,
+  resolveKlavRouting,
   resolveProviderPortVisibility,
   resolveVmHealthThresholds,
   type ProjectConfig,
@@ -98,6 +99,7 @@ import {
   type VmRunLoad,
 } from "./hub-providers.ts";
 import { repositoryIdentityFor } from "./repository-identity.ts";
+import { gitCheckoutFingerprint, type GitCheckoutOutcome } from "./repo-sync.ts";
 import { defaultBranchOfRefs, fallbackVcsRefs, isVcsRefsResult, templateVcsRefs, type SharedProjectTemplateLookup } from "./vcs-refs.ts";
 import {
   ATTACHMENT_UPLOAD_ROUTE_PREFIX,
@@ -6839,12 +6841,35 @@ export class HubServer {
 
     const hub = this.state.ensureHub(this.config.hub?.label ?? "Boat", Object.keys(allProjects));
     const hubProjectId = hub.projectIds[projectKey] ?? randomUUID();
+    if (!hub.projectIds[projectKey]) {
+      this.state.updateHub((h) => {
+        h.projectIds[projectKey] = hubProjectId;
+      });
+    }
     const size = project.size ?? this.config.boat.defaultSize;
     const shortThread = threadId.replace(/[^a-z0-9]/gi, "").slice(0, 6).toLowerCase() || "chat";
     const sandboxName = `${this.config.boat.sandboxPrefix}hub-${shortThread}-${Date.now().toString(36)}`;
     const watchdogSecret = randomToken(32);
     const llmToken = hasAnyLlmProxy(this.config) ? `t3llm_${randomToken(24)}` : null;
     const mcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
+    const checkoutGitProfile =
+      this.config.klav?.mode === "proxy"
+        ? resolveKlavRouting(this.config.klav, effectiveProjectKlav(this.config.klav, project) ?? undefined).gitProfile ?? null
+        : null;
+    const checkoutFingerprint = gitCheckoutFingerprint({
+      projectKey,
+      projectId: hubProjectId,
+      repo: project.repo,
+      workdir: project.workdir,
+      gitProfile: checkoutGitProfile,
+      syncEnabled: project.syncToRemoteOnStart !== false,
+    });
+    let checkoutAttempt: number | null = null;
+    const recordGitCheckout = (outcome: GitCheckoutOutcome) => {
+      if (checkoutAttempt !== null) {
+        this.state.recordHubGitCheckout(projectKey, hubProjectId, checkoutFingerprint, checkoutAttempt, outcome);
+      }
+    };
 
     let sandboxId: string | null = null;
     let klavAgentName: string | null = null;
@@ -6999,6 +7024,7 @@ export class HubServer {
           : `Starting T3 Code server & watchdog inside ${sandboxId}...`,
       );
       const autoKillRunaway = resolveAutoKillRunawayConfig(this.config, effectiveProject) ?? false;
+      checkoutAttempt = this.state.beginHubGitCheckoutAttempt(hubProjectId);
       const provisioned = await this.lifecycle.provisionStandaloneVm({
         sandboxId,
         watchdogSlotKey: `hub:${sandboxId}`,
@@ -7014,12 +7040,24 @@ export class HubServer {
         installProviderRuntimes: !supportsSnapshots,
         // A fallback clone is already fresh; a project snapshot is as old as its bake
         syncRepoToRemote: !fallbackCloning && project.syncToRemoteOnStart !== false,
+        onGitCheckout: recordGitCheckout,
         ...(fallbackCloning ? { coldBakeBoot: true } : {}),
         autoUpsize: this.autoUpsizeConfigForSize(projectKey, size),
         autoKillRunaway,
         installDevinAuthOpener: true,
         ...(klavTask ? { beforeBoot: klavTask } : {}),
       });
+
+      if (provisioned.gitCheckout) {
+        recordGitCheckout(provisioned.gitCheckout);
+      } else if (fallbackCloning) {
+        // A cold bake/boot command may clone successfully, but its success carries no validated Git ref.
+        recordGitCheckout({ status: "unverified", reason: "fallback-clone-unverified" });
+      } else if (project.syncToRemoteOnStart === false) {
+        recordGitCheckout({ status: "skipped", reason: "sync-disabled" });
+      } else {
+        recordGitCheckout({ status: "failed", reason: "no-result" });
+      }
 
       lap("provision");
       // Upload, sync and the Klav wait run inside provisioning: report each as its own phase, in boot order,
@@ -7109,6 +7147,11 @@ export class HubServer {
       console.log(`[hub] sandbox ${sandboxId} ready for thread=${threadId} (project=${projectKey}): ${timings()}`);
       return record;
     } catch (err) {
+      if (checkoutAttempt !== null && this.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.attempt !== checkoutAttempt) {
+        // The fresh boot produced no Git evidence at all (for example upload or Klav failed before the sync).
+        // Do not leave an older success standing as if it described this attempt.
+        recordGitCheckout({ status: "failed", reason: "no-result" });
+      }
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`[hub] VM boot for thread=${threadId} failed after ${timings()}`);
       emitStage("failed", `Boat VM boot failed`, 100, msg);

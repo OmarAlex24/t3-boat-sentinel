@@ -33,7 +33,7 @@ import { buildPlaceholderThread, failPlaceholderThread, placeholderInputFrom } f
 import { chatThreadIdOf, threadGoneError } from "./hub.ts";
 import { defaultBranchOfRefs, fallbackVcsRefs, templateVcsRefs } from "./vcs-refs.ts";
 import { normalizeGitRemoteUrl, repositoryIdentityFor } from "./repository-identity.ts";
-import { REPO_SYNC_MARKER, buildRepoSyncScript, parseRepoSyncOutput } from "./repo-sync.ts";
+import { REPO_SYNC_MARKER, buildRepoSyncScript, gitCheckoutFingerprint, parseRepoSyncOutput } from "./repo-sync.ts";
 import {
   applySettingsOverlay,
   applySettingsUpdate,
@@ -9671,6 +9671,377 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     expect(noRepo.boat.execScripts.some((s) => s.includes("git clone"))).toBe(false);
   });
 
+  describe("fresh Hub Git checkout status", () => {
+    type CheckoutStatusBody = { status: string; reason: string | null; at: string; sha?: string };
+
+    const until = async (cond: () => boolean, timeoutMs = 5_000) => {
+      const start = Date.now();
+      while (!cond()) {
+        if (Date.now() - start > timeoutMs) throw new Error("condition not met in time");
+        await Bun.sleep(20);
+      }
+    };
+
+    const projectStatus = async (cfg: SentinelConfig, handle: SentinelServerHandle) => {
+      const res = await fetch(`http://127.0.0.1:${handle.server.port}/api/status`, {
+        headers: { host: cfg.controlHost, authorization: `Bearer ${cfg.controlSecret}` },
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { projects: Array<{ name: string; lastGitCheckout?: CheckoutStatusBody | null }> };
+      const project = body.projects.find((p) => p.name === "my-app");
+      expect(project).toBeDefined();
+      return project!;
+    };
+
+    test("authenticated status reports a real synced checkout once, persists it across restart, and stays read-only and redacted", async () => {
+      const root = mkdtempSync(join(tmpdir(), "t3-sentinel-checkout-status-git-"));
+      tempDirs.push(root);
+      const gitEnv = {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_SYSTEM: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_AUTHOR_NAME: "t",
+        GIT_AUTHOR_EMAIL: "t@example.com",
+        GIT_COMMITTER_NAME: "t",
+        GIT_COMMITTER_EMAIL: "t@example.com",
+      };
+      const git = (cwd: string, ...args: string[]) => {
+        const r = Bun.spawnSync(["git", ...args], { cwd, env: gitEnv });
+        if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
+        return r.stdout.toString().trim();
+      };
+      const origin = join(root, "origin.git");
+      const pusher = join(root, "pusher");
+      const workdir = join(root, "work");
+      git(root, "init", "-q", "--bare", "-b", "main", origin);
+      git(root, "clone", "-q", origin, pusher);
+      git(pusher, "checkout", "-q", "-b", "main");
+      writeFileSync(join(pusher, "app.ts"), "v1\n");
+      git(pusher, "add", ".");
+      git(pusher, "commit", "-q", "-m", "v1");
+      git(pusher, "push", "-q", "origin", "main");
+      git(root, "clone", "-q", origin, workdir);
+      writeFileSync(join(pusher, "app.ts"), "v2\n");
+      git(pusher, "commit", "-q", "-am", "v2");
+      git(pusher, "push", "-q", "origin", "main");
+      const latest = git(pusher, "rev-parse", "HEAD");
+
+      const vm = startFakeVmT3Server("vm-checkout-status");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-checkout-status-", {
+        patchConfig: (c) => ({
+          ...c,
+          projects: { "my-app": { ...c.projects["my-app"]!, repo: origin, workdir } },
+        }),
+      });
+      boat.execHook = (_id, script) => {
+        if (!script.includes(REPO_SYNC_MARKER)) return undefined;
+        const r = Bun.spawnSync(["bash", "-c", script], { env: gitEnv });
+        return Promise.resolve({ exitCode: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() });
+      };
+      const unauthorized = await fetch(`http://127.0.0.1:${handle.server.port}/api/status`, {
+        headers: { host: cfg.controlHost },
+      });
+      expect(unauthorized.status).toBe(401);
+      const wrongBearer = await fetch(`http://127.0.0.1:${handle.server.port}/api/status`, {
+        headers: { host: cfg.controlHost, authorization: "Bearer wrong" },
+      });
+      expect(wrongBearer.status).toBe(401);
+      const queryToken = await fetch(`http://127.0.0.1:${handle.server.port}/api/status?token=${cfg.controlSecret}`, {
+        headers: { host: cfg.controlHost },
+      });
+      expect(queryToken.status).toBe(401);
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toBeNull();
+
+      await handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-status");
+      expect(readFileSync(join(workdir, "app.ts"), "utf8")).toBe("v2\n");
+      const project = await projectStatus(cfg, handle);
+      const checkout = project.lastGitCheckout;
+      expect(checkout).toMatchObject({ status: "synced", reason: null, sha: latest.slice(0, 7) });
+      expect(Object.keys(checkout ?? {}).sort()).toEqual(["at", "reason", "sha", "status"]);
+      expect(checkout?.at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+      const checkoutJson = JSON.stringify(checkout);
+      expect(checkoutJson).not.toContain(origin);
+      expect(checkoutJson).not.toContain(workdir);
+      expect(checkoutJson).not.toContain(latest);
+      expect(JSON.stringify(handle.state.getHub()?.projectGitCheckouts)).not.toContain(origin);
+      expect(JSON.stringify(handle.state.getHub()?.projectGitCheckouts)).not.toContain(workdir);
+
+      await until(() => handle.state.getHub()?.serverConfig != null && handle.state.getHub()?.lifecycleEvents != null);
+      const statePath = join(cfg.stateDir, "state.json");
+      const beforeRead = readFileSync(statePath, "utf8");
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toEqual(checkout);
+      expect(readFileSync(statePath, "utf8")).toBe(beforeRead);
+
+      handle.stop();
+      const restartedBoat = new MockBoat();
+      const restarted = createSentinelServer(cfg, restartedBoat, { startBackgroundLoops: false });
+      cleanups.push(() => restarted.stop());
+      expect((await projectStatus(cfg, restarted)).lastGitCheckout).toEqual(checkout);
+    });
+
+    test("new failures and missing results replace stale successes; repository or Git-profile changes hide old outcomes", async () => {
+      const vm = startFakeVmT3Server("vm-checkout-transition");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-checkout-transition-");
+      let mode: "synced" | "fetch-failed" | "empty" = "synced";
+      boat.execHook = (_id, script) => {
+        if (!script.includes(REPO_SYNC_MARKER)) return undefined;
+        const stdout =
+          mode === "synced"
+            ? JSON.stringify({ status: "synced", reason: "", from: "a".repeat(40), to: "c".repeat(40), branch: "main", discarded: 0 })
+            : mode === "fetch-failed"
+              ? JSON.stringify({ status: "failed", reason: "fetch-failed", from: "", to: "", branch: "", discarded: 0 })
+              : "";
+        return Promise.resolve({ exitCode: 0, stdout, stderr: "" });
+      };
+
+      await handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-ok");
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "synced", sha: "ccccccc" });
+
+      boat.uploadError = new Error("scp: connection reset");
+      await expect(handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-upload-fails")).rejects.toThrow("scp: connection reset");
+      boat.uploadError = null;
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "failed", reason: "no-result" });
+
+      mode = "fetch-failed";
+      await handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-fails");
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "failed", reason: "fetch-failed" });
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).not.toHaveProperty("sha");
+
+      mode = "empty";
+      await handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-missing");
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "failed", reason: "no-result" });
+
+      cfg.projects["my-app"]!.repo = "https://github.com/acme/changed.git";
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toBeNull();
+      delete cfg.projects["my-app"]!.repo;
+      cfg.klav = { mode: "proxy", gitProfile: "github-git", defaultTtl: "8h", defaultAllow: [], defaultDeny: [], defaultExpires: "8h" };
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toBeNull();
+    });
+
+    test("disabled sync, fallback cloning and checkout recovery are distinct non-synced outcomes", async () => {
+      const vm = startFakeVmT3Server("vm-checkout-kinds");
+      cleanups.push(() => vm.server.stop(true));
+      const off = await startHubWithVm(vm, "t3-sentinel-checkout-off-", {
+        patchConfig: (c) => ({ ...c, projects: { "my-app": { ...c.projects["my-app"]!, syncToRemoteOnStart: false } } }),
+      });
+      await off.handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-off");
+      expect((await projectStatus(off.cfg, off.handle)).lastGitCheckout).toMatchObject({ status: "skipped", reason: "sync-disabled" });
+      expect((await projectStatus(off.cfg, off.handle)).lastGitCheckout).not.toHaveProperty("sha");
+
+      const clone = await startHubWithVm(vm, "t3-sentinel-checkout-fallback-");
+      clone.boat.snapshots.delete("env-my-app");
+      await clone.handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-fallback");
+      expect(clone.boat.execScripts.some((s) => s.includes(REPO_SYNC_MARKER))).toBe(false);
+      expect((await projectStatus(clone.cfg, clone.handle)).lastGitCheckout).toMatchObject({
+        status: "unverified",
+        reason: "fallback-clone-unverified",
+      });
+
+      const recovery = await startHubWithVm(vm, "t3-sentinel-checkout-recovery-", {
+        patchConfig: (c) => ({ ...c, projects: { "my-app": { ...c.projects["my-app"]!, repo: "https://github.com/acme/my-app.git" } } }),
+      });
+      await recovery.handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-recovery");
+      expect(recovery.boat.execScripts.some((s) => s.includes("git clone"))).toBe(true);
+      expect((await projectStatus(recovery.cfg, recovery.handle)).lastGitCheckout).toMatchObject({
+        status: "unverified",
+        reason: "recovery-clone-unverified",
+      });
+
+      const failing = await startHubWithVm(vm, "t3-sentinel-checkout-recovery-fails-", {
+        patchConfig: (c) => ({ ...c, projects: { "my-app": { ...c.projects["my-app"]!, repo: "https://x-access-token:ghs_secret@github.com/acme/my-app.git" } } }),
+      });
+      failing.boat.execHook = (_id, script) =>
+        script.includes("git clone")
+          ? Promise.resolve({ exitCode: 128, stdout: "", stderr: "fatal: unable to access secret remote" })
+          : undefined;
+      await expect(failing.handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-recovery-fails")).rejects.toThrow();
+      const failedCheckout = (await projectStatus(failing.cfg, failing.handle)).lastGitCheckout;
+      expect(failedCheckout).toMatchObject({ status: "failed", reason: "recovery-failed" });
+      expect(JSON.stringify(failedCheckout)).not.toContain("ghs_secret");
+      expect(JSON.stringify(failedCheckout)).not.toContain("fatal:");
+    });
+
+    test("a pending newer checkout hides the prior success before its result arrives", async () => {
+      const vm = startFakeVmT3Server("vm-checkout-pending");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-checkout-pending-");
+      let syncCalls = 0;
+      let releaseFailure!: () => void;
+      const failureGate = new Promise<void>((resolve) => {
+        releaseFailure = resolve;
+      });
+      boat.execHook = (_id, script) => {
+        if (!script.includes(REPO_SYNC_MARKER)) return undefined;
+        syncCalls += 1;
+        if (syncCalls === 1) {
+          return Promise.resolve({
+            exitCode: 0,
+            stdout: JSON.stringify({ status: "synced", reason: "", from: "a".repeat(40), to: "c".repeat(40), branch: "main", discarded: 0 }),
+            stderr: "",
+          });
+        }
+        return failureGate.then(() => ({
+          exitCode: 0,
+          stdout: JSON.stringify({ status: "failed", reason: "fetch-failed", from: "", to: "", branch: "", discarded: 0 }),
+          stderr: "",
+        }));
+      };
+
+      await handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-first-success");
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "synced", sha: "ccccccc" });
+      const pendingBoot = handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-pending-failure");
+      await until(() => syncCalls === 2);
+      try {
+        expect((await projectStatus(cfg, handle)).lastGitCheckout).toBeNull();
+      } finally {
+        releaseFailure();
+      }
+      await pendingBoot;
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "failed", reason: "fetch-failed" });
+    });
+
+    test("a late result from an older concurrent boot cannot overwrite the newest boot's failure", async () => {
+      const vm = startFakeVmT3Server("vm-checkout-concurrent");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-checkout-concurrent-");
+      let syncCalls = 0;
+      let releaseFirst!: () => void;
+      let releaseSecond!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      const secondGate = new Promise<void>((resolve) => {
+        releaseSecond = resolve;
+      });
+      boat.execHook = (_id, script) => {
+        if (!script.includes(REPO_SYNC_MARKER)) return undefined;
+        syncCalls += 1;
+        if (syncCalls === 1) {
+          return firstGate.then(() => ({
+            exitCode: 0,
+            stdout: JSON.stringify({ status: "synced", reason: "", from: "a".repeat(40), to: "d".repeat(40), branch: "main", discarded: 0 }),
+            stderr: "",
+          }));
+        }
+        return secondGate.then(() => ({
+          exitCode: 0,
+          stdout: JSON.stringify({ status: "failed", reason: "fetch-failed", from: "", to: "", branch: "", discarded: 0 }),
+          stderr: "",
+        }));
+      };
+
+      const firstBoot = handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-old");
+      await until(() => syncCalls === 1);
+      const secondBoot = handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-new");
+      await until(() => syncCalls === 2);
+      try {
+        releaseSecond();
+        await secondBoot;
+        expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "failed", reason: "fetch-failed" });
+        releaseFirst();
+        await firstBoot;
+      } finally {
+        releaseFirst();
+        releaseSecond();
+      }
+
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "failed", reason: "fetch-failed" });
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).not.toHaveProperty("sha");
+    });
+
+    test("dynamic project recreation gets a new identity and cannot inherit the old checkout outcome", async () => {
+      const cfg = makeTestConfig();
+      const state = new StateStore(cfg.stateDir, cfg);
+      state.ensureHub("Boat", Object.keys(cfg.projects));
+      const project = { snapshot: "env-recreated", workdir: "/home/user/recreated" };
+      state.addDynamicProject("recreated", project);
+      const firstId = state.getHub()!.projectIds.recreated!;
+      const firstAttempt = state.beginHubGitCheckoutAttempt(firstId);
+      expect(
+        state.recordHubGitCheckout("recreated", firstId, "a".repeat(64), firstAttempt, {
+          status: "skipped",
+          reason: "not-a-repository",
+        }),
+      ).toBe(true);
+      state.removeDynamicProject("recreated");
+      state.addDynamicProject("recreated", project);
+      const secondId = state.getHub()!.projectIds.recreated!;
+      expect(secondId).not.toBe(firstId);
+      expect(state.getHub()?.projectGitCheckouts?.[firstId]).toBeUndefined();
+      const secondAttempt = state.beginHubGitCheckoutAttempt(secondId);
+      expect(
+        state.recordHubGitCheckout("recreated", firstId, "a".repeat(64), secondAttempt, {
+          status: "synced",
+          reason: null,
+          sha: "0123456",
+        }),
+      ).toBe(false);
+      expect(state.getHub()?.projectGitCheckouts?.[secondId]).toBeUndefined();
+    });
+
+    test("legacy checkout-free state loads as null, while corrupt persisted records stay hidden and unsafe fields never leak", async () => {
+      const legacyCfg = makeTestConfig();
+      const legacySeed = new StateStore(legacyCfg.stateDir, legacyCfg);
+      legacySeed.ensureHub("Boat", Object.keys(legacyCfg.projects));
+      const legacyHub = legacySeed.getHub()!;
+      delete legacyHub.gitCheckoutSequence;
+      delete legacyHub.projectGitCheckoutAttempts;
+      delete legacyHub.projectGitCheckouts;
+      legacySeed.save();
+      const legacyHandle = createSentinelServer(legacyCfg, new MockBoat(), { startBackgroundLoops: false });
+      cleanups.push(() => legacyHandle.stop());
+      expect((await projectStatus(legacyCfg, legacyHandle)).lastGitCheckout).toBeNull();
+      legacyHandle.stop();
+
+      const cfg = makeTestConfig();
+      const seed = new StateStore(cfg.stateDir, cfg);
+      seed.ensureHub("Boat", Object.keys(cfg.projects));
+      const projectId = seed.getHub()!.projectIds["my-app"]!;
+      const project = cfg.projects["my-app"]!;
+      const fingerprint = gitCheckoutFingerprint({
+        projectKey: "my-app",
+        projectId,
+        repo: project.repo,
+        workdir: project.workdir,
+        gitProfile: null,
+        syncEnabled: project.syncToRemoteOnStart !== false,
+      });
+      const attempt = seed.beginHubGitCheckoutAttempt(projectId);
+      expect(
+        seed.recordHubGitCheckout("my-app", projectId, fingerprint, attempt, {
+          status: "synced",
+          reason: null,
+          sha: "0123456",
+        }),
+      ).toBe(true);
+      const stored = seed.getHub()!.projectGitCheckouts![projectId]! as unknown as Record<string, unknown>;
+      stored.stderr = "fatal: https://x-access-token:ghs_secret@example.invalid/repo.git";
+      stored.script = "git fetch secret-script";
+      stored.path = "/home/user/private-checkout";
+      seed.save();
+
+      const handle = createSentinelServer(cfg, new MockBoat(), { startBackgroundLoops: false });
+      cleanups.push(() => handle.stop());
+      const projectBody = await projectStatus(cfg, handle);
+      expect(projectBody.lastGitCheckout).toMatchObject({ status: "synced", sha: "0123456" });
+      expect(Object.keys(projectBody.lastGitCheckout ?? {}).sort()).toEqual(["at", "reason", "sha", "status"]);
+      expect(JSON.stringify(projectBody.lastGitCheckout)).not.toContain("ghs_secret");
+      expect(JSON.stringify(projectBody.lastGitCheckout)).not.toContain("private-checkout");
+      handle.stop();
+
+      stored.status = "unexpected-status";
+      stored.sha = "0123456nothex";
+      seed.save();
+      const corrupted = createSentinelServer(cfg, new MockBoat(), { startBackgroundLoops: false });
+      cleanups.push(() => corrupted.stop());
+      expect((await projectStatus(cfg, corrupted)).lastGitCheckout).toBeNull();
+      corrupted.stop();
+    });
+  });
+
   test("chat-scoped RPCs with no explicit route reach only their chat's VM; a gone VM gets a typed error, never another VM", async () => {
     const vm1 = startFakeVmT3Server("vm1");
     const vm2 = startFakeVmT3Server("vm2", { attachments: ["att-on-vm2"] });
@@ -13734,6 +14105,7 @@ describe("repo sync to remote (fresh chat VMs)", () => {
       return Promise.resolve({ exitCode: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() });
     };
     const lifecycle = new LifecycleManager(config, state, boat);
+    let reportedCheckout: unknown = null;
     const res = await lifecycle.provisionStandaloneVm({
       sandboxId: "sb-broken",
       watchdogSlotKey: "hub:sb-broken",
@@ -13745,9 +14117,14 @@ describe("repo sync to remote (fresh chat VMs)", () => {
       llmToken: null,
       mintToken: false,
       syncRepoToRemote: true,
+      onGitCheckout: (outcome) => {
+        reportedCheckout = outcome;
+      },
     });
 
     expect(res.repoSync).toEqual({ status: "skipped", reason: "not-a-repository" });
+    expect(res.gitCheckout).toEqual({ status: "unverified", reason: "recovery-clone-unverified" });
+    expect(reportedCheckout).toEqual(res.gitCheckout);
     expect(git(workdir, "rev-parse", "--show-toplevel")).toBe(workdir);
     expect(git(workdir, "rev-parse", "HEAD")).toBe(originHead);
     expect(git(workdir, "remote", "get-url", "origin")).toBe(origin);
@@ -13815,6 +14192,7 @@ describe("repo sync to remote (fresh chat VMs)", () => {
       });
     };
     const lifecycle = new LifecycleManager(config, state, boat);
+    const reportedCheckouts: unknown[] = [];
 
     const runRecovery = async (): Promise<unknown> => {
       try {
@@ -13829,6 +14207,9 @@ describe("repo sync to remote (fresh chat VMs)", () => {
           llmToken: null,
           mintToken: false,
           syncRepoToRemote: true,
+          onGitCheckout: (outcome) => {
+            reportedCheckouts.push(outcome);
+          },
         });
         return null;
       } catch (err) {
@@ -13846,6 +14227,9 @@ describe("repo sync to remote (fresh chat VMs)", () => {
     expect(message).not.toContain("x-access-token");
     expect(message).not.toContain("https://");
     expect((thrown as Error).cause).toBeUndefined();
+    expect(reportedCheckouts.at(-1)).toEqual({ status: "failed", reason: "recovery-failed" });
+    expect(JSON.stringify(reportedCheckouts)).not.toContain("ghs_secret");
+    expect(JSON.stringify(reportedCheckouts)).not.toContain(secretUrl);
 
     // GNU `timeout` (used by the detached provider paths) reports the budget as exit 124.
     boat.execHook = (_id, script) => {

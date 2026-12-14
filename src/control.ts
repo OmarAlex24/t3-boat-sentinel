@@ -17,7 +17,8 @@ import {
   rateLimitedResponse,
   type AuthRateLimiter,
 } from "./security.ts";
-import { buildAutoProjectConfig, countsTowardHubLimit, hubSandboxStatus, type HubSandboxRecord, type StateStore } from "./state.ts";
+import { gitCheckoutFingerprint, sanitizeGitCheckoutOutcome } from "./repo-sync.ts";
+import { buildAutoProjectConfig, countsTowardHubLimit, hubSandboxStatus, type HubGitCheckoutRecord, type HubSandboxRecord, type StateStore } from "./state.ts";
 import type { SelfUpdater } from "./self-update.ts";
 
 export type ControlEnvironment = EnvironmentRuntime;
@@ -45,6 +46,21 @@ function acceptsEnvironmentBody(method: string, path: string): boolean {
   if (method === "POST" && /^\/api\/hub\/sandboxes\/[^/]+\/resize$/.test(path)) return true;
   if (method === "DELETE" && /^\/api\/projects\/[^/]+$/.test(path)) return true;
   return false;
+}
+
+const CHECKOUT_AT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+/** The API projection of a stored checkout: no metadata, ids, paths, URLs, command output or project payload. */
+function presentGitCheckout(record: HubGitCheckoutRecord | undefined, expectedFingerprint: string) {
+  if (!record || record.fingerprint !== expectedFingerprint) return null;
+  const outcome = sanitizeGitCheckoutOutcome(record);
+  if (!outcome || !CHECKOUT_AT_RE.test(record.at)) return null;
+  return {
+    status: outcome.status,
+    reason: outcome.reason,
+    at: record.at,
+    ...(outcome.sha ? { sha: outcome.sha } : {}),
+  };
 }
 
 /**
@@ -311,9 +327,24 @@ export class ControlPlane {
           lastError: s.lastError,
         }));
         const allProjects = state.getAllProjects(config);
+        const hubState = state.getHub();
         const projects = Object.entries(allProjects).map(([name, p]) => {
           const bake = state.getBake(name);
           const gitProfile = config.klav?.mode === "proxy" ? resolveKlavRouting(config.klav, p.klav).gitProfile : null;
+          const hubProjectId = hubState?.projectIds[name];
+          const checkoutFingerprint = hubProjectId
+            ? gitCheckoutFingerprint({
+                projectKey: name,
+                projectId: hubProjectId,
+                repo: p.repo,
+                workdir: p.workdir,
+                gitProfile: gitProfile ?? null,
+                syncEnabled: p.syncToRemoteOnStart !== false,
+              })
+            : null;
+          const checkout = hubProjectId && checkoutFingerprint
+            ? presentGitCheckout(hubState?.projectGitCheckouts?.[hubProjectId], checkoutFingerprint)
+            : null;
           return {
             name,
             repo: p.repo ?? null,
@@ -322,6 +353,7 @@ export class ControlPlane {
             snapshot: p.snapshot,
             gitProfile: gitProfile && isKlavGitRemoteAllowed(config.klav, p.repo)
               ? gitProfile : null,
+            lastGitCheckout: checkout,
             klavProject: p.klav?.project ?? (p.klav?.profiles ? p.klav.profiles.join(",") : null),
             dynamic: !Object.prototype.hasOwnProperty.call(config.projects, name),
             lastBakeAt: bake?.bakedAt ?? null,
@@ -329,7 +361,6 @@ export class ControlPlane {
           };
         });
         const baseBake = state.getBake("base");
-        const hubState = state.getHub();
         const hubSandboxes = state.listHubSandboxes();
         const hubInfo =
           config.hub && hubState

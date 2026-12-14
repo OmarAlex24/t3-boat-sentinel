@@ -5,6 +5,7 @@ import type { AuthMcpClientAccess, ClientCredentialRecord } from "./auth.ts";
 import { namespacedProjectSnapshotName, parseGitIdentityConfig, validateKlavGitRemote, validateKlavProfileName, type ProjectConfig, type ResolvedAutoKillRunawayConfig, type SentinelConfig } from "./config.ts";
 import type { HubQueuedCommand } from "./hub-asleep-commands.ts";
 import { normalizeSettingsOverlay, type HubSettingsOverlay } from "./hub-settings.ts";
+import { sanitizeGitCheckoutOutcome, type GitCheckoutOutcome } from "./repo-sync.ts";
 import type { SyncedFilesManifest } from "./sync-dirs.ts";
 
 export type SlotPhase = "empty" | "provisioning" | "running" | "waking" | "sleeping" | "destroying";
@@ -240,6 +241,16 @@ export interface HubThreadLinkOriginRecord {
   };
 }
 
+/** A safe fresh-Hub-VM checkout outcome plus the local attempt/config identity it belongs to. */
+export interface HubGitCheckoutRecord extends GitCheckoutOutcome {
+  /** ISO time when the checkout outcome was observed. */
+  at: string;
+  /** Hash of the project incarnation and Git inputs this outcome belongs to; never the raw values. */
+  fingerprint: string;
+  /** Monotonic per-environment attempt number used to ignore completions from older concurrent boots. */
+  attempt: number;
+}
+
 export interface HubStateRecord {
   environmentId: string;
   label: string;
@@ -251,6 +262,12 @@ export interface HubStateRecord {
   threadLinkOrigins?: Record<string, HubThreadLinkOriginRecord>;
   /** Permanent UUID per configured project key (e.g. "horizon-stack" -> "<uuid>"). */
   projectIds: Record<string, string>;
+  /** Monotonic counter for fresh-VM Git checkout attempts in this environment. */
+  gitCheckoutSequence?: number;
+  /** Newest checkout attempt started for each Hub project id (including attempts that have not finished). */
+  projectGitCheckoutAttempts?: Record<string, number>;
+  /** Last safe checkout outcome for each Hub project id. */
+  projectGitCheckouts?: Record<string, HubGitCheckoutRecord>;
   /** Active Boat sandboxes managed by the Hub, keyed by sandboxId. */
   sandboxes: Record<string, HubSandboxRecord>;
   /** Cached real T3 templates captured from live `t3 serve` (bake or first VM boot). */
@@ -379,12 +396,48 @@ export class StateStore {
           upsizedBy: sb.upsizedBy === "auto" || sb.upsizedBy === "manual" ? sb.upsizedBy : null,
         };
       }
+      const projectGitCheckoutAttempts: Record<string, number> = {};
+      for (const [projectId, attempt] of Object.entries(prevHub?.projectGitCheckoutAttempts ?? {})) {
+        if (projectId && projectId.length <= 256 && Number.isSafeInteger(attempt) && attempt > 0) {
+          projectGitCheckoutAttempts[projectId] = attempt;
+        }
+      }
+      const projectGitCheckouts: Record<string, HubGitCheckoutRecord> = {};
+      for (const [projectId, value] of Object.entries(prevHub?.projectGitCheckouts ?? {})) {
+        const outcome = sanitizeGitCheckoutOutcome(value);
+        const raw = value as Partial<HubGitCheckoutRecord> | undefined;
+        if (
+          outcome &&
+          projectId &&
+          projectId.length <= 256 &&
+          typeof raw?.at === "string" &&
+          !Number.isNaN(Date.parse(raw.at)) &&
+          typeof raw.fingerprint === "string" &&
+          /^[0-9a-f]{64}$/.test(raw.fingerprint) &&
+          Number.isSafeInteger(raw.attempt) &&
+          (raw.attempt ?? 0) > 0
+        ) {
+          projectGitCheckouts[projectId] = {
+            ...outcome,
+            at: raw.at,
+            fingerprint: raw.fingerprint,
+            attempt: raw.attempt!,
+          };
+        }
+      }
+      const gitCheckoutSequence =
+        Number.isSafeInteger(prevHub?.gitCheckoutSequence) && (prevHub?.gitCheckoutSequence ?? 0) > 0
+          ? prevHub!.gitCheckoutSequence!
+          : Math.max(0, ...Object.values(projectGitCheckoutAttempts), ...Object.values(projectGitCheckouts).map((r) => r.attempt));
       hub = {
         environmentId: prevHub?.environmentId ?? randomUUID(),
         label: config.hub?.label ?? prevHub?.label ?? "Boat",
         sequence: typeof prevHub?.sequence === "number" ? prevHub.sequence : 1,
         clients: Array.isArray(prevHub?.clients) ? prevHub.clients : [],
         projectIds,
+        ...(gitCheckoutSequence > 0 ? { gitCheckoutSequence } : {}),
+        ...(Object.keys(projectGitCheckoutAttempts).length > 0 ? { projectGitCheckoutAttempts } : {}),
+        ...(Object.keys(projectGitCheckouts).length > 0 ? { projectGitCheckouts } : {}),
         sandboxes,
         serverConfig: prevHub?.serverConfig ?? null,
         lifecycleEvents: Array.isArray(prevHub?.lifecycleEvents) ? prevHub.lifecycleEvents : null,
@@ -518,6 +571,63 @@ export class StateStore {
     return hub;
   }
 
+  /** Allocates the newest fresh-VM Git checkout attempt for a Hub project in this environment. */
+  beginHubGitCheckoutAttempt(projectId: string): number {
+    const hub = this.ensureHub();
+    const attempt = (hub.gitCheckoutSequence ?? 0) + 1;
+    hub.gitCheckoutSequence = attempt;
+    hub.projectGitCheckoutAttempts ??= {};
+    hub.projectGitCheckoutAttempts[projectId] = attempt;
+    if (hub.projectGitCheckouts?.[projectId]) delete hub.projectGitCheckouts[projectId];
+    this.save();
+    return attempt;
+  }
+
+  /**
+   * Records the outcome of the newest attempt only. A completion from an older concurrent boot, a
+   * project id that no longer belongs to the key, or an unsafe/malformed outcome is ignored.
+   */
+  recordHubGitCheckout(
+    projectKey: string,
+    projectId: string,
+    fingerprint: string,
+    attempt: number,
+    outcome: GitCheckoutOutcome,
+  ): boolean {
+    const hub = this.data.hub;
+    const clean = sanitizeGitCheckoutOutcome(outcome);
+    if (
+      !hub ||
+      !clean ||
+      hub.projectIds[projectKey] !== projectId ||
+      !/^[0-9a-f]{64}$/.test(fingerprint) ||
+      !Number.isSafeInteger(attempt) ||
+      attempt <= 0 ||
+      hub.projectGitCheckoutAttempts?.[projectId] !== attempt
+    ) {
+      return false;
+    }
+    hub.projectGitCheckouts ??= {};
+    const existing = hub.projectGitCheckouts[projectId];
+    if (
+      existing?.attempt === attempt &&
+      existing.fingerprint === fingerprint &&
+      existing.status === clean.status &&
+      existing.reason === clean.reason &&
+      existing.sha === clean.sha
+    ) {
+      return true;
+    }
+    hub.projectGitCheckouts[projectId] = {
+      ...clean,
+      at: new Date().toISOString(),
+      fingerprint,
+      attempt,
+    };
+    this.save();
+    return true;
+  }
+
   nextHubSequence(): number {
     const hub = this.ensureHub();
     hub.sequence += 1;
@@ -587,6 +697,10 @@ export class StateStore {
     const removedHubId = this.data.hub?.projectIds[name] ?? null;
     if (this.data.hub?.projectIds[name]) {
       delete this.data.hub.projectIds[name];
+    }
+    if (removedHubId && this.data.hub) {
+      delete this.data.hub.projectGitCheckoutAttempts?.[removedHubId];
+      delete this.data.hub.projectGitCheckouts?.[removedHubId];
     }
     this.save();
     return removedHubId;
