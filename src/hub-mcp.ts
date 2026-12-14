@@ -22,6 +22,7 @@ import { clientIpFromRequest, rateLimitedResponse, type AuthRateLimiter } from "
 import {
   buildAutoProjectConfig,
   countsTowardHubLimit,
+  hubSandboxStatus,
   normalizeProjectWorkdir,
   type HubExpiredThreadRecord,
   type HubSandboxRecord,
@@ -165,6 +166,7 @@ export interface HubMcpBridge {
   sleepSandbox: (sandboxId: string, reason?: string) => Promise<void>;
   /** In-flight in-place resize metadata, while `t3_thread_wait` must keep waiting instead of reporting `interrupted`. */
   getUpsizeProgress?: (sandboxId: string) => { fromSize: string; toSize: string; trigger: string } | undefined;
+  getExpiredUsage?: () => { total: number; missing: number; partial: number };
   getUsageStatus?: (sb: HubSandboxRecord) => Record<string, unknown>;
   /** Observational VM health of a running VM (classes, pressure, redacted commands), or null. */
   getVmHealth?: (sandboxId: string) => Record<string, unknown> | null;
@@ -4417,14 +4419,9 @@ export class HubMcpHandler {
       activeSandboxes: sandboxes.filter(countsTowardHubLimit).length,
       parkedSandboxes: sandboxes.filter((s) => s.phase === "sleeping" && s.parkedAt).length,
       bootingLaunches: this.countBootingLaunches(),
+      expiredUsage: this.bridge.getExpiredUsage?.(),
       sandboxes: sandboxes.map((s) => ({
-        sandboxId: s.sandboxId,
-        project: s.project,
-        phase: s.phase,
-        threadIds: s.threadIds,
-        parkedAt: s.parkedAt ?? null,
-        createdAt: s.createdAt,
-        lastHeartbeatAt: s.lastHeartbeatAt,
+        ...hubSandboxStatus(s),
         usage: this.bridge.getUsageStatus?.(s),
         ...(s.phase === "running" ? { health: this.bridge.getVmHealth?.(s.sandboxId) ?? null } : {}),
       })),
