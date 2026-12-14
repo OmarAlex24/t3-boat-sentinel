@@ -201,7 +201,7 @@ describe("dashboard environment switcher (DOM)", () => {
         if (offline) return { status: 503, body: { error: "offline" } };
         const env = envOf(call) ?? "boat";
         const status = statusFor(env);
-        Object.assign(status.hub.sandboxes[0], { usage: { source: "daily", captureFailed: true } });
+        Object.assign(status.hub.sandboxes[0], { usage: { source: env === "boat" ? "daily" : "mixed", captureFailed: true } });
         return { body: { ...status, hub: { ...status.hub, expiredUsage: expired[env] } } };
       },
     }));
@@ -213,6 +213,7 @@ describe("dashboard environment switcher (DOM)", () => {
     ui.tab("instabox")!.click();
     await until(() => hubText().includes("InstaBox Hub"));
     expect(hubText()).not.toContain("Expired VMs");
+    expect(hubText()).toContain("Some usage lacks hourly detail");
 
     delete expired.instabox;
     await ui.page().load();

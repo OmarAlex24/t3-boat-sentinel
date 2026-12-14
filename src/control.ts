@@ -1135,7 +1135,7 @@ function renderDashboardHtml(config: SentinelConfig): string {
     }
     function usageLabel(sb) {
       if (!sb.usage) return '';
-      const labels = { scan: 'Scan saved', turns: 'Saved turns · partial', daily: 'Daily totals only · no hourly detail', empty: 'No tokens reported', missing: sb.phase === 'running' ? 'Awaiting first scan' : 'No saved scan' };
+      const labels = { scan: 'Scan saved', turns: 'Saved turns · partial', mixed: 'Some usage lacks hourly detail', daily: 'Daily totals only · no hourly detail', empty: 'No tokens reported', missing: sb.phase === 'running' ? 'Awaiting first scan' : 'No saved scan' };
       const label = labels[sb.usage.source];
       if (!label) return '';
       const notes = [label];

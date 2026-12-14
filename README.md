@@ -492,9 +492,9 @@ InstaBox sizes are explicit `{ vcpus, memMiB }` machine specs; `provider.sizeMap
 
 ## Usage history and private repositories
 
-Open **Usage** in T3 Code and select the environments to include. Sentinel saves each VM's usage after a run ends and during lifecycle transitions. It serves live data or the last saved copy for each VM. An empty scan cannot erase a previous nonempty history. Each environment keeps its own records under `<stateDir>/hub-usage`. T3 Code and its SQLite database need no changes.
+Open **Usage** in T3 Code and select the environments to include. In Hub mode, Sentinel saves each VM's usage after a run ends and during lifecycle transitions. Classic slots do not have a Hub usage archive. It reconciles live and saved usage per VM, source, model and period. An empty scan cannot erase a previous nonempty history. Each environment keeps its own records under `<stateDir>/hub-usage`. T3 Code and its SQLite database need no changes.
 
-If a final usage read fails, the VM can still sleep. Automatic idle archiving skips that disk until a successful retry. The normal parked retention limits and manual deletes still apply. Use the optional, billable `usage-backfill` command below to retry incomplete captures. A daily-only report cannot reconstruct exact hours.
+If a final usage read fails, the VM can still sleep. Automatic idle archiving skips that disk until a successful retry. The normal parked retention limits and manual deletes still apply. Use the optional, billable `usage-backfill` command below to retry incomplete captures. The dashboard and MCP status flag missing or partial history for expired VMs with retained chats. Daily totals can fill gaps in the UTC report but cannot reconstruct exact hours.
 
 When a sleeping or expired VM has no saved scan, Sentinel looks for complete main-agent counters in its cached chats at startup. This recovery never starts a VM. It attributes the whole turn to its completion time and omits partial counts, local commands and context size. A later native scan replaces that recovery. The dashboard marks this history as partial. A missing chat cache or a provider that supplies no counters (including Devin ACP) leaves a gap. If the dashboard reports pending access, review the selected environment in T3 Usage.
 

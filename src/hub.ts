@@ -1656,7 +1656,7 @@ export class HubServer {
     for (const id of ids) {
       const source = this.usageStore.source(id);
       if (source === "empty" || source === "missing") missing++;
-      else if (source === "daily" || source === "turns") partial++;
+      else if (source !== "scan") partial++;
     }
     return { total: ids.size, missing, partial };
   }
