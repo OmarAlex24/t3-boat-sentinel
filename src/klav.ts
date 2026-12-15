@@ -22,7 +22,8 @@ export interface KlavProvisionResult {
   project: string;
 }
 
-const KLAV_SANDBOX_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$/;
+// Match klav_core::ids::SandboxId on the wire. An agent name is never a sandbox ID.
+const KLAV_SANDBOX_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Validates the opaque Klav proxy sandbox identifier before Sentinel persists or compares it. */
 export function isKlavSandboxId(value: unknown): value is string {
@@ -602,7 +603,7 @@ export class KlavCliProvider implements KlavClient {
         90,
       );
 
-      console.log(`[klav-proxy] started sandbox "${klavSandboxId}" (profiles=${profiles.join(",")}) for Boat ${sandboxId}`);
+      console.log(`[klav-proxy] started sandbox (profiles=${profiles.join(",")}) for Boat ${sandboxId}`);
       const forwarderExactMatch =
         exactMatchProof &&
         typeof provisionOutput === "string" &&

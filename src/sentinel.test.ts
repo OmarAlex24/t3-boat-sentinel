@@ -10193,6 +10193,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
   });
 
   describe("fresh Hub Git checkout status", () => {
+    const proofId = (vm: string) => `00000000-0000-4000-8000-${vm.slice(3).padStart(12, "0")}`;
     type CheckoutStatusBody = { status: string; reason: string | null; at: string; sha?: string };
 
     const until = async (cond: () => boolean, timeoutMs = 5_000) => {
@@ -10351,7 +10352,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const klav: KlavClient = {
         async provisionForSandbox(_boat, sandboxId) {
           // The revocation handle is deliberately different: only the explicit proxy id may bind Git evidence.
-          return { agentName: `revoke-${sandboxId}`, klavSandboxId: `klav-proof-${sandboxId}`, project: "github-git" };
+          return { agentName: `revoke-${sandboxId}`, klavSandboxId: proofId(sandboxId), project: "github-git" };
         },
         async revokeForSandbox() {},
       };
@@ -10376,12 +10377,12 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const project = await projectStatus(cfg, handle);
       expect(project.lastGitCheckout).toMatchObject({ status: "synced", reason: null, sha: latest.slice(0, 7) });
       expect(Object.keys(project.lastGitCheckout ?? {}).sort()).toEqual(["at", "reason", "sha", "status"]);
-      expect(JSON.stringify(project.lastGitCheckout)).not.toContain("klav-proof-sb-1");
+      expect(JSON.stringify(project.lastGitCheckout)).not.toContain(proofId("sb-1"));
       expect(JSON.stringify(project.lastGitCheckout)).not.toContain("revoke-sb-1");
 
       const hubProjectId = handle.state.getHub()!.projectIds["my-app"]!;
       const stored = handle.state.getHub()!.projectGitCheckouts![hubProjectId]!;
-      expect(stored.klavSandboxId).toBe("klav-proof-sb-1");
+      expect(stored.klavSandboxId).toBe(proofId("sb-1"));
       expect(handle.state.getHubSandbox("sb-1")!.klavAgentName).toBe("revoke-sb-1");
       expect(stored.klavSandboxId).not.toBe(handle.state.getHubSandbox("sb-1")!.klavAgentName);
 
@@ -10389,7 +10390,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const restarted = createSentinelServer(cfg, new MockBoat(), { startBackgroundLoops: false });
       cleanups.push(() => restarted.stop());
       expect((await projectStatus(cfg, restarted)).lastGitCheckout).toEqual(project.lastGitCheckout);
-      expect(restarted.state.getHub()!.projectGitCheckouts![hubProjectId]!.klavSandboxId).toBe("klav-proof-sb-1");
+      expect(restarted.state.getHub()!.projectGitCheckouts![hubProjectId]!.klavSandboxId).toBe(proofId("sb-1"));
     });
 
     test("a Klav agent or revocation handle alone is not proof and leaves the checkout unattributed", async () => {
@@ -10427,7 +10428,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     test("a Klav proxy checkout is bound even when no Git rewrite profile is configured", async () => {
       const klav: KlavClient = {
         async provisionForSandbox(_boat, sandboxId) {
-          return { agentName: `revoke-${sandboxId}`, klavSandboxId: `klav-proof-${sandboxId}`, project: "cliproxy" };
+          return { agentName: `revoke-${sandboxId}`, klavSandboxId: proofId(sandboxId), project: "cliproxy" };
         },
         async revokeForSandbox() {},
       };
@@ -10451,7 +10452,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
 
       await handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-llm-klav-bound");
       const hubProjectId = handle.state.getHub()!.projectIds["my-app"]!;
-      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe("klav-proof-sb-1");
+      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe(proofId("sb-1"));
       expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "synced" });
       cfg.klav = { ...cfg.klav!, anthropicProfile: undefined };
       // Klav proof is internal provenance, not a public checkout-input change: the historical outcome stays visible.
@@ -10490,7 +10491,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(handle.state.getHubSandbox("sb-1")!.klavAgentName).toBe("boat-sb-1");
     });
 
-    test("a checkout outcome completed before Klav proof is persisted only after that exact proof arrives", async () => {
+    test.each([true, false])("an earlier checkout survives delayed Klav provisioning (success: %p)", async (success) => {
       let releaseSync!: () => void;
       let releaseKlav!: () => void;
       let syncStarted = false;
@@ -10505,7 +10506,8 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
         async provisionForSandbox(_boat, sandboxId) {
           klavStarted = true;
           await klavGate;
-          return { agentName: `revoke-${sandboxId}`, klavSandboxId: `klav-proof-${sandboxId}`, project: "cliproxy" };
+          if (!success) throw new Error("delayed provisioning failure");
+          return { agentName: `revoke-${sandboxId}`, klavSandboxId: proofId(sandboxId), project: "cliproxy" };
         },
         async revokeForSandbox() {},
       };
@@ -10534,11 +10536,12 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       await new Promise((resolve) => setTimeout(resolve, 10));
       expect((await projectStatus(cfg, handle)).lastGitCheckout).toBeNull();
       releaseKlav();
-      await booting;
+      if (success) await booting;
+      else await expect(booting).rejects.toThrow("delayed provisioning failure");
 
       expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "synced", sha: "ccccccc" });
       const hubProjectId = handle.state.getHub()!.projectIds["my-app"]!;
-      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe("klav-proof-sb-1");
+      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe(success ? proofId("sb-1") : null);
     });
 
     test("a cancelled boot waits for its own Klav proof before recording no-result", async () => {
@@ -10551,7 +10554,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
         async provisionForSandbox(_boat, sandboxId) {
           klavStarted = true;
           await klavReady;
-          return { agentName: `revoke-${sandboxId}`, klavSandboxId: `klav-proof-${sandboxId}`, project: "github-git" };
+          return { agentName: `revoke-${sandboxId}`, klavSandboxId: proofId(sandboxId), project: "github-git" };
         },
         async revokeForSandbox() {},
       };
@@ -10572,9 +10575,9 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       await expect(booting).rejects.toThrow("scp: connection reset");
 
       expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "failed", reason: "no-result" });
-      expect(JSON.stringify((await projectStatus(cfg, handle)).lastGitCheckout)).not.toContain("klav-proof-sb-1");
+      expect(JSON.stringify((await projectStatus(cfg, handle)).lastGitCheckout)).not.toContain(proofId("sb-1"));
       const hubProjectId = handle.state.getHub()!.projectIds["my-app"]!;
-      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe("klav-proof-sb-1");
+      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe(proofId("sb-1"));
     });
 
     test("failed Klav provisioning is missing proof, so a local no-result is recorded unattributed", async () => {
@@ -10608,7 +10611,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     test("fallback and recovery checkout outcomes carry the same exact binding", async () => {
       const klav: KlavClient = {
         async provisionForSandbox(_boat, sandboxId) {
-          return { agentName: `revoke-${sandboxId}`, klavSandboxId: `klav-proof-${sandboxId}`, project: "github-git" };
+          return { agentName: `revoke-${sandboxId}`, klavSandboxId: proofId(sandboxId), project: "github-git" };
         },
         async revokeForSandbox() {},
       };
@@ -10626,7 +10629,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(fallback.handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]).toMatchObject({
         status: "unverified",
         reason: "fallback-clone-unverified",
-        klavSandboxId: "klav-proof-sb-1",
+        klavSandboxId: proofId("sb-1"),
       });
 
       const recovery = await startHubWithVm(vm, "t3-sentinel-checkout-bound-recovery-", {
@@ -10649,7 +10652,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(recovery.handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]).toMatchObject({
         status: "unverified",
         reason: "recovery-clone-unverified",
-        klavSandboxId: "klav-proof-sb-1",
+        klavSandboxId: proofId("sb-1"),
       });
     });
 
@@ -10658,7 +10661,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const klav: KlavClient = {
         async provisionForSandbox() {
           seq += 1;
-          return { agentName: `revoke-${seq}`, klavSandboxId: `klav-proof-${seq}`, project: "github-git" };
+          return { agentName: `revoke-${seq}`, klavSandboxId: proofId(`sb-${seq}`), project: "github-git" };
         },
         async revokeForSandbox() {},
       };
@@ -10682,20 +10685,20 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
 
       await handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-wake-retry");
       const hubProjectId = handle.state.getHub()!.projectIds["my-app"]!;
-      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe("klav-proof-1");
+      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe(proofId("sb-1"));
       await handle.hub!.sleepHubSandbox("sb-1");
       await handle.hub!.wakeHubSandbox("sb-1");
 
       expect(seq).toBe(2);
       expect(handle.state.getHubSandbox("sb-1")!.klavAgentName).toBe("revoke-2");
-      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe("klav-proof-1");
+      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe(proofId("sb-1"));
       expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "synced", sha: "ccccccc" });
     });
 
     test("a late bound completion from an older boot cannot overwrite the newest boot or binding", async () => {
       const klav: KlavClient = {
         async provisionForSandbox(_boat, sandboxId) {
-          return { agentName: `revoke-${sandboxId}`, klavSandboxId: `klav-proof-${sandboxId}`, project: "github-git" };
+          return { agentName: `revoke-${sandboxId}`, klavSandboxId: proofId(sandboxId), project: "github-git" };
         },
         async revokeForSandbox() {},
       };
@@ -10745,8 +10748,8 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
 
       expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "failed", reason: "fetch-failed" });
       const hubProjectId = handle.state.getHub()!.projectIds["my-app"]!;
-      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe("klav-proof-sb-2");
-      expect(JSON.stringify(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId])).not.toContain("klav-proof-sb-1");
+      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe(proofId("sb-2"));
+      expect(JSON.stringify(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId])).not.toContain(proofId("sb-1"));
     });
 
     test("new failures and missing results replace stale successes; repository or Git-profile changes hide old outcomes", async () => {
@@ -10991,15 +10994,15 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const fingerprint = "a".repeat(64);
       const attempt = seed.beginHubGitCheckoutAttempt(projectId);
       const outcome = { status: "synced" as const, reason: null, sha: "0123456" };
-      expect(seed.recordHubGitCheckout("my-app", projectId, fingerprint, attempt, outcome, "klav-proof-1")).toBe(true);
-      expect(seed.recordHubGitCheckout("my-app", projectId, fingerprint, attempt, outcome, "klav-proof-2")).toBe(false);
-      expect(seed.getHub()?.projectGitCheckouts?.[projectId]?.klavSandboxId).toBe("klav-proof-1");
+      expect(seed.recordHubGitCheckout("my-app", projectId, fingerprint, attempt, outcome, proofId("sb-1"))).toBe(true);
+      expect(seed.recordHubGitCheckout("my-app", projectId, fingerprint, attempt, outcome, proofId("sb-2"))).toBe(false);
+      expect(seed.getHub()?.projectGitCheckouts?.[projectId]?.klavSandboxId).toBe(proofId("sb-1"));
 
       const reloaded = new StateStore(cfg.stateDir, cfg);
-      expect(reloaded.getHub()?.projectGitCheckouts?.[projectId]?.klavSandboxId).toBe("klav-proof-1");
+      expect(reloaded.getHub()?.projectGitCheckouts?.[projectId]?.klavSandboxId).toBe(proofId("sb-1"));
 
       const malformed = reloaded.getHub()!.projectGitCheckouts![projectId]! as unknown as Record<string, unknown>;
-      malformed.klavSandboxId = "not a sandbox id";
+      malformed.klavSandboxId = "boat-sb-1";
       reloaded.save();
       expect(new StateStore(cfg.stateDir, cfg).getHub()?.projectGitCheckouts?.[projectId]).toMatchObject({ status: "synced", klavSandboxId: null });
 
