@@ -86,13 +86,13 @@ mcpProxy:
     const cfg = loadConfig(
       writeConfig(`secretsMode: klav
 t3:
-  persistProviderSessions: [antigravity, acpRegistry_devin]
+  persistProviderSessions: [antigravity, acpRegistry_devin, codex]
 ${proxyKlav}`),
     );
 
     expect(cfg.secretsMode).toBe("klav");
     expect(cfg.klav?.mode).toBe("proxy");
-    expect(cfg.t3.persistProviderSessions).toEqual(["antigravity", "acpRegistry_devin"]);
+    expect(cfg.t3.persistProviderSessions).toEqual(["antigravity", "acpRegistry_devin", "codex"]);
   });
 
   test("rejects klav mode without top-level klav", () => {
@@ -263,11 +263,11 @@ describe("secretsMode startup and status reporting", () => {
     const cfg = loadConfig(
       writeConfig(`secretsMode: klav
 t3:
-  persistProviderSessions: [antigravity, acpRegistry_devin]
+  persistProviderSessions: [antigravity, acpRegistry_devin, codex]
 ${proxyKlav}`),
     );
     expect(secretsModeStartupLog(cfg)).toContain("secrets mode: klav");
-    expect(secretsModeStartupLog(cfg)).toContain("local CLI session persistence active for antigravity, acpRegistry_devin");
+    expect(secretsModeStartupLog(cfg)).toContain("local CLI session persistence active for antigravity, acpRegistry_devin, codex");
 
     const standaloneAgent = loadConfig(writeConfig(agentKlav));
     const warning = klavAgentModeDeprecationWarning(standaloneAgent);

@@ -94,6 +94,8 @@ class MiniProvider implements SandboxProvider {
   credentialContent: string | null = null;
   downloadGate: Promise<void> | null = null;
   readonly downloads: string[] = [];
+  readonly uploads: Array<{ id: string; localPath: string; remotePath: string }> = [];
+  readonly execScripts: string[] = [];
 
   constructor(
     readonly name: string,
@@ -120,9 +122,14 @@ class MiniProvider implements SandboxProvider {
     return { url: this.upstreamUrl };
   }
   async exec(_id: string, script: string): Promise<ExecResult> {
+    this.execScripts.push(script);
     if (script.includes("antigravity-oauth-token") && script.includes("wc -c")) {
       const content = this.credentialContent;
       return { exitCode: 0, stdout: content ? `antigravity-oauth-token ${Buffer.byteLength(content)}\n` : "", stderr: "" };
+    }
+    if (script.includes(".codex") && script.includes("auth.json") && script.includes("wc -c")) {
+      const content = this.credentialContent;
+      return { exitCode: 0, stdout: content ? `auth.json ${Buffer.byteLength(content)}\n` : "", stderr: "" };
     }
     if (script.includes(REPO_SYNC_MARKER)) {
       return { exitCode: 0, stdout: JSON.stringify({ status: "skipped", reason: "not-a-repository" }), stderr: "" };
@@ -174,7 +181,9 @@ class MiniProvider implements SandboxProvider {
     if (result.exitCode !== 0) throw new Error(result.stderr);
     return result.stdout;
   }
-  async upload(): Promise<void> {}
+  async upload(id: string, localPath: string, remotePath: string): Promise<void> {
+    this.uploads.push({ id, localPath, remotePath });
+  }
   async download(_id: string, remotePath: string, localPath: string): Promise<void> {
     this.downloads.push(remotePath);
     if (this.downloadGate) await this.downloadGate;
@@ -629,6 +638,85 @@ describe("multi-environment Sentinel runtime", () => {
     expect((await forget.json()) as { removed?: boolean }).toMatchObject({ removed: true });
     expect(boatSessions.stagedCredentials()).toEqual([]);
     expect(instaSessions.stagedCredentials()).toEqual([]);
+  });
+
+  test("Codex sessions share runtime homes, live-propagate to the sibling environment, and cross-environment forget purges it", async () => {
+    const vm = startFakeVm("shared-codex-sessions");
+    const boatProvider = new MiniProvider("boat-codex-sessions", vm.url);
+    const instaProvider = new MiniProvider("instabox-codex-sessions", vm.url);
+    const cfg = multiConfig(tempDir());
+    cfg.t3.persistProviderSessions = ["codex"];
+    const handle = createSentinelServer(cfg, undefined, {
+      startBackgroundLoops: false,
+      providers: { boat: boatProvider, instabox: instaProvider },
+    });
+    cleanups.push(() => handle.stop());
+    const boatEnv = handle.environments.get("boat")!;
+    const instaEnv = handle.environments.get("instabox")!;
+    const boatSessions = boatEnv.lifecycle.providerSessions;
+    const instaSessions = instaEnv.lifecycle.providerSessions;
+    const codexEntry = {
+      instanceId: "codex",
+      driver: "codex",
+      enabled: true,
+      installed: true,
+      auth: { status: "unauthenticated" },
+      runtimePaths: { homePath: "/home/user/.codex-t3/personal", shadowHomePath: null },
+    };
+    boatSessions.observe("boat-vm", [codexEntry]);
+
+    const now = new Date().toISOString();
+    instaEnv.state.setHubSandbox({
+      sandboxId: "instabox-target",
+      project: "my-app",
+      hubProjectId: "hub-project",
+      vmProjectId: "vm-project",
+      snapshot: "env-my-app",
+      size: "default",
+      upstreamUrl: vm.url,
+      upstreamToken: "token",
+      watchdogSecret: "watchdog",
+      llmToken: null,
+      klavAgentName: null,
+      threadIds: [],
+      worktreePaths: [],
+      phase: "running",
+      createdAt: now,
+      lastActiveAt: now,
+      lastHeartbeatAt: null,
+      sleepingSince: null,
+    });
+
+    const content = JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "sk-MULTI-SECRET", tokens: null, last_refresh: null });
+    boatProvider.credentialContent = content;
+    await boatSessions.capture("boat-vm", "codex");
+    const rootFile = join(cfg.stateDir, "credentials", "codex", "auth.json");
+    expect(readFileSync(rootFile, "utf8")).toBe(content);
+    expect(instaSessions.stagedCredentialsFor("codex").map((cred) => cred.remotePath)).toEqual([
+      "~/.t3-sentinel/provider-sessions/.codex-t3/personal/auth.json",
+    ]);
+
+    await until(() => instaProvider.uploads.some((u) => u.id === "instabox-target"));
+    const upload = instaProvider.uploads.find((u) => u.id === "instabox-target")!;
+    expect(upload.localPath).toBe(rootFile);
+    expect(upload.remotePath).toBe("~/.t3-sentinel/provider-sessions/.codex-t3/personal/auth.json");
+    await until(() => instaSessions.lastStatusOf("instabox-target", "codex") === "authenticated");
+    const install = instaProvider.execScripts.find((script) => script.includes("t3s_install_one"));
+    expect(install).toBeTruthy();
+    expect(install!).toContain('"$HOME/.codex-t3/personal/auth.json"');
+    for (const script of instaProvider.execScripts) expect(script).not.toContain("sk-MULTI-SECRET");
+
+    const forget = await fetch(`http://127.0.0.1:${handle.server.port}/api/forget-session?env=boat`, {
+      method: "POST",
+      headers: { host: cfg.controlHost, authorization: "Bearer ctrl-secret", "content-type": "application/json" },
+      body: JSON.stringify({ instanceId: "codex" }),
+    });
+    expect(forget.status).toBe(200);
+    expect((await forget.json()) as { removed?: boolean }).toMatchObject({ removed: true });
+    expect(existsSync(rootFile)).toBe(false);
+    await until(() => instaProvider.execScripts.some((script) => script.includes('rm -f "$HOME/.codex-t3/personal/auth.json"')));
+    const purge = instaProvider.execScripts.find((script) => script.includes('rm -f "$HOME/.codex-t3/personal/auth.json"'))!;
+    expect(purge).not.toContain("sk-MULTI-SECRET");
   });
 
   test("a forget in one environment wins an in-flight capture from another", async () => {

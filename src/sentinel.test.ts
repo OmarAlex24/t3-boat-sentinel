@@ -8608,6 +8608,507 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     });
   });
 
+  describe("persisted provider sessions (Codex sign-in sync)", () => {
+    const CODEX_VM = ".codex/auth.json";
+    const storedCodexPath = (dir: string, instanceId = "codex") => join(dir, "credentials", instanceId, "auth.json");
+    const jwtWithIat = (iat: number, exp = iat + 3600) =>
+      `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ iat, exp })).toString("base64url")}.sig`;
+    const codexOauth = (access: string, lastRefresh: string | null, refresh = "refresh-SECRET") =>
+      JSON.stringify({
+        auth_mode: "chatgpt",
+        OPENAI_API_KEY: null,
+        tokens: { id_token: "id-token", access_token: access, refresh_token: refresh },
+        last_refresh: lastRefresh,
+      });
+    const codexApiKey = (key = "sk-CODEX-SECRET") =>
+      JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: key, tokens: null, last_refresh: null });
+    const codexProviders = (status: string, runtimePaths?: { homePath?: string; shadowHomePath?: string | null }) => [
+      { instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, installed: true },
+      {
+        instanceId: "codex",
+        driver: "codex",
+        enabled: true,
+        installed: true,
+        auth: { status },
+        models: ["gpt-5"],
+        ...(runtimePaths ? { runtimePaths } : {}),
+      },
+    ];
+
+    async function waitForCodex(pred: () => boolean, timeoutMs = 5_000) {
+      const start = Date.now();
+      while (!pred()) {
+        if (Date.now() - start > timeoutMs) throw new Error("condition not met in time");
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    }
+
+    /** A fixture VM home: capture listings run in bash, while credential bytes only move through download. */
+    function codexFixture(files: Record<string, string>) {
+      const home = mkdtempSync(join(tmpdir(), "t3-sentinel-codex-vmhome-"));
+      cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+      const write = (rel: string, content: string) => {
+        mkdirSync(dirname(join(home, rel)), { recursive: true });
+        writeFileSync(join(home, rel), content);
+      };
+      for (const [rel, content] of Object.entries(files)) write(rel, content);
+      const execs: Array<{ script: string; stdout: string; stderr: string }> = [];
+      const downloads: string[] = [];
+      const exec = async (_id: string, script: string) => {
+        // Do not let a test relink into the host's real /dev/shm; the script itself is asserted separately.
+        if (script.includes(PROVIDER_SESSION_TMPFS_ROOT)) {
+          const res = { exitCode: 0, stdout: "", stderr: "" };
+          execs.push({ script, ...res });
+          return res;
+        }
+        const proc = Bun.spawnSync(["bash", "-c", script], { env: { ...process.env, HOME: home } });
+        const res = { exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
+        execs.push({ script, ...res });
+        return res;
+      };
+      const download = async (_id: string, remotePath: string, localPath: string) => {
+        downloads.push(remotePath);
+        writeFileSync(localPath, readFileSync(join(home, remotePath.replace(/^~\//, ""))));
+      };
+      const provider = { name: "codex-fixture", capabilities: new Set(), exec, download } as unknown as SandboxProvider;
+      return { home, write, execs, downloads, provider };
+    }
+
+    function codexStore(opts: {
+      files: Record<string, string>;
+      instanceIds?: string[];
+      settings?: Record<string, unknown>;
+    }) {
+      const base = makeTestConfig(0);
+      let settingsFile: string | undefined;
+      if (opts.settings) {
+        settingsFile = join(base.stateDir, "t3-settings.json");
+        writeFileSync(settingsFile, JSON.stringify(opts.settings));
+      }
+      const cfg: SentinelConfig = {
+        ...base,
+        t3: {
+          ...base.t3,
+          persistProviderSessions: opts.instanceIds ?? ["codex"],
+          ...(settingsFile ? { settingsFile } : {}),
+        },
+      };
+      const fixture = codexFixture(opts.files);
+      return { ...fixture, cfg, dir: cfg.stateDir, store: new ProviderSessionStore(cfg, fixture.provider) };
+    }
+
+    test("captures ChatGPT OAuth and API-key auth.json at 0600, download-only, then relinks the VM copy into tmpfs", async () => {
+      const oauth = codexOauth(jwtWithIat(1_782_000_000), "2026-12-14T19:53:28.090538Z");
+      const { store, dir, execs, downloads, write } = codexStore({ files: { [CODEX_VM]: oauth } });
+
+      await store.capture("vm-codex", "codex");
+      expect(readFileSync(storedCodexPath(dir), "utf8")).toBe(oauth);
+      expect(statSync(storedCodexPath(dir)).mode & 0o777).toBe(0o600);
+      expect(statSync(join(dir, "credentials", "codex")).mode & 0o777).toBe(0o700);
+      expect(downloads).toEqual(["~/.codex/auth.json"]);
+
+      const apiKey = codexApiKey();
+      write(CODEX_VM, apiKey);
+      await store.capture("vm-codex", "codex");
+      expect(readFileSync(storedCodexPath(dir), "utf8")).toBe(apiKey);
+      expect(downloads).toEqual(["~/.codex/auth.json", "~/.codex/auth.json"]);
+
+      const listing = execs.filter((e) => e.script.includes("wc -c"));
+      expect(listing).toHaveLength(2);
+      for (const entry of execs) {
+        expect(entry.script).not.toContain("SECRET");
+        expect(entry.stdout).not.toContain("SECRET");
+        expect(entry.stderr).not.toContain("SECRET");
+      }
+      for (const entry of listing) {
+        expect(entry.script).not.toMatch(/\b(base64|cat|head|tail|xxd|od|dd|less|more|strings|openssl)\b/);
+        expect(entry.stdout).toMatch(/^auth\.json \d+\n$/);
+      }
+      const relinks = execs.filter((e) => e.script.includes(PROVIDER_SESSION_TMPFS_ROOT) && e.script.includes("ln -s"));
+      expect(relinks.length).toBe(2);
+      expect(relinks[0].script).toContain('src="$HOME/.codex/auth.json"');
+    });
+
+    test("rejects empty, corrupted, and logged-out auth.json without clobbering a valid stored credential", async () => {
+      const valid = codexOauth(jwtWithIat(1_782_000_000), "2026-12-14T19:53:28Z");
+      const { store, dir, write } = codexStore({ files: { [CODEX_VM]: valid } });
+      await store.capture("vm-valid", "codex");
+      expect(readFileSync(storedCodexPath(dir), "utf8")).toBe(valid);
+
+      const warnings: string[] = [];
+      const warn = console.warn;
+      console.warn = (...args: unknown[]) => void warnings.push(args.map(String).join(" "));
+      try {
+        for (const [index, invalid] of [
+          "",
+          "not-json",
+          JSON.stringify({ auth_mode: "chatgpt", OPENAI_API_KEY: null, tokens: null, last_refresh: null }),
+          JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "   ", tokens: null, last_refresh: null }),
+        ].entries()) {
+          write(CODEX_VM, invalid);
+          await store.capture(`vm-invalid-${index}`, "codex");
+          expect(readFileSync(storedCodexPath(dir), "utf8")).toBe(valid);
+        }
+      } finally {
+        console.warn = warn;
+      }
+      expect(warnings.some((w) => w.includes("empty or invalid codex credential"))).toBe(true);
+      expect(warnings.every((w) => !w.includes("SECRET"))).toBe(true);
+    });
+
+    test("orders freshness by last_refresh, falls back to JWT iat only, and allows apikey/chatgpt transitions", async () => {
+      const newer = codexOauth(jwtWithIat(1_782_000_000), "2026-12-14T20:00:00Z");
+      const older = codexOauth(jwtWithIat(1_782_100_000), "2026-12-14T19:00:00Z");
+      const first = codexStore({ files: { [CODEX_VM]: newer } });
+      await first.store.capture("vm-newer", "codex");
+      first.write(CODEX_VM, older);
+      await first.store.capture("vm-older", "codex");
+      expect(readFileSync(storedCodexPath(first.dir), "utf8")).toBe(newer);
+
+      // Without a valid ISO last_refresh the JWT's iat is the fallback timeline; exp is deliberately ignored.
+      const iatNew = codexOauth(jwtWithIat(1_782_000_000, 1_700_000_000), "March 1, 2026");
+      const iatOldButLongLived = codexOauth(jwtWithIat(1_781_000_000, 1_999_999_999), null);
+      const second = codexStore({ files: { [CODEX_VM]: iatNew } });
+      await second.store.capture("vm-iat-new", "codex");
+      second.write(CODEX_VM, iatOldButLongLived);
+      await second.store.capture("vm-iat-old", "codex");
+      expect(readFileSync(storedCodexPath(second.dir), "utf8")).toBe(iatNew);
+
+      const keyMode = codexApiKey("sk-FIRST-SECRET");
+      const chatgptMode = codexOauth(jwtWithIat(1_781_000_000), "2026-12-01T00:00:00Z");
+      const third = codexStore({ files: { [CODEX_VM]: keyMode } });
+      await third.store.capture("vm-key", "codex");
+      expect(readFileSync(storedCodexPath(third.dir), "utf8")).toBe(keyMode);
+      third.write(CODEX_VM, chatgptMode);
+      await third.store.capture("vm-chatgpt", "codex");
+      expect(readFileSync(storedCodexPath(third.dir), "utf8")).toBe(chatgptMode);
+      const nextKeyMode = codexApiKey("sk-SECOND-SECRET");
+      third.write(CODEX_VM, nextKeyMode);
+      await third.store.capture("vm-key-again", "codex");
+      expect(readFileSync(storedCodexPath(third.dir), "utf8")).toBe(nextKeyMode);
+    });
+
+    test("resolves settings and runtime home/shadow Codex paths, with settings taking precedence", async () => {
+      const content = codexApiKey();
+      const files = {
+        [CODEX_VM]: content,
+        ".codex-t3/personal/auth.json": content,
+        ".codex-shadow/auth.json": content,
+        ".codex-runtime/auth.json": content,
+        ".codex-runtime-shadow/auth.json": content,
+        ".codex-other/auth.json": content,
+        "codex-home/personal/auth.json": content,
+      };
+      const settings = {
+        providerInstances: {
+          codex_home: { driver: "codex", enabled: true, config: { homePath: "~/.codex-t3/personal" } },
+          codex_shadow: {
+            driver: "codex",
+            enabled: true,
+            config: { homePath: ".codex-home", shadowHomePath: "/home/user/.codex-shadow" },
+          },
+          codex_plain: { driver: "codex", enabled: true, config: { homePath: "codex-home/personal" } },
+        },
+      };
+      const { store, downloads } = codexStore({ files, settings, instanceIds: ["codex", "codex_home", "codex_shadow", "codex_plain"] });
+
+      await store.capture("vm-default", "codex");
+      await store.capture("vm-home", "codex_home");
+      await store.capture("vm-shadow", "codex_shadow");
+      await store.capture("vm-plain", "codex_plain");
+      expect(downloads).toEqual([
+        "~/.codex/auth.json",
+        "~/.codex-t3/personal/auth.json",
+        "~/.codex-shadow/auth.json",
+        "~/codex-home/personal/auth.json",
+      ]);
+
+      store.observe("vm-runtime", codexProviders("unauthenticated", { homePath: "/home/user/.codex-runtime", shadowHomePath: null }));
+      await store.capture("vm-runtime", "codex");
+      expect(downloads.at(-1)).toBe("~/.codex-runtime/auth.json");
+
+      store.observe("vm-runtime", codexProviders("unauthenticated", { homePath: "/home/user/.codex-runtime", shadowHomePath: "~/.codex-runtime-shadow/" }));
+      await store.capture("vm-runtime", "codex");
+      expect(downloads.at(-1)).toBe("~/.codex-runtime-shadow/auth.json");
+
+      // Runtime paths never override a non-empty path configured for the instance.
+      store.observe("vm-home", [
+        { ...codexProviders("unauthenticated")[1], instanceId: "codex_home", runtimePaths: { homePath: "/home/user/.codex-other" } },
+      ]);
+      await store.capture("vm-home", "codex_home");
+      expect(downloads.at(-1)).toBe("~/.codex-t3/personal/auth.json");
+    });
+
+    test("rejects unsafe configured or runtime Codex homes without falling back to .codex", async () => {
+      const content = codexApiKey();
+      const settings = {
+        providerInstances: {
+          codex_dotdot: { driver: "codex", config: { homePath: "../outside" } },
+          codex_abs: { driver: "codex", config: { shadowHomePath: "/etc/codex" } },
+          codex_space: { driver: "codex", config: { homePath: ".codex/with space" } },
+          codex_shell: { driver: "codex", config: { homePath: ".codex/$(rm-rf)" } },
+          codex_home_escape: { driver: "codex", config: { homePath: "/home/../evil" } },
+        },
+      };
+      const ids = ["codex", "codex_dotdot", "codex_abs", "codex_space", "codex_shell", "codex_home_escape"];
+      const { store, dir, execs, downloads } = codexStore({
+        files: { [CODEX_VM]: content, "outside/auth.json": content },
+        settings,
+        instanceIds: ids,
+      });
+      const warnings: string[] = [];
+      const warn = console.warn;
+      console.warn = (...args: unknown[]) => void warnings.push(args.map(String).join(" "));
+      try {
+        for (const id of ids.slice(1)) await store.capture("vm-unsafe", id);
+        store.observe("vm-unsafe-runtime", codexProviders("unauthenticated", { homePath: "/etc/codex" }));
+        await store.capture("vm-unsafe-runtime", "codex");
+        await store.capture("vm-unsafe-runtime", "codex");
+      } finally {
+        console.warn = warn;
+      }
+      expect(execs).toEqual([]);
+      expect(downloads).toEqual([]);
+      for (const id of ids) expect(existsSync(join(dir, "credentials", id))).toBe(false);
+      expect(warnings.filter((w) => w.includes('unsafe codex home path for instance "codex"'))).toHaveLength(1);
+      expect(warnings.filter((w) => w.includes("unsafe codex home path")).length).toBe(ids.length);
+      expect(warnings.every((w) => !w.includes("/etc/codex") && !w.includes("../outside"))).toBe(true);
+    });
+
+    test("stagedCredentialsFor and remoteInstallStagedScript install into tmpfs and shred the staging copy", async () => {
+      const content = codexOauth(jwtWithIat(1_782_000_000), "2026-12-14T20:00:00Z");
+      const { store } = codexStore({ files: { [CODEX_VM]: content } });
+      await store.capture("vm-stage", "codex");
+      const staged = store.stagedCredentialsFor("codex");
+      expect(staged).toHaveLength(1);
+      expect(staged[0].remotePath).toBe("~/.t3-sentinel/provider-sessions/.codex/auth.json");
+      const script = store.remoteInstallStagedScript("codex");
+      expect(script).toBeTruthy();
+      expect(script!).not.toContain("SECRET");
+      expect(script!).not.toContain(content);
+
+      const home = mkdtempSync(join(tmpdir(), "t3-sentinel-codex-livehome-"));
+      cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+      const stagingPath = join(home, ".t3-sentinel/provider-sessions/.codex/auth.json");
+      mkdirSync(dirname(stagingPath), { recursive: true });
+      writeFileSync(stagingPath, content);
+      const shm = mkdtempSync(join(tmpdir(), "t3-sentinel-codex-shm-"));
+      cleanups.push(() => rmSync(shm, { recursive: true, force: true }));
+      const tmpfsRoot = join(shm, ".t3-sentinel-auth");
+      const isolated = script!.replaceAll(PROVIDER_SESSION_TMPFS_ROOT, tmpfsRoot);
+      const run = Bun.spawnSync(["bash", "-c", isolated], { env: { ...process.env, HOME: home } });
+      expect(run.stderr.toString()).toBe("");
+      expect(run.exitCode).toBe(0);
+
+      const homeLink = join(home, ".codex/auth.json");
+      const tmpfsPath = join(tmpfsRoot, providerSessionTmpfsAuthId(".codex/auth.json"), "auth.json");
+      expect(lstatSync(homeLink).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(homeLink)).toBe(tmpfsPath);
+      expect(readFileSync(homeLink, "utf8")).toBe(content);
+      expect(statSync(tmpfsPath).mode & 0o777).toBe(0o600);
+      expect(statSync(dirname(tmpfsPath)).mode & 0o777).toBe(0o700);
+      expect(existsSync(stagingPath)).toBe(false);
+    });
+
+    test("capture hooks fire for changed credentials, not identical pulls, and explicitly for a valid re-sign-in", async () => {
+      const content = codexOauth(jwtWithIat(1_782_000_000), "2026-12-14T20:00:00Z");
+      const { store } = codexStore({ files: { [CODEX_VM]: content } });
+      const calls: Array<{ instanceId: string; source: string; explicit: boolean }> = [];
+      store.addCaptureHook((instanceId, source, opts) => {
+        calls.push({ instanceId, source, explicit: opts.explicitSignIn });
+      });
+
+      await store.capture("vm-one", "codex");
+      expect(calls).toEqual([{ instanceId: "codex", source: "vm-one", explicit: false }]);
+      await store.capture("vm-one", "codex");
+      expect(calls).toHaveLength(1);
+
+      store.captureAfterSignIn("vm-one", "codex");
+      await store.settle();
+      await waitForCodex(() => calls.length === 2);
+      expect(calls[1]).toEqual({ instanceId: "codex", source: "vm-one", explicit: true });
+    });
+
+    test("Hub live-propagates an explicit Codex capture to idle running VMs, never through exec bytes or into a busy provider turn", async () => {
+      const vm = startFakeVmT3Server("vm-codex-live", {
+        configSnapshot: { providers: codexProviders("unauthenticated"), settings: {} },
+      });
+      cleanups.push(() => vm.server.stop(true));
+      const { handle, boat } = await startHubWithVm(vm, "t3-sentinel-codex-live-", {
+        persistProviderSessions: ["codex"],
+      });
+      const sessions = handle.lifecycle.providerSessions;
+      const content = codexApiKey("sk-LIVE-SECRET");
+      let listings = 0;
+      const oldExecHook = boat.execHook;
+      boat.execHook = (id, script) => {
+        if (script.includes(".codex/auth.json") && script.includes("wc -c")) {
+          listings++;
+          return Promise.resolve({ exitCode: 0, stdout: `auth.json ${Buffer.byteLength(content)}\n`, stderr: "" });
+        }
+        return oldExecHook?.(id, script);
+      };
+      boat.download = async (_id, remotePath, localPath) => {
+        if (remotePath === MOCK_UPSTREAM_TOKEN_FILE) return writeMockUpstreamToken(localPath);
+        expect(remotePath).toBe("~/.codex/auth.json");
+        writeFileSync(localPath, content, { mode: 0o600 });
+      };
+
+      const now = new Date().toISOString();
+      const record = (sandboxId: string) => ({
+        sandboxId,
+        project: "my-app",
+        hubProjectId: "hub-project",
+        vmProjectId: "vm-project",
+        snapshot: "env-my-app",
+        size: "default",
+        upstreamUrl: vm.url,
+        upstreamToken: "token",
+        watchdogSecret: "watchdog",
+        llmToken: null,
+        klavAgentName: null,
+        threadIds: [] as string[],
+        worktreePaths: [] as string[],
+        phase: "running" as const,
+        createdAt: now,
+        lastActiveAt: now,
+        lastHeartbeatAt: null,
+        sleepingSince: null,
+      });
+      handle.state.setHubSandbox(record("sb-source"));
+      handle.state.setHubSandbox(record("sb-idle"));
+      handle.state.setHubSandbox(record("sb-busy"));
+      handle.state.setHubSandbox(record("sb-reauth"));
+      sessions.observe("sb-idle", codexProviders("unauthenticated"));
+      sessions.observe("sb-busy", codexProviders("unauthenticated"));
+      sessions.markInjected("sb-reauth", ["codex"]);
+      const hubInternals = handle.hub as unknown as {
+        threadShells: Map<string, Record<string, unknown>>;
+        threadToSandbox: Map<string, string>;
+      };
+      hubInternals.threadShells.set("thread-codex-busy", { status: "running", providerInstanceId: "codex" });
+      hubInternals.threadToSandbox.set("thread-codex-busy", "sb-busy");
+
+      await sessions.capture("sb-source", "codex", 30, { explicitSignIn: true });
+      await waitForCodex(() => boat.uploads.some((u) => u.id === "sb-idle") && sessions.lastStatusOf("sb-idle", "codex") === "authenticated");
+
+      const upload = boat.uploads.find((u) => u.id === "sb-idle")!;
+      expect(upload.remote).toBe("~/.t3-sentinel/provider-sessions/.codex/auth.json");
+      expect(Buffer.from(upload.bytes).toString("utf8")).toBe(content);
+      expect(boat.uploads.some((u) => u.id === "sb-busy")).toBe(false);
+      expect(boat.uploads.some((u) => u.id === "sb-reauth")).toBe(true);
+      expect(sessions.lastStatusOf("sb-busy", "codex")).toBe("unauthenticated");
+      expect(listings).toBe(1);
+      const install = boat.execCalls.find((call) => call.id === "sb-idle" && call.script.includes("t3s_install_one"));
+      expect(install).toBeTruthy();
+      expect(install!.script).toContain('"$HOME/.codex/auth.json"');
+      expect(install!.script).not.toContain("systemctl");
+      expect(install!.script).not.toContain("t3 serve");
+      for (const call of boat.execCalls) expect(call.script).not.toContain("sk-LIVE-SECRET");
+    });
+
+    test("Hub stages Codex auth into new and woken VMs while pre-sleep pulls use download only", async () => {
+      const content = codexOauth(jwtWithIat(1_782_000_000), "2026-12-14T20:00:00Z");
+      const vm = startFakeVmT3Server("vm-codex-inject", {
+        configSnapshot: { providers: codexProviders("authenticated"), settings: {} },
+        refreshProviders: codexProviders("authenticated"),
+      });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat, dir } = await startHubWithVm(vm, "t3-sentinel-codex-inject-", {
+        persistProviderSessions: ["codex"],
+        beforeStart: (d) => {
+          mkdirSync(join(d, "credentials", "codex"), { recursive: true, mode: 0o700 });
+          writeFileSync(storedCodexPath(d), content, { mode: 0o600 });
+        },
+      });
+      boat.vmHome = fakeVmHome();
+      const downloads: string[] = [];
+      const oldExecHook = boat.execHook;
+      boat.execHook = (id, script) => {
+        if (script.includes(".codex/auth.json") && script.includes("wc -c")) {
+          return Promise.resolve({ exitCode: 0, stdout: `auth.json ${Buffer.byteLength(content)}\n`, stderr: "" });
+        }
+        return oldExecHook?.(id, script);
+      };
+      boat.download = async (_id, remotePath, localPath) => {
+        if (remotePath === MOCK_UPSTREAM_TOKEN_FILE) return writeMockUpstreamToken(localPath);
+        downloads.push(remotePath);
+        writeFileSync(localPath, content, { mode: 0o600 });
+      };
+
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-codex-inject");
+      const staged = join(boat.vmHome, ".t3-sentinel/provider-sessions/.codex/auth.json");
+      expect(readFileSync(staged, "utf8")).toBe(content);
+      expect(statSync(staged).mode & 0o777).toBe(0o600);
+      expect(boat.uploads).toHaveLength(1);
+      expect(Buffer.from(boat.uploads[0].bytes).toString("latin1")).toContain("refresh-SECRET");
+      for (const script of boat.execScripts) expect(script).not.toContain("refresh-SECRET");
+      await waitForCodex(() => vm.seenMethods.some((m) => m.tag === "server.refreshProviders"));
+
+      const sandboxId = handle.state.listHubSandboxes()[0]!.sandboxId;
+      const relinksBeforeSleep = boat.execScripts.filter((script) => script.includes(PROVIDER_SESSION_TMPFS_ROOT) && script.includes("ln -s")).length;
+      await handle.hub!.sleepHubSandbox(sandboxId);
+      expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("sleeping");
+      expect(downloads).toContain("~/.codex/auth.json");
+      expect(boat.execScripts.filter((script) => script.includes(PROVIDER_SESSION_TMPFS_ROOT) && script.includes("ln -s"))).toHaveLength(relinksBeforeSleep);
+      await handle.hub!.wakeHubSandbox(sandboxId);
+      expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("running");
+      expect(boat.uploads.length).toBeGreaterThanOrEqual(2);
+      expect(Buffer.from(boat.uploads.at(-1)!.bytes).toString("latin1")).toContain("refresh-SECRET");
+      expect(readFileSync(join(dir, "credentials", "codex", "auth.json"), "utf8")).toBe(content);
+    }, 20_000);
+
+    test("Codex sign-in captures immediately and logout forgets plus purges the remote auth.json", async () => {
+      const vm = startFakeVmT3Server("vm-codex-signin", {
+        configSnapshot: { providers: codexProviders("unauthenticated"), settings: {} },
+        signIn: true,
+      });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat, dir } = await startHubWithVm(vm, "t3-sentinel-codex-signin-", {
+        persistProviderSessions: ["codex"],
+      });
+      const content = codexOauth(jwtWithIat(1_782_000_000), "2026-12-14T20:00:00Z");
+      const oldExecHook = boat.execHook;
+      boat.execHook = (id, script) => {
+        if (script.includes(".codex/auth.json") && script.includes("wc -c")) {
+          return Promise.resolve({ exitCode: 0, stdout: `auth.json ${Buffer.byteLength(content)}\n`, stderr: "" });
+        }
+        return oldExecHook?.(id, script);
+      };
+      boat.download = async (_id, remotePath, localPath) => {
+        if (remotePath === MOCK_UPSTREAM_TOKEN_FILE) return writeMockUpstreamToken(localPath);
+        expect(remotePath).toBe("~/.codex/auth.json");
+        writeFileSync(localPath, content, { mode: 0o600 });
+      };
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-codex-signin");
+
+      client.request("auth-sub", "provider.auth.subscribe", { instanceId: "codex" });
+      await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "auth-sub");
+      client.request("auth-start", "provider.auth.start", { instanceId: "codex" });
+      const start = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "auth-start");
+      const flowId = (start.exit as { value: { flowId: string } }).value.flowId;
+      client.request("auth-complete", "provider.auth.complete", { instanceId: "codex", flowId, callbackUrl: "http://localhost/cb" });
+      const complete = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "auth-complete");
+      expect((complete.exit as { value: { phase: string } }).value.phase).toBe("succeeded");
+      await waitForCodex(() => existsSync(storedCodexPath(dir)));
+      expect(readFileSync(storedCodexPath(dir), "utf8")).toBe(content);
+
+      const execsBeforeLogout = boat.execCalls.length;
+      client.request("logout", "provider.auth.logout", { instanceId: "codex" });
+      const logout = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "logout");
+      expect((logout.exit as { _tag: string })._tag).toBe("Success");
+      expect(existsSync(storedCodexPath(dir))).toBe(false);
+      await waitForCodex(() =>
+        boat.execCalls.slice(execsBeforeLogout).some((call) => call.script.includes('rm -f "$HOME/.codex/auth.json"')),
+      );
+      const purge = boat.execCalls.slice(execsBeforeLogout).find((call) => call.script.includes('rm -f "$HOME/.codex/auth.json"'))!;
+      expect(purge.script).toContain(providerSessionTmpfsAuthId(".codex/auth.json"));
+      expect(purge.script).not.toContain("SECRET");
+    }, 20_000);
+  });
+
   describe("persisted provider sessions (Devin sign-in sync)", () => {
     const DEVIN_ID = "acpRegistry_devin";
     const FLAG_HASH = createHash("sha256").update(JSON.stringify(DEVIN_ID)).digest("hex");
@@ -9061,9 +9562,15 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
         writeFileSync(join(staging, rel), content);
       };
       const agRel = `.t3/userdata/providers/antigravity/${"a".repeat(64)}/antigravity-acp/antigravity-oauth-token`;
+      const codexRel = ".codex/auth.json";
+      const codexCustomRel = ".codex-t3/personal/auth.json";
+      const codexPlainHomeRel = "codex-home/personal/auth.json";
       stage(CREDS_VM, devinCreds("cog_INSTALL"));
       stage(FLAG_VM, devinFlag);
       stage(agRel, "ya29.INSTALL");
+      stage(codexRel, JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "sk-CODEX-INSTALL", tokens: null, last_refresh: null }));
+      stage(codexCustomRel, JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "sk-CODEX-CUSTOM", tokens: null, last_refresh: null }));
+      stage(codexPlainHomeRel, JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "sk-CODEX-PLAIN-HOME", tokens: null, last_refresh: null }));
       // Layout staged by a sentinel from before this change (relative to ~/.t3/userdata)
       const legacyRel = `providers/antigravity/${"b".repeat(64)}/antigravity-acp/antigravity-oauth-token`;
       stage(legacyRel, "ya29.LEGACY");
@@ -9077,6 +9584,14 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
         { stagedRel: CREDS_VM, homeRel: CREDS_VM, authRel: CREDS_VM, content: devinCreds("cog_INSTALL") },
         { stagedRel: agRel, homeRel: agRel, authRel: agRel, content: "ya29.INSTALL" },
         { stagedRel: legacyRel, homeRel: `.t3/userdata/${legacyRel}`, authRel: `.t3/userdata/${legacyRel}`, content: "ya29.LEGACY" },
+        { stagedRel: codexRel, homeRel: codexRel, authRel: codexRel, content: JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "sk-CODEX-INSTALL", tokens: null, last_refresh: null }) },
+        { stagedRel: codexCustomRel, homeRel: codexCustomRel, authRel: codexCustomRel, content: JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "sk-CODEX-CUSTOM", tokens: null, last_refresh: null }) },
+        {
+          stagedRel: codexPlainHomeRel,
+          homeRel: codexPlainHomeRel,
+          authRel: codexPlainHomeRel,
+          content: JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "sk-CODEX-PLAIN-HOME", tokens: null, last_refresh: null }),
+        },
       ];
       const install = script.slice(script.indexOf("shred_tree_files() {"));
       const loop = install.slice(0, install.indexOf("\nfi\n") + 4);
@@ -9105,6 +9620,9 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const wipe = script.slice(script.indexOf("wipe_userdata() {"), script.indexOf("\n  }\n", script.indexOf("wipe_userdata() {")));
       expect(wipe).toContain('"$HOME/.local/share/devin/credentials.toml"');
       expect(wipe).toContain('"$HOME"/.t3/caches/acp-auth-*.json');
+      expect(wipe).toContain('"$HOME/.codex/auth.json"');
+      expect(wipe).toContain('"$HOME"/.codex-*/auth.json');
+      expect(wipe).toContain('"$HOME"/.codex-*/*/auth.json');
       expect(wipe).toContain('"$tmpfs_auth_root"');
       // ...and the leak check finds them, without flagging Antigravity's own acp-auth-state.json
       const leakStart = script.indexOf('leaked="$({');
@@ -9119,11 +9637,14 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
           .split("\n")
           .filter(Boolean)
           .sort();
+      mkdirSync(join(home, ".other"), { recursive: true });
+      writeFileSync(join(home, ".other/auth.json"), "unrelated-auth-file");
       const legacyInstalled = `.t3/userdata/${legacyRel}`;
       const initialLeaks = check();
-      for (const rel of [CREDS_VM, FLAG_VM, agRel, legacyInstalled]) expect(initialLeaks).toContain(join(home, rel));
+      for (const rel of [CREDS_VM, FLAG_VM, agRel, legacyInstalled, codexRel, codexCustomRel]) expect(initialLeaks).toContain(join(home, rel));
+      expect(initialLeaks).not.toContain(join(home, ".other/auth.json"));
       for (const item of secretInstalls) expect(initialLeaks.some((p) => p.startsWith(join(tmpfsRoot, tmpfsId(item.authRel))))).toBe(true);
-      for (const rel of [CREDS_VM, FLAG_VM, agRel, legacyInstalled]) rmSync(join(home, rel));
+      for (const rel of [CREDS_VM, FLAG_VM, agRel, legacyInstalled, codexRel, codexCustomRel, codexPlainHomeRel]) rmSync(join(home, rel));
       const withoutHomeLinks = check();
       expect(withoutHomeLinks.some((p) => p.startsWith(home))).toBe(false);
       for (const item of secretInstalls) rmSync(join(tmpfsRoot, tmpfsId(item.authRel)), { recursive: true, force: true });

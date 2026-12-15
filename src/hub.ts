@@ -100,6 +100,7 @@ import {
 } from "./hub-providers.ts";
 import { repositoryIdentityFor } from "./repository-identity.ts";
 import { gitCheckoutFingerprint, type GitCheckoutOutcome } from "./repo-sync.ts";
+import { remotePath as provisionRemotePath } from "./provision-bundle.ts";
 import { defaultBranchOfRefs, fallbackVcsRefs, isVcsRefsResult, templateVcsRefs, type SharedProjectTemplateLookup } from "./vcs-refs.ts";
 import {
   ATTACHMENT_UPLOAD_ROUTE_PREFIX,
@@ -1414,7 +1415,10 @@ export class HubServer {
     this.boat = asSandboxProvider(provider);
     this.findSharedProjectTemplate = opts.findSharedProjectTemplate;
     this.devinAuthCallbacks = new DevinAuthCallbackBook((instanceId) => this.lifecycle.providerSessions.isDevinAcpInstance(instanceId));
-    this.lifecycle.providerSessions.setForgetHook((instanceId) => this.purgeProviderSessionFromRunningVms(instanceId));
+    this.lifecycle.providerSessions.addForgetHook((instanceId) => this.purgeProviderSessionFromRunningVms(instanceId));
+    this.lifecycle.providerSessions.addCaptureHook((instanceId, sourceSandboxId, opts) =>
+      this.propagateProviderSessionToRunningVms(instanceId, sourceSandboxId, opts),
+    );
     this.vmHealth = new VmHealthMonitor({ thresholds: resolveVmHealthThresholds(config) });
     this.initialConfigT3Version = config.t3.version;
     const persistedUpdate = this.state.getHub()?.selfUpdate;
@@ -7642,6 +7646,63 @@ export class HubServer {
     const results = await Promise.allSettled(targets.map((sandboxId) => this.boat.exec(sandboxId, script, 8)));
     const failed = results.filter((r) => r.status === "rejected" || (r.status === "fulfilled" && r.value.exitCode !== 0)).length;
     if (failed > 0) console.warn(`[sessions] remote credential purge for ${instanceId} failed on ${failed}/${targets.length} running VM(s)`);
+  }
+
+  /**
+   * Best-effort live injection of a newly captured provider session into the Hub's other running VMs.
+   * Bytes move only through file upload; the install script carries paths alone, places secrets in
+   * tmpfs behind their expected symlink, shreds staging, and never restarts T3.
+   */
+  private async propagateProviderSessionToRunningVms(
+    instanceId: string,
+    sourceSandboxId: string,
+    opts: { explicitSignIn: boolean },
+  ): Promise<void> {
+    // Providers use download support as the file-transfer capability marker: without it their upload
+    // path may be exec-backed and must never carry credential bytes.
+    if (typeof this.boat.download !== "function") return;
+    const staged = this.lifecycle.providerSessions.stagedCredentialsFor(instanceId);
+    const installScript = this.lifecycle.providerSessions.remoteInstallStagedScript(instanceId);
+    if (staged.length === 0 || !installScript) return;
+
+    const targets = this.state
+      .listHubSandboxes()
+      .filter((sb) => {
+        if (sb.sandboxId === sourceSandboxId) return false;
+        if (sb.phase !== "running" || this.destroyingSandboxes.has(sb.sandboxId) || this.inFlightSleeps.has(sb.sandboxId)) {
+          return false;
+        }
+        const authenticated = this.lifecycle.providerSessions.lastStatusOf(sb.sandboxId, instanceId) === "authenticated";
+        if (!opts.explicitSignIn && authenticated) return false;
+        if (opts.explicitSignIn && this.vmRunLoad(sb.sandboxId, instanceId).onInstance) return false;
+        return !authenticated || opts.explicitSignIn;
+      })
+      .map((sb) => sb.sandboxId);
+    if (targets.length === 0) return;
+
+    const dirs = [...new Set(staged.map((cred) => cred.remoteDir))];
+    const mkdirScript = [
+      `mkdir -p ${dirs.map(provisionRemotePath).join(" ")}`,
+      `chmod 700 ${provisionRemotePath("~/.t3-sentinel")} ${provisionRemotePath("~/.t3-sentinel/provider-sessions")} ${dirs.map(provisionRemotePath).join(" ")}`,
+    ].join(" && ");
+
+    const results = await Promise.allSettled(
+      targets.map(async (sandboxId) => {
+        await this.boat.execOk(sandboxId, mkdirScript, 10);
+        for (const cred of staged) {
+          await this.boat.upload(sandboxId, cred.localPath, cred.remotePath);
+        }
+        await this.boat.execOk(sandboxId, installScript, 20);
+        // Before the refresh can report `authenticated`: this VM holds the stored copy, so observe()
+        // must not capture it back and start a propagation loop.
+        this.lifecycle.providerSessions.markInjected(sandboxId, [instanceId]);
+        if (!this.vmRunLoad(sandboxId, instanceId).onInstance) this.refreshInjectedProvider(sandboxId, instanceId);
+      }),
+    );
+    const failed = results.filter((result) => result.status === "rejected").length;
+    if (failed > 0) {
+      console.warn(`[sessions] live credential propagation for ${instanceId} failed on ${failed}/${targets.length} running VM(s)`);
+    }
   }
 
   async sleepHubSandbox(
