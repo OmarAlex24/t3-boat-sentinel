@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 
 const SCRIPT = readFileSync(join(import.meta.dir, "..", "scripts", "provision-base.sh"), "utf8");
@@ -818,6 +818,22 @@ wipe_userdata`, { BAKE_CLEAN: "1" });
 ${wipeStep}
 wipe_userdata`, { BAKE_CLEAN: "1" });
     expect(empty.exitCode).toBe(0);
+  });
+
+  test("wipe_userdata removes default and nested Codex auth.json without touching unrelated auth.json files", () => {
+    const home = fakeHome();
+    for (const rel of [".codex/auth.json", ".codex-t3/personal/auth.json", ".other/auth.json"]) {
+      const path = join(home, rel);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, "auth");
+    }
+    const r = run(home, `bash_env_bashrc_sync() { :; }
+${wipeStep}
+wipe_userdata`, { BAKE_CLEAN: "1" });
+    expect(r.exitCode).toBe(0);
+    expect(existsSync(join(home, ".codex/auth.json"))).toBe(false);
+    expect(existsSync(join(home, ".codex-t3/personal/auth.json"))).toBe(false);
+    expect(readFileSync(join(home, ".other/auth.json"), "utf8")).toBe("auth");
   });
 });
 

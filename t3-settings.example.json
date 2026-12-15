@@ -11,6 +11,7 @@
         "registryIconUrl": "https://cdn.agentclientprotocol.com/registry/v1/latest/devin.svg"
       }
     },
-    "antigravity": { "driver": "antigravity", "displayName": "Antigravity", "enabled": true }
+    "antigravity": { "driver": "antigravity", "displayName": "Antigravity", "enabled": true },
+    "codex": { "driver": "codex", "displayName": "Codex", "enabled": true }
   }
 }

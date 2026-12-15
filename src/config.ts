@@ -584,10 +584,10 @@ export interface T3Config {
   /** Pre-install T3's pinned server browser into `baseSnapshot` during `bake base` (default false). */
   preinstallBrowser?: boolean;
   /**
-   * Optional provider instance IDs whose sign-in is kept across chat VMs (e.g. ["antigravity", "acpRegistry_devin"]).
+   * Optional provider instance IDs whose sign-in is kept across chat VMs (e.g. ["antigravity", "acpRegistry_devin", "codex"]).
    * The credential file is captured from a signed-in VM into `<stateDir>/credentials/<instanceId>/`
-   * (0600) and copied into every new VM; never into snapshots. Supported: driver antigravity, and
-   * driver acpRegistry with agentId devin (see `DRIVER_CREDENTIALS`).
+   * (0600) and copied into every new VM; never into snapshots. Supported: driver antigravity, driver
+   * codex, and driver acpRegistry with agentId devin (see `DRIVER_CREDENTIALS`).
    */
   persistProviderSessions?: string[];
 }

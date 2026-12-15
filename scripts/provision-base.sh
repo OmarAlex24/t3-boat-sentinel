@@ -848,6 +848,9 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/antigravity-oauth-token \
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/acp_token.json \
       "$HOME/.local/share/devin/credentials.toml" \
+      "$HOME/.codex/auth.json" \
+      "$HOME"/.codex-*/auth.json \
+      "$HOME"/.codex-*/*/auth.json \
       "$HOME"/.t3/caches/acp-auth-*.json
     # A project bake's temporary Klav Git proxy must never be frozen into a golden snapshot.
     if [ -f "$HOME/.gitconfig" ]; then
@@ -881,8 +884,13 @@ if [ "$BAKE_CLEAN" = "1" ]; then
     # Provider sign-ins must never be frozen into a snapshot
     # (Scoped per directory: e.g. Antigravity's own cache/acp-auth-state.json is not T3's ACP sign-in marker)
     leaked="$({
-      find "$userdata_dir/providers/antigravity" "$sentinel_dir" \( -name antigravity-oauth-token -o -name acp_token.json -o -name credentials.toml \) -print
+      find "$userdata_dir/providers/antigravity" "$sentinel_dir" \( -name antigravity-oauth-token -o -name acp_token.json -o -name credentials.toml -o -name auth.json \) -print
       find "$HOME/.local/share/devin" -maxdepth 1 -name credentials.toml -print
+      find "$HOME/.codex" -maxdepth 1 -name auth.json -print
+      for codex_dir in "$HOME"/.codex-*; do
+        [ -d "$codex_dir" ] || continue
+        find "$codex_dir" -maxdepth 2 -name auth.json -print
+      done
       find "$HOME/.t3/caches" -maxdepth 1 -name 'acp-auth-*.json' -print
       find "$HOME" -maxdepth 1 \( -name .ci-cache.env -o -name .ci-cache.env.lock -o -name .ci-cache.env.hook-backoff \) -print
       find "$HOME/.ci-cache" -maxdepth 1 -name hook.log -print
@@ -1204,15 +1212,16 @@ staged_sessions="$sentinel_dir/provider-sessions"
 if [ -d "$staged_sessions" ]; then
   while IFS= read -r -d '' staged; do
     # Staging mirrors $HOME (e.g. .t3/userdata/providers/..., .local/share/devin/credentials.toml).
-    # Older sentinels staged paths relative to ~/.t3/userdata (providers/...): keep installing those there.
+    # Older sentinels staged Antigravity paths relative to ~/.t3/userdata (providers/...): keep those there.
     rel="${staged#"$staged_sessions"/}"
     case "$rel" in
       .*) dest="$HOME/$rel"; home_rel="$rel" ;;
-      *) dest="$userdata_dir/$rel"; home_rel=".t3/userdata/$rel" ;;
+      providers/*) dest="$userdata_dir/$rel"; home_rel=".t3/userdata/$rel" ;;
+      *) dest="$HOME/$rel"; home_rel="$rel" ;;
     esac
     secret=0
     case "$rel" in
-      */antigravity-oauth-token|*/acp_token.json|.local/share/devin/credentials.toml) secret=1 ;;
+      */antigravity-oauth-token|*/acp_token.json|.local/share/devin/credentials.toml|.codex/auth.json|*/auth.json) secret=1 ;;
     esac
     use_tmpfs=0
     if [ "$secret" = 1 ] && [ -d "$shm_dir" ] && [ -w "$shm_dir" ]; then

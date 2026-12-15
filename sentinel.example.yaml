@@ -192,7 +192,7 @@ t3:
   # `bake base`, so fresh VMs do not download 132 MB the first time an agent opens a browser preview.
   # preinstallBrowser: false
   # Optional JSON file merged into `~/.t3/userdata/settings.json` on every VM boot (providers, defaults, etc.)
-  # Start from `t3-settings.example.json`; see "Devin and Antigravity" in README.md. Use an absolute path.
+  # Start from `t3-settings.example.json`; see "Devin, Antigravity, and Codex" in README.md. Use an absolute path.
   # settingsFile: /opt/t3-sentinel/t3-settings.json
   # Optional ACP Registry agents & managed provider runtimes to pre-install into `base-t3` during `bake base`.
   # Every bake (base and project) then waits until their provider status caches report installed and
@@ -200,11 +200,11 @@ t3:
   # prepareAcpAgents: [devin]
   # installProviders: [antigravity]
   # Optional provider instances whose sign-in follows you across chat VMs, by instance ID (the keys under
-  # `providerInstances`). Supported: driver antigravity, and driver acpRegistry with config.agentId devin.
+  # `providerInstances`). Supported: driver antigravity, driver codex, and driver acpRegistry with config.agentId devin.
   # Sign in once in any Hub chat: sentinel copies the credential file to `<stateDir>/credentials/<instanceId>/`
   # (0600) and places it in every new VM before T3 starts. It is never baked into a snapshot. Signing out in
   # T3, or `sentinel forget-session <instanceId>`, deletes the stored copy.
-  # persistProviderSessions: [antigravity, acpRegistry_devin]
+  # persistProviderSessions: [antigravity, acpRegistry_devin, codex]
 
 # Optional: canonical agent-config repository synchronized on the Sentinel host (never inside VM boot).
 # Keep a clean checkout at repoDir; sentinel fetches it every 5 min, fast-forward pulls only, rebuilds

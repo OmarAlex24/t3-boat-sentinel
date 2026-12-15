@@ -677,7 +677,7 @@ describe("a chat whose VM scales stays Working (served preparing, not interrupte
     vm.ctl.dispatchGate = dispatch.promise;
     resume.open();
     await waitFor(() => vm.dispatches.length === 1);
-    expect(internals(handle).threadShells.get("thread-live")?.status).toBe("interrupted");
+    await waitFor(() => internals(handle).threadShells.get("thread-live")?.status === "interrupted");
     expect(handle.state.getHubSandbox("sb-1")?.phase).toBe("running");
     expect(served(handle, "thread-live")).toMatchObject({ status: "preparing", activityRunStatus: "preparing" });
 
