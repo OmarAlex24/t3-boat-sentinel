@@ -10314,6 +10314,441 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(result).not.toHaveProperty("sha");
     });
 
+    test("a real Klav-bound checkout persists exact per-attempt proof without exposing it", async () => {
+      const root = mkdtempSync(join(tmpdir(), "t3-sentinel-klav-checkout-git-"));
+      tempDirs.push(root);
+      const gitEnv = {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_SYSTEM: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_AUTHOR_NAME: "t",
+        GIT_AUTHOR_EMAIL: "t@example.com",
+        GIT_COMMITTER_NAME: "t",
+        GIT_COMMITTER_EMAIL: "t@example.com",
+      };
+      const git = (cwd: string, ...args: string[]) => {
+        const r = Bun.spawnSync(["git", ...args], { cwd, env: gitEnv });
+        if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
+        return r.stdout.toString().trim();
+      };
+      const origin = join(root, "origin.git");
+      const pusher = join(root, "pusher");
+      const workdir = join(root, "work");
+      git(root, "init", "-q", "--bare", "-b", "main", origin);
+      git(root, "clone", "-q", origin, pusher);
+      git(pusher, "checkout", "-q", "-b", "main");
+      writeFileSync(join(pusher, "app.ts"), "v1\n");
+      git(pusher, "add", ".");
+      git(pusher, "commit", "-q", "-m", "v1");
+      git(pusher, "push", "-q", "origin", "main");
+      git(root, "clone", "-q", origin, workdir);
+      writeFileSync(join(pusher, "app.ts"), "v2\n");
+      git(pusher, "commit", "-q", "-am", "v2");
+      git(pusher, "push", "-q", "origin", "main");
+      const latest = git(pusher, "rev-parse", "HEAD");
+
+      const klav: KlavClient = {
+        async provisionForSandbox(_boat, sandboxId) {
+          // The revocation handle is deliberately different: only the explicit proxy id may bind Git evidence.
+          return { agentName: `revoke-${sandboxId}`, klavSandboxId: `klav-proof-${sandboxId}`, project: "github-git" };
+        },
+        async revokeForSandbox() {},
+      };
+      const vm = startFakeVmT3Server("vm-klav-checkout-status");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-klav-checkout-status-", {
+        klav,
+        patchConfig: (c) => ({
+          ...c,
+          klav: { mode: "proxy", gitProfile: "github-git", defaultTtl: "8h", defaultAllow: [], defaultDeny: [], defaultExpires: "8h" },
+          projects: { "my-app": { ...c.projects["my-app"]!, repo: origin, workdir } },
+        }),
+      });
+      boat.execHook = (_id, script) => {
+        if (!script.includes(REPO_SYNC_MARKER)) return undefined;
+        const r = Bun.spawnSync(["bash", "-c", script], { env: gitEnv });
+        return Promise.resolve({ exitCode: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() });
+      };
+
+      await handle.hub!.spawnSandboxForThread("my-app", "thread-klav-checkout-status");
+      expect(readFileSync(join(workdir, "app.ts"), "utf8")).toBe("v2\n");
+      const project = await projectStatus(cfg, handle);
+      expect(project.lastGitCheckout).toMatchObject({ status: "synced", reason: null, sha: latest.slice(0, 7) });
+      expect(Object.keys(project.lastGitCheckout ?? {}).sort()).toEqual(["at", "reason", "sha", "status"]);
+      expect(JSON.stringify(project.lastGitCheckout)).not.toContain("klav-proof-sb-1");
+      expect(JSON.stringify(project.lastGitCheckout)).not.toContain("revoke-sb-1");
+
+      const hubProjectId = handle.state.getHub()!.projectIds["my-app"]!;
+      const stored = handle.state.getHub()!.projectGitCheckouts![hubProjectId]!;
+      expect(stored.klavSandboxId).toBe("klav-proof-sb-1");
+      expect(handle.state.getHubSandbox("sb-1")!.klavAgentName).toBe("revoke-sb-1");
+      expect(stored.klavSandboxId).not.toBe(handle.state.getHubSandbox("sb-1")!.klavAgentName);
+
+      handle.stop();
+      const restarted = createSentinelServer(cfg, new MockBoat(), { startBackgroundLoops: false });
+      cleanups.push(() => restarted.stop());
+      expect((await projectStatus(cfg, restarted)).lastGitCheckout).toEqual(project.lastGitCheckout);
+      expect(restarted.state.getHub()!.projectGitCheckouts![hubProjectId]!.klavSandboxId).toBe("klav-proof-sb-1");
+    });
+
+    test("a Klav agent or revocation handle alone is not proof and leaves the checkout unattributed", async () => {
+      const klav: KlavClient = {
+        async provisionForSandbox(_boat, sandboxId) {
+          return { agentName: `agent-only-${sandboxId}`, project: "github-git" };
+        },
+        async revokeForSandbox() {},
+      };
+      const vm = startFakeVmT3Server("vm-checkout-unproven");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-checkout-unproven-", {
+        klav,
+        patchConfig: (c) => ({
+          ...c,
+          klav: { mode: "proxy", gitProfile: "github-git", defaultTtl: "8h", defaultAllow: [], defaultDeny: [], defaultExpires: "8h" },
+        }),
+      });
+      boat.execHook = (_id, script) =>
+        script.includes(REPO_SYNC_MARKER)
+          ? Promise.resolve({
+              exitCode: 0,
+              stdout: JSON.stringify({ status: "synced", reason: "", from: "a".repeat(40), to: "c".repeat(40), branch: "main", discarded: 0 }),
+              stderr: "",
+            })
+          : undefined;
+
+      await handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-unproven");
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "synced", sha: "ccccccc" });
+      const hubProjectId = handle.state.getHub()!.projectIds["my-app"]!;
+      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBeNull();
+      expect(handle.state.getHubSandbox("sb-1")!.klavAgentName).toBe("agent-only-sb-1");
+    });
+
+    test("a Klav proxy checkout is bound even when no Git rewrite profile is configured", async () => {
+      const klav: KlavClient = {
+        async provisionForSandbox(_boat, sandboxId) {
+          return { agentName: `revoke-${sandboxId}`, klavSandboxId: `klav-proof-${sandboxId}`, project: "cliproxy" };
+        },
+        async revokeForSandbox() {},
+      };
+      const vm = startFakeVmT3Server("vm-checkout-llm-klav-bound");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-checkout-llm-klav-bound-", {
+        klav,
+        patchConfig: (c) => ({
+          ...c,
+          klav: { mode: "proxy", anthropicProfile: "cliproxy", defaultTtl: "8h", defaultAllow: [], defaultDeny: [], defaultExpires: "8h" },
+        }),
+      });
+      boat.execHook = (_id, script) =>
+        script.includes(REPO_SYNC_MARKER)
+          ? Promise.resolve({
+              exitCode: 0,
+              stdout: JSON.stringify({ status: "synced", reason: "", from: "a".repeat(40), to: "c".repeat(40), branch: "main", discarded: 0 }),
+              stderr: "",
+            })
+          : undefined;
+
+      await handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-llm-klav-bound");
+      const hubProjectId = handle.state.getHub()!.projectIds["my-app"]!;
+      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe("klav-proof-sb-1");
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "synced" });
+      cfg.klav = { ...cfg.klav!, anthropicProfile: undefined };
+      // Klav proof is internal provenance, not a public checkout-input change: the historical outcome stays visible.
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "synced" });
+    });
+
+    test("agent mode never treats a boat agent name as a Klav sandbox binding", async () => {
+      const klav: KlavClient = {
+        async provisionForSandbox(_boat, sandboxId) {
+          return { agentName: `boat-${sandboxId}`, klavSandboxId: `boat-${sandboxId}`, project: "Work/my-app" };
+        },
+        async revokeForSandbox() {},
+      };
+      const vm = startFakeVmT3Server("vm-checkout-agent-mode");
+      cleanups.push(() => vm.server.stop(true));
+      const { handle, boat } = await startHubWithVm(vm, "t3-sentinel-checkout-agent-mode-", {
+        klav,
+        patchConfig: (c) => ({
+          ...c,
+          klav: { mode: "agent", defaultTtl: "8h", defaultAllow: [], defaultDeny: [], defaultExpires: "8h" },
+          projects: { "my-app": { ...c.projects["my-app"]!, klav: { project: "Work/my-app" } } },
+        }),
+      });
+      boat.execHook = (_id, script) =>
+        script.includes(REPO_SYNC_MARKER)
+          ? Promise.resolve({
+              exitCode: 0,
+              stdout: JSON.stringify({ status: "synced", reason: "", from: "a".repeat(40), to: "c".repeat(40), branch: "main", discarded: 0 }),
+              stderr: "",
+            })
+          : undefined;
+
+      await handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-agent-mode");
+      const hubProjectId = handle.state.getHub()!.projectIds["my-app"]!;
+      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]).toMatchObject({ status: "synced", klavSandboxId: null });
+      expect(handle.state.getHubSandbox("sb-1")!.klavAgentName).toBe("boat-sb-1");
+    });
+
+    test("a checkout outcome completed before Klav proof is persisted only after that exact proof arrives", async () => {
+      let releaseSync!: () => void;
+      let releaseKlav!: () => void;
+      let syncStarted = false;
+      let klavStarted = false;
+      const syncGate = new Promise<void>((resolve) => {
+        releaseSync = resolve;
+      });
+      const klavGate = new Promise<void>((resolve) => {
+        releaseKlav = resolve;
+      });
+      const klav: KlavClient = {
+        async provisionForSandbox(_boat, sandboxId) {
+          klavStarted = true;
+          await klavGate;
+          return { agentName: `revoke-${sandboxId}`, klavSandboxId: `klav-proof-${sandboxId}`, project: "cliproxy" };
+        },
+        async revokeForSandbox() {},
+      };
+      const vm = startFakeVmT3Server("vm-checkout-outcome-first");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-checkout-outcome-first-", {
+        klav,
+        patchConfig: (c) => ({
+          ...c,
+          klav: { mode: "proxy", anthropicProfile: "cliproxy", defaultTtl: "8h", defaultAllow: [], defaultDeny: [], defaultExpires: "8h" },
+        }),
+      });
+      boat.execHook = (_id, script) => {
+        if (!script.includes(REPO_SYNC_MARKER)) return undefined;
+        syncStarted = true;
+        return syncGate.then(() => ({
+          exitCode: 0,
+          stdout: JSON.stringify({ status: "synced", reason: "", from: "a".repeat(40), to: "c".repeat(40), branch: "main", discarded: 0 }),
+          stderr: "",
+        }));
+      };
+
+      const booting = handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-outcome-first");
+      await until(() => syncStarted && klavStarted);
+      releaseSync();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toBeNull();
+      releaseKlav();
+      await booting;
+
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "synced", sha: "ccccccc" });
+      const hubProjectId = handle.state.getHub()!.projectIds["my-app"]!;
+      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe("klav-proof-sb-1");
+    });
+
+    test("a cancelled boot waits for its own Klav proof before recording no-result", async () => {
+      let releaseKlav!: () => void;
+      let klavStarted = false;
+      const klavReady = new Promise<void>((resolve) => {
+        releaseKlav = resolve;
+      });
+      const klav: KlavClient = {
+        async provisionForSandbox(_boat, sandboxId) {
+          klavStarted = true;
+          await klavReady;
+          return { agentName: `revoke-${sandboxId}`, klavSandboxId: `klav-proof-${sandboxId}`, project: "github-git" };
+        },
+        async revokeForSandbox() {},
+      };
+      const vm = startFakeVmT3Server("vm-checkout-cancelled");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-checkout-cancelled-", {
+        klav,
+        patchConfig: (c) => ({
+          ...c,
+          klav: { mode: "proxy", gitProfile: "github-git", defaultTtl: "8h", defaultAllow: [], defaultDeny: [], defaultExpires: "8h" },
+        }),
+      });
+      boat.uploadError = new Error("scp: connection reset");
+
+      const booting = handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-cancelled");
+      await until(() => klavStarted);
+      releaseKlav();
+      await expect(booting).rejects.toThrow("scp: connection reset");
+
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "failed", reason: "no-result" });
+      expect(JSON.stringify((await projectStatus(cfg, handle)).lastGitCheckout)).not.toContain("klav-proof-sb-1");
+      const hubProjectId = handle.state.getHub()!.projectIds["my-app"]!;
+      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe("klav-proof-sb-1");
+    });
+
+    test("failed Klav provisioning is missing proof, so a local no-result is recorded unattributed", async () => {
+      const klav: KlavClient = {
+        async provisionForSandbox() {
+          throw new Error("klav proxy unavailable");
+        },
+        async revokeForSandbox() {},
+      };
+      const vm = startFakeVmT3Server("vm-checkout-klav-fails");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-checkout-klav-fails-", {
+        klav,
+        patchConfig: (c) => ({
+          ...c,
+          klav: { mode: "proxy", gitProfile: "github-git", defaultTtl: "8h", defaultAllow: [], defaultDeny: [], defaultExpires: "8h" },
+        }),
+      });
+
+      await expect(handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-klav-fails")).rejects.toThrow("klav proxy unavailable");
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "failed", reason: "no-result" });
+      const hubProjectId = handle.state.getHub()!.projectIds["my-app"]!;
+      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBeNull();
+
+      boat.createError = new Error("no capacity");
+      await expect(handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-create-fails")).rejects.toThrow("no capacity");
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "failed", reason: "no-result" });
+      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBeNull();
+    });
+
+    test("fallback and recovery checkout outcomes carry the same exact binding", async () => {
+      const klav: KlavClient = {
+        async provisionForSandbox(_boat, sandboxId) {
+          return { agentName: `revoke-${sandboxId}`, klavSandboxId: `klav-proof-${sandboxId}`, project: "github-git" };
+        },
+        async revokeForSandbox() {},
+      };
+      const patchKlav = (c: SentinelConfig) => ({
+        ...c,
+        klav: { mode: "proxy" as const, gitProfile: "github-git", defaultTtl: "8h", defaultAllow: [], defaultDeny: [], defaultExpires: "8h" },
+      });
+      const vm = startFakeVmT3Server("vm-checkout-bound-kinds");
+      cleanups.push(() => vm.server.stop(true));
+
+      const fallback = await startHubWithVm(vm, "t3-sentinel-checkout-bound-fallback-", { klav, patchConfig: patchKlav });
+      fallback.boat.snapshots.delete("env-my-app");
+      await fallback.handle.hub!.spawnSandboxForThread("my-app", "thread-bound-fallback");
+      let hubProjectId = fallback.handle.state.getHub()!.projectIds["my-app"]!;
+      expect(fallback.handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]).toMatchObject({
+        status: "unverified",
+        reason: "fallback-clone-unverified",
+        klavSandboxId: "klav-proof-sb-1",
+      });
+
+      const recovery = await startHubWithVm(vm, "t3-sentinel-checkout-bound-recovery-", {
+        klav,
+        patchConfig: (c) => ({
+          ...patchKlav(c),
+          projects: { "my-app": { ...c.projects["my-app"]!, repo: "https://github.com/acme/my-app.git" } },
+        }),
+      });
+      recovery.boat.execHook = (_id, script) =>
+        script.includes(REPO_SYNC_MARKER)
+          ? Promise.resolve({
+              exitCode: 0,
+              stdout: JSON.stringify({ status: "skipped", reason: "not-a-repository", from: "", to: "", branch: "", discarded: 0 }),
+              stderr: "",
+            })
+          : undefined;
+      await recovery.handle.hub!.spawnSandboxForThread("my-app", "thread-bound-recovery");
+      hubProjectId = recovery.handle.state.getHub()!.projectIds["my-app"]!;
+      expect(recovery.handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]).toMatchObject({
+        status: "unverified",
+        reason: "recovery-clone-unverified",
+        klavSandboxId: "klav-proof-sb-1",
+      });
+    });
+
+    test("a Klav sandbox minted by a wake retry never rebinds the fresh checkout outcome", async () => {
+      let seq = 0;
+      const klav: KlavClient = {
+        async provisionForSandbox() {
+          seq += 1;
+          return { agentName: `revoke-${seq}`, klavSandboxId: `klav-proof-${seq}`, project: "github-git" };
+        },
+        async revokeForSandbox() {},
+      };
+      const vm = startFakeVmT3Server("vm-checkout-wake-retry");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-checkout-wake-retry-", {
+        klav,
+        patchConfig: (c) => ({
+          ...c,
+          klav: { mode: "proxy", gitProfile: "github-git", defaultTtl: "8h", defaultAllow: [], defaultDeny: [], defaultExpires: "8h" },
+        }),
+      });
+      boat.execHook = (_id, script) =>
+        script.includes(REPO_SYNC_MARKER)
+          ? Promise.resolve({
+              exitCode: 0,
+              stdout: JSON.stringify({ status: "synced", reason: "", from: "a".repeat(40), to: "c".repeat(40), branch: "main", discarded: 0 }),
+              stderr: "",
+            })
+          : undefined;
+
+      await handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-wake-retry");
+      const hubProjectId = handle.state.getHub()!.projectIds["my-app"]!;
+      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe("klav-proof-1");
+      await handle.hub!.sleepHubSandbox("sb-1");
+      await handle.hub!.wakeHubSandbox("sb-1");
+
+      expect(seq).toBe(2);
+      expect(handle.state.getHubSandbox("sb-1")!.klavAgentName).toBe("revoke-2");
+      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe("klav-proof-1");
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "synced", sha: "ccccccc" });
+    });
+
+    test("a late bound completion from an older boot cannot overwrite the newest boot or binding", async () => {
+      const klav: KlavClient = {
+        async provisionForSandbox(_boat, sandboxId) {
+          return { agentName: `revoke-${sandboxId}`, klavSandboxId: `klav-proof-${sandboxId}`, project: "github-git" };
+        },
+        async revokeForSandbox() {},
+      };
+      const vm = startFakeVmT3Server("vm-checkout-bound-concurrent");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-checkout-bound-concurrent-", {
+        klav,
+        patchConfig: (c) => ({
+          ...c,
+          klav: { mode: "proxy", gitProfile: "github-git", defaultTtl: "8h", defaultAllow: [], defaultDeny: [], defaultExpires: "8h" },
+        }),
+      });
+      let syncCalls = 0;
+      let releaseFirst!: () => void;
+      let releaseSecond!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      const secondGate = new Promise<void>((resolve) => {
+        releaseSecond = resolve;
+      });
+      boat.execHook = (_id, script) => {
+        if (!script.includes(REPO_SYNC_MARKER)) return undefined;
+        syncCalls += 1;
+        if (syncCalls === 1) {
+          return firstGate.then(() => ({
+            exitCode: 0,
+            stdout: JSON.stringify({ status: "synced", reason: "", from: "a".repeat(40), to: "d".repeat(40), branch: "main", discarded: 0 }),
+            stderr: "",
+          }));
+        }
+        return secondGate.then(() => ({
+          exitCode: 0,
+          stdout: JSON.stringify({ status: "failed", reason: "fetch-failed", from: "", to: "", branch: "", discarded: 0 }),
+          stderr: "",
+        }));
+      };
+
+      const firstBoot = handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-bound-old");
+      await until(() => syncCalls === 1);
+      const secondBoot = handle.hub!.spawnSandboxForThread("my-app", "thread-checkout-bound-new");
+      await until(() => syncCalls === 2);
+      releaseSecond();
+      await secondBoot;
+      releaseFirst();
+      await firstBoot;
+
+      expect((await projectStatus(cfg, handle)).lastGitCheckout).toMatchObject({ status: "failed", reason: "fetch-failed" });
+      const hubProjectId = handle.state.getHub()!.projectIds["my-app"]!;
+      expect(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.klavSandboxId).toBe("klav-proof-sb-2");
+      expect(JSON.stringify(handle.state.getHub()?.projectGitCheckouts?.[hubProjectId])).not.toContain("klav-proof-sb-1");
+    });
+
     test("new failures and missing results replace stale successes; repository or Git-profile changes hide old outcomes", async () => {
       const vm = startFakeVmT3Server("vm-checkout-transition");
       cleanups.push(() => vm.server.stop(true));
@@ -10546,6 +10981,34 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
         }),
       ).toBe(false);
       expect(state.getHub()?.projectGitCheckouts?.[secondId]).toBeUndefined();
+    });
+
+    test("persisted bindings survive restart only when well-formed; uncertain or legacy attribution is null", () => {
+      const cfg = makeTestConfig();
+      const seed = new StateStore(cfg.stateDir, cfg);
+      seed.ensureHub("Boat", Object.keys(cfg.projects));
+      const projectId = seed.getHub()!.projectIds["my-app"]!;
+      const fingerprint = "a".repeat(64);
+      const attempt = seed.beginHubGitCheckoutAttempt(projectId);
+      const outcome = { status: "synced" as const, reason: null, sha: "0123456" };
+      expect(seed.recordHubGitCheckout("my-app", projectId, fingerprint, attempt, outcome, "klav-proof-1")).toBe(true);
+      expect(seed.recordHubGitCheckout("my-app", projectId, fingerprint, attempt, outcome, "klav-proof-2")).toBe(false);
+      expect(seed.getHub()?.projectGitCheckouts?.[projectId]?.klavSandboxId).toBe("klav-proof-1");
+
+      const reloaded = new StateStore(cfg.stateDir, cfg);
+      expect(reloaded.getHub()?.projectGitCheckouts?.[projectId]?.klavSandboxId).toBe("klav-proof-1");
+
+      const malformed = reloaded.getHub()!.projectGitCheckouts![projectId]! as unknown as Record<string, unknown>;
+      malformed.klavSandboxId = "not a sandbox id";
+      reloaded.save();
+      expect(new StateStore(cfg.stateDir, cfg).getHub()?.projectGitCheckouts?.[projectId]).toMatchObject({ status: "synced", klavSandboxId: null });
+
+      const legacySeed = new StateStore(cfg.stateDir, cfg);
+      const legacyAttempt = legacySeed.beginHubGitCheckoutAttempt(projectId);
+      expect(legacySeed.recordHubGitCheckout("my-app", projectId, fingerprint, legacyAttempt, outcome, null)).toBe(true);
+      delete (legacySeed.getHub()!.projectGitCheckouts![projectId]! as unknown as Record<string, unknown>).klavSandboxId;
+      legacySeed.save();
+      expect(new StateStore(cfg.stateDir, cfg).getHub()?.projectGitCheckouts?.[projectId]).toMatchObject({ status: "synced", klavSandboxId: null });
     });
 
     test("legacy checkout-free state loads as null, while corrupt persisted records stay hidden and unsafe fields never leak", async () => {

@@ -5,6 +5,7 @@ import type { AuthMcpClientAccess, ClientCredentialRecord } from "./auth.ts";
 import { namespacedProjectSnapshotName, parseGitIdentityConfig, validateKlavGitRemote, validateKlavProfileName, type ProjectConfig, type ResolvedAutoKillRunawayConfig, type SentinelConfig } from "./config.ts";
 import type { HubQueuedCommand } from "./hub-asleep-commands.ts";
 import { normalizeSettingsOverlay, type HubSettingsOverlay } from "./hub-settings.ts";
+import { isKlavSandboxId } from "./klav.ts";
 import { sanitizeGitCheckoutOutcome, type GitCheckoutOutcome } from "./repo-sync.ts";
 import type { SyncedFilesManifest } from "./sync-dirs.ts";
 
@@ -249,6 +250,13 @@ export interface HubGitCheckoutRecord extends GitCheckoutOutcome {
   fingerprint: string;
   /** Monotonic per-environment attempt number used to ignore completions from older concurrent boots. */
   attempt: number;
+  /**
+   * Exact Klav proxy sandbox proven for this checkout attempt, written in the same state mutation
+   * as the outcome. `null` means there is no exact Klav proxy attribution (not required,
+   * unavailable, or legacy). Agent-mode Klav names are never stored here. Pre-binding records
+   * without this field reload as unbound (`null`).
+   */
+  klavSandboxId: string | null;
 }
 
 export interface HubStateRecord {
@@ -422,6 +430,7 @@ export class StateStore {
             at: raw.at,
             fingerprint: raw.fingerprint,
             attempt: raw.attempt,
+            klavSandboxId: isKlavSandboxId(raw.klavSandboxId) ? raw.klavSandboxId : null,
           };
         }
       }
@@ -599,6 +608,7 @@ export class StateStore {
     fingerprint: string,
     attempt: number,
     outcome: GitCheckoutOutcome,
+    klavSandboxId: string | null = null,
   ): boolean {
     const hub = this.data.hub;
     const clean = sanitizeGitCheckoutOutcome(outcome);
@@ -609,7 +619,8 @@ export class StateStore {
       !/^[0-9a-f]{64}$/.test(fingerprint) ||
       !Number.isSafeInteger(attempt) ||
       attempt <= 0 ||
-      hub.projectGitCheckoutAttempts?.[projectId] !== attempt
+      hub.projectGitCheckoutAttempts?.[projectId] !== attempt ||
+      (klavSandboxId !== null && !isKlavSandboxId(klavSandboxId))
     ) {
       return false;
     }
@@ -620,15 +631,21 @@ export class StateStore {
       existing.fingerprint === fingerprint &&
       existing.status === clean.status &&
       existing.reason === clean.reason &&
-      existing.sha === clean.sha
+      existing.sha === clean.sha &&
+      existing.klavSandboxId === klavSandboxId
     ) {
       return true;
+    }
+    if (existing?.attempt === attempt && existing.klavSandboxId !== klavSandboxId) {
+      // A second proof for the same attempt must match exactly; a conflict is uncertainty, not an update.
+      return false;
     }
     hub.projectGitCheckouts[projectId] = {
       ...clean,
       at: new Date().toISOString(),
       fingerprint,
       attempt,
+      klavSandboxId,
     };
     this.save();
     return true;
