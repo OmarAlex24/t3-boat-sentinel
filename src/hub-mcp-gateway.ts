@@ -22,6 +22,7 @@ export interface HubMcpGatewayDeps {
   getSandbox(sandboxId: string): HubSandboxRecord | undefined;
   threadToSandbox(threadId: string): string | undefined;
   expiredThread(threadId: string): boolean;
+  expiredThreadDetail(threadId: string): string | undefined;
   isDestroying(sandboxId: string): boolean;
   inFlightWake(sandboxId: string): Promise<HubSandboxRecord> | undefined;
   inFlightSleep(sandboxId: string): Promise<unknown> | undefined;
@@ -29,9 +30,19 @@ export interface HubMcpGatewayDeps {
   ensureBridgeOpen(sandbox: HubSandboxRecord, timeoutMs?: number): Promise<McpGatewayBridge>;
   bridgeForSandbox(sandboxId: string): McpGatewayBridge | undefined;
   sandboxesForProjectId(hubProjectId: string): HubSandboxRecord[];
-  sandboxesForCwd(cwd: string): HubSandboxRecord[];
   settings(): Record<string, unknown>;
   settingsPatch?(): Record<string, unknown>;
+  parkedRpcDetail: string;
+  sleepingRpcDetail: string;
+  threadGoneRpcDetail: string;
+  threadGoneError(tag: string, payload: unknown, detail?: string): Record<string, unknown> | null;
+  hubDefectCause(message: string): unknown;
+  isHubTransportFailure(cause: unknown): boolean;
+  rewriteProjectIds(value: unknown, fromId: string, toId: string): unknown;
+  sendExit(ws: RpcFrameTarget, requestId: string | number, exit: TerminalRpcExit): void;
+  sendExitSuccess(ws: RpcFrameTarget, requestId: string | number, value: unknown): void;
+  sendExitFail(ws: RpcFrameTarget, requestId: string | number, error: Record<string, unknown>): void;
+  sendExitFailure(ws: RpcFrameTarget, requestId: string | number, message: string): void;
 }
 
 const MCP_APP_METHODS = new Set([
@@ -78,38 +89,6 @@ function isObject(value: unknown): value is Obj {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function defectCause(message: string): Array<{ _tag: "Die"; defect: string }> {
-  return [{ _tag: "Die", defect: message }];
-}
-
-function sendRpcFrame(ws: RpcFrameTarget, frame: Record<string, unknown>): void {
-  try {
-    ws.sendText(JSON.stringify(frame));
-  } catch {
-    // client already closed
-  }
-}
-
-function sendExit(ws: RpcFrameTarget, requestId: string | number, exit: TerminalRpcExit): void {
-  if (exit._tag === "Success" && exit.value === undefined) {
-    sendRpcFrame(ws, { _tag: "Exit", requestId, exit: { _tag: "Success", value: null } });
-    return;
-  }
-  sendRpcFrame(ws, { _tag: "Exit", requestId, exit });
-}
-
-function sendSuccess(ws: RpcFrameTarget, requestId: string | number, value: unknown): void {
-  sendRpcFrame(ws, { _tag: "Exit", requestId, exit: { _tag: "Success", value: value === undefined ? null : value } });
-}
-
-function sendFailure(ws: RpcFrameTarget, requestId: string | number, message: string): void {
-  sendRpcFrame(ws, { _tag: "Exit", requestId, exit: { _tag: "Failure", cause: defectCause(message) } });
-}
-
-function sendFail(ws: RpcFrameTarget, requestId: string | number, error: Record<string, unknown>): void {
-  sendRpcFrame(ws, { _tag: "Exit", requestId, exit: { _tag: "Failure", cause: [{ _tag: "Fail", error }] } });
-}
-
 function failureDetail(cause: unknown, fallback: string): string {
   const first = Array.isArray(cause) ? cause[0] : undefined;
   if (!isObject(first)) return fallback;
@@ -122,17 +101,6 @@ function failureDetail(cause: unknown, fallback: string): string {
   return fallback;
 }
 
-
-function isTransportFailure(cause: unknown): boolean {
-  if (!Array.isArray(cause)) return false;
-  return cause.some(
-    (reason) =>
-      isObject(reason) &&
-      reason._tag === "Die" &&
-      typeof reason.defect === "string" &&
-      (["VM not connected", "Upstream VM disconnected", "Sandbox stopped"].includes(reason.defect) || reason.defect.endsWith(" timed out")),
-  );
-}
 
 function failureHasTag(exit: TerminalRpcExit, tag: string | readonly string[]): boolean {
   if (exit._tag !== "Failure" || !Array.isArray(exit.cause)) return false;
@@ -207,65 +175,33 @@ function knownConfig(name: string, raw: unknown): KnownMcpConfig | undefined {
   };
 }
 
-function overlayMcpServerEntries(patch: Record<string, unknown>, sandbox: HubSandboxRecord): Map<string, unknown> {
-  const globalEntries = isObject(patch.mcpServers) ? patch.mcpServers : {};
-  const overrides = isObject(patch.projectSettingsOverrides) ? patch.projectSettingsOverrides : {};
-  const projectOverride = isObject(overrides[sandbox.hubProjectId]) ? (overrides[sandbox.hubProjectId] as Obj) : undefined;
-  const projectEntries = projectOverride && isObject(projectOverride.mcpServers) ? projectOverride.mcpServers : {};
-  const entries = new Map<string, unknown>();
-  for (const name of new Set([...Object.keys(globalEntries), ...Object.keys(projectEntries)])) {
-    if (!Object.hasOwn(projectEntries, name)) {
-      if (Object.hasOwn(globalEntries, name)) entries.set(name, globalEntries[name]);
-      continue;
-    }
-    const projectEntry = projectEntries[name];
-    if (projectEntry === null || !isObject(projectEntry)) {
-      entries.set(name, projectEntry);
-      continue;
-    }
-    if (isObject(projectEntry.transport)) {
-      entries.set(name, { enabled: projectEntry.enabled !== false, transport: projectEntry.transport });
-      continue;
-    }
-    const globalEntry = globalEntries[name];
-    if (isObject(globalEntry)) entries.set(name, { ...globalEntry, enabled: projectEntry.enabled !== false });
-    else entries.set(name, projectEntry);
-  }
-  return entries;
+interface McpServerConfigSnapshot {
+  settings: Record<string, unknown>;
+  overlayPatch: Record<string, unknown>;
+  configs: Map<string, KnownMcpConfig>;
 }
 
-function effectiveMcpServers(
+/**
+ * The gateway's discovery universe is exactly the environment-level `settings.mcpServers` map.
+ * Project overrides are intentionally absent here: T3 lists only environment-level servers in the
+ * gateway, and project-scoped rows belong to project removal forwarding rather than discovery.
+ *
+ * The redacted Hub settings are the source of the rows. The overlay is not a source of extra rows;
+ * it only salts fingerprints with the user's raw overlay entry so a cache is invalidated when a
+ * redacted secret-bearing configuration changes underneath an otherwise identical public shape.
+ */
+function environmentMcpServers(
   settings: Record<string, unknown>,
-  sandbox: HubSandboxRecord,
-  overlayPatch?: Record<string, unknown>,
+  overlayPatch: Record<string, unknown>,
 ): Map<string, KnownMcpConfig> {
-  const merged: Obj = { ...(isObject(settings.mcpServers) ? settings.mcpServers : {}) };
-  const overrides = isObject(settings.projectSettingsOverrides) ? settings.projectSettingsOverrides : {};
-  const projectOverride = isObject(overrides[sandbox.hubProjectId]) ? (overrides[sandbox.hubProjectId] as Obj) : undefined;
-  const patch = projectOverride && isObject(projectOverride.mcpServers) ? projectOverride.mcpServers : undefined;
-  if (patch) {
-    for (const [name, entry] of Object.entries(patch)) {
-      if (entry === null) {
-        delete merged[name];
-        continue;
-      }
-      const base = merged[name];
-      if (!isObject(entry)) {
-        delete merged[name];
-        continue;
-      }
-      if (isObject(entry.transport)) merged[name] = { enabled: entry.enabled !== false, transport: entry.transport };
-      else if (isObject(base)) merged[name] = { ...base, enabled: entry.enabled !== false };
-      else delete merged[name];
-    }
-  }
-  const rawOverlayEntries = overlayPatch ? overlayMcpServerEntries(overlayPatch, sandbox) : undefined;
+  const entries = isObject(settings.mcpServers) ? settings.mcpServers : {};
+  const overlayEntries = isObject(overlayPatch.mcpServers) ? overlayPatch.mcpServers : {};
   const out = new Map<string, KnownMcpConfig>();
-  for (const [name, raw] of Object.entries(merged)) {
+  for (const [name, raw] of Object.entries(entries)) {
     const config = knownConfig(name, raw);
     if (!config) continue;
-    if (rawOverlayEntries?.has(name)) {
-      config.fingerprint = sha256Hex(`${config.fingerprint}\0${stableStringify(rawOverlayEntries.get(name))}`);
+    if (Object.hasOwn(overlayEntries, name)) {
+      config.fingerprint = sha256Hex(`${config.fingerprint}\0${stableStringify(overlayEntries[name])}`);
     }
     out.set(name, config);
   }
@@ -327,11 +263,13 @@ interface ResolvedMcpRoute {
   icon?: string;
   live: boolean;
   duplicateIdentity: string;
+  statusRank: number;
 }
 
 interface RouteSnapshot {
   routes: Map<string, ResolvedMcpRoute | null>;
   exposed: ResolvedMcpRoute[];
+  members: Map<string, ResolvedMcpRoute[]>;
 }
 
 interface PendingSignInAttempt {
@@ -343,6 +281,7 @@ interface PendingSignInAttempt {
   nativeServer: string;
   requestedServer: string;
   threadId?: string;
+  providerThreadId?: string;
   stateHash: string | null;
   createdAt: number;
   expiresAt: number;
@@ -437,7 +376,13 @@ export class HubMcpGateway {
 
   onSandboxDestroyed(sandboxId: string): void {
     this.caches.delete(sandboxId);
-    this.onBridgeClose(sandboxId);
+    this.bridgeCloseEpochs.delete(sandboxId);
+    for (const [key, attempt] of this.pendingSignIns) {
+      if (attempt.sandboxId === sandboxId) this.pendingSignIns.delete(key);
+    }
+    for (const [alias, remembered] of this.rememberedQualifiedAliases) {
+      if (remembered.sandboxId === sandboxId) this.rememberedQualifiedAliases.delete(alias);
+    }
   }
 
   /** Test/debug view of the currently resolved unqualified and qualified server routes. */
@@ -563,10 +508,14 @@ export class HubMcpGateway {
     const obj = isObject(payload) ? payload : {};
     const threadId = typeof obj.threadId === "string" ? obj.threadId : null;
     if (!threadId) {
-      sendFailure(ws, reqId, `Missing key\n  at ["threadId"]`);
+      this.deps.sendExitFailure(ws, reqId, `Missing key\n  at ["threadId"]`);
       return;
     }
-    const fail = (reason: "not-an-app" | "session-stopped") => sendFail(ws, reqId, this.mcpAppError(threadId, reason));
+    const fail = (reason: "not-an-app" | "session-stopped") => this.deps.sendExitFail(ws, reqId, this.mcpAppError(threadId, reason));
+    if (this.deps.expiredThread(threadId)) {
+      fail("session-stopped");
+      return;
+    }
     const owner = this.ownerForThread(threadId);
     if (!owner) {
       fail("not-an-app");
@@ -606,11 +555,11 @@ export class HubMcpGateway {
 
     const exit = await bridge.callUnary(tag, payload, CALL_TIMEOUT_MS, signal);
     if (signal.aborted) return;
-    if (exit._tag === "Failure" && !failureHasTag(exit, ["McpAppRequestError", "EnvironmentAuthorizationError"]) && isTransportFailure(exit.cause)) {
+    if (exit._tag === "Failure" && !failureHasTag(exit, ["McpAppRequestError", "EnvironmentAuthorizationError"]) && this.deps.isHubTransportFailure(exit.cause)) {
       fail("session-stopped");
       return;
     }
-    sendExit(ws, reqId, exit);
+    this.deps.sendExit(ws, reqId, exit);
   }
 
   private agentToolsError(message: string): Record<string, unknown> {
@@ -620,15 +569,12 @@ export class HubMcpGateway {
   private async selectToolsListSandbox(obj: Obj, signal: AbortSignal): Promise<HubSandboxRecord | undefined> {
     const threadId = typeof obj.threadId === "string" ? obj.threadId : null;
     const projectId = typeof obj.projectId === "string" ? obj.projectId : null;
-    const cwd = typeof obj.cwd === "string" ? obj.cwd : typeof obj.workspaceRoot === "string" ? obj.workspaceRoot : null;
     let candidates: HubSandboxRecord[];
     if (threadId) {
       const owner = this.ownerForThread(threadId);
-      candidates = owner ? [owner] : [];
+      candidates = owner ? [owner] : projectId ? this.deps.sandboxesForProjectId(projectId) : [];
     } else if (projectId) {
       candidates = this.deps.sandboxesForProjectId(projectId);
-    } else if (cwd) {
-      candidates = this.deps.sandboxesForCwd(cwd);
     } else {
       candidates = this.nonDestroyedSandboxes();
     }
@@ -659,7 +605,7 @@ export class HubMcpGateway {
       if (err instanceof GatewayAbortError) throw err;
     }
     if (!sandbox) {
-      sendFail(ws, reqId, this.agentToolsError("No running Boat VM can list agent tools for this target."));
+      this.deps.sendExitFail(ws, reqId, this.agentToolsError("No running Boat VM can list agent tools for this target."));
       return;
     }
     let bridge: McpGatewayBridge;
@@ -667,17 +613,17 @@ export class HubMcpGateway {
       bridge = await this.bridgeAfterWait(sandbox, signal);
     } catch (err) {
       if (err instanceof GatewayAbortError) throw err;
-      sendFail(ws, reqId, this.agentToolsError("No running Boat VM can list agent tools for this target."));
+      this.deps.sendExitFail(ws, reqId, this.agentToolsError("No running Boat VM can list agent tools for this target."));
       return;
     }
-    const rewritten = rewriteProjectIdValue(payload, sandbox.hubProjectId, sandbox.vmProjectId);
+    const rewritten = this.deps.rewriteProjectIds(payload, sandbox.hubProjectId, sandbox.vmProjectId);
     const exit = await bridge.callUnary("tools.list", rewritten, CALL_TIMEOUT_MS, signal);
     if (signal.aborted) return;
-    if (exit._tag === "Failure" && !failureHasTag(exit, ["AgentToolsListError", "ServerSettingsError", "EnvironmentAuthorizationError"]) && isTransportFailure(exit.cause)) {
-      sendFail(ws, reqId, this.agentToolsError(failureDetail(exit.cause, "The Boat VM could not list agent tools.")));
+    if (exit._tag === "Failure" && !failureHasTag(exit, ["AgentToolsListError", "ServerSettingsError", "EnvironmentAuthorizationError"]) && this.deps.isHubTransportFailure(exit.cause)) {
+      this.deps.sendExitFail(ws, reqId, this.agentToolsError(failureDetail(exit.cause, "The Boat VM could not list agent tools.")));
       return;
     }
-    sendExit(ws, reqId, exit);
+    this.deps.sendExit(ws, reqId, exit);
   }
 
   private openBridges(): McpGatewayBridge[] {
@@ -699,7 +645,7 @@ export class HubMcpGateway {
         sandboxId: bridge.sandbox.sandboxId,
         bridge,
         exit: await bridge.callUnary(tag, payload, timeoutMs, signal).catch(
-          (err): TerminalRpcExit => ({ _tag: "Failure", cause: defectCause(err instanceof Error ? err.message : String(err)) }),
+          (err): TerminalRpcExit => ({ _tag: "Failure", cause: this.deps.hubDefectCause(err instanceof Error ? err.message : String(err)) }),
         ),
       })),
     );
@@ -718,15 +664,18 @@ export class HubMcpGateway {
     return this.deps.settingsPatch?.() ?? {};
   }
 
-  private effectiveConfigs(sandbox: HubSandboxRecord): Map<string, KnownMcpConfig> {
-    return effectiveMcpServers(this.deps.settings(), sandbox, this.settingsPatch());
+  /** Reads the environment-level server configuration once, so one discovery pass is consistent. */
+  private serverConfigSnapshot(): McpServerConfigSnapshot {
+    const settings = this.deps.settings();
+    const overlayPatch = this.settingsPatch();
+    return { settings, overlayPatch, configs: environmentMcpServers(settings, overlayPatch) };
   }
 
-  private configFingerprint(sandbox: HubSandboxRecord, nativeName: string): string | null {
-    return this.effectiveConfigs(sandbox).get(nativeName)?.fingerprint ?? null;
+  private configFingerprint(configs: Map<string, KnownMcpConfig>, nativeName: string): string | null {
+    return configs.get(nativeName)?.fingerprint ?? null;
   }
 
-  private cacheGatewayServers(sandbox: HubSandboxRecord, value: unknown): void {
+  private cacheGatewayServers(sandbox: HubSandboxRecord, value: unknown, context: McpServerConfigSnapshot): void {
     if (!isObject(value) || !Array.isArray(value.servers)) return;
     const cache = this.cacheFor(sandbox.sandboxId);
     if (typeof value.enabled === "boolean") cache.gatewayEnabled = value.enabled;
@@ -735,7 +684,7 @@ export class HubMcpGateway {
     for (const raw of value.servers) {
       if (!isObject(raw) || typeof raw.name !== "string") continue;
       const entry = jsonClone(raw);
-      const configFingerprint = this.configFingerprint(sandbox, raw.name);
+      const configFingerprint = this.configFingerprint(context.configs, raw.name);
       cache.servers.set(raw.name, { entry, configFingerprint });
       if (typeof raw.icon === "string" && raw.icon) {
         cache.icons.set(raw.name, { icon: raw.icon, configFingerprint });
@@ -743,13 +692,13 @@ export class HubMcpGateway {
     }
   }
 
-  private cacheGatewayIcons(sandbox: HubSandboxRecord, value: unknown): void {
+  private cacheGatewayIcons(sandbox: HubSandboxRecord, value: unknown, context: McpServerConfigSnapshot): void {
     if (!isObject(value) || !isObject(value.icons)) return;
     const cache = this.cacheFor(sandbox.sandboxId);
     cache.icons.clear();
     for (const [name, icon] of Object.entries(value.icons)) {
       if (typeof icon !== "string" || !icon) continue;
-      cache.icons.set(name, { icon, configFingerprint: this.configFingerprint(sandbox, name) });
+      cache.icons.set(name, { icon, configFingerprint: this.configFingerprint(context.configs, name) });
     }
   }
 
@@ -758,30 +707,25 @@ export class HubMcpGateway {
     this.cacheFor(sandboxId).agentServers = jsonClone(value);
   }
 
-  private cachedServerEntry(sandbox: HubSandboxRecord, nativeName: string): Obj | undefined {
+  private cachedServerEntry(sandbox: HubSandboxRecord, nativeName: string, context: McpServerConfigSnapshot): Obj | undefined {
     const cached = this.caches.get(sandbox.sandboxId)?.servers.get(nativeName);
     if (!cached) return undefined;
-    return cached.configFingerprint === this.configFingerprint(sandbox, nativeName) ? jsonClone(cached.entry) : undefined;
+    return cached.configFingerprint === this.configFingerprint(context.configs, nativeName) ? jsonClone(cached.entry) : undefined;
   }
 
-  private cachedIcon(sandbox: HubSandboxRecord, nativeName: string): string | undefined {
+  private cachedIcon(sandbox: HubSandboxRecord, nativeName: string, context: McpServerConfigSnapshot): string | undefined {
     const cached = this.caches.get(sandbox.sandboxId)?.icons.get(nativeName);
     if (!cached) return undefined;
-    return cached.configFingerprint === this.configFingerprint(sandbox, nativeName) ? cached.icon : undefined;
+    return cached.configFingerprint === this.configFingerprint(context.configs, nativeName) ? cached.icon : undefined;
   }
 
   private async handleAgentMcpServers(ws: RpcFrameTarget, reqId: string | number, signal: AbortSignal): Promise<void> {
     const rows = await this.fanoutUnary("tools.agentMcpServers", {}, signal);
-    const rewrittenRows = rows.map((row) => {
-      if (row.exit._tag !== "Success") return row;
-      const value = rewriteProjectIdValue(row.exit.value, row.bridge.sandbox.hubProjectId, row.bridge.sandbox.vmProjectId);
-      return { ...row, exit: { ...row.exit, value } };
-    });
-    for (const row of rewrittenRows) {
+    for (const row of rows) {
       if (row.exit._tag === "Success") this.cacheAgentServers(row.sandboxId, row.exit.value);
     }
     if (signal.aborted) return;
-    const liveBySandbox = new Map(rewrittenRows.map((row) => [row.sandboxId, row.exit]));
+    const liveBySandbox = new Map(rows.map((row) => [row.sandboxId, row.exit]));
     const merged = new Map<string, Obj>();
     for (const sandbox of this.nonDestroyedSandboxes()) {
       const live = liveBySandbox.get(sandbox.sandboxId);
@@ -794,7 +738,7 @@ export class HubMcpGateway {
       }
     }
     const servers = [...merged.values()].sort((a, b) => String(a.name ?? "").localeCompare(String(b.name ?? "")) || stableStringify(a).localeCompare(stableStringify(b)));
-    sendSuccess(ws, reqId, { servers });
+    this.deps.sendExitSuccess(ws, reqId, { servers });
   }
 
   private offlineServerEntry(config: KnownMcpConfig, gatewayEnabled: boolean): Obj {
@@ -809,7 +753,7 @@ export class HubMcpGateway {
       name: config.name,
       summary: config.summary,
       ...(unavailable ? { unavailable } : {}),
-      signIn: isHttp ? "unreachable" : "no-sign-in",
+      signIn: !isHttp || unavailable === "insecure-address" ? "no-sign-in" : "unreachable",
     };
   }
 
@@ -828,9 +772,24 @@ export class HubMcpGateway {
     return { name: candidate.nativeName, summary: "", signIn: "unreachable" };
   }
 
-  private buildRouteSnapshot(liveServerRows?: Map<string, Obj>): RouteSnapshot {
-    const settings = this.deps.settings();
-    const configuredGatewayEnabled = typeof settings.mcpGatewayEnabled === "boolean" ? settings.mcpGatewayEnabled : undefined;
+  /**
+   * Statuses are chosen across VMs, never used to split identity: an authenticated live row beats
+   * any other live row, a usable live row beats a cached row, and cached state beats the offline
+   * fallback. A live `unreachable` is weaker than a cached answer because it carries no useful
+   * sign-in state beyond the current failed reachability probe.
+   */
+  private candidateStatusRank(candidate: RouteCandidate, entry: Obj): number {
+    if (candidate.liveEntry) {
+      if (entry.signIn === "signed-in" || entry.signIn === "authenticated") return 4;
+      if (entry.signIn !== "unreachable") return 3;
+      return 1;
+    }
+    if (candidate.cachedEntry) return 2;
+    return 0;
+  }
+
+  private buildRouteSnapshot(liveServerRows?: Map<string, Obj>, context: McpServerConfigSnapshot = this.serverConfigSnapshot()): RouteSnapshot {
+    const configuredGatewayEnabled = typeof context.settings.mcpGatewayEnabled === "boolean" ? context.settings.mcpGatewayEnabled : undefined;
     const liveEnabled = liveServerRows
       ? [...liveServerRows.values()].map((value) => value.enabled).find((value): value is boolean => typeof value === "boolean")
       : undefined;
@@ -844,48 +803,44 @@ export class HubMcpGateway {
     };
 
     for (const sandbox of this.nonDestroyedSandboxes()) {
-      const configs = effectiveMcpServers(settings, sandbox, this.settingsPatch());
       const byName = new Map<string, RouteCandidate>();
-      for (const config of configs.values()) {
+      for (const config of context.configs.values()) {
         byName.set(config.name, { nativeName: config.name, sandbox, config });
       }
       const live = liveServerRows?.get(sandbox.sandboxId);
       if (live && Array.isArray(live.servers)) {
         for (const raw of live.servers) {
-          if (!isObject(raw) || typeof raw.name !== "string") continue;
-          const existing = byName.get(raw.name) ?? { nativeName: raw.name, sandbox, config: configs.get(raw.name) };
+          if (!isObject(raw) || typeof raw.name !== "string" || !context.configs.has(raw.name)) continue;
+          const existing = byName.get(raw.name);
+          if (!existing) continue;
           existing.liveEntry = jsonClone(raw);
           if (typeof raw.icon === "string") existing.liveIcon = raw.icon;
-          byName.set(raw.name, existing);
         }
       }
       const cache = this.caches.get(sandbox.sandboxId);
       if (cache) {
         for (const name of cache.servers.keys()) {
-          const existing = byName.get(name) ?? { nativeName: name, sandbox, config: configs.get(name) };
-          const cached = this.cachedServerEntry(sandbox, name);
+          const existing = byName.get(name);
+          if (!existing) continue;
+          const cached = this.cachedServerEntry(sandbox, name, context);
           if (cached) existing.cachedEntry = cached;
-          const icon = this.cachedIcon(sandbox, name);
+          const icon = this.cachedIcon(sandbox, name, context);
           if (icon) existing.cachedIcon = icon;
-          byName.set(name, existing);
         }
         for (const [name, iconCache] of cache.icons) {
-          const existing = byName.get(name) ?? { nativeName: name, sandbox, config: configs.get(name) };
-          if (iconCache.configFingerprint === this.configFingerprint(sandbox, name)) existing.cachedIcon = iconCache.icon;
-          byName.set(name, existing);
+          const existing = byName.get(name);
+          if (!existing) continue;
+          if (iconCache.configFingerprint === this.configFingerprint(context.configs, name)) existing.cachedIcon = iconCache.icon;
         }
       }
-      for (const candidate of byName.values()) {
-        // A configless candidate exists only because a live/cached VM report proved that VM exposes it.
-        if (!candidate.config && !candidate.liveEntry && !candidate.cachedEntry) continue;
-        addCandidate(candidate);
-      }
+      for (const candidate of byName.values()) addCandidate(candidate);
     }
 
     const routes = new Map<string, ResolvedMcpRoute | null>();
     const exposed: ResolvedMcpRoute[] = [];
+    const members = new Map<string, ResolvedMcpRoute[]>();
     const preferCandidate = (a: ResolvedMcpRoute, b: ResolvedMcpRoute): ResolvedMcpRoute => {
-      if (a.live !== b.live) return a.live ? a : b;
+      if (a.statusRank !== b.statusRank) return a.statusRank > b.statusRank ? a : b;
       const aRunning = this.usableRunningSandbox(this.deps.getSandbox(a.sandboxId)) ? 1 : 0;
       const bRunning = this.usableRunningSandbox(this.deps.getSandbox(b.sandboxId)) ? 1 : 0;
       if (aRunning !== bRunning) return aRunning > bRunning ? a : b;
@@ -896,15 +851,16 @@ export class HubMcpGateway {
     for (const [nativeName, candidates] of [...candidatesByName.entries()].sort(([a], [b]) => a.localeCompare(b))) {
       const resolved = candidates.map((candidate) => {
         const entry = this.candidateStatus(candidate, gatewayEnabled);
-        const summary = typeof entry.summary === "string" ? entry.summary : candidate.config?.summary ?? "";
+        const summary = typeof entry.summary === "string" && entry.summary ? entry.summary : candidate.config?.summary ?? "";
         const transportType = candidate.config?.transport?.type;
-        const signInIdentity = entry.signIn === "signed-in" ? "signed-in" : null;
+        // Identity is configuration only. Runtime sign-in state deliberately plays no part here:
+        // otherwise one signed-in VM and one signed-out or sleeping VM would split one logical
+        // environment-level server into sandbox-qualified duplicates.
         const duplicateIdentity = stableStringify({
           config: candidate.config?.fingerprint ?? null,
           summary,
           transportType,
           enabled: candidate.config?.enabled ?? null,
-          signIn: signInIdentity,
         });
         return {
           exposedName: nativeName,
@@ -919,9 +875,42 @@ export class HubMcpGateway {
           icon: candidate.liveIcon ?? candidate.cachedIcon ?? (typeof entry.icon === "string" ? entry.icon : undefined),
           live: candidate.liveEntry !== undefined,
           duplicateIdentity,
+          statusRank: this.candidateStatusRank(candidate, entry),
         } as ResolvedMcpRoute;
       });
       resolvedGroups.push({ nativeName, resolved });
+    }
+
+    // Environment-level rows exist even when no VM is currently present; T3 builds the gateway
+    // list from settings, not from the set of running machines. A sandboxless route can be shown
+    // offline but can never receive a sign-in or call.
+    for (const config of context.configs.values()) {
+      if (candidatesByName.has(config.name)) continue;
+      const entry = this.offlineServerEntry(config, gatewayEnabled);
+      routes.set(config.name, {
+        exposedName: config.name,
+        nativeName: config.name,
+        sandboxId: "",
+        hubProjectId: "",
+        vmProjectId: "",
+        configFingerprint: config.fingerprint,
+        transport: config.transport,
+        summary: config.summary,
+        entry,
+        live: false,
+        duplicateIdentity: stableStringify({
+          config: config.fingerprint,
+          summary: config.summary,
+          transportType: config.transport?.type,
+          enabled: config.enabled,
+        }),
+        statusRank: 0,
+      });
+      const route = routes.get(config.name);
+      if (route) {
+        members.set(config.name, [route]);
+        exposed.push(route);
+      }
     }
 
     const usedAliases = new Set(candidatesByName.keys());
@@ -931,6 +920,7 @@ export class HubMcpGateway {
       if (!ambiguous) {
         const chosen = resolved.reduce((best, route) => preferCandidate(best, route));
         routes.set(nativeName, chosen);
+        members.set(nativeName, resolved);
         exposed.push(chosen);
         continue;
       }
@@ -945,6 +935,7 @@ export class HubMcpGateway {
         usedAliases.add(alias);
         const qualified = { ...route, exposedName: alias };
         routes.set(alias, qualified);
+        members.set(alias, [qualified]);
         exposed.push(qualified);
         if (!this.rememberedQualifiedAliases.has(alias) && this.rememberedQualifiedAliases.size >= 1024) {
           const oldest = this.rememberedQualifiedAliases.keys().next().value;
@@ -954,44 +945,46 @@ export class HubMcpGateway {
       }
     }
     exposed.sort((a, b) => a.exposedName.localeCompare(b.exposedName));
-    return { routes, exposed };
+    return { routes, exposed, members };
   }
 
   private async handleGatewayServers(ws: RpcFrameTarget, reqId: string | number, signal: AbortSignal): Promise<void> {
+    const context = this.serverConfigSnapshot();
     const rows = await this.fanoutUnary("mcpGateway.servers", {}, signal);
     const live = new Map<string, Obj>();
     for (const row of rows) {
       if (row.exit._tag !== "Success" || !isObject(row.exit.value)) continue;
-      this.cacheGatewayServers(row.bridge.sandbox, row.exit.value);
+      this.cacheGatewayServers(row.bridge.sandbox, row.exit.value, context);
       live.set(row.sandboxId, row.exit.value);
     }
     if (signal.aborted) return;
-    const snapshot = this.buildRouteSnapshot(live);
+    const snapshot = this.buildRouteSnapshot(live, context);
     const servers = snapshot.exposed.map((route) => {
       const entry = jsonClone(route.entry);
       entry.name = route.exposedName;
       if (route.icon) entry.icon = route.icon;
       return entry;
     });
-    const enabledSetting = this.deps.settings().mcpGatewayEnabled;
+    const enabledSetting = context.settings.mcpGatewayEnabled;
     const enabled =
       typeof enabledSetting === "boolean"
         ? enabledSetting
         : ([...live.values()].map((value) => value.enabled).find((value): value is boolean => typeof value === "boolean") ??
           [...this.caches.values()].some((cache) => cache.gatewayEnabled === true));
-    sendSuccess(ws, reqId, { enabled, servers });
+    this.deps.sendExitSuccess(ws, reqId, { enabled, servers });
   }
 
   private async handleGatewayServerIcons(ws: RpcFrameTarget, reqId: string | number, signal: AbortSignal): Promise<void> {
+    const context = this.serverConfigSnapshot();
     const rows = await this.fanoutUnary("mcpGateway.serverIcons", {}, signal);
     const liveIcons = new Map<string, Record<string, unknown>>();
     for (const row of rows) {
       if (row.exit._tag !== "Success" || !isObject(row.exit.value)) continue;
-      this.cacheGatewayIcons(row.bridge.sandbox, row.exit.value);
+      this.cacheGatewayIcons(row.bridge.sandbox, row.exit.value, context);
       if (isObject(row.exit.value.icons)) liveIcons.set(row.sandboxId, row.exit.value.icons);
     }
     if (signal.aborted) return;
-    const snapshot = this.buildRouteSnapshot();
+    const snapshot = this.buildRouteSnapshot(undefined, context);
     const icons: Record<string, string> = {};
     for (const route of snapshot.exposed) {
       const liveValue = liveIcons.get(route.sandboxId)?.[route.nativeName];
@@ -999,11 +992,12 @@ export class HubMcpGateway {
         icons[route.exposedName] = liveValue;
         continue;
       }
-      const cached = this.cachedIcon(this.deps.getSandbox(route.sandboxId)!, route.nativeName);
+      const sandbox = this.deps.getSandbox(route.sandboxId);
+      const cached = sandbox ? this.cachedIcon(sandbox, route.nativeName, context) : undefined;
       if (cached) icons[route.exposedName] = cached;
       else if (route.icon) icons[route.exposedName] = route.icon;
     }
-    sendSuccess(ws, reqId, { icons });
+    this.deps.sendExitSuccess(ws, reqId, { icons });
   }
 
   private signInError(server: string, detail: string): Record<string, unknown> {
@@ -1020,9 +1014,10 @@ export class HubMcpGateway {
     const obj = isObject(payload) ? payload : {};
     const server = typeof obj.server === "string" ? obj.server : null;
     if (!server) {
-      sendFailure(ws, reqId, `Missing key\n  at ["server"]`);
+      this.deps.sendExitFailure(ws, reqId, `Missing key\n  at ["server"]`);
       return;
     }
+    if (tag.endsWith(".start")) this.sweepExpiredPendingSignIns();
     if (tag === "provider.mcpSignIn.start" || tag === "provider.mcpSignIn.complete") {
       return this.handleProviderMcpSignIn(ws, reqId, tag, obj, server, signal);
     }
@@ -1037,7 +1032,7 @@ export class HubMcpGateway {
   }
 
   private sendSignInFailure(ws: RpcFrameTarget, reqId: string | number, server: string, detail: string): void {
-    sendFail(ws, reqId, this.signInError(server, detail));
+    this.deps.sendExitFail(ws, reqId, this.signInError(server, detail));
   }
 
   private passOrSignInError(
@@ -1047,11 +1042,33 @@ export class HubMcpGateway {
     server: string,
     fallback: string,
   ): void {
-    if (exit._tag === "Success" || failureHasTag(exit, ["ProviderMcpSignInError", "EnvironmentAuthorizationError"]) || !isTransportFailure(exit.cause)) {
-      sendExit(ws, reqId, exit);
+    if (exit._tag === "Success" || failureHasTag(exit, ["ProviderMcpSignInError", "EnvironmentAuthorizationError"]) || !this.deps.isHubTransportFailure(exit.cause)) {
+      this.deps.sendExit(ws, reqId, exit);
       return;
     }
     this.sendSignInFailure(ws, reqId, server, failureDetail(exit.cause, fallback));
+  }
+
+  private providerUnavailableDetail(threadId: string, owner: HubSandboxRecord | undefined): string {
+    const expired = this.deps.expiredThreadDetail(threadId);
+    if (expired) return expired;
+    if (!owner) return this.deps.threadGoneRpcDetail;
+    if (owner.parkedAt) return this.deps.parkedRpcDetail;
+    if (owner.phase === "sleeping" || this.deps.inFlightSleep(owner.sandboxId)) return this.deps.sleepingRpcDetail;
+    return this.deps.threadGoneRpcDetail;
+  }
+
+  private sendProviderUnavailable(
+    ws: RpcFrameTarget,
+    reqId: string | number,
+    tag: "provider.mcpSignIn.start" | "provider.mcpSignIn.complete",
+    obj: Obj,
+    server: string,
+    detail: string,
+  ): void {
+    const typed = this.deps.threadGoneError(tag, obj, detail);
+    if (typed) this.deps.sendExitFail(ws, reqId, typed);
+    else this.sendSignInFailure(ws, reqId, server, detail);
   }
 
   private async handleProviderMcpSignIn(
@@ -1064,20 +1081,20 @@ export class HubMcpGateway {
   ): Promise<void> {
     const threadId = typeof obj.threadId === "string" ? obj.threadId : null;
     if (!threadId) {
-      sendFailure(ws, reqId, `Missing key\n  at ["threadId"]`);
+      this.deps.sendExitFailure(ws, reqId, `Missing key\n  at ["threadId"]`);
       return;
     }
     if (typeof obj.providerThreadId !== "string") {
-      sendFailure(ws, reqId, `Missing key\n  at ["providerThreadId"]`);
+      this.deps.sendExitFailure(ws, reqId, `Missing key\n  at ["providerThreadId"]`);
       return;
     }
     if (tag === "provider.mcpSignIn.complete" && typeof obj.callbackUrl !== "string") {
-      sendFailure(ws, reqId, `Missing key\n  at ["callbackUrl"]`);
+      this.deps.sendExitFailure(ws, reqId, `Missing key\n  at ["callbackUrl"]`);
       return;
     }
     const owner = this.ownerForThread(threadId);
-    if (!owner || owner.parkedAt) {
-      this.sendSignInFailure(ws, reqId, server, `The Boat VM for this thread is not available for ${server}.`);
+    if (!owner || owner.parkedAt || (owner.phase === "sleeping" && !this.deps.inFlightWake(owner.sandboxId))) {
+      this.sendProviderUnavailable(ws, reqId, tag, obj, server, this.providerUnavailableDetail(threadId, owner));
       return;
     }
     let bridge: McpGatewayBridge;
@@ -1085,12 +1102,12 @@ export class HubMcpGateway {
       bridge = await this.prepareLiveSandbox(owner, signal);
     } catch (err) {
       if (err instanceof GatewayAbortError) throw err;
-      this.sendSignInFailure(ws, reqId, server, `The Boat VM for this thread is not running.`);
+      this.sendProviderUnavailable(ws, reqId, tag, obj, server, this.providerUnavailableDetail(threadId, this.deps.getSandbox(owner.sandboxId) ?? owner));
       return;
     }
     if (tag === "provider.mcpSignIn.complete") {
       const callbackUrl = typeof obj.callbackUrl === "string" ? obj.callbackUrl : "";
-      if (!this.validatePendingSignIn(ws, bridge, server, callbackUrl, "provider", threadId)) {
+      if (!this.validatePendingSignIn(ws, bridge, server, callbackUrl, "provider", { threadId, providerThreadId: obj.providerThreadId as string })) {
         this.sendSignInFailure(ws, reqId, server, `Start the sign-in to ${server} again.`);
         return;
       }
@@ -1108,7 +1125,7 @@ export class HubMcpGateway {
       typeof exit.value.authorizationUrl === "string" &&
       (this.bridgeCloseEpochs.get(owner.sandboxId) ?? 0) === closeEpoch
     ) {
-      this.recordPendingSignIn(ws, bridge, server, exit.value.authorizationUrl, "provider", threadId);
+      this.recordPendingSignIn(ws, bridge, server, exit.value.authorizationUrl, "provider", { threadId, providerThreadId: obj.providerThreadId as string });
     }
     this.passOrSignInError(ws, reqId, exit, server, `Couldn't start the sign-in to ${server}.`);
   }
@@ -1156,7 +1173,7 @@ export class HubMcpGateway {
   ): Promise<void> {
     if (tag === "mcpGateway.signIn.complete") {
       if (typeof obj.callbackUrl !== "string") {
-        sendFailure(ws, reqId, `Missing key\n  at ["callbackUrl"]`);
+        this.deps.sendExitFailure(ws, reqId, `Missing key\n  at ["callbackUrl"]`);
         return;
       }
       const clientId = typeof ws.data?.clientId === "string" ? ws.data.clientId : "";
@@ -1176,7 +1193,7 @@ export class HubMcpGateway {
       const attempt = candidates[0];
       const bridge = attempt.bridge;
       const callbackUrl = obj.callbackUrl as string;
-      if (!this.validatePendingSignIn(ws, bridge, attempt.nativeServer, callbackUrl, "gateway", undefined, server)) {
+      if (!this.validatePendingSignIn(ws, bridge, attempt.nativeServer, callbackUrl, "gateway", { requestedServer: server })) {
         this.sendSignInFailure(ws, reqId, server, `Start the sign-in to ${server} again.`);
         return;
       }
@@ -1186,8 +1203,9 @@ export class HubMcpGateway {
       return;
     }
 
-    if (tag === "mcpGateway.signOut" && typeof obj.removingFrom === "string") {
-      return this.handleGatewaySignOutRemoval(ws, reqId, obj, server, signal);
+    if (tag === "mcpGateway.signOut") {
+      if (typeof obj.removingFrom === "string") return this.handleGatewaySignOutRemoval(ws, reqId, obj, server, signal);
+      return this.handleGatewaySignOutEnvironment(ws, reqId, obj, server, signal);
     }
 
     const resolved = await this.resolveWakeableRoute(server, signal, tag === "mcpGateway.signIn.start");
@@ -1206,11 +1224,120 @@ export class HubMcpGateway {
       typeof exit.value.authorizationUrl === "string" &&
       (this.bridgeCloseEpochs.get(resolved.route.sandboxId) ?? 0) === closeEpoch
     ) {
-      this.recordPendingSignIn(ws, resolved.bridge, resolved.route.nativeName, exit.value.authorizationUrl, "gateway", undefined, server);
+      this.recordPendingSignIn(ws, resolved.bridge, resolved.route.nativeName, exit.value.authorizationUrl, "gateway", { requestedServer: server });
     }
-    this.passOrSignInError(ws, reqId, exit, server, tag === "mcpGateway.signOut" ? `Couldn't sign ${server} out.` : `Couldn't start the sign-in to ${server}.`);
+    this.passOrSignInError(ws, reqId, exit, server, `Couldn't start the sign-in to ${server}.`);
   }
 
+  private async forwardSignOutRequests(
+    ws: RpcFrameTarget,
+    reqId: string | number,
+    server: string,
+    requests: Array<{ bridge: McpGatewayBridge; payload: unknown }>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const results = await Promise.all(
+      requests.map(async ({ bridge, payload }) => ({
+        exit: await bridge.callUnary("mcpGateway.signOut", payload, CALL_TIMEOUT_MS, signal).catch(
+          (err): TerminalRpcExit => ({ _tag: "Failure", cause: this.deps.hubDefectCause(err instanceof Error ? err.message : String(err)) }),
+        ),
+      })),
+    );
+    if (signal.aborted) return;
+    const successes = results.map((result) => result.exit).filter((exit) => exit._tag === "Success");
+    const failures = results.map((result) => result.exit).filter((exit) => exit._tag === "Failure");
+    const firstNonTransportFailure = failures.find((exit) => !this.deps.isHubTransportFailure(exit.cause));
+    if (firstNonTransportFailure) {
+      this.passOrSignInError(ws, reqId, firstNonTransportFailure, server, `Couldn't sign ${server} out.`);
+      return;
+    }
+    if (successes.length > 0) {
+      this.deps.sendExit(ws, reqId, successes[0]);
+      return;
+    }
+    if (failures.length > 0) {
+      this.passOrSignInError(ws, reqId, failures[0], server, `Couldn't sign ${server} out.`);
+      return;
+    }
+    this.deps.sendExitSuccess(ws, reqId, null);
+  }
+
+  /**
+   * Environment-level sign-out. A unified environment server is signed out on every connected
+   * running VM that holds it; with no running owner it may wake one idle-sleeping owner. Parked
+   * VMs are never woken, and with no usable owner sign-out is idempotently successful so server
+   * removal is not blocked by absent compute.
+   */
+  private async handleGatewaySignOutEnvironment(
+    ws: RpcFrameTarget,
+    reqId: string | number,
+    obj: Obj,
+    server: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const context = this.serverConfigSnapshot();
+    const snapshot = this.buildRouteSnapshot(undefined, context);
+    const resolution = snapshot.routes.get(server);
+    if (resolution === undefined) {
+      if (context.configs.has(server) && this.nonDestroyedSandboxes().length === 0) {
+        this.deps.sendExitSuccess(ws, reqId, null);
+        return;
+      }
+      this.sendSignInFailure(ws, reqId, server, `${server} isn't one of this environment's servers.`);
+      return;
+    }
+    if (resolution === null) {
+      this.sendSignInFailure(ws, reqId, server, `${server} is ambiguous across Boat VMs; use its qualified server name.`);
+      return;
+    }
+
+    const members = snapshot.members.get(resolution.exposedName) ?? [resolution];
+    const bySandbox = new Map<string, ResolvedMcpRoute>();
+    for (const route of members) {
+      if (!bySandbox.has(route.sandboxId)) bySandbox.set(route.sandboxId, route);
+    }
+    const connected: Array<{ bridge: McpGatewayBridge; payload: unknown }> = [];
+    for (const route of bySandbox.values()) {
+      const sandbox = this.deps.getSandbox(route.sandboxId);
+      if (!this.usableRunningSandbox(sandbox)) continue;
+      const bridge = this.deps.bridgeForSandbox(route.sandboxId);
+      if (!bridge?.isOpen()) continue;
+      connected.push({ bridge, payload: { ...obj, server: route.nativeName } });
+    }
+    if (connected.length > 0) {
+      await this.forwardSignOutRequests(ws, reqId, server, connected, signal);
+      return;
+    }
+
+    const wakeable = [...bySandbox.values()]
+      .map((route) => ({ route, sandbox: this.deps.getSandbox(route.sandboxId) }))
+      .filter((entry): entry is { route: ResolvedMcpRoute; sandbox: HubSandboxRecord } =>
+        !!entry.sandbox && !entry.sandbox.parkedAt && !this.deps.isDestroying(entry.sandbox.sandboxId),
+      )
+      .sort((a, b) => a.sandbox.sandboxId.localeCompare(b.sandbox.sandboxId));
+    if (wakeable.length === 0) {
+      // Zero running VMs, destroyed VMs, and parked-only owners are all a clean no-op for removal.
+      this.deps.sendExitSuccess(ws, reqId, null);
+      return;
+    }
+
+    const target = wakeable[0];
+    let bridge: McpGatewayBridge;
+    try {
+      bridge = await this.prepareWakeableSandbox(target.sandbox, signal);
+    } catch (err) {
+      if (err instanceof GatewayAbortError) throw err;
+      this.sendSignInFailure(ws, reqId, server, `The Boat VM for ${server} is not available.`);
+      return;
+    }
+    await this.forwardSignOutRequests(ws, reqId, server, [{ bridge, payload: { ...obj, server: target.route.nativeName } }], signal);
+  }
+
+  /**
+   * Project-scoped removal forwarding. `removingFrom` arrives as a Hub project id and is rewritten
+   * per VM. This path never wakes a VM: when the project has no connected running VM, the removal
+   * itself is enough and sign-out is a successful no-op.
+   */
   private async handleGatewaySignOutRemoval(
     ws: RpcFrameTarget,
     reqId: string | number,
@@ -1219,65 +1346,34 @@ export class HubMcpGateway {
     signal: AbortSignal,
   ): Promise<void> {
     const projectId = obj.removingFrom as string;
-    let candidates = this.deps.sandboxesForProjectId(projectId).filter((sb) => !this.deps.isDestroying(sb.sandboxId));
-    const explicit = this.resolveRoute(server);
-    if (explicit === null) {
-      this.sendSignInFailure(ws, reqId, server, `${server} is ambiguous across Boat VMs; use its qualified server name.`);
-      return;
-    }
-    let route: ResolvedMcpRoute | undefined;
-    if (explicit && explicit.exposedName !== explicit.nativeName) {
-      if (explicit.hubProjectId !== projectId) {
+    const candidates = this.deps.sandboxesForProjectId(projectId).filter((sb) => !this.deps.isDestroying(sb.sandboxId));
+    const resolution = this.resolveRoute(server);
+    let nativeServer = server;
+    if (resolution && resolution.exposedName !== resolution.nativeName) {
+      if (resolution.hubProjectId !== projectId) {
         this.sendSignInFailure(ws, reqId, server, `${server} does not belong to that project's Boat VM.`);
         return;
       }
-      route = explicit;
-      candidates = candidates.filter((sb) => sb.sandboxId === explicit.sandboxId);
-    } else {
-      const withServer = candidates.filter((sb) => {
-        const configs = this.effectiveConfigs(sb);
-        return configs.has(server);
-      });
-      if (withServer.length > 0) candidates = withServer;
-      if (candidates.length !== 1) {
-        this.sendSignInFailure(ws, reqId, server, `${server} is ambiguous across Boat VMs for that project.`);
-        return;
-      }
-      const sb = candidates[0];
-      route = {
-        exposedName: server,
-        nativeName: server,
-        sandboxId: sb.sandboxId,
-        hubProjectId: sb.hubProjectId,
-        vmProjectId: sb.vmProjectId,
-        configFingerprint: this.configFingerprint(sb, server),
-        transport: this.effectiveConfigs(sb).get(server)?.transport,
-        summary: this.effectiveConfigs(sb).get(server)?.summary ?? "",
-        entry: {},
-        duplicateIdentity: "",
-        live: false,
-      };
+      nativeServer = resolution.nativeName;
     }
-    const sandbox = this.deps.getSandbox(route.sandboxId);
-    if (!sandbox || sandbox.parkedAt) {
-      this.sendSignInFailure(ws, reqId, server, `The Boat VM for ${server} is not available.`);
+
+    const requests = candidates.flatMap((sandbox) => {
+      if (!this.usableRunningSandbox(sandbox)) return [];
+      const bridge = this.deps.bridgeForSandbox(sandbox.sandboxId);
+      if (!bridge?.isOpen()) return [];
+      return [{ bridge, payload: { ...obj, server: nativeServer, removingFrom: sandbox.vmProjectId } }];
+    });
+    if (requests.length === 0) {
+      this.deps.sendExitSuccess(ws, reqId, null);
       return;
     }
-    let bridge: McpGatewayBridge;
-    try {
-      bridge = await this.prepareWakeableSandbox(sandbox, signal);
-    } catch (err) {
-      if (err instanceof GatewayAbortError) throw err;
-      this.sendSignInFailure(ws, reqId, server, `The Boat VM for ${server} is not available.`);
-      return;
+    await this.forwardSignOutRequests(ws, reqId, server, requests, signal);
+  }
+
+  private sweepExpiredPendingSignIns(now = Date.now()): void {
+    for (const [key, attempt] of this.pendingSignIns) {
+      if (attempt.expiresAt <= now) this.pendingSignIns.delete(key);
     }
-    const forward = {
-      ...obj,
-      server: route.nativeName,
-      removingFrom: route.vmProjectId,
-    };
-    const exit = await bridge.callUnary("mcpGateway.signOut", forward, CALL_TIMEOUT_MS, signal);
-    if (!signal.aborted) this.passOrSignInError(ws, reqId, exit, server, `Couldn't sign ${server} out.`);
   }
 
   private recordPendingSignIn(
@@ -1286,9 +1382,9 @@ export class HubMcpGateway {
     nativeServer: string,
     authorizationUrl: string,
     kind: "provider" | "gateway",
-    threadId?: string,
-    requestedServer = nativeServer,
+    options: { threadId?: string; providerThreadId?: string; requestedServer?: string } = {},
   ): void {
+    const requestedServer = options.requestedServer ?? nativeServer;
     const clientId = typeof ws.data?.clientId === "string" ? ws.data.clientId : "";
     for (const [key, attempt] of this.pendingSignIns) {
       if (
@@ -1296,7 +1392,7 @@ export class HubMcpGateway {
         attempt.sandboxId === bridge.sandbox.sandboxId &&
         attempt.nativeServer === nativeServer &&
         attempt.kind === kind &&
-        (kind === "gateway" || attempt.threadId === threadId)
+        (kind === "gateway" || (attempt.threadId === options.threadId && attempt.providerThreadId === options.providerThreadId))
       ) {
         this.pendingSignIns.delete(key);
       }
@@ -1310,7 +1406,8 @@ export class HubMcpGateway {
       sandboxId: bridge.sandbox.sandboxId,
       nativeServer,
       requestedServer,
-      threadId,
+      threadId: options.threadId,
+      providerThreadId: options.providerThreadId,
       stateHash: oauthStateHash(authorizationUrl),
       createdAt: now,
       expiresAt: now + SIGN_IN_ATTEMPT_TTL_MS,
@@ -1323,9 +1420,9 @@ export class HubMcpGateway {
     nativeServer: string,
     callbackUrl: string,
     kind: "provider" | "gateway",
-    threadId?: string,
-    requestedServer = nativeServer,
+    options: { threadId?: string; providerThreadId?: string; requestedServer?: string } = {},
   ): boolean {
+    const requestedServer = options.requestedServer ?? nativeServer;
     const clientId = typeof ws.data?.clientId === "string" ? ws.data.clientId : "";
     const candidates = [...this.pendingSignIns.entries()].filter(
       ([, attempt]) =>
@@ -1335,7 +1432,7 @@ export class HubMcpGateway {
         attempt.sandboxId === bridge.sandbox.sandboxId &&
         attempt.nativeServer === nativeServer &&
         (attempt.requestedServer === requestedServer || requestedServer === attempt.nativeServer) &&
-        (kind === "gateway" || attempt.threadId === threadId),
+        (kind === "gateway" || (attempt.threadId === options.threadId && attempt.providerThreadId === options.providerThreadId)),
     );
     if (candidates.length !== 1) return false;
     candidates.sort((a, b) => b[1].createdAt - a[1].createdAt);
@@ -1364,32 +1461,22 @@ export class HubMcpGateway {
   }
 
   /**
-   * Rewrites qualified MCP aliases in a settings patch back to the native server name of their
-   * owning VM. A `storedAs.server` reference is translated only when it points at the same VM;
-   * a cross-VM reference is removed rather than making one VM copy another VM's secret slot.
+   * Resolves only aliases the Hub actually exposed (now or earlier in this process). A user-created
+   * server whose legitimate name contains `--...` is never reinterpreted as an alias merely because
+   * its suffix looks like a sandbox id. Remembered aliases die with their sandbox.
    */
   private resolveQualifiedAlias(name: string, snapshot: RouteSnapshot): { nativeName: string; sandboxId: string } | undefined {
     const route = snapshot.routes.get(name);
     if (route && route.exposedName !== route.nativeName) return { nativeName: route.nativeName, sandboxId: route.sandboxId };
     if (route) return undefined;
     const remembered = this.rememberedQualifiedAliases.get(name);
-    if (remembered) return remembered;
-
-    // Raw aliases embed their sandbox id. Resolve those even after a collision disappeared, without
-    // treating every legitimate server name containing `--` as an alias.
-    for (const sandbox of [...this.nonDestroyedSandboxes()].sort((a, b) => b.sandboxId.length - a.sandboxId.length)) {
-      const suffix = `--${sandbox.sandboxId}`;
-      if (!name.endsWith(suffix) || name.length <= suffix.length) continue;
-      const nativeName = name.slice(0, -suffix.length);
-      if (qualifiedMcpServerAlias(nativeName, sandbox.sandboxId) === name) return { nativeName, sandboxId: sandbox.sandboxId };
+    if (!remembered) return undefined;
+    const sandbox = this.deps.getSandbox(remembered.sandboxId);
+    if (!sandbox || sandbox.phase === "destroying" || this.deps.isDestroying(remembered.sandboxId)) {
+      this.rememberedQualifiedAliases.delete(name);
+      return undefined;
     }
-    // Invalid or overflowing raw aliases are hashes; recompute collision-zero aliases for configured servers.
-    for (const sandbox of this.nonDestroyedSandboxes()) {
-      for (const config of this.effectiveConfigs(sandbox).values()) {
-        if (qualifiedMcpServerAlias(config.name, sandbox.sandboxId) === name) return { nativeName: config.name, sandboxId: sandbox.sandboxId };
-      }
-    }
-    return undefined;
+    return remembered;
   }
 
   translateSettingsUpdateAliases(input: SettingsUpdateInput): SettingsUpdateInput {
@@ -1397,7 +1484,7 @@ export class HubMcpGateway {
     let changed = false;
     const patch: Obj = { ...input.patch };
 
-    const rewriteStoredAsInServer = (server: unknown, ownerSandboxId: string): unknown => {
+    const rewriteStoredAsInServer = (server: unknown, ownerSandboxId?: string): unknown => {
       if (!isObject(server) || !isObject(server.transport)) return server;
       let serverChanged = false;
       const rewriteVariable = (variable: unknown): unknown => {
@@ -1406,7 +1493,7 @@ export class HubMcpGateway {
         const target = this.resolveQualifiedAlias(ref, snapshot);
         if (!target) return variable;
         serverChanged = true;
-        if (target.sandboxId !== ownerSandboxId) {
+        if (ownerSandboxId !== undefined && target.sandboxId !== ownerSandboxId) {
           const { storedAs: _storedAs, ...rest } = variable;
           return rest;
         }
@@ -1424,13 +1511,27 @@ export class HubMcpGateway {
     const rewriteMap = (rawMap: unknown): unknown => {
       if (!isObject(rawMap)) return rawMap;
       let mapChanged = false;
-      const out: Obj = {};
-      for (const [name, server] of Object.entries(rawMap)) {
+      const rewrittenEntries = Object.entries(rawMap).map(([name, server]) => {
         const qualified = this.resolveQualifiedAlias(name, snapshot);
-        const nativeName = qualified?.nativeName ?? name;
-        const rewritten = qualified ? rewriteStoredAsInServer(server, qualified.sandboxId) : server;
+        const targetName = qualified?.nativeName ?? name;
+        // Qualified keys are owned by one VM, so cross-VM storedAs references are removed. Native
+        // keys are environment-level: translating a known alias there is safe because every VM
+        // interprets the resulting native secret slot locally.
+        const rewritten = rewriteStoredAsInServer(server, qualified?.sandboxId);
         if (qualified || rewritten !== server) mapChanged = true;
-        out[nativeName] = rewritten;
+        return { name, server: rewritten, targetName, qualified: qualified !== undefined };
+      });
+      const targetCounts = new Map<string, number>();
+      for (const entry of rewrittenEntries) targetCounts.set(entry.targetName, (targetCounts.get(entry.targetName) ?? 0) + 1);
+
+      const out: Obj = {};
+      for (const entry of rewrittenEntries) {
+        // Never lose a patch key because two inputs normalize to the same native name. In that
+        // collision the alias form is left untouched; the next settings snapshot can reconcile it
+        // without data loss instead of one entry silently overwriting the other.
+        const outputName = (targetCounts.get(entry.targetName) ?? 0) > 1 ? entry.name : entry.targetName;
+        if (outputName !== entry.name) mapChanged = true;
+        out[outputName] = entry.server;
       }
       if (mapChanged) changed = true;
       return mapChanged ? out : rawMap;
@@ -1452,14 +1553,4 @@ export class HubMcpGateway {
     }
     return changed ? { ...input, patch } : input;
   }
-}
-
-function rewriteProjectIdValue(value: unknown, fromId: string, toId: string): unknown {
-  if (!fromId || !toId || fromId === toId) return value;
-  if (typeof value === "string") return value === fromId ? toId : value;
-  if (Array.isArray(value)) return value.map((item) => rewriteProjectIdValue(item, fromId, toId));
-  if (isObject(value)) {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, rewriteProjectIdValue(item, fromId, toId)]));
-  }
-  return value;
 }

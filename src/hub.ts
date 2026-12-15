@@ -1517,6 +1517,13 @@ export class HubServer {
     this.readStore = new ThreadReadStore(config.stateDir);
     this.stagedStore = new HubStagedAttachmentStore(config.stateDir);
     this.usageStore = new UsageHarvestStore(config.stateDir);
+    const wakeSandboxForRpc = async (sandboxId: string): Promise<HubSandboxRecord> => {
+      await this.inFlightSleeps.get(sandboxId)?.catch(() => {});
+      const current = this.state.getHubSandbox(sandboxId);
+      if (!current) throw new Error(THREAD_VM_GONE_DETAIL);
+      if (current.parkedAt) throw new Error(PARKED_RPC_DETAIL);
+      return this.wakeHubSandbox(sandboxId);
+    };
     this.terminals = new HubTerminalManager({
       state,
       getSandbox: (sandboxId) => this.state.getHubSandbox(sandboxId),
@@ -1532,13 +1539,7 @@ export class HubServer {
         }
         return this.resolveSandboxForThread(threadId);
       },
-      wakeSandbox: async (sandboxId) => {
-        await this.inFlightSleeps.get(sandboxId)?.catch(() => {});
-        const current = this.state.getHubSandbox(sandboxId);
-        if (!current) throw new Error(THREAD_VM_GONE_DETAIL);
-        if (current.parkedAt) throw new Error(PARKED_RPC_DETAIL);
-        return this.wakeHubSandbox(sandboxId);
-      },
+      wakeSandbox: wakeSandboxForRpc,
       selectDraftSandbox: (threadId, payload) => this.selectTerminalDraftSandbox(threadId, payload),
       ensureBridgeOpen: (sandbox) => this.ensureBridgeOpen(sandbox),
       bridgeForSandbox: (sandboxId) => this.bridges.get(sandboxId),
@@ -1556,35 +1557,28 @@ export class HubServer {
       isDestroying: (sandboxId) => this.destroyingSandboxes.has(sandboxId),
       inFlightWake: (sandboxId) => this.inFlightWakes.get(sandboxId),
       inFlightSleep: (sandboxId) => this.inFlightSleeps.get(sandboxId),
-      wakeSandbox: async (sandboxId) => {
-        await this.inFlightSleeps.get(sandboxId)?.catch(() => {});
-        const current = this.state.getHubSandbox(sandboxId);
-        if (!current) throw new Error(THREAD_VM_GONE_DETAIL);
-        if (current.parkedAt) throw new Error(PARKED_RPC_DETAIL);
-        return this.wakeHubSandbox(sandboxId);
-      },
+      wakeSandbox: wakeSandboxForRpc,
       ensureBridgeOpen: (sandbox, timeoutMs) => this.ensureBridgeOpen(sandbox, timeoutMs),
       bridgeForSandbox: (sandboxId) => this.bridges.get(sandboxId),
       sandboxesForProjectId: (hubProjectId) =>
         this.state.listHubSandboxes().filter((sandbox) => sandbox.hubProjectId === hubProjectId),
-      sandboxesForCwd: (cwd) => {
-        const matches = new Map<string, HubSandboxRecord>();
-        for (const [worktree, sandboxId] of this.worktreeToSandbox) {
-          if (worktree !== "" && (cwd === worktree || cwd.startsWith(`${worktree}/`))) {
-            const sandbox = this.state.getHubSandbox(sandboxId);
-            if (sandbox) matches.set(sandboxId, sandbox);
-          }
-        }
-        const projectKey = this.projectKeyFromWorkdir(cwd);
-        if (projectKey) {
-          for (const sandbox of this.state.listHubSandboxes()) {
-            if (sandbox.project === projectKey) matches.set(sandbox.sandboxId, sandbox);
-          }
-        }
-        return [...matches.values()];
-      },
       settings: () => this.buildHubServerConfig().settings as Record<string, unknown>,
       settingsPatch: () => this.state.getHub()?.settingsOverlay?.patch ?? {},
+      expiredThreadDetail: (threadId) => {
+        const expired = this.expiredThread(threadId);
+        return expired ? expiredNoticeFor(expired, this.parkedTtlMs) : undefined;
+      },
+      parkedRpcDetail: PARKED_RPC_DETAIL,
+      sleepingRpcDetail: SLEEPING_RPC_DETAIL,
+      threadGoneRpcDetail: THREAD_VM_GONE_DETAIL,
+      threadGoneError,
+      hubDefectCause,
+      isHubTransportFailure,
+      rewriteProjectIds,
+      sendExit: (socket, requestId, exit) => sendRpcFrame(socket, { _tag: "Exit", requestId, exit }),
+      sendExitSuccess: (socket, requestId, value) => sendRpcExitSuccess(socket, requestId, value),
+      sendExitFail: (socket, requestId, error) => sendRpcExitFail(socket, requestId, error),
+      sendExitFailure: (socket, requestId, message) => sendRpcExitFailure(socket, requestId, message),
     });
     this.mcp = new HubMcpHandler(
       config,

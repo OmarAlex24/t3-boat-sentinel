@@ -127,18 +127,31 @@ function sandboxRecord(
 class FakeSocket {
   readonly data: {
     clientId: string;
-    frameParts: false;
+    frameParts: boolean;
     localStreams: Map<string, unknown>;
     upstreamRequests: Map<string, { sandboxId: string; upReqId: string }>;
   };
   readonly frames: Array<Record<string, unknown>> = [];
+  readonly rawSends: Array<{ data: string; compress?: boolean }> = [];
+  private framePartBuffer = "";
 
   constructor(readonly clientId = "client-1") {
     this.data = { clientId, frameParts: false, localStreams: new Map(), upstreamRequests: new Map() };
   }
 
-  sendText(data: string): void {
-    this.frames.push(JSON.parse(data) as Record<string, unknown>);
+  sendText(data: string, compress?: boolean): void {
+    this.rawSends.push({ data, compress });
+    let encoded = data;
+    if (this.data.frameParts) {
+      if (data.startsWith("\u001e")) {
+        this.framePartBuffer += data.slice(1);
+        return;
+      }
+      encoded = this.framePartBuffer + data;
+      this.framePartBuffer = "";
+      if (encoded === "") return;
+    }
+    this.frames.push(JSON.parse(encoded) as Record<string, unknown>);
   }
 
   exits(requestId: string | number): Array<Record<string, unknown>> {
@@ -335,21 +348,50 @@ function httpServer(url: string): Record<string, unknown> {
 function seedDuplicateGatewayServers(h: ReturnType<typeof makeHubHarness>) {
   h.seedSettings({
     mcpGatewayEnabled: true,
-    mcpServers: {},
+    mcpServers: {
+      github: httpServer("https://one.example/mcp"),
+      local: { enabled: true, transport: { type: "stdio", command: "one-local", args: [], env: [] } },
+    },
     projectSettingsOverrides: {
       "hub-project-1": {
         mcpServers: {
-          github: httpServer("https://one.example/mcp"),
-          local: { enabled: true, transport: { type: "stdio", command: "one-local", args: [], env: [] } },
-        },
-      },
-      "hub-project-2": {
-        mcpServers: {
-          github: httpServer("https://two.example/mcp"),
+          "project-only": httpServer("https://project-only.example/mcp"),
         },
       },
     },
   });
+}
+
+interface GatewayTestInternals {
+  rememberedQualifiedAliases: Map<string, { nativeName: string; sandboxId: string }>;
+  bridgeCloseEpochs: Map<string, number>;
+  pendingSignIns: Map<string, { expiresAt: number }>;
+  serverConfigSnapshot(): {
+    settings: Record<string, unknown>;
+    overlayPatch: Record<string, unknown>;
+    configs: Map<string, unknown>;
+  };
+  cacheGatewayServers(sandbox: HubSandboxRecord, value: unknown, context: unknown): void;
+}
+
+function gatewayInternals(h: ReturnType<typeof makeHubHarness>): GatewayTestInternals {
+  return h.internals.mcpGateway as unknown as GatewayTestInternals;
+}
+
+function seedCachedGatewayServer(
+  h: ReturnType<typeof makeHubHarness>,
+  sandbox: HubSandboxRecord,
+  name: string,
+  summary: string,
+  signIn = "signed-out",
+  icon?: string,
+): void {
+  const gateway = gatewayInternals(h);
+  gateway.cacheGatewayServers(
+    sandbox,
+    { enabled: true, servers: [{ name, summary, signIn, ...(icon ? { icon } : {}) }] },
+    gateway.serverConfigSnapshot(),
+  );
 }
 
 describe("qualified MCP server aliases", () => {
@@ -365,7 +407,7 @@ describe("qualified MCP server aliases", () => {
 });
 
 describe("Hub MCP gateway mcpApps routing", () => {
-  test("toolInfo/readResource/callTool never wake sleeping or parked VMs and missing or expired threads are not apps", async () => {
+  test("toolInfo/readResource/callTool never wake sleeping or parked VMs, missing threads are not apps, and expired threads are stopped", async () => {
     const h = makeHubHarness();
     const sleeping = h.addSandbox("sb-1", "sleeping");
     h.assignThread("thread-sleeping", sleeping);
@@ -379,7 +421,7 @@ describe("Hub MCP gateway mcpApps routing", () => {
       ["thread-sleeping", "session-stopped"],
       ["thread-parked", "session-stopped"],
       ["thread-missing", "not-an-app"],
-      ["thread-expired", "not-an-app"],
+      ["thread-expired", "session-stopped"],
     ] as const) {
       for (const tag of ["mcpApps.toolInfo", "mcpApps.readResource", "mcpApps.callTool"]) {
         const id = `app-${++seq}`;
@@ -673,17 +715,13 @@ describe("Hub MCP gateway server merge", () => {
         providerInstances: {},
         updatedAt: new Date().toISOString(),
         patch: {
-          projectSettingsOverrides: {
-            "hub-project-1": {
-              mcpServers: {
-                github: {
-                  enabled: true,
-                  transport: {
-                    type: "http",
-                    url: "https://one.example/mcp",
-                    headers: [{ name: "Authorization", value: "first-secret", sensitive: true }],
-                  },
-                },
+          mcpServers: {
+            github: {
+              enabled: true,
+              transport: {
+                type: "http",
+                url: "https://one.example/mcp",
+                headers: [{ name: "Authorization", value: "first-secret", sensitive: true }],
               },
             },
           },
@@ -693,61 +731,62 @@ describe("Hub MCP gateway server merge", () => {
     h.request(ws, "servers-secret-changed", "mcpGateway.servers", {});
     const secretChanged = await exitFor(ws, "servers-secret-changed");
     const secretChangedServers = (secretChanged.value as { servers: Array<Record<string, unknown>> }).servers;
-    expect(secretChangedServers.find((server) => server.name === alias1)).toMatchObject({ signIn: "unreachable" });
-    expect(secretChangedServers.find((server) => server.name === alias1)).not.toHaveProperty("icon");
-    expect(secretChangedServers.find((server) => server.name === alias2)).toMatchObject({ signIn: "signed-out", icon: "icon-two" });
+    expect(secretChangedServers.map((server) => server.name)).toEqual(["github", "local"]);
+    expect(secretChangedServers.find((server) => server.name === "github")).toMatchObject({ signIn: "unreachable" });
+    expect(secretChangedServers.find((server) => server.name === "github")).not.toHaveProperty("icon");
 
     h.state.updateHub((hubState) => {
       hubState.settingsOverlay = null;
     });
     h.seedSettings({
       mcpGatewayEnabled: true,
-      mcpServers: {},
-      projectSettingsOverrides: {
-        "hub-project-1": {
-          mcpServers: {
-            github: httpServer("https://changed.example/mcp"),
-            local: { enabled: true, transport: { type: "stdio", command: "one-local", args: [], env: [] } },
-          },
-        },
-        "hub-project-2": {
-          mcpServers: { github: httpServer("https://two.example/mcp") },
-        },
+      mcpServers: {
+        github: httpServer("https://changed.example/mcp"),
+        local: { enabled: true, transport: { type: "stdio", command: "one-local", args: [], env: [] } },
       },
+      projectSettingsOverrides: {},
     });
     h.request(ws, "servers-changed", "mcpGateway.servers", {});
     const changed = await exitFor(ws, "servers-changed");
     const changedServers = (changed.value as { servers: Array<Record<string, unknown>> }).servers;
-    expect(changedServers.find((server) => server.name === alias1)).toMatchObject({
+    expect(changedServers.find((server) => server.name === "github")).toMatchObject({
       summary: "https://changed.example/mcp",
       signIn: "unreachable",
     });
-    expect(changedServers.find((server) => server.name === alias1)).not.toHaveProperty("icon");
-    expect(changedServers.find((server) => server.name === alias2)).toMatchObject({ signIn: "signed-out", icon: "icon-two" });
+    expect(changedServers.find((server) => server.name === "github")).not.toHaveProperty("icon");
   });
-  test("a partial project override keeps the base transport and only overrides enabled", async () => {
+  test("projectSettingsOverrides are never listed or used to disable environment-level gateway rows", async () => {
     const h = makeHubHarness();
     h.seedSettings({
       mcpGatewayEnabled: true,
       mcpServers: { github: httpServer("https://global.example/mcp") },
       projectSettingsOverrides: {
-        "hub-project-1": { mcpServers: { github: { enabled: false } } },
+        "hub-project-1": {
+          mcpServers: {
+            github: { enabled: false },
+            "project-only": httpServer("https://project-only.example/mcp"),
+          },
+        },
       },
     });
-    h.addSandbox("sb-1", "sleeping", "hub-project-1", "vm-project-1");
+    const sb = h.addSandbox("sb-1", "sleeping", "hub-project-1", "vm-project-1");
+    seedCachedGatewayServer(h, sb, "project-only", "https://project-only.example/mcp", "signed-in", "project-icon");
     const ws = h.socket();
 
-    h.request(ws, "servers-partial-override", "mcpGateway.servers", {});
-    const exit = await exitFor(ws, "servers-partial-override");
+    h.request(ws, "servers-project-overrides", "mcpGateway.servers", {});
+    const exit = await exitFor(ws, "servers-project-overrides");
     const servers = (exit.value as { servers: Array<Record<string, unknown>> }).servers;
     expect(servers).toEqual([
       {
         name: "github",
         summary: "https://global.example/mcp",
-        unavailable: "turned-off",
         signIn: "unreachable",
       },
     ]);
+
+    h.request(ws, "icons-project-overrides", "mcpGateway.serverIcons", {});
+    const icons = await exitFor(ws, "icons-project-overrides");
+    expect((icons.value as { icons: Record<string, string> }).icons).toEqual({});
   });
 });
 
@@ -756,14 +795,15 @@ describe("Hub MCP gateway alias collisions", () => {
     const h = makeHubHarness();
     h.seedSettings({
       mcpGatewayEnabled: true,
-      mcpServers: { "x--sb-1": httpServer("https://native.example/mcp") },
-      projectSettingsOverrides: {
-        "hub-project-1": { mcpServers: { x: httpServer("https://one.example/mcp") } },
-        "hub-project-2": { mcpServers: { x: httpServer("https://two.example/mcp") } },
+      mcpServers: {
+        x: httpServer("https://base.example/mcp"),
+        "x--sb-1": httpServer("https://native.example/mcp"),
       },
     });
-    h.addSandbox("sb-1", "sleeping", "hub-project-1", "vm-project-1");
-    h.addSandbox("sb-2", "sleeping", "hub-project-2", "vm-project-2");
+    const sb1 = h.addSandbox("sb-1", "sleeping", "hub-project-1", "vm-project-1");
+    const sb2 = h.addSandbox("sb-2", "sleeping", "hub-project-2", "vm-project-2");
+    seedCachedGatewayServer(h, sb1, "x", "https://one.example/mcp");
+    seedCachedGatewayServer(h, sb2, "x", "https://two.example/mcp");
     const snapshot = h.internals.mcpGateway.routeSnapshot();
     expect(snapshot.routes.get("x")).toBeNull();
     expect(snapshot.routes.get("x--sb-1")?.nativeName).toBe("x--sb-1");
@@ -780,6 +820,8 @@ describe("Hub MCP gateway OAuth binding", () => {
     seedDuplicateGatewayServers(h);
     const sb1 = h.addSandbox("sb-1", "sleeping", "hub-project-1", "vm-project-1");
     const sb2 = h.addSandbox("sb-2", "running", "hub-project-2", "vm-project-2");
+    seedCachedGatewayServer(h, sb1, "github", "https://one.example/mcp", "signed-out", "icon-one");
+    seedCachedGatewayServer(h, sb2, "github", "https://two.example/mcp", "signed-out", "icon-two");
     const starts: unknown[] = [];
     const completes: unknown[] = [];
     const bridge1 = h.addBridge(sb1, (tag, payload) => {
@@ -930,7 +972,11 @@ describe("Hub MCP gateway OAuth binding", () => {
       server: "github",
     });
     const sleeping = await exitFor(ws, "provider-sleeping");
-    expect(failError(sleeping)).toMatchObject({ _tag: "ProviderMcpSignInError", server: "github" });
+    expect(failError(sleeping)).toEqual({
+      _tag: "ProviderMcpSignInError",
+      server: "github",
+      detail: "This chat's VM is asleep, so it cannot answer this. Send a message to wake it.",
+    });
     expect(h.wakeCalls).toEqual([]);
     expect(starts).toHaveLength(1);
 
@@ -943,8 +989,25 @@ describe("Hub MCP gateway OAuth binding", () => {
       server: "github",
     });
     const parked = await exitFor(ws, "provider-parked");
-    expect(failError(parked)).toMatchObject({ _tag: "ProviderMcpSignInError", server: "github" });
+    expect(failError(parked)).toEqual({
+      _tag: "ProviderMcpSignInError",
+      server: "github",
+      detail: "This chat is settled and its VM is parked, so it cannot answer this. Unsettle the chat or send a message to wake it.",
+    });
     expect(starts).toHaveLength(1);
+
+    h.expireThread("thread-expired-provider");
+    h.request(ws, "provider-expired", "provider.mcpSignIn.start", {
+      threadId: "thread-expired-provider",
+      providerThreadId: "provider-thread-1",
+      server: "github",
+    });
+    const expired = await exitFor(ws, "provider-expired");
+    expect(failError(expired)).toEqual({
+      _tag: "ProviderMcpSignInError",
+      server: "github",
+      detail: "This chat's VM expired after 2 days settled, so the chat is read only. Its history stays here; start a new chat to continue the work.",
+    });
   });
 
   test("signOut with removingFrom routes to the project VM and rewrites the project id", async () => {
@@ -956,7 +1019,7 @@ describe("Hub MCP gateway OAuth binding", () => {
         "hub-project-1": { mcpServers: { github: httpServer("https://one.example/mcp") } },
       },
     });
-    const sb = h.addSandbox("sb-1", "sleeping", "hub-project-1", "vm-project-1");
+    const sb = h.addSandbox("sb-1", "running", "hub-project-1", "vm-project-1");
     const calls: unknown[] = [];
     h.addBridge(sb, (tag, payload) => {
       if (tag === "mcpGateway.signOut") calls.push(payload);
@@ -966,7 +1029,7 @@ describe("Hub MCP gateway OAuth binding", () => {
     h.request(ws, "sign-out", "mcpGateway.signOut", { server: "github", removingFrom: "hub-project-1" });
     const exit = await exitFor(ws, "sign-out");
     expect(exit).toEqual({ _tag: "Success", value: null });
-    expect(h.wakeCalls).toEqual(["sb-1"]);
+    expect(h.wakeCalls).toEqual([]);
     expect(calls).toEqual([{ server: "github", removingFrom: "vm-project-1" }]);
 
     h.state.updateHubSandbox("sb-1", (record) => {
@@ -975,8 +1038,8 @@ describe("Hub MCP gateway OAuth binding", () => {
     });
     h.request(ws, "sign-out-parked", "mcpGateway.signOut", { server: "github", removingFrom: "hub-project-1" });
     const parked = await exitFor(ws, "sign-out-parked");
-    expect(failError(parked)).toMatchObject({ _tag: "ProviderMcpSignInError", server: "github" });
-    expect(h.wakeCalls).toEqual(["sb-1"]);
+    expect(parked).toEqual({ _tag: "Success", value: null });
+    expect(h.wakeCalls).toEqual([]);
   });
 });
 
@@ -986,6 +1049,8 @@ describe("Hub MCP gateway qualified aliases in settings", () => {
     seedDuplicateGatewayServers(h);
     const sb1 = h.addSandbox("sb-1", "running", "hub-project-1", "vm-project-1");
     const sb2 = h.addSandbox("sb-2", "running", "hub-project-2", "vm-project-2");
+    seedCachedGatewayServer(h, sb1, "github", "https://one.example/mcp");
+    seedCachedGatewayServer(h, sb2, "github", "https://two.example/mcp");
     const bridge1 = h.addBridge(sb1, () => ({ _tag: "Success", value: null }));
     const bridge2 = h.addBridge(sb2, () => ({ _tag: "Success", value: null }));
     const alias1 = qualifiedMcpServerAlias("github", "sb-1");
@@ -1056,8 +1121,10 @@ describe("Hub MCP gateway qualified aliases in settings", () => {
   test("a remembered qualified alias still translates after the duplicate route disappears", () => {
     const h = makeHubHarness();
     seedDuplicateGatewayServers(h);
-    h.addSandbox("sb-1", "sleeping", "hub-project-1", "vm-project-1");
-    h.addSandbox("sb-2", "sleeping", "hub-project-2", "vm-project-2");
+    const sb1 = h.addSandbox("sb-1", "sleeping", "hub-project-1", "vm-project-1");
+    const sb2 = h.addSandbox("sb-2", "sleeping", "hub-project-2", "vm-project-2");
+    seedCachedGatewayServer(h, sb1, "github", "https://one.example/mcp");
+    seedCachedGatewayServer(h, sb2, "github", "https://two.example/mcp");
     const alias1 = qualifiedMcpServerAlias("github", "sb-1");
     expect(h.internals.mcpGateway.routeSnapshot().routes.get(alias1)?.nativeName).toBe("github");
 
@@ -1074,5 +1141,295 @@ describe("Hub MCP gateway qualified aliases in settings", () => {
     const servers = (translated.patch.projectSettingsOverrides as Record<string, { mcpServers: Record<string, unknown> }>)["hub-project-1"].mcpServers;
     expect(servers.github).toBeNull();
     expect(Object.hasOwn(servers, alias1)).toBe(false);
+  });
+});
+
+describe("Hub MCP gateway adversarial review regressions", () => {
+  test("the same environment-level config is one native row and icon, with signed-in live status winning", async () => {
+    const h = makeHubHarness();
+    h.seedSettings({
+      mcpGatewayEnabled: true,
+      mcpServers: { linear: httpServer("https://linear.example/mcp") },
+    });
+    const signedIn = h.addSandbox("sb-in", "running", "hub-project-1", "vm-in");
+    const signedOut = h.addSandbox("sb-out", "running", "hub-project-1", "vm-out");
+    h.addSandbox("sb-asleep", "sleeping", "hub-project-1", "vm-asleep");
+    h.addBridge(signedIn, (tag) => {
+      if (tag === "mcpGateway.servers") {
+        return {
+          _tag: "Success",
+          value: { enabled: true, servers: [{ name: "linear", summary: "https://linear.example/mcp", signIn: "signed-in", icon: "icon-in" }] },
+        };
+      }
+      if (tag === "mcpGateway.serverIcons") return { _tag: "Success", value: { icons: { linear: "icon-in" } } };
+      return { _tag: "Success", value: null };
+    });
+    h.addBridge(signedOut, (tag) => {
+      if (tag === "mcpGateway.servers") {
+        return {
+          _tag: "Success",
+          value: { enabled: true, servers: [{ name: "linear", summary: "https://linear.example/mcp", signIn: "signed-out", icon: "icon-out" }] },
+        };
+      }
+      if (tag === "mcpGateway.serverIcons") return { _tag: "Success", value: { icons: { linear: "icon-out" } } };
+      return { _tag: "Success", value: null };
+    });
+    const ws = h.socket();
+
+    h.request(ws, "unified-servers", "mcpGateway.servers", {});
+    const serversExit = await exitFor(ws, "unified-servers");
+    const servers = (serversExit.value as { servers: Array<Record<string, unknown>> }).servers;
+    expect(servers).toHaveLength(1);
+    expect(servers[0]).toMatchObject({ name: "linear", signIn: "signed-in", icon: "icon-in" });
+    expect(servers[0]?.name).not.toContain("--");
+
+    h.request(ws, "unified-icons", "mcpGateway.serverIcons", {});
+    const iconsExit = await exitFor(ws, "unified-icons");
+    expect((iconsExit.value as { icons: Record<string, string> }).icons).toEqual({ linear: "icon-in" });
+  });
+
+  test("offline insecure-address rows report no-sign-in even with zero VMs", async () => {
+    const h = makeHubHarness();
+    h.seedSettings({
+      mcpGatewayEnabled: true,
+      mcpServers: { insecure: httpServer("http://insecure.example/mcp") },
+    });
+    const ws = h.socket();
+    h.request(ws, "insecure-servers", "mcpGateway.servers", {});
+    const exit = await exitFor(ws, "insecure-servers");
+    expect((exit.value as { servers: Array<Record<string, unknown>> }).servers).toEqual([
+      {
+        name: "insecure",
+        summary: "http://insecure.example/mcp",
+        unavailable: "insecure-address",
+        signIn: "no-sign-in",
+      },
+    ]);
+  });
+
+  test("signOut succeeds with zero VMs, fans out to every running project VM, and never wakes parked-only owners", async () => {
+    const h = makeHubHarness();
+    h.seedSettings({
+      mcpGatewayEnabled: true,
+      mcpServers: { linear: httpServer("https://linear.example/mcp") },
+    });
+    const ws = h.socket();
+
+    h.request(ws, "signout-zero-vms", "mcpGateway.signOut", { server: "linear", removingFrom: null });
+    expect(await exitFor(ws, "signout-zero-vms")).toEqual({ _tag: "Success", value: null });
+
+    const calls: Array<{ sandboxId: string; payload: unknown }> = [];
+    const sb1 = h.addSandbox("sb-project-1", "running", "hub-project-1", "vm-project-a");
+    const sb2 = h.addSandbox("sb-project-2", "running", "hub-project-1", "vm-project-b");
+    for (const sb of [sb1, sb2]) {
+      h.addBridge(sb, (tag, payload) => {
+        if (tag === "mcpGateway.signOut") calls.push({ sandboxId: sb.sandboxId, payload });
+        return { _tag: "Success", value: null };
+      });
+    }
+    h.request(ws, "signout-project", "mcpGateway.signOut", { server: "linear", removingFrom: "hub-project-1" });
+    expect(await exitFor(ws, "signout-project")).toEqual({ _tag: "Success", value: null });
+    expect(calls).toEqual([
+      { sandboxId: "sb-project-1", payload: { server: "linear", removingFrom: "vm-project-a" } },
+      { sandboxId: "sb-project-2", payload: { server: "linear", removingFrom: "vm-project-b" } },
+    ]);
+    expect(h.wakeCalls).toEqual([]);
+
+    for (const sb of [sb1, sb2]) {
+      h.state.updateHubSandbox(sb.sandboxId, (record) => {
+        record.phase = "sleeping";
+        record.parkedAt = new Date().toISOString();
+      });
+      h.internals.bridges.get(sb.sandboxId)!.open = false;
+    }
+    h.request(ws, "signout-parked", "mcpGateway.signOut", { server: "linear", removingFrom: null });
+    expect(await exitFor(ws, "signout-parked")).toEqual({ _tag: "Success", value: null });
+    expect(calls).toHaveLength(2);
+    expect(h.wakeCalls).toEqual([]);
+  });
+
+  test("large MCP app responses use the Hub frameParts sender with compression", async () => {
+    const h = makeHubHarness();
+    const sb = h.addSandbox("sb-large", "running");
+    h.assignThread("thread-large", sb);
+    const large = "x".repeat(300 * 1024);
+    h.addBridge(sb, () => ({ _tag: "Success", value: { contents: [{ text: large }] } }));
+    const ws = h.socket();
+    ws.data.frameParts = true;
+
+    h.request(ws, "large-resource", "mcpApps.readResource", { threadId: "thread-large", server: "linear", uri: "mcp://large" });
+    const exit = await exitFor(ws, "large-resource");
+    expect(exit._tag).toBe("Success");
+    expect((exit.value as { contents: Array<{ text: string }> }).contents[0]?.text).toBe(large);
+    expect(ws.rawSends.length).toBeGreaterThan(1);
+    expect(ws.rawSends.some((send) => send.compress === true)).toBe(true);
+  });
+
+  test("provider.mcpSignIn.complete rejects a mismatched providerThreadId without consuming the attempt", async () => {
+    const h = makeHubHarness();
+    const sb = h.addSandbox("sb-provider-binding", "running");
+    h.assignThread("thread-provider-binding", sb);
+    const completes: unknown[] = [];
+    h.addBridge(sb, (tag, payload) => {
+      if (tag === "provider.mcpSignIn.start") {
+        return { _tag: "Success", value: { authorizationUrl: "https://auth.example/authorize?state=provider-state" } };
+      }
+      if (tag === "provider.mcpSignIn.complete") {
+        completes.push(payload);
+        return { _tag: "Success", value: { signedInAt: "2025-01-01T00:00:00.000Z" } };
+      }
+      return { _tag: "Success", value: null };
+    });
+    const ws = h.socket();
+
+    h.request(ws, "provider-binding-start", "provider.mcpSignIn.start", {
+      threadId: "thread-provider-binding",
+      providerThreadId: "provider-thread-right",
+      server: "linear",
+    });
+    expect((await exitFor(ws, "provider-binding-start"))._tag).toBe("Success");
+
+    h.request(ws, "provider-binding-wrong", "provider.mcpSignIn.complete", {
+      threadId: "thread-provider-binding",
+      providerThreadId: "provider-thread-wrong",
+      server: "linear",
+      callbackUrl: "https://callback.example/cb?state=provider-state&code=secret",
+    });
+    const wrong = await exitFor(ws, "provider-binding-wrong");
+    expect(failError(wrong)).toMatchObject({ _tag: "ProviderMcpSignInError", server: "linear" });
+    expect(completes).toEqual([]);
+
+    h.request(ws, "provider-binding-right", "provider.mcpSignIn.complete", {
+      threadId: "thread-provider-binding",
+      providerThreadId: "provider-thread-right",
+      server: "linear",
+      callbackUrl: "https://callback.example/cb?state=provider-state&code=secret",
+    });
+    expect((await exitFor(ws, "provider-binding-right"))._tag).toBe("Success");
+    expect(completes).toHaveLength(1);
+  });
+
+  test("tools.list falls back to projectId for a draft thread and agentMcpServers preserves source project paths", async () => {
+    const h = makeHubHarness();
+    const sourceProject = "/home/user/my-app";
+    const sb = h.addSandbox("sb-tools", "running", "hub-project-1", sourceProject);
+    const bridge = h.addBridge(sb, (tag) => {
+      if (tag === "tools.list") return { _tag: "Success", value: { mcpServers: [], skills: [] } };
+      if (tag === "tools.agentMcpServers") {
+        return {
+          _tag: "Success",
+          value: {
+            servers: [
+              {
+                name: "linear",
+                transport: { type: "http", url: "https://linear.example/mcp", headers: [] },
+                valuesToEnter: [],
+                dropped: [],
+                sources: [{ project: sourceProject }],
+              },
+            ],
+          },
+        };
+      }
+      return { _tag: "Success", value: null };
+    });
+    const ws = h.socket();
+
+    h.request(ws, "tools-draft-project", "tools.list", { threadId: "draft-no-vm", projectId: "hub-project-1" });
+    const toolsExit = await exitFor(ws, "tools-draft-project");
+    expect(toolsExit._tag).toBe("Success");
+    expect(bridge.unaryCalls.find((call) => call.tag === "tools.list")?.payload).toEqual({
+      threadId: "draft-no-vm",
+      projectId: sourceProject,
+    });
+
+    h.request(ws, "agent-server-sources", "tools.agentMcpServers", {});
+    const agentExit = await exitFor(ws, "agent-server-sources");
+    const servers = (agentExit.value as { servers: Array<{ sources?: Array<{ project?: string }> }> }).servers;
+    expect(servers[0]?.sources?.[0]?.project).toBe(sourceProject);
+  });
+
+  test("settings alias handling keeps new -- names, never drops collisions, translates native storedAs refs, and prunes destroyed owners", () => {
+    const h = makeHubHarness();
+    h.seedSettings({
+      mcpGatewayEnabled: true,
+      mcpServers: { native: httpServer("https://native.example/mcp") },
+    });
+    const sb = h.addSandbox("sb-alias", "running", "hub-project-1", "vm-alias");
+    const alias = qualifiedMcpServerAlias("native", sb.sandboxId);
+    const brandNew = `brand--${sb.sandboxId}`;
+
+    const untouched = h.internals.mcpGateway.translateSettingsUpdateAliases({
+      patch: { mcpServers: { [brandNew]: null } },
+    });
+    expect(Object.keys(untouched.patch.mcpServers as Record<string, unknown>)).toEqual([brandNew]);
+
+    gatewayInternals(h).rememberedQualifiedAliases.set(alias, { nativeName: "native", sandboxId: sb.sandboxId });
+    const colliding = h.internals.mcpGateway.translateSettingsUpdateAliases({
+      patch: { mcpServers: { native: null, [alias]: null } },
+    });
+    expect(Object.hasOwn(colliding.patch.mcpServers as Record<string, unknown>, "native")).toBe(true);
+    expect(Object.hasOwn(colliding.patch.mcpServers as Record<string, unknown>, alias)).toBe(true);
+
+    const withStoredAs = h.internals.mcpGateway.translateSettingsUpdateAliases({
+      patch: {
+        mcpServers: {
+          native: {
+            enabled: true,
+            transport: {
+              type: "http",
+              url: "https://native.example/mcp",
+              headers: [{ name: "Authorization", value: "", sensitive: true, storedAs: { server: alias, variable: "Authorization" } }],
+            },
+          },
+        },
+      },
+    });
+    const nativeServer = (withStoredAs.patch.mcpServers as Record<string, { transport?: { headers?: Array<Record<string, unknown>> } }>).native;
+    expect(nativeServer.transport?.headers?.[0]?.storedAs).toMatchObject({ server: "native" });
+
+    const goneAlias = qualifiedMcpServerAlias("native", "sb-gone");
+    gatewayInternals(h).rememberedQualifiedAliases.set(goneAlias, { nativeName: "native", sandboxId: "sb-gone" });
+    h.internals.mcpGateway.onSandboxDestroyed("sb-gone");
+    const staleRemoval = h.internals.mcpGateway.translateSettingsUpdateAliases({
+      patch: { mcpServers: { [goneAlias]: null, native: httpServer("https://native.example/mcp") } },
+    });
+    expect(Object.hasOwn(staleRemoval.patch.mcpServers as Record<string, unknown>, goneAlias)).toBe(true);
+    expect((staleRemoval.patch.mcpServers as Record<string, unknown>).native).not.toBeNull();
+  });
+
+  test("sandbox destruction clears bridge epochs and remembered aliases, and starts sweep expired sign-ins", async () => {
+    const h = makeHubHarness();
+    h.seedSettings({
+      mcpGatewayEnabled: true,
+      mcpServers: { x: httpServer("https://x.example/mcp") },
+    });
+    const sandboxIds: string[] = [];
+    for (let i = 0; i < 50; i++) {
+      const sandboxId = `sb-leak-${i}`;
+      sandboxIds.push(sandboxId);
+      const sb = h.addSandbox(sandboxId, "sleeping", "hub-project-1", `vm-${i}`);
+      seedCachedGatewayServer(h, sb, "x", `https://${i}.example/mcp`);
+      h.internals.mcpGateway.onBridgeClose(sandboxId);
+    }
+    h.internals.mcpGateway.routeSnapshot();
+    const gateway = gatewayInternals(h);
+    expect(gateway.rememberedQualifiedAliases.size).toBe(50);
+    expect(gateway.bridgeCloseEpochs.size).toBe(50);
+    for (const sandboxId of sandboxIds) h.internals.mcpGateway.onSandboxDestroyed(sandboxId);
+    expect(gateway.rememberedQualifiedAliases.size).toBe(0);
+    expect(gateway.bridgeCloseEpochs.size).toBe(0);
+
+    const sb = h.addSandbox("sb-sweep", "running", "hub-project-1", "vm-sweep");
+    h.addBridge(sb, (tag) =>
+      tag === "mcpGateway.signIn.start"
+        ? { _tag: "Success", value: { authorizationUrl: "https://auth.example/authorize?state=sweep" } }
+        : { _tag: "Success", value: null },
+    );
+    gateway.pendingSignIns.set("expired-test-attempt", { expiresAt: Date.now() - 1 });
+    const ws = h.socket();
+    h.request(ws, "sweep-start", "mcpGateway.signIn.start", { server: "x" });
+    expect((await exitFor(ws, "sweep-start"))._tag).toBe("Success");
+    expect(gateway.pendingSignIns.has("expired-test-attempt")).toBe(false);
   });
 });
