@@ -160,6 +160,7 @@ import {
   type UsageSummary,
   type UsageSummaryInput,
 } from "./hub-usage.ts";
+import { SavedThreadFind, SavedThreadSearch, SearchAbortError, compareSearchMatches, type SearchMatch } from "./hub-search.ts";
 import {
   buildPlaceholderThread,
   failPlaceholderThread,
@@ -417,8 +418,6 @@ const THREAD_ROUTED_METHODS = new Set([
   "orchestration.stopWorkflow",
   "orchestration.forceStopThread",
   "orchestration.subscribeCommandOutput",
-  "orchestration.searchThread",
-  "orchestration.searchThreadStream",
   "orchestration.getThreadFamily",
   "orchestration.getWorktreeThreadIds",
   "orchestration.getWorkflowScript",
@@ -881,24 +880,40 @@ class HubVmBridge implements TerminalBridge {
     });
   }
 
-  callUnary(tag: string, payload: unknown, timeoutMs = 60_000): Promise<TerminalRpcExit> {
+  callUnary(tag: string, payload: unknown, timeoutMs = 60_000, signal?: AbortSignal): Promise<TerminalRpcExit> {
     return new Promise((resolve) => {
       if (!this.isOpen()) {
         return resolve({ _tag: "Failure", cause: hubDefectCause("VM not connected") });
       }
+      if (signal?.aborted) {
+        return resolve({ _tag: "Failure", cause: hubDefectCause(`${tag} interrupted`) });
+      }
       const upReqId = `hub-u-${++this.reqCounter}`;
+      let settled = false;
+      const finish = (exit: TerminalRpcExit) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        resolve(exit);
+      };
+      const onAbort = () => {
+        if (this.pending.delete(upReqId)) this.sendRaw({ _tag: "Interrupt", requestId: upReqId });
+        finish({ _tag: "Failure", cause: hubDefectCause(`${tag} interrupted`) });
+      };
       const timer = setTimeout(() => {
         this.pending.delete(upReqId);
         this.sendRaw({ _tag: "Interrupt", requestId: upReqId });
-        resolve({ _tag: "Failure", cause: hubDefectCause(`${tag} timed out`) });
+        finish({ _tag: "Failure", cause: hubDefectCause(`${tag} timed out`) });
       }, timeoutMs);
       this.pending.set(upReqId, {
         tag,
         resolve: (exit) => {
-          clearTimeout(timer);
-          resolve(exit);
+          this.pending.delete(upReqId);
+          finish(exit);
         },
       });
+      signal?.addEventListener("abort", onAbort, { once: true });
       this.sendRaw({ _tag: "Request", id: upReqId, tag, payload, headers: [] });
     });
   }
@@ -1291,6 +1306,12 @@ export class HubServer {
   private readonly wakeStatus = new Map<string, WakeStatus>();
   /** Each thread's projection, read from its VM before the VM went to sleep (also on disk). */
   private readonly projectionCache = new Map<string, Record<string, unknown>>();
+  /** Offline cross-thread message search over those saved projections. */
+  private readonly savedThreadSearch = new SavedThreadSearch((threadId) => this.readProjectionCache(threadId));
+  /** Offline in-thread find over one saved projection. */
+  private readonly savedThreadFind = new SavedThreadFind();
+  /** In-flight offline cross-thread scans per client request, aborted by Interrupt or disconnect. */
+  private readonly searchScanControllers = new WeakMap<ServerWebSocket<HubWsData>, Map<string, AbortController>>();
   /** What each sleeping chat's panels showed when its VM went to sleep: git status, diff, refs, attachments. */
   private readonly readStore: ThreadReadStore;
   /** The read-only requests each chat's app made while its VM was up, re-asked at every sleep; by thread id, then key. */
@@ -3098,6 +3119,7 @@ export class HubServer {
     for (const key of Array.from(this.discoveredServersSubs.get(ws)?.keys() ?? [])) this.closeDiscoveredServersStream(ws, key);
     this.discoveredServersSubs.delete(ws);
     this.terminals.handleClientClose(ws);
+    this.abortAllSearchScans(ws);
     ws.data.upstreamRequests.clear();
     ws.data.localStreams.clear();
   }
@@ -3189,17 +3211,22 @@ export class HubServer {
       this.removeWorktreeSetupSub(ws, reqKey);
       this.closeFanoutStream(ws, reqKey);
       this.closeDiscoveredServersStream(ws, reqKey);
+      const searchScanAborted = this.abortSearchScan(ws, reqKey);
       const ref = ws.data.upstreamRequests.get(reqKey);
       if (ref) {
         ws.data.upstreamRequests.delete(reqKey);
         this.bridges.get(ref.sandboxId)?.sendInterrupt(ref.upReqId);
       }
-      // A real T3 server ends an interrupted request with an Interrupt cause
-      sendRpcFrame(ws, {
-        _tag: "Exit",
-        requestId: rawReqId,
-        exit: { _tag: "Failure", cause: [{ _tag: "Interrupt", fiberId: null }] },
-      });
+      // A real T3 server ends an interrupted request with an Interrupt cause. Hub-local cold
+      // searches are the exception: their scan already observed cancellation and intentionally
+      // stays silent instead of racing a late result with this control frame.
+      if (!searchScanAborted) {
+        sendRpcFrame(ws, {
+          _tag: "Exit",
+          requestId: rawReqId,
+          exit: { _tag: "Failure", cause: [{ _tag: "Interrupt", fiberId: null }] },
+        });
+      }
       return;
     }
 
@@ -3281,6 +3308,10 @@ export class HubServer {
     if (tag === "orchestration.getOlderSettledThreads") {
       // The merged snapshot already lists every thread (VM shells are read without `omitOlderSettled`)
       sendRpcExitSuccess(ws, reqId, { snapshotSequence: this.state.ensureHub().sequence, threads: [], counts: [] });
+      return;
+    }
+    if (tag === "orchestration.searchThreads") {
+      await this.handleSearchThreads(ws, reqId, payload);
       return;
     }
     if (tag === "subscribeWorktreeSetup") {
@@ -3516,6 +3547,10 @@ export class HubServer {
     }
 
     // 5. Thread-scoped RPCs (`orchestration.subscribeThread`, projections, searches, etc.)
+    if (tag === "orchestration.searchThread" || tag === "orchestration.searchThreadStream") {
+      this.serveThreadSearch(ws, reqId, tag, payload, headers);
+      return;
+    }
     if (THREAD_ROUTED_METHODS.has(tag)) {
       const tid = extractThreadId(payload);
       if (!tid) {
@@ -3640,6 +3675,242 @@ export class HubServer {
       return;
     }
     sendRpcExitFailure(ws, reqId, `No active Boat sandbox to handle ${tag}; start a thread first.`);
+  }
+
+  // ── Offline and multi-VM thread search ───────────────────────────────────────────────────────
+
+  private beginSearchScan(ws: ServerWebSocket<HubWsData>, reqKey: string): AbortController {
+    let scans = this.searchScanControllers.get(ws);
+    if (!scans) {
+      scans = new Map();
+      this.searchScanControllers.set(ws, scans);
+    }
+    scans.get(reqKey)?.abort();
+    const controller = new AbortController();
+    scans.set(reqKey, controller);
+    return controller;
+  }
+
+  private endSearchScan(ws: ServerWebSocket<HubWsData>, reqKey: string, controller: AbortController): void {
+    const scans = this.searchScanControllers.get(ws);
+    if (scans?.get(reqKey) !== controller) return;
+    scans.delete(reqKey);
+    if (scans.size === 0) this.searchScanControllers.delete(ws);
+  }
+
+  private abortSearchScan(ws: ServerWebSocket<HubWsData>, reqKey: string): boolean {
+    const scans = this.searchScanControllers.get(ws);
+    const controller = scans?.get(reqKey);
+    if (!controller) return false;
+    controller.abort();
+    scans?.delete(reqKey);
+    if (scans?.size === 0) this.searchScanControllers.delete(ws);
+    return true;
+  }
+
+  private abortAllSearchScans(ws: ServerWebSocket<HubWsData>): void {
+    const scans = this.searchScanControllers.get(ws);
+    if (!scans) return;
+    for (const controller of scans.values()) controller.abort();
+    this.searchScanControllers.delete(ws);
+  }
+
+  private searchThreadsInput(payload: unknown): { query: string; limit: number; projectIds?: string[]; titlesOnly: boolean } {
+    const obj = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+    const query = typeof obj.query === "string" ? obj.query.trim().slice(0, 200) : "";
+    const rawLimit = typeof obj.limit === "number" && Number.isFinite(obj.limit) ? Math.floor(obj.limit) : 50;
+    const limit = Math.max(1, Math.min(50, rawLimit));
+    const projectIds = Array.isArray(obj.projectIds)
+      ? [...new Set(obj.projectIds.filter((id): id is string => typeof id === "string" && id.length > 0))]
+      : undefined;
+    return { query, limit, ...(projectIds ? { projectIds } : {}), titlesOnly: obj.titlesOnly === true };
+  }
+
+  /** Sidebar threads eligible for a search, with the metadata needed to order cold cache scans. */
+  private searchThreadCandidates(projectIds?: readonly string[]): Array<{
+    threadId: string;
+    projectId: string;
+    updatedAt: string | null;
+    createdAt: string | null;
+  }> {
+    const filter = projectIds !== undefined ? new Set(projectIds) : null;
+    const out: Array<{ threadId: string; projectId: string; updatedAt: string | null; createdAt: string | null }> = [];
+    for (const [threadId, shell] of this.threadShells) {
+      const expired = this.expiredThread(threadId);
+      const projectId = typeof shell.projectId === "string" ? shell.projectId : expired?.hubProjectId;
+      if (!projectId || (filter && !filter.has(projectId))) continue;
+      out.push({
+        threadId,
+        projectId,
+        updatedAt: typeof shell.updatedAt === "string" ? shell.updatedAt : expired?.expiredAt ?? null,
+        createdAt: typeof shell.createdAt === "string" ? shell.createdAt : expired?.parkedAt ?? null,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Answers `orchestration.searchThreads` from every VM already connected plus the Hub's saved
+   * projections of disconnected chats. The live/disconnected split is fixed before the first await,
+   * so no thread is searched twice and no VM is woken for a global search.
+   */
+  private async handleSearchThreads(ws: ServerWebSocket<HubWsData>, reqId: string | number, payload: unknown): Promise<void> {
+    const input = this.searchThreadsInput(payload);
+    if (!input.query) {
+      sendRpcExitSuccess(ws, reqId, { matches: [] });
+      return;
+    }
+    const candidates = this.searchThreadCandidates(input.projectIds);
+    const liveGroups = new Map<
+      string,
+      { sandbox: HubSandboxRecord; bridge: HubVmBridge; candidates: Array<{ threadId: string; projectId: string }> }
+    >();
+    const savedCandidates: Array<{ threadId: string; projectId: string; updatedAt: string | null; createdAt: string | null }> = [];
+
+    // This split deliberately happens synchronously: even if a bridge opens or closes while the
+    // scan awaits, the thread stays in its originally selected lane, never both live and saved.
+    for (const candidate of candidates) {
+      const sandboxId = this.threadToSandbox.get(candidate.threadId);
+      const sandbox = sandboxId ? this.state.getHubSandbox(sandboxId) : undefined;
+      const bridge = sandboxId ? this.bridges.get(sandboxId) : undefined;
+      if (sandbox?.phase === "running" && !this.destroyingSandboxes.has(sandbox.sandboxId) && bridge?.isOpen()) {
+        let group = liveGroups.get(sandbox.sandboxId);
+        if (!group) {
+          group = { sandbox, bridge, candidates: [] };
+          liveGroups.set(sandbox.sandboxId, group);
+        }
+        group.candidates.push(candidate);
+      } else {
+        savedCandidates.push(candidate);
+      }
+    }
+    savedCandidates.sort((a, b) => (b.updatedAt ?? b.createdAt ?? "").localeCompare(a.updatedAt ?? a.createdAt ?? ""));
+
+    const reqKey = String(reqId);
+    const controller = this.beginSearchScan(ws, reqKey);
+    try {
+      const livePromise = Promise.all(
+        Array.from(liveGroups.values()).map(async (group) => {
+          try {
+            const forwarded: Record<string, unknown> = { query: input.query, limit: input.limit };
+            if (input.titlesOnly) forwarded.titlesOnly = true;
+            const exit = await group.bridge.callUnary("orchestration.searchThreads", forwarded, 15_000, controller.signal);
+            if (exit._tag !== "Success" || !exit.value || typeof exit.value !== "object") return { ok: false as const, matches: [] as SearchMatch[] };
+            const rawMatches = (exit.value as { matches?: unknown }).matches;
+            if (!Array.isArray(rawMatches)) return { ok: false as const, matches: [] as SearchMatch[] };
+            const owned = new Set(group.candidates.map((candidate) => candidate.threadId));
+            const matches: SearchMatch[] = [];
+            for (const raw of rawMatches) {
+              if (!raw || typeof raw !== "object") continue;
+              const row = raw as Record<string, unknown>;
+              const threadId = typeof row.threadId === "string" ? row.threadId : "";
+              if (!owned.has(threadId)) continue;
+              const source = row.source === "user" || row.source === "assistant" ? row.source : null;
+              const snippet = typeof row.snippet === "string" ? row.snippet : null;
+              if (!source || snippet === null) continue;
+              matches.push({
+                threadId,
+                // Every VM knows only its own project id; clients always receive the Hub project id.
+                projectId: group.sandbox.hubProjectId,
+                source,
+                snippet,
+                messageCreatedAt: typeof row.messageCreatedAt === "string" ? row.messageCreatedAt : null,
+                ...(typeof row.quality === "number" && Number.isFinite(row.quality) ? { quality: row.quality } : {}),
+                ...(typeof row.hits === "number" && Number.isFinite(row.hits) ? { hits: row.hits } : {}),
+                ...(typeof row.messageId === "string" ? { messageId: row.messageId } : {}),
+              });
+            }
+            return { ok: true as const, matches };
+          } catch {
+            return { ok: false as const, matches: [] as SearchMatch[] };
+          }
+        }),
+      );
+      const savedPromise = input.titlesOnly
+        ? Promise.resolve([] as SearchMatch[])
+        : this.savedThreadSearch.search({
+            query: input.query,
+            candidates: savedCandidates,
+            ...(input.projectIds ? { projectIds: input.projectIds } : {}),
+            signal: controller.signal,
+          });
+      const [liveResults, savedMatches] = await Promise.all([livePromise, savedPromise]);
+      if (controller.signal.aborted) return;
+
+      const allMatches = [...liveResults.flatMap((result) => result.matches), ...savedMatches].sort(compareSearchMatches);
+      const seen = new Set<string>();
+      const matches: SearchMatch[] = [];
+      for (const match of allMatches) {
+        if (seen.has(match.threadId)) continue;
+        seen.add(match.threadId);
+        matches.push(match);
+        if (matches.length >= input.limit) break;
+      }
+
+      const everyLiveFailed = liveGroups.size > 0 && liveResults.every((result) => !result.ok);
+      if (everyLiveFailed && savedCandidates.length === 0 && savedMatches.length === 0) {
+        sendRpcExitFail(ws, reqId, { _tag: "OrchestrationSearchThreadsError", message: "Failed to search threads" });
+        return;
+      }
+      sendRpcExitSuccess(ws, reqId, { matches });
+    } catch (err) {
+      if (err instanceof SearchAbortError || controller.signal.aborted) return;
+      throw err;
+    } finally {
+      this.endSearchScan(ws, reqKey, controller);
+    }
+  }
+
+  /**
+   * Answers in-thread find from the live VM when it is already connected, otherwise from the saved
+   * projection. Unlike the generic thread route this never resolves (and therefore never wakes) a VM.
+   */
+  private serveThreadSearch(
+    ws: ServerWebSocket<HubWsData>,
+    reqId: string | number,
+    tag: "orchestration.searchThread" | "orchestration.searchThreadStream",
+    payload: unknown,
+    headers: unknown,
+  ): void {
+    const threadId = extractThreadId(payload);
+    if (!threadId) {
+      sendRpcExitFailure(ws, reqId, `Missing threadId for ${tag}`);
+      return;
+    }
+    const sandboxId = this.threadToSandbox.get(threadId);
+    const sandbox = sandboxId ? this.state.getHubSandbox(sandboxId) : undefined;
+    const bridge = sandboxId ? this.bridges.get(sandboxId) : undefined;
+    if (sandbox?.phase === "running" && !this.destroyingSandboxes.has(sandbox.sandboxId) && bridge?.isOpen()) {
+      bridge.forwardToClient(ws, reqId, tag, payload, headers);
+      return;
+    }
+
+    const projection = this.readProjectionCache(threadId);
+    if (!projection) {
+      sendRpcExitFail(ws, reqId, {
+        _tag: "OrchestrationV2SearchThreadError",
+        cause: "This thread has no saved copy to search while its VM sleeps.",
+      });
+      return;
+    }
+    try {
+      const projectionSequence =
+        typeof projection.sequence === "number" && Number.isFinite(projection.sequence)
+          ? projection.sequence
+          : this.state.ensureHub().sequence;
+      const result = this.savedThreadFind.find(projection, payload, projectionSequence);
+      if (tag === "orchestration.searchThread") {
+        sendRpcExitSuccess(ws, reqId, result);
+      } else {
+        sendRpcFrame(ws, { _tag: "Chunk", requestId: reqId, values: [result] });
+        sendRpcExitSuccess(ws, reqId, null);
+      }
+    } catch (err) {
+      sendRpcExitFail(ws, reqId, {
+        _tag: "OrchestrationV2SearchThreadError",
+        cause: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   /** Applies one settings patch through the Hub's typed settings path for MCP tools. */
