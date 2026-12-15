@@ -498,6 +498,51 @@ describe("hub-search pure engine", () => {
     }
   });
 
+  test("strips emphasis around code spans and slash terms without exposing glob link URLs", async () => {
+    expect(markdownToReadableSegments("Run **`bun test`** again")).toEqual(["Run bun test again"]);
+    expect(markdownToReadableSegments("this is **CI/CD** work and *and/or* **read/write**")).toEqual([
+      "this is CI/CD work and and/or read/write",
+    ]);
+    expect(markdownToReadableSegments("see [docs/*.md](https://example.com/hidden-url) now")).toEqual(["see docs/*.md now"]);
+
+    const projection = makeProjection("thread-emphasis", "hub-project-1", [
+      { kind: "assistant", id: "em-1", text: "Run **`bun test`** again\n\nthis is **CI/CD** work" },
+    ]);
+    const finder = new SavedThreadFind(projectionSource(projection));
+    expect(finder.find("thread-emphasis", { query: "bun test again" }, 1)?.totalMatches).toBe(1);
+    expect(finder.find("thread-emphasis", { query: "CI/CD work" }, 1)?.totalMatches).toBe(1);
+
+    const search = new SavedThreadSearch(projectionSource(projection));
+    const hits = await search.search({
+      query: "bun test again",
+      candidates: [{ threadId: "thread-emphasis", projectId: "hub-project-1" }],
+    });
+    expect(hits[0]?.quality).toBe(1.25);
+  });
+
+  test("matches T3 quality tiers for camelCase, quotes, backticks, accents, short tokens, and paragraph breaks", async () => {
+    expect(scoreSearchText("see savedThreadSearch for details", "search")?.quality).toBe(1.0);
+    expect(scoreSearchText("release v2Beta today", "v2")?.quality).toBe(1.0);
+    expect(scoreSearchText("the offline needle is searchable", '"offline needle"')?.quality).toBe(1.25);
+    expect(scoreSearchText("offline something needle", '"offline needle"')).toBeNull();
+    expect(scoreSearchText("the offline needle is searchable", "`needle`")?.quality).toBe(1.0);
+    expect(scoreSearchText("revisar la migración de datos", "migracion")?.quality).toBe(1.0);
+    expect(scoreSearchText("revisar la migracion de datos", "migración")?.quality).toBe(1.0);
+    expect(scoreSearchText("we should build and require a guide", "ui")).toBeNull();
+    expect(scoreSearchText("we should build UI screens", "ui")?.quality).toBe(1.0);
+
+    const projection = makeProjection("thread-para", "hub-project-1", [
+      { kind: "assistant", id: "para-1", text: "the hub\n\nsearch works" },
+    ]);
+    const search = new SavedThreadSearch(projectionSource(projection));
+    const hits = await search.search({
+      query: "hub search",
+      candidates: [{ threadId: "thread-para", projectId: "hub-project-1" }],
+    });
+    expect(hits).toHaveLength(1);
+    expect(hits[0]?.quality).toBe(1.1);
+  });
+
   test("a warm saved-search cache checks its version without loading the projection again", async () => {
     const projection = makeProjection("thread-warm", "hub-project-1", [
       { kind: "user", id: "warm-hit", text: "needle in a warm cache" },

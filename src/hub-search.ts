@@ -106,38 +106,14 @@ export function markdownToReadableSegments(markdown: string): string[] {
     paragraph = [];
   };
   const inlineText = (line: string): string => {
-    const plainText = (text: string): string => {
-      const globTokens: string[] = [];
-      const protectedText = text.replace(/\S+/g, (token) => {
-        if (!token.includes("*") || (!token.includes("/") && !/^\*\*?\./.test(token))) return token;
-        globTokens.push(token);
-        return `\uE100${globTokens.length - 1}\uE101`;
-      });
-      return protectedText
-        .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
-        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-        .replace(/\[([^\]]+)\]\[[^\]]*\]/g, "$1")
-        .replace(/<((?:https?|mailto):[^>\s]+)>/g, "$1")
-        .replace(/(?<![\p{L}\p{N}_])__(?=\S)(.*?\S)__(?![\p{L}\p{N}_])/gu, "$1")
-        .replace(/(?<![\p{L}\p{N}*/.])\*\*(?=\S)(?!\.)(.*?\S)\*\*(?![\p{L}\p{N}*])/gu, "$1")
-        .replace(/(?<![\p{L}\p{N}~])~~(?=\S)(.*?\S)~~(?![\p{L}\p{N}~])/gu, "$1")
-        .replace(/(?<![\p{L}\p{N}_])_(\S(?:.*?\S)?)_(?![\p{L}\p{N}_])/gu, "$1")
-        .replace(/(?<![\p{L}\p{N}*/.])\*(?=\S)(?![.*])(\S(?:.*?\S)?)\*(?![\p{L}\p{N}*])/gu, "$1")
-        .replace(/\uE100(\d+)\uE101/g, (_match, index) => globTokens[Number(index)] ?? "")
-        .replace(/[ \t]+/g, " ");
-    };
-
-    const parts: Array<{ text: string; code: boolean }> = [];
-    let plain = "";
+    // 1. Replace inline code spans with placeholders first so emphasis markers wrapping
+    //    inline code (e.g. **`bun test`**) still see their matching delimiters while
+    //    code contents stay verbatim.
+    let masked = "";
     let at = 0;
-    const pushPlain = () => {
-      if (!plain) return;
-      parts.push({ text: plain, code: false });
-      plain = "";
-    };
     while (at < line.length) {
       if (line[at] !== "`") {
-        plain += line[at];
+        masked += line[at];
         at += 1;
         continue;
       }
@@ -156,17 +132,41 @@ export function markdownToReadableSegments(markdown: string): string[] {
         scan = closeEnd - 1;
       }
       if (close < 0) {
-        plain += line.slice(at, openEnd);
+        masked += line.slice(at, openEnd);
         at = openEnd;
         continue;
       }
-      pushPlain();
       codeSpans.push(line.slice(openEnd, close));
-      parts.push({ text: `\uE000${codeSpans.length - 1}\uE001`, code: true });
+      masked += `\uE000${codeSpans.length - 1}\uE001`;
       at = close + ticks;
     }
-    pushPlain();
-    return parts.map((part) => (part.code ? part.text : plainText(part.text))).join("").trim();
+
+    // 2. Unwrap links/images/autolinks before glob shielding so `[docs/*.md](https://...)`
+    //    still strips its URL target.
+    const unlinked = masked
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+      .replace(/\[([^\]]+)\]\[[^\]]*\]/g, "$1")
+      .replace(/<((?:https?|mailto):[^>\s]+)>/g, "$1");
+
+    // 3. Shield actual path/extension globs (containing `/*` or `*.`) without catching
+    //    bold/italic slash terms like `**CI/CD**` or `*and/or*`.
+    const globTokens: string[] = [];
+    const protectedText = unlinked.replace(/\S+/g, (token) => {
+      if (!/(?:\/\*|\*\.)/.test(token)) return token;
+      globTokens.push(token);
+      return `\uE100${globTokens.length - 1}\uE101`;
+    });
+
+    return protectedText
+      .replace(/(?<![\p{L}\p{N}_])__(?=\S)(.*?\S)__(?![\p{L}\p{N}_])/gu, "$1")
+      .replace(/(?<![\p{L}\p{N}*/.])\*\*(?=\S)(?!\.)(.*?\S)\*\*(?![\p{L}\p{N}*])/gu, "$1")
+      .replace(/(?<![\p{L}\p{N}~])~~(?=\S)(.*?\S)~~(?![\p{L}\p{N}~])/gu, "$1")
+      .replace(/(?<![\p{L}\p{N}_])_(\S(?:.*?\S)?)_(?![\p{L}\p{N}_])/gu, "$1")
+      .replace(/(?<![\p{L}\p{N}*/.])\*(?=\S)(?![.*])(\S(?:.*?\S)?)\*(?![\p{L}\p{N}*])/gu, "$1")
+      .replace(/\uE100(\d+)\uE101/g, (_match, index) => globTokens[Number(index)] ?? "")
+      .replace(/[ \t]+/g, " ")
+      .trim();
   };
 
   for (const originalLine of markdown.replace(/\r\n|\r/g, "\n").split("\n")) {
@@ -218,30 +218,45 @@ function withoutWebhookUrlToken(text: string): string {
 }
 
 function searchableText(raw: string): string {
-  return withoutWebhookUrlToken(markdownToReadableSegments(raw).join("\n"));
+  // Separate paragraphs/blocks with a blank line so cross-thread phrases never bridge
+  // across distinct paragraphs or headings, matching T3's matcher.
+  return withoutWebhookUrlToken(markdownToReadableSegments(raw).join("\n\n"));
 }
 
 const SMART_QUOTES = /[‘’]/g;
 const SMART_DOUBLE_QUOTES = /[“”]/g;
+const DIACRITICS = /\p{Diacritic}/gu;
 
 function foldCharacters(value: string): string {
   return value.replace(/ς/g, "σ").replace(SMART_QUOTES, "'").replace(SMART_DOUBLE_QUOTES, '"');
 }
 
+function foldCharPreserveLength(char: string): string {
+  const stripped = foldCharacters(char.normalize("NFD").replace(DIACRITICS, "").toLowerCase());
+  return stripped.length === char.length ? stripped : char;
+}
+
 /**
- * Case-fold without changing string offsets. Lowercasing can expand a code point (notably İ),
- * in which case the original code point is kept, exactly so occurrence indexes still address the
- * source text.
+ * Case- and accent-fold without changing string offsets (so occurrence indexes still address the
+ * source text). Decomposed combining marks are stripped in cross-thread matching via
+ * `foldSearchQueryText` when offset identity is not required.
  */
 function foldSearchText(value: string): string {
-  const lowered = foldCharacters(value.toLowerCase());
-  if (lowered.length === value.length) return lowered;
   let out = "";
-  for (const char of value) {
-    const folded = foldCharacters(char.toLowerCase()).replace("i\u0307", "i");
-    out += folded.length === char.length ? folded : char;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      out += value.slice(i, i + 2).toLowerCase();
+      i += 1;
+      continue;
+    }
+    out += foldCharPreserveLength(value[i]!);
   }
   return out;
+}
+
+function foldSearchTextStripped(value: string): string {
+  return foldCharacters(value.normalize("NFD").replace(DIACRITICS, "").toLowerCase());
 }
 
 function escapeRegExp(value: string): string {
@@ -252,27 +267,62 @@ function isWordChar(char: string | undefined): boolean {
   return char !== undefined && /[\p{L}\p{N}]/u.test(char);
 }
 
-function boundaryQuality(text: string, start: number, length: number): number {
-  const before = start > 0 ? text[start - 1] : undefined;
-  const after = start + length < text.length ? text[start + length] : undefined;
-  const startsAtBoundary = !isWordChar(before);
-  const endsAtBoundary = !isWordChar(after);
+function isLetter(char: string | undefined): boolean {
+  return char !== undefined && /\p{L}/u.test(char);
+}
+
+function isDigit(char: string | undefined): boolean {
+  return char !== undefined && /\p{N}/u.test(char);
+}
+
+function isLower(char: string | undefined): boolean {
+  return char !== undefined && /\p{Ll}/u.test(char);
+}
+
+function isUpper(char: string | undefined): boolean {
+  return char !== undefined && /\p{Lu}/u.test(char);
+}
+
+function isSubwordBoundary(prev: string | undefined, curr: string | undefined, next: string | undefined): boolean {
+  if (!isWordChar(prev) || !isWordChar(curr)) return true;
+  // Letter <-> digit transitions (e.g. `v2Release`, `http2`)
+  if (isLetter(prev) !== isLetter(curr) && (isDigit(prev) || isDigit(curr))) return true;
+  // camelCase / PascalCase transitions (`savedThreadSearch`, `HTTPServer`)
+  if (isLower(prev) && isUpper(curr)) return true;
+  if (isUpper(prev) && isUpper(curr) && isLower(next)) return true;
+  return false;
+}
+
+function boundaryQuality(originalText: string, start: number, length: number): number {
+  const before = start > 0 ? originalText[start - 1] : undefined;
+  const first = originalText[start];
+  const second = start + 1 < originalText.length ? originalText[start + 1] : undefined;
+  const last = originalText[start + length - 1];
+  const after = start + length < originalText.length ? originalText[start + length] : undefined;
+  const afterNext = start + length + 1 < originalText.length ? originalText[start + length + 1] : undefined;
+  const startsAtBoundary = isSubwordBoundary(before, first, second);
+  const endsAtBoundary = isSubwordBoundary(last, after, afterNext);
   if (startsAtBoundary && endsAtBoundary) return 1.0;
   if (startsAtBoundary) return 0.8;
   return 0.3;
 }
 
-function phrasePattern(query: string): RegExp | null {
+function phrasePattern(query: string, singleNewlineMax = false): RegExp | null {
   const terms = query.split(/\s+/);
   if (terms.length <= 1) return null;
   // T3 keeps leading/trailing split terms significant instead of trimming find-in-thread queries.
   const leading = terms[0] === "" ? "(?<!\\s)" : "";
-  return new RegExp(leading + terms.map(escapeRegExp).join("\\s+"), "g");
+  const sep = singleNewlineMax ? "[ \\t]*(?:\\n[ \\t]*)?" : "\\s+";
+  return new RegExp(leading + terms.map(escapeRegExp).join(sep), "g");
 }
 
-function occurrencesInFoldedText(foldedText: string, foldedQuery: string): Array<{ index: number; length: number }> {
+function occurrencesInFoldedText(
+  foldedText: string,
+  foldedQuery: string,
+  singleNewlineMax = false,
+): Array<{ index: number; length: number }> {
   if (!foldedText || !foldedQuery) return [];
-  const pattern = phrasePattern(foldedQuery);
+  const pattern = phrasePattern(foldedQuery, singleNewlineMax);
   const out: Array<{ index: number; length: number }> = [];
   if (pattern) {
     pattern.lastIndex = 0;
@@ -304,42 +354,81 @@ export function normalizeSearchQuery(query: string): string {
 }
 
 interface PreparedSearchQuery {
+  rawQuery: string;
   foldedQuery: string;
+  exactPhrase: boolean;
   terms: string[];
   foldedTerms: string[];
 }
 
+function unwrapSearchQuery(query: string): { text: string; exactPhrase: boolean } {
+  const trimmed = foldCharacters(query).trim();
+  if (trimmed.length >= 2) {
+    if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+      return { text: trimmed.slice(1, -1).trim(), exactPhrase: true };
+    }
+    if (trimmed.startsWith("`") && trimmed.endsWith("`")) {
+      return { text: trimmed.replace(/^`+|`+$/g, "").trim(), exactPhrase: false };
+    }
+  }
+  return { text: trimmed, exactPhrase: false };
+}
+
 function prepareSearchQuery(query: string): PreparedSearchQuery {
-  const terms = query.split(/\s+/).filter(Boolean);
-  return { foldedQuery: foldSearchText(query), terms, foldedTerms: terms.map((term) => foldSearchText(term)) };
+  const unwrapped = unwrapSearchQuery(query);
+  const terms = unwrapped.text.split(/\s+/).filter(Boolean);
+  return {
+    rawQuery: unwrapped.text,
+    foldedQuery: foldSearchTextStripped(unwrapped.text),
+    exactPhrase: unwrapped.exactPhrase,
+    terms,
+    foldedTerms: terms.map((term) => foldSearchTextStripped(term)),
+  };
+}
+
+function acceptQualityForTerm(termLength: number, quality: number): boolean {
+  // T3 rejects substring-only matches (< 0.8) for tokens shorter than 4 characters.
+  return termLength >= 4 || quality >= 0.8;
 }
 
 function scorePreparedSearchText(text: string, query: PreparedSearchQuery): { quality: number; offset: number; hits: number } | null {
-  const foldedText = foldSearchText(text);
-  const exact = occurrencesInFoldedText(foldedText, query.foldedQuery);
+  if (!query.foldedQuery) return null;
+  // Normalize text to NFC first so 1-to-1 folded offsets align with `originalText` for
+  // camelCase/digit boundary checks and snippet slicing.
+  const normalizedText = text.normalize("NFC");
+  const foldedText = foldSearchText(normalizedText);
+  const exact = occurrencesInFoldedText(foldedText, query.foldedQuery, true);
   if (exact.length > 0) {
-    let best = exact[0]!;
+    let best: { index: number; length: number } | null = null;
     let bestQuality = -1;
+    let validHits = 0;
+    const minLen = query.terms.length === 1 ? query.foldedTerms[0]!.length : query.foldedQuery.length;
     for (const hit of exact) {
-      const quality = boundaryQuality(foldedText, hit.index, hit.length);
+      const quality = boundaryQuality(normalizedText, hit.index, hit.length);
+      if (!acceptQualityForTerm(minLen, quality)) continue;
+      validHits += 1;
       if (quality > bestQuality) {
         bestQuality = quality;
         best = hit;
       }
     }
-    const phraseBoost = query.terms.length > 1 ? 0.25 : 0;
-    return { quality: Math.min(1.25, bestQuality + phraseBoost), offset: best.index, hits: exact.length };
+    if (best) {
+      const phraseBoost = query.terms.length > 1 || query.exactPhrase ? 0.25 : 0;
+      return { quality: Math.min(1.25, bestQuality + phraseBoost), offset: best.index, hits: validHits };
+    }
   }
 
-  if (query.terms.length <= 1) return null;
+  if (query.exactPhrase || query.terms.length <= 1) return null;
   let hits = 0;
   let baseQuality = Number.POSITIVE_INFINITY;
   const positions: number[][] = [];
   for (const foldedTerm of query.foldedTerms) {
-    const hitsForTerm = occurrencesInFoldedText(foldedText, foldedTerm);
-    if (hitsForTerm.length === 0) return null;
-    hits += hitsForTerm.length;
-    const scored = hitsForTerm.map((hit) => ({ ...hit, quality: boundaryQuality(foldedText, hit.index, hit.length) }));
+    const rawHits = occurrencesInFoldedText(foldedText, foldedTerm, true);
+    const scored = rawHits
+      .map((hit) => ({ ...hit, quality: boundaryQuality(normalizedText, hit.index, hit.length) }))
+      .filter((hit) => acceptQualityForTerm(foldedTerm.length, hit.quality));
+    if (scored.length === 0) return null;
+    hits += scored.length;
     const bestForTerm = Math.max(...scored.map((hit) => hit.quality));
     baseQuality = Math.min(baseQuality, bestForTerm);
     positions.push(scored.filter((hit) => hit.quality === bestForTerm).map((hit) => hit.index));
