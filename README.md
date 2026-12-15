@@ -530,6 +530,10 @@ For private repos, configure the Git profile on the Klav issuer and use **Git vi
 
 If a shared YAML project uses provider Git access on Boat and needs Klav on InstaBox, set `environments.instabox.projectGitProfiles.my-app: github-git` for that project. This takes precedence over the project's Git profile and the global default in InstaBox alone. Omit the entry to restore inheritance. Projects added through the dashboard keep their own settings.
 
+To select a Klav Git profile automatically when registering repositories, set `environments.instabox.githubGitProfiles.example-org: github-git`. This applies only in that environment to `example-org/repo` and direct `https://github.com/example-org/repo` remotes, including the optional `.git` suffix. Owner names are case-insensitive. SSH, other hosts and other owners do not match. An explicit profile wins, including one saved for the same project and remote.
+
+Sentinel stores the profile when the project is registered. Changing or removing the rule leaves existing registrations and YAML projects alone. To change an existing selection, update the project's Git profile. The rule selects a profile, so scope the credential's repository permissions separately in GitHub.
+
 See the dashboard on [desktop](docs/sentinel-usage-git-800.png) or [mobile](docs/sentinel-usage-git-390.png).
 
 ## CLI & MCP Usage

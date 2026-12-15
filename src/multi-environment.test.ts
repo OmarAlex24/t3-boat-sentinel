@@ -434,6 +434,47 @@ projects:
   other: { repo: https://github.com/org/other, snapshot: other, workdir: /home/user/other }`);
   }
 
+  function ownerRoutes(routes: string) {
+    return projectRoutes("{}").replace("projectGitProfiles: {}", `githubGitProfiles: ${routes}`);
+  }
+
+  test("GitHub owner defaults only apply to matching dynamic HTTPS projects in the selected environment", () => {
+    const cfg = loadConfig(writeYaml(ownerRoutes("{ Acme: github-git, org: org-git }")));
+    const [boat, insta] = resolveEnvironmentConfigs(cfg);
+    const store = new StateStore(insta.config.stateDir, insta.config);
+    const other = new StateStore(boat.config.stateDir, boat.config);
+    const project = { ...insta.config.projects.app, repo: "https://github.com/AcMe/new-app.git" };
+    const stored = store.addDynamicProject("new-app", project);
+    expect(stored.klav).toEqual({ profiles: ["build"], ttl: "1h", gitProfile: "github-git" });
+    expect(other.addDynamicProject("new-app", project).klav?.gitProfile).toBeUndefined();
+    expect(store.getAllProjects(insta.config).app.klav?.gitProfile).toBeUndefined();
+    expect(new StateStore(insta.config.stateDir, insta.config).getAllProjects(insta.config)["new-app"].klav).toEqual(stored.klav);
+    const explicit = { ...project, klav: { gitProfile: "custom" } };
+    expect(store.addDynamicProject("explicit", explicit).klav?.gitProfile).toBe("custom");
+    expect(store.addDynamicProject("explicit", project).klav?.gitProfile).toBe("custom");
+    expect(store.addDynamicProject("explicit", { ...project, repo: "https://github.com/org/other" }).klav?.gitProfile).toBe("org-git");
+    for (const repo of [
+      undefined, "git@github.com:acme/app", "http://github.com/acme/app", "https://api.github.com/acme/app",
+      "https://github.com:443/acme/app", "https://user@github.com/acme/app", "https://github.com/acme-oss/app",
+      "https://github.com/acme/../other", "https://github.com/acme/%2e%2e", "https://github.com/acme/app?ref=main",
+      "https://github.com/acme/.", "https://github.com/acme/..", "https://github.com/acme/app/extra",
+      "https://github.com/constructor/app", "https://github.com.evil.example/acme/app",
+    ]) {
+      expect(store.addDynamicProject("new-app", { ...project, repo }).klav?.gitProfile).toBeUndefined();
+    }
+  });
+
+  test("GitHub owner defaults reject ambiguous owners, invalid profiles and unavailable Git routing", () => {
+    const load = (yaml: string) => () => loadConfig(writeYaml(yaml));
+    for (const invalid of ["[]", "{ '*': git }", "{ 'org/repo': git }", "{ Acme: a, acme: b }", "{ Acme: 'bad/profile' }"]) {
+      expect(load(ownerRoutes(invalid))).toThrow(/githubGitProfiles/);
+    }
+    const base = ownerRoutes("{ Acme: github-git }");
+    expect(load(base.replace("klav: { mode: proxy, issuerAgent: issuer }", "").replace(", klav: { profiles: [build], ttl: 1h }", ""))).toThrow(/proxy mode/);
+    expect(load(base.replace("issuerAgent: issuer", "issuerAgent: issuer, gitHosts: [git.example.org]"))).toThrow(/HTTPS URL/);
+    expect(load(base.replace("issuerAgent: issuer", "issuerAgent: issuer, gitHosts: [github.com]"))).not.toThrow();
+  });
+
   test("project Git routing only changes the selected environment and keeps snapshot and Klav settings", () => {
     const config = loadConfig(writeYaml(projectRoutes("{ app: github-git }")));
     const [boat, instabox] = resolveEnvironmentConfigs(config);
@@ -1340,6 +1381,8 @@ describe("multi-environment runtime adversarial regressions", () => {
     const vm = startFakeVm("runtime-projects");
     const provider = new MiniProvider("runtime-provider", vm.url);
     const cfg = multiConfig(tempDir());
+    cfg.klav = { mode: "proxy", defaultTtl: "1h", defaultAllow: [], defaultDeny: [], defaultExpires: "1h" };
+    cfg.environments!.instabox.githubGitProfiles = { owner: "github-git" };
     const handle = createSentinelServer(cfg, undefined, {
       startBackgroundLoops: false,
       providers: { boat: provider, instabox: provider },
@@ -1352,6 +1395,10 @@ describe("multi-environment runtime adversarial regressions", () => {
     const secondaryRes = await post({ repo: "owner/runtime-app", name: "runtime-app", bake: false, env: "instabox" });
     expect(secondaryRes.status).toBe(200);
     const secondary = (await secondaryRes.json()) as { project: { snapshot: string } };
+    expect(secondary.project).toMatchObject({ klav: { gitProfile: "github-git" } });
+    const status = await fetch(`${base}/api/status?env=instabox`, { headers });
+    const body = await status.json() as { projects: Array<{ name: string; gitProfile: string | null }> };
+    expect(body.projects.find(p => p.name === "runtime-app")?.gitProfile).toBe("github-git");
     expect(secondary.project.snapshot).toMatch(/^senv-08-instabox-[0-9a-f]{4}-[0-9a-f]{8}-runtime-app$/);
     expect(secondary.project.snapshot).toBe(handle.environments.get("instabox")!.state.getAllProjects(handle.environments.get("instabox")!.config)["runtime-app"].snapshot);
 
@@ -1359,6 +1406,7 @@ describe("multi-environment runtime adversarial regressions", () => {
     expect(defaultRes.status).toBe(200);
     const def = (await defaultRes.json()) as { project: { snapshot: string } };
     expect(def.project.snapshot).toBe("env-default-app");
+    expect(def.project).not.toHaveProperty("klav");
     expect(def.project.snapshot).not.toBe(secondary.project.snapshot);
   });
 

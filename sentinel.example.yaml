@@ -151,6 +151,9 @@ hub:
 #     # Optional Git profile for one shared YAML project, only in this environment.
 #     # projectGitProfiles:
 #     #   my-app: github-git
+#     # Optional default for newly registered GitHub HTTPS repositories by owner.
+#     # githubGitProfiles:
+#     #   example-org: github-git
 #     provider:
 #       type: instabox
 #       apiKey: ${INSTABOX_API_KEY}

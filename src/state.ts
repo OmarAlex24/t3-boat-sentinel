@@ -313,6 +313,7 @@ export interface PersistedState {
 export class StateStore {
   private readonly filePath: string;
   private readonly envBaseSnapshot: string;
+  private readonly githubGitProfiles: SentinelConfig["githubGitProfiles"];
   private data: PersistedState;
 
   constructor(
@@ -328,6 +329,7 @@ export class StateStore {
     }
     this.filePath = join(stateDir, "state.json");
     this.envBaseSnapshot = config.boat.baseSnapshot;
+    this.githubGitProfiles = config.githubGitProfiles;
     this.data = this.load(config);
     this.save();
   }
@@ -705,6 +707,16 @@ export class StateStore {
 
   addDynamicProject(name: string, project: ProjectConfig, hubProjectId?: string): ProjectConfig {
     this.data.dynamicProjects ??= {};
+    // All clone entry points register here. Match the normalized remote, never the project title.
+    if (this.githubGitProfiles && project.repo && !project.klav?.gitProfile) {
+      const match = /^https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+)\/?$/.exec(project.repo);
+      const owner = match?.[1].toLowerCase();
+      if (owner && match && match[2] !== "." && match[2] !== ".." && Object.hasOwn(this.githubGitProfiles, owner)) {
+        const previous = this.data.dynamicProjects[name];
+        const existing = previous?.repo === project.repo ? previous.klav?.gitProfile : undefined;
+        project = { ...project, klav: { ...project.klav, gitProfile: existing ?? this.githubGitProfiles[owner] } };
+      }
+    }
     const stored = this.resolveDynamicProjectSnapshot(name, project);
     this.data.dynamicProjects[name] = stored;
     if (this.data.hub) {
