@@ -60,6 +60,7 @@ import {
   type HubSandboxPhase,
 } from "./hub-mcp.ts";
 import { HubMcpOAuthHandler } from "./hub-mcp-oauth.ts";
+import { HubMcpGateway } from "./hub-mcp-gateway.ts";
 import { isChildThreadRow, isLiveThreadRow, parkBlocker, vmCloseBlocker } from "./hub-park-guard.ts";
 import { VmHealthMonitor, parseRunawayKilledDetail, type VmHealthSandbox } from "./hub-vm-health.ts";
 import { DEFAULT_AUTO_KILL_RUNAWAY } from "./watchdog-runaway.ts";
@@ -561,6 +562,8 @@ export class HubVmBridge implements TerminalBridge {
       reconnectMs?: () => number;
       /** A connection attempt closed before it opened; `failures` counts them since the last open. */
       onConnectFailure?: (sandboxId: string, failures: number) => void;
+      /** The upstream connection closed (including a deliberate stop); OAuth callbacks bound to it end here. */
+      onClose?: (sandboxId: string, bridge: HubVmBridge) => void;
     } = {},
   ) {}
 
@@ -620,6 +623,7 @@ export class HubVmBridge implements TerminalBridge {
         sendRpcExitFailure(call.clientWs, call.clientReqId, "Sandbox stopped");
       }
     }
+    this.opts.onClose?.(this.sandbox.sandboxId, this);
     if (this.ws) {
       try {
         this.ws.close(1000, "hub bridge closed");
@@ -713,6 +717,7 @@ export class HubVmBridge implements TerminalBridge {
     ws.addEventListener("close", () => {
       if (this.ws !== ws) return;
       this.ws = null;
+      this.opts.onClose?.(this.sandbox.sandboxId, this);
       if (this.pingTimer) {
         clearInterval(this.pingTimer);
         this.pingTimer = null;
@@ -1452,6 +1457,7 @@ export class HubServer {
   private readonly boat: SandboxProvider;
   private readonly findSharedProjectTemplate?: SharedProjectTemplateLookup;
   private readonly terminals: HubTerminalManager;
+  private readonly mcpGateway: HubMcpGateway;
   private readonly mcp: HubMcpHandler;
   private readonly mcpOAuth: HubMcpOAuthHandler;
   private authAccessRevision = 0;
@@ -1541,6 +1547,44 @@ export class HubServer {
       sendExit: (socket, requestId, exit) => sendRpcFrame(socket, { _tag: "Exit", requestId, exit }),
       sendExitSuccess: (socket, requestId, value) => sendRpcExitSuccess(socket, requestId, value),
       sendExitFailure: (socket, requestId, message) => sendRpcExitFailure(socket, requestId, message),
+    });
+    this.mcpGateway = new HubMcpGateway({
+      listSandboxes: () => this.state.listHubSandboxes(),
+      getSandbox: (sandboxId) => this.state.getHubSandbox(sandboxId),
+      threadToSandbox: (threadId) => this.threadToSandbox.get(threadId),
+      expiredThread: (threadId) => this.expiredThread(threadId) !== undefined,
+      isDestroying: (sandboxId) => this.destroyingSandboxes.has(sandboxId),
+      inFlightWake: (sandboxId) => this.inFlightWakes.get(sandboxId),
+      inFlightSleep: (sandboxId) => this.inFlightSleeps.get(sandboxId),
+      wakeSandbox: async (sandboxId) => {
+        await this.inFlightSleeps.get(sandboxId)?.catch(() => {});
+        const current = this.state.getHubSandbox(sandboxId);
+        if (!current) throw new Error(THREAD_VM_GONE_DETAIL);
+        if (current.parkedAt) throw new Error(PARKED_RPC_DETAIL);
+        return this.wakeHubSandbox(sandboxId);
+      },
+      ensureBridgeOpen: (sandbox, timeoutMs) => this.ensureBridgeOpen(sandbox, timeoutMs),
+      bridgeForSandbox: (sandboxId) => this.bridges.get(sandboxId),
+      sandboxesForProjectId: (hubProjectId) =>
+        this.state.listHubSandboxes().filter((sandbox) => sandbox.hubProjectId === hubProjectId),
+      sandboxesForCwd: (cwd) => {
+        const matches = new Map<string, HubSandboxRecord>();
+        for (const [worktree, sandboxId] of this.worktreeToSandbox) {
+          if (worktree !== "" && (cwd === worktree || cwd.startsWith(`${worktree}/`))) {
+            const sandbox = this.state.getHubSandbox(sandboxId);
+            if (sandbox) matches.set(sandboxId, sandbox);
+          }
+        }
+        const projectKey = this.projectKeyFromWorkdir(cwd);
+        if (projectKey) {
+          for (const sandbox of this.state.listHubSandboxes()) {
+            if (sandbox.project === projectKey) matches.set(sandbox.sandboxId, sandbox);
+          }
+        }
+        return [...matches.values()];
+      },
+      settings: () => this.buildHubServerConfig().settings as Record<string, unknown>,
+      settingsPatch: () => this.state.getHub()?.settingsOverlay?.patch ?? {},
     });
     this.mcp = new HubMcpHandler(
       config,
@@ -3133,6 +3177,7 @@ export class HubServer {
     this.fanoutStreams.delete(ws);
     for (const key of Array.from(this.discoveredServersSubs.get(ws)?.keys() ?? [])) this.closeDiscoveredServersStream(ws, key);
     this.discoveredServersSubs.delete(ws);
+    this.mcpGateway.handleClientClose(ws);
     this.terminals.handleClientClose(ws);
     this.abortAllSearchScans(ws);
     ws.data.upstreamRequests.clear();
@@ -3220,6 +3265,7 @@ export class HubServer {
     if (frame._tag === "Interrupt") {
       const rawReqId = frame.requestId ?? "";
       const reqKey = String(rawReqId);
+      this.mcpGateway.handleInterrupt(ws, rawReqId);
       this.terminals.handleInterrupt(ws, rawReqId);
       ws.data.localStreams.delete(reqKey);
       this.providerStreams.get(ws)?.delete(reqKey);
@@ -3253,6 +3299,10 @@ export class HubServer {
     const headers = frame.headers ?? [];
 
     if (this.terminals.handleRequest(ws, reqId, tag, payload)) return;
+    if (this.mcpGateway.handlesTag(tag)) {
+      await this.mcpGateway.handleRequest(ws, reqId, tag, payload);
+      return;
+    }
 
     // 1. Environment-level Hub RPCs
     if (tag === "server.getConfig") {
@@ -5983,6 +6033,7 @@ export class HubServer {
       );
       this.lifecycle.providerSessions.forgetSandbox(sandboxId);
       this.terminals.onSandboxDestroyed(sandboxId);
+      this.mcpGateway.onSandboxDestroyed(sandboxId);
       this.bridges.get(sandboxId)?.stop();
       this.bridges.delete(sandboxId);
       this.media.closeSandbox(sandboxId, MEDIA_GONE_CLOSE, "This chat's Boat VM no longer exists");
@@ -8302,6 +8353,7 @@ export class HubServer {
     this.providerSetupRouter.forgetSandbox(sandboxId);
     this.devinAuthCallbacks.clearSandbox(sandboxId);
     this.terminals.onSandboxDestroyed(sandboxId);
+    this.mcpGateway.onSandboxDestroyed(sandboxId);
 
     this.bridges.get(sandboxId)?.stop();
     this.bridges.delete(sandboxId);
@@ -8890,6 +8942,9 @@ export class HubServer {
         reconnectMs: () => this.bridgeReconnectMs,
         onConnectFailure: (sandboxId, failures) => {
           if (failures >= this.relayRepairAfterFailures) void this.repairLocalhostRelay(sandboxId, "bridge");
+        },
+        onClose: (sandboxId, bridge) => {
+          if (this.bridges.get(sandboxId) === bridge) this.mcpGateway.onBridgeClose(sandboxId);
         },
       },
     );
@@ -9484,7 +9539,7 @@ export class HubServer {
       sendRpcExitFailure(ws, reqId, parsed.message);
       return;
     }
-    const input = parsed.value;
+    const input = this.mcpGateway.translateSettingsUpdateAliases(parsed.value);
     const current = this.buildHubServerConfig().settings;
     const mutation = input.providerInstanceMutation;
     if (
