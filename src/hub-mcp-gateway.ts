@@ -132,9 +132,9 @@ function jsonClone<T>(value: T): T {
 function transportSummary(transport: unknown): string {
   if (!isObject(transport)) return "";
   if (transport.type === "stdio") {
-    return [typeof transport.command === "string" ? transport.command : "", ...(Array.isArray(transport.args) ? transport.args : [])]
-      .filter((part): part is string => typeof part === "string" && part.length > 0)
-      .join(" ");
+    const command = typeof transport.command === "string" ? transport.command : "";
+    const args = Array.isArray(transport.args) ? transport.args.filter((part): part is string => typeof part === "string") : [];
+    return [command, ...args].join(" ");
   }
   return typeof transport.url === "string" ? transport.url : "";
 }
@@ -780,11 +780,15 @@ export class HubMcpGateway {
    */
   private candidateStatusRank(candidate: RouteCandidate, entry: Obj): number {
     if (candidate.liveEntry) {
-      if (entry.signIn === "signed-in" || entry.signIn === "authenticated") return 4;
-      if (entry.signIn !== "unreachable") return 3;
+      if (entry.signIn === "signed-in") return 5;
+      if (entry.signIn !== "unreachable") return 4;
       return 1;
     }
-    if (candidate.cachedEntry) return 2;
+    if (candidate.cachedEntry) {
+      if (entry.signIn === "signed-in") return 3;
+      if (entry.signIn !== "unreachable") return 2;
+      return 1;
+    }
     return 0;
   }
 
@@ -1327,6 +1331,10 @@ export class HubMcpGateway {
       bridge = await this.prepareWakeableSandbox(target.sandbox, signal);
     } catch (err) {
       if (err instanceof GatewayAbortError) throw err;
+      if ("removingFrom" in obj) {
+        this.deps.sendExitSuccess(ws, reqId, null);
+        return;
+      }
       this.sendSignInFailure(ws, reqId, server, `The Boat VM for ${server} is not available.`);
       return;
     }

@@ -6027,9 +6027,9 @@ export class HubServer {
       );
       this.lifecycle.providerSessions.forgetSandbox(sandboxId);
       this.terminals.onSandboxDestroyed(sandboxId);
-      this.mcpGateway.onSandboxDestroyed(sandboxId);
       this.bridges.get(sandboxId)?.stop();
       this.bridges.delete(sandboxId);
+      this.mcpGateway.onSandboxDestroyed(sandboxId);
       this.media.closeSandbox(sandboxId, MEDIA_GONE_CLOSE, "This chat's Boat VM no longer exists");
       this.invalidateSandboxNetworking(sandboxId);
       this.settingsReplays.delete(sandboxId);
@@ -8347,10 +8347,10 @@ export class HubServer {
     this.providerSetupRouter.forgetSandbox(sandboxId);
     this.devinAuthCallbacks.clearSandbox(sandboxId);
     this.terminals.onSandboxDestroyed(sandboxId);
-    this.mcpGateway.onSandboxDestroyed(sandboxId);
 
     this.bridges.get(sandboxId)?.stop();
     this.bridges.delete(sandboxId);
+    this.mcpGateway.onSandboxDestroyed(sandboxId);
     this.media.closeSandbox(sandboxId, MEDIA_GONE_CLOSE, "This chat's Boat VM no longer exists");
     this.invalidateSandboxNetworking(sandboxId);
     this.settingsReplays.delete(sandboxId);
