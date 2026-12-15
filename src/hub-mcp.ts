@@ -1779,13 +1779,7 @@ export class HubMcpHandler {
   }
 
   private async toolCapabilities(args: Record<string, unknown>, caller: HubMcpCaller): Promise<Record<string, unknown>> {
-    if (args.refresh === true) {
-      try {
-        await this.bridge.refreshProviders?.();
-      } catch {
-        // A refresh is best-effort: with 0 running VMs, or a busy VM, answer from the Hub cache.
-      }
-    }
+    if (args.refresh === true) await this.bridge.refreshProviders?.();
     const searchRaw = typeof args.search === "string" ? args.search.trim().toLowerCase() : "";
     const searchTerms = searchRaw ? searchRaw.split(/\s+/).filter(Boolean) : [];
     const rawProviders = this.rawServerProviders();

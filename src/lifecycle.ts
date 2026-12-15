@@ -900,16 +900,18 @@ export class LifecycleManager {
       const bakedVersion = serverConfigT3Version(serverConfig) ?? normalizeT3Version(bakedVersionHint);
       const settingsWithOverlay = () =>
         h.settingsOverlay && bakedFullSettings ? applySettingsOverlay(bakedSettings, h.settingsOverlay) : bakedSettings;
+      const stampBakedVersion = (target: Record<string, unknown>) => {
+        if (!bakedVersion) return;
+        const environment =
+          target.environment && typeof target.environment === "object" && !Array.isArray(target.environment)
+            ? (target.environment as Record<string, unknown>)
+            : {};
+        target.environment = { ...environment, serverVersion: bakedVersion };
+      };
 
       if (!existing) {
         const next = { ...serverConfig };
-        if (bakedVersion) {
-          const environment =
-            next.environment && typeof next.environment === "object" && !Array.isArray(next.environment)
-              ? (next.environment as Record<string, unknown>)
-              : {};
-          next.environment = { ...environment, serverVersion: bakedVersion };
-        }
+        stampBakedVersion(next);
         if (bakedFullSettings) next.settings = settingsWithOverlay();
         else delete next.settings;
         if (Object.keys(next).length > 0) {
@@ -933,15 +935,9 @@ export class LifecycleManager {
       if (!Array.isArray(existing.providers) && Array.isArray(serverConfig.providers)) {
         next.providers = serverConfig.providers;
       } else if (newerBakedCatalog && Array.isArray(existing.providers) && Array.isArray(serverConfig.providers)) {
-        next.providers = mergeProviderCatalogMetadata(existing.providers, serverConfig.providers);
+        next.providers = mergeProviderCatalogMetadata(existing.providers, serverConfig.providers, { appendMissing: true });
       }
-      if (newerBakedCatalog && bakedVersion) {
-        const environment =
-          existing.environment && typeof existing.environment === "object" && !Array.isArray(existing.environment)
-            ? (existing.environment as Record<string, unknown>)
-            : {};
-        next.environment = { ...environment, serverVersion: bakedVersion };
-      }
+      if (newerBakedCatalog) stampBakedVersion(next);
       // Only a complete ServerSettings object is seedable. Partial bake output (notably `{}`)
       // must never replace the Hub fallback or an existing settings object.
       if (!isFullServerSettings(existing.settings) && bakedFullSettings) {

@@ -1192,6 +1192,8 @@ export class HubServer {
   private readonly inFlightWakes = new Map<string, Promise<HubSandboxRecord>>();
   private readonly inFlightSleeps = new Map<string, Promise<void>>();
   private readonly inFlightUpsizes = new Map<string, Promise<UpsizeResult>>();
+  /** Single in-flight MCP provider catalog refresh; concurrent capabilities calls share it. */
+  private mcpProviderRefresh: Promise<void> | null = null;
   /**
    * Upsizes under way, by sandbox. `continueThreadIds`: the chats the Hub will continue once the VM is
    * up (served `preparing` meanwhile); one leaves when its continue was sent, refused or stopped.
@@ -1528,13 +1530,7 @@ export class HubServer {
         anyRunningSandbox: () => this.anyRunningSandbox(),
         getCachedProjection: (threadId) => this.readProjectionCache(threadId) ?? undefined,
         getServerConfig: () => this.buildHubServerConfig(),
-        refreshProviders: async () => {
-          try {
-            await this.forwardRefreshProviders({}, "hub-mcp");
-          } catch {
-            // Best-effort only: no running VM, an unhealthy VM or a refused refresh still leaves the cache usable.
-          }
-        },
+        refreshProviders: () => this.refreshProvidersForMcp(),
         updateSettings: (patch) => this.runSettingsUpdateForMcp(patch),
         dispatchThreadCommand: (command) => this.dispatchManagedThreadCommand(command),
         buildProjectShell: (key, proj) => this.buildProjectShell(key, proj),
@@ -8681,11 +8677,27 @@ export class HubServer {
     sendRpcExitSuccess(ws, reqId, value);
   }
 
+  /** MCP catalog refreshes are best-effort, bounded, and single-flight. */
+  private refreshProvidersForMcp(): Promise<void> {
+    if (!this.mcpProviderRefresh) {
+      this.mcpProviderRefresh = (async () => {
+        try {
+          await this.forwardRefreshProviders({ refreshModels: true }, "hub-mcp", 25_000);
+        } catch {
+          // No running VM, an unhealthy VM or a refused refresh still leaves the cache usable.
+        } finally {
+          this.mcpProviderRefresh = null;
+        }
+      })();
+    }
+    return this.mcpProviderRefresh;
+  }
+
   /**
    * Forwards `server.refreshProviders` to a live VM and caches its answer. Returns null with no
    * open VM bridge or when the forward fails, so the caller replies from the Hub cache.
    */
-  private async forwardRefreshProviders(payload: unknown, clientId: string): Promise<Record<string, unknown> | null> {
+  private async forwardRefreshProviders(payload: unknown, clientId: string, timeoutMs = 150_000): Promise<Record<string, unknown> | null> {
     const input = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
     const instanceId = providerInstanceIdOf(input);
     const candidates = this.liveSandboxIds()
@@ -8707,16 +8719,23 @@ export class HubServer {
       }
     }
     if (!bridge) {
+      // Catalog freshness beats idle/busy tie-breaking: pick within the newest healthy T3 version
+      // tier, never dropping to an older idle VM merely because the newest VM is running a turn.
+      const healthyCandidates = candidates.filter(healthy);
+      const tierPool = healthyCandidates.length > 0 ? healthyCandidates : candidates;
+      let newestVersion: string | null = null;
+      for (const candidate of tierPool) {
+        const version = this.sandboxT3Version(candidate.sandbox);
+        if (compareT3Versions(version, newestVersion) > 0) newestVersion = version;
+      }
+      const newestTier = tierPool.filter((b) => compareT3Versions(this.sandboxT3Version(b.sandbox), newestVersion) === 0);
       bridge = instanceId
-        ? (candidates.find((b) => healthy(b) && !load(b).any) ??
-          candidates.find((b) => healthy(b) && !load(b).onInstance) ??
-          candidates.find((b) => healthy(b)) ??
-          candidates[0])
-        : (candidates.find((b) => healthy(b) && !load(b).any) ?? candidates.find((b) => healthy(b)) ?? candidates[0]);
+        ? (newestTier.find((b) => !load(b).any) ?? newestTier.find((b) => !load(b).onInstance) ?? newestTier[0])
+        : (newestTier.find((b) => !load(b).any) ?? newestTier[0]);
     }
     if (!bridge) return null;
-    // Antigravity validation alone can take ~90s on a VM
-    const exit = await bridge.callUnary("server.refreshProviders", input, 150_000);
+    // Antigravity validation alone can take ~90s on a VM; MCP callers use a shorter bounded timeout.
+    const exit = await bridge.callUnary("server.refreshProviders", input, timeoutMs);
     if (exit._tag !== "Success" || !exit.value || typeof exit.value !== "object") return null;
     const value = exit.value as Record<string, unknown>;
     return this.cacheRefreshedProviders(bridge.sandbox.sandboxId, input, value);
@@ -8760,11 +8779,8 @@ export class HubServer {
     templates: { serverConfig?: Record<string, unknown>; lifecycleEvents?: unknown[]; vcsRefs?: unknown },
   ): void {
     let changed = false;
-    const reportedVersion =
-      templates.serverConfig?.environment && typeof templates.serverConfig.environment === "object"
-        ? (templates.serverConfig.environment as { serverVersion?: unknown }).serverVersion
-        : undefined;
-    if (typeof reportedVersion === "string" && reportedVersion && reportedVersion !== normalizeT3Version(sandbox.t3Version)) {
+    const reportedVersion = serverConfigT3Version(templates.serverConfig);
+    if (reportedVersion && reportedVersion !== normalizeT3Version(sandbox.t3Version)) {
       this.state.updateHubSandbox(sandbox.sandboxId, (sb) => {
         sb.t3Version = reportedVersion;
       });
@@ -8772,7 +8788,7 @@ export class HubServer {
     }
     // The harvested list is this VM's report: merged like any other, so it does not erase another VM's
     let serverConfig = templates.serverConfig;
-    const reportedCatalogVersion = serverConfigT3Version(serverConfig) ?? normalizeT3Version(sandbox.t3Version);
+    const reportedCatalogVersion = reportedVersion ?? normalizeT3Version(sandbox.t3Version);
     if (serverConfig && Array.isArray(serverConfig.providers)) {
       const merged = this.mergeVmProviders(sandbox.sandboxId, serverConfig.providers, reportedCatalogVersion);
       if (merged !== serverConfig.providers) serverConfig = { ...serverConfig, providers: merged };
@@ -8784,22 +8800,26 @@ export class HubServer {
     );
     this.state.updateHub((h) => {
       if (serverConfig) {
+        const replayed = this.replayedSettings.get(sandbox.sandboxId);
+        let next = replayed
+          ? { ...serverConfig, settings: replayed }
+          : this.withSettingsOverlay(serverConfig, h.settingsOverlay);
         if (olderReportedConfig && h.serverConfig && typeof h.serverConfig === "object") {
-          // A stale VM (booted from an older snapshot) may report live auth/status changes, but its
-          // T3 must not roll the environment back to its older model catalog or server version.
-          const next: Record<string, unknown> = { ...h.serverConfig };
-          if (Array.isArray(serverConfig.providers)) {
-            next.providers = Array.isArray(h.serverConfig.providers)
-              ? mergeProviderCatalogMetadata(serverConfig.providers, h.serverConfig.providers)
-              : serverConfig.providers;
+          // A stale VM still owns live non-catalog state (including settings), but its T3 must not
+          // roll the environment back to its older server version or model catalog. `serverConfig`'s
+          // providers were already catalog-merged in `mergeVmProviders`, so only fill a missing list.
+          if (!Array.isArray(next.providers) && Array.isArray(h.serverConfig.providers)) {
+            next = { ...next, providers: h.serverConfig.providers };
           }
-          h.serverConfig = next;
-        } else {
-          const replayed = this.replayedSettings.get(sandbox.sandboxId);
-          h.serverConfig = replayed
-            ? { ...serverConfig, settings: replayed }
-            : this.withSettingsOverlay(serverConfig, h.settingsOverlay);
+          if (cachedVersion) {
+            const environment =
+              next.environment && typeof next.environment === "object" && !Array.isArray(next.environment)
+                ? (next.environment as Record<string, unknown>)
+                : {};
+            next = { ...next, environment: { ...environment, serverVersion: cachedVersion } };
+          }
         }
+        h.serverConfig = next;
         changed = true;
       }
       if (templates.lifecycleEvents && templates.lifecycleEvents.length > 0) {

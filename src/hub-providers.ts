@@ -1,5 +1,3 @@
-import { compareT3Versions } from "./t3-release.ts";
-
 /**
  * Provider status and provider setup across the Hub's chat VMs.
  *
@@ -7,6 +5,8 @@ import { compareT3Versions } from "./t3-release.ts";
  * environment with one list. These helpers keep that list from flapping between VMs, and keep
  * provider sign-in (which restarts the provider on the VM that runs it) away from running chats.
  */
+
+import { compareT3Versions } from "./t3-release.ts";
 
 /** Shell thread statuses (`OrchestrationV2ShellThreadStatus`) whose run still holds its provider session. */
 export const ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set(["preparing", "queued", "starting", "running", "waiting"]);
@@ -29,6 +29,7 @@ interface ProviderEntry {
   status?: unknown;
   auth?: { status?: unknown; action?: unknown } | null;
   models?: unknown;
+  supportedRuntimeModes?: unknown;
 }
 
 function entryOf(raw: unknown): (ProviderEntry & { instanceId: string }) | null {
@@ -39,6 +40,34 @@ function entryOf(raw: unknown): (ProviderEntry & { instanceId: string }) | null 
 
 function modelCount(p: ProviderEntry): number {
   return Array.isArray(p.models) ? p.models.length : 0;
+}
+
+function isCustomModel(raw: unknown): boolean {
+  return Boolean(raw && typeof raw === "object" && (raw as { isCustom?: unknown }).isCustom === true);
+}
+
+function modelSlug(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const slug = (raw as { slug?: unknown }).slug;
+  return typeof slug === "string" && slug ? slug : undefined;
+}
+
+/**
+ * Catalog probes own only stock models. User-defined models (`isCustom: true`) are runtime state of
+ * the live provider entry, so they survive every catalog refresh unless a stock model uses the slug.
+ */
+function mergeCatalogModels(catalogModels: unknown[], liveModels: unknown): unknown[] {
+  const stockCatalogModels = catalogModels.filter((model) => !isCustomModel(model));
+  const catalogSlugs = new Set(stockCatalogModels.map(modelSlug).filter((slug): slug is string => typeof slug === "string"));
+  const merged = [...stockCatalogModels];
+  if (Array.isArray(liveModels)) {
+    for (const model of liveModels) {
+      if (!isCustomModel(model)) continue;
+      const slug = modelSlug(model);
+      if (slug === undefined || !catalogSlugs.has(slug)) merged.push(model);
+    }
+  }
+  return merged;
 }
 
 /** The T3 server version stamped on a harvested ServerConfig, when it carries one. */
@@ -54,11 +83,15 @@ export function serverConfigT3Version(serverConfig: Record<string, unknown> | nu
  *
  * `liveProviders` owns runtime state (`auth`, `status`, `enabled`, `installed`, `message`,
  * `usageLimits`, ...). `catalogProviders` may only replace catalog metadata (`models`,
- * `supportedRuntimeModes`, `displayName`) and contribute instances the live list does not have.
- * Nothing else is copied, so an unauthenticated bake or an older VM cannot sign a provider out or
- * otherwise overwrite live state.
+ * `supportedRuntimeModes`, `displayName`) and, with `appendMissing`, contribute instances the live
+ * list does not have. Nothing else is copied, so an unauthenticated bake or an older VM cannot sign
+ * a provider out or otherwise overwrite live state.
  */
-export function mergeProviderCatalogMetadata(liveProviders: unknown[], catalogProviders: unknown[]): unknown[] {
+export function mergeProviderCatalogMetadata(
+  liveProviders: unknown[],
+  catalogProviders: unknown[],
+  opts: { appendMissing?: boolean } = {},
+): unknown[] {
   const catalogById = new Map<string, Record<string, unknown>>();
   for (const raw of catalogProviders) {
     const entry = entryOf(raw);
@@ -78,21 +111,26 @@ export function mergeProviderCatalogMetadata(liveProviders: unknown[], catalogPr
       next ??= { ...live };
       next[key] = value;
     };
-    if (Array.isArray(catalog.models) && catalog.models.length > 0) {
-      copy("models", catalog.models);
-      if (typeof catalog.displayName === "string") copy("displayName", catalog.displayName);
-      if (Array.isArray(catalog.supportedRuntimeModes)) copy("supportedRuntimeModes", catalog.supportedRuntimeModes);
+    if (Array.isArray(catalog.models) && catalog.models.some((model) => !isCustomModel(model))) {
+      const models = mergeCatalogModels(catalog.models, live.models);
+      if (models.length > 0) {
+        copy("models", models);
+        if (typeof catalog.displayName === "string") copy("displayName", catalog.displayName);
+        if (Array.isArray(catalog.supportedRuntimeModes)) copy("supportedRuntimeModes", catalog.supportedRuntimeModes);
+      }
     }
     if (!next) return raw;
     changed = true;
     return next;
   });
 
-  const liveIds = new Set(liveProviders.map((raw) => entryOf(raw)?.instanceId).filter((id): id is string => typeof id === "string"));
   const additions: unknown[] = [];
-  for (const raw of catalogProviders) {
-    const entry = entryOf(raw);
-    if (entry && !liveIds.has(entry.instanceId)) additions.push(raw);
+  if (opts.appendMissing === true) {
+    const liveIds = new Set(liveProviders.map((raw) => entryOf(raw)?.instanceId).filter((id): id is string => typeof id === "string"));
+    for (const raw of catalogProviders) {
+      const entry = entryOf(raw);
+      if (entry && !liveIds.has(entry.instanceId)) additions.push(raw);
+    }
   }
   if (additions.length > 0) {
     changed = true;
@@ -173,13 +211,22 @@ export class ProviderStatusBook {
   merge(sandboxId: string, providers: unknown[], isLive: (sandboxId: string) => boolean, reportVersion?: string | null): unknown[] {
     this.record(sandboxId, providers, reportVersion);
     let changed = false;
+    const reporterVersion = this.reportVersions.get(sandboxId) ?? null;
     const merged = providers.map((raw) => {
       const p = entryOf(raw);
       if (!p || !isLessInformedProvider(p)) return raw;
       const voucher = this.voucherFor(p.instanceId, sandboxId, isLive);
       if (!voucher) return raw;
       changed = true;
-      return voucher;
+      // An older VM's confirmation fills in auth/runtime state, but must not downgrade the model
+      // catalog a newer reporting VM already probed.
+      if (compareT3Versions(this.reportVersions.get(voucher.sandboxId) ?? null, reporterVersion) < 0 && modelCount(p) > 0) {
+        const mergedVoucher: Record<string, unknown> = { ...voucher.entry, models: p.models };
+        if (Array.isArray(p.supportedRuntimeModes)) mergedVoucher.supportedRuntimeModes = p.supportedRuntimeModes;
+        else delete mergedVoucher.supportedRuntimeModes;
+        return mergedVoucher;
+      }
+      return voucher.entry;
     });
     return changed ? merged : providers;
   }
@@ -198,11 +245,11 @@ export class ProviderStatusBook {
     instanceId: string,
     reporter: string,
     isLive: (sandboxId: string) => boolean,
-  ): Record<string, unknown> | null {
+  ): { sandboxId: string; entry: Record<string, unknown> } | null {
     for (const [sandboxId, entries] of this.byVm) {
       if (sandboxId === reporter || !isLive(sandboxId)) continue;
       const entry = entries.get(instanceId);
-      if (entry && isConfirmedProvider(entry)) return entry;
+      if (entry && isConfirmedProvider(entry)) return { sandboxId, entry };
     }
     return null;
   }
