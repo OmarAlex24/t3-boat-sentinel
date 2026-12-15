@@ -17,7 +17,7 @@ import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, effectiveSecret
 import { requestOrigin } from "./hub-mcp-oauth.ts";
 import { isChildThreadRow, parkBlocker, vmCloseBlocker } from "./hub-park-guard.ts";
 import { withStoppedRunProjection } from "./hub-placeholder.ts";
-import { SavedThreadSearch, compareSearchMatches } from "./hub-search.ts";
+import { compareSearchMatches, dedupeSearchMatches, normalizeSearchQuery, type SavedThreadSearch } from "./hub-search.ts";
 import { repositoryIdentityFor } from "./repository-identity.ts";
 import { clientIpFromRequest, rateLimitedResponse, type AuthRateLimiter } from "./security.ts";
 import {
@@ -152,6 +152,7 @@ export interface HubMcpBridge {
   getSandboxForThread: (threadId: string) => HubSandboxRecord | undefined;
   /** Cached full thread projection (populated before a VM sleeps/parks), if any. */
   getCachedProjection?: (threadId: string) => Record<string, unknown> | undefined;
+  savedThreadSearch: SavedThreadSearch;
   /** Cached Hub ServerConfig (contains harvested providers/models, works at 0 VMs). */
   getServerConfig?: () => Record<string, unknown>;
   /** Re-probes provider catalogs on an already-running VM. Must never wake a sleeping VM or throw. */
@@ -4325,16 +4326,8 @@ export class HubMcpHandler {
     return { refs: [], branches: [], nextCursor: null };
   }
 
-  private savedSearchEngine: SavedThreadSearch | null = null;
-
-  /** Shared offline message search engine; reads only projections the Hub already cached. */
-  private savedThreadSearch(): SavedThreadSearch {
-    this.savedSearchEngine ??= new SavedThreadSearch((threadId) => this.bridge.getCachedProjection?.(threadId));
-    return this.savedSearchEngine;
-  }
-
   private async toolThreadSearch(args: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const rawQuery = requireString(args.query, "query");
+    const rawQuery = normalizeSearchQuery(requireString(args.query, "query"));
     const query = rawQuery.toLowerCase();
     const projectId = typeof args.projectId === "string" && args.projectId.trim() ? args.projectId.trim() : null;
     const limit = typeof args.limit === "number" && args.limit > 0 ? Math.min(Math.floor(args.limit), 50) : 20;
@@ -4364,7 +4357,7 @@ export class HubMcpHandler {
       .map((t) => format(t, "title"));
 
     const messageMatches = (
-      await this.savedThreadSearch().search({
+      await this.bridge.savedThreadSearch.search({
         query: rawQuery,
         candidates: threads.map((t) => ({
           threadId: String(t.threadId),
@@ -4372,7 +4365,6 @@ export class HubMcpHandler {
           updatedAt: typeof t.updatedAt === "string" ? t.updatedAt : null,
           createdAt: typeof t.createdAt === "string" ? t.createdAt : null,
         })),
-        ...(projectId ? { projectIds: [projectId] } : {}),
       })
     )
       .sort(compareSearchMatches)
@@ -4381,16 +4373,7 @@ export class HubMcpHandler {
         return thread ? [format(thread, hit.source, hit.snippet)] : [];
       });
 
-    const matches: Array<Record<string, unknown>> = [];
-    const seen = new Set<string>();
-    for (const match of [...titleMatches, ...messageMatches]) {
-      const threadId = String(match.threadId);
-      if (seen.has(threadId)) continue;
-      seen.add(threadId);
-      matches.push(match);
-      if (matches.length >= limit) break;
-    }
-
+    const matches = dedupeSearchMatches([...titleMatches, ...messageMatches], limit);
     return { currentThreadId: null, matches };
   }
 

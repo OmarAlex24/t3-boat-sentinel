@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SentinelConfig } from "./config.ts";
-import { HubServer } from "./hub.ts";
+import { HubServer, HubVmBridge } from "./hub.ts";
 import type { HubMcpCaller, HubMcpHandler } from "./hub-mcp.ts";
 import {
   SavedThreadFind,
@@ -13,6 +13,7 @@ import {
   markdownToReadableSegments,
   scoreSearchText,
   searchSnippet,
+  type SavedProjectionSource,
 } from "./hub-search.ts";
 import { LifecycleManager } from "./lifecycle.ts";
 import type { ExecResult, ExposedEndpoint, SandboxInfo, SandboxProvider } from "./providers/types.ts";
@@ -174,6 +175,15 @@ class FakeBridge {
     return this.open;
   }
 
+  waitUntilOpenCalls = 0;
+  waitUntilOpenError: Error | null = null;
+
+  async waitUntilOpen(): Promise<void> {
+    this.waitUntilOpenCalls += 1;
+    if (this.waitUntilOpenError) throw this.waitUntilOpenError;
+    this.open = true;
+  }
+
   async callUnary(tag: string, payload: unknown, _timeoutMs?: number, signal?: AbortSignal): Promise<RpcExit> {
     this.unaryCalls.push({ tag, payload });
     this.unarySignals.push(signal);
@@ -206,6 +216,7 @@ interface HubInternals {
   threadShells: Map<string, Record<string, unknown>>;
   threadToSandbox: Map<string, string>;
   bridges: Map<string, FakeBridge>;
+  projectionCache: Map<string, Record<string, unknown>>;
   storeProjectionCache(threadId: string, projection: Record<string, unknown>): void;
   mcp: HubMcpHandler;
 }
@@ -285,7 +296,13 @@ function makeHubHarness() {
     internals.storeProjectionCache(threadId, projection);
   };
 
-  return { stateDir, config, state, provider, lifecycle, hub, internals, addSandbox, addShell, assignThread, expireThread, seedProjection };
+  const seedProjectionFile = (threadId: string, projection: Record<string, unknown>) => {
+    const dir = join(stateDir, "hub-thread-cache");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${encodeURIComponent(threadId)}.json`), JSON.stringify(projection));
+  };
+
+  return { stateDir, config, state, provider, lifecycle, hub, internals, addSandbox, addShell, assignThread, expireThread, seedProjection, seedProjectionFile };
 }
 
 function rpcRequest(id: string, tag: string, payload: unknown): string {
@@ -373,6 +390,20 @@ function makeProjection(threadId: string, projectId: string, specs: ProjectionIt
   };
 }
 
+function projectionSource(
+  projection: Record<string, unknown> | null,
+  version = "test-v1",
+  onLoad?: (threadId: string, version: string) => void,
+): SavedProjectionSource {
+  return {
+    version: () => version,
+    load: (threadId, loadVersion) => {
+      onLoad?.(threadId, loadVersion);
+      return projection;
+    },
+  };
+}
+
 function messageHit(threadId: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     threadId,
@@ -380,7 +411,7 @@ function messageHit(threadId: string, overrides: Record<string, unknown> = {}): 
     source: "user",
     snippet: `live hit for ${threadId}`,
     messageCreatedAt: "2024-01-04T00:00:00.000Z",
-    quality: 999,
+    quality: 1.25,
     hits: 1,
     ...overrides,
   };
@@ -399,10 +430,17 @@ const MCP_CALLER: HubMcpCaller = {
 describe("hub-search pure engine", () => {
   test("scores exact phrases above word-start and substring matches and bounds snippets", () => {
     const exact = scoreSearchText("alpha hello world omega", "hello world")!;
+    const wholeWord = scoreSearchText("alpha hello omega", "hello")!;
     const wordStart = scoreSearchText("alpha helloworld omega", "hello")!;
     const substring = scoreSearchText("alpha xxhelloxx omega", "hello")!;
+    expect(exact.quality).toBe(1.25);
+    expect(wholeWord.quality).toBe(1.0);
+    expect(wordStart.quality).toBe(0.8);
+    expect(substring.quality).toBe(0.3);
     expect(exact.quality).toBeGreaterThan(wordStart.quality);
     expect(wordStart.quality).toBeGreaterThan(substring.quality);
+    expect(scoreSearchText("needle alpha beta phrase", "needle phrase")?.quality).toBe(1.1);
+    expect(scoreSearchText(`needle ${"far apart ".repeat(12)}phrase`, "needle phrase")?.quality).toBe(1.0);
 
     const long = `${"prefix words ".repeat(30)}needle${" suffix words".repeat(40)}`;
     const hit = scoreSearchText(long, "needle")!;
@@ -423,6 +461,77 @@ describe("hub-search pure engine", () => {
       "item",
     ]);
     expect(markdownToReadableSegments("soft line\nbreaks join")).toEqual(["soft line breaks join"]);
+    expect(markdownToReadableSegments("keep ``double  spacing `tick` `` end")).toEqual(["keep double  spacing `tick`  end"]);
+    expect(markdownToReadableSegments("a * b * c src/*.ts x* y *z")).toEqual(["a * b * c src/*.ts x* y *z"]);
+    expect(markdownToReadableSegments("**/* foo **bar**")).toEqual(["**/* foo bar"]);
+  });
+
+  test("markdown preservation keeps identifiers and code searchable in cross-thread and find-in-thread search", async () => {
+    const text = [
+      "Use `MAX_PARKED_SANDBOXES` and DEFAULT_PARKED_TTL_HOURS plus foo_bar.",
+      "Types: `Promise<void>` and `Map<string, number>`.",
+      "JSX `<div className=\"card\">`; compare a < b and c > d; glob src/*.ts.",
+    ].join("\n");
+    const projection = makeProjection("thread-markdown", "hub-project-1", [
+      { kind: "assistant", id: "markdown-hit", text },
+    ]);
+    const search = new SavedThreadSearch(projectionSource(projection));
+    const finder = new SavedThreadFind(projectionSource(projection));
+    const queries = [
+      "MAX_PARKED_SANDBOXES",
+      "DEFAULT_PARKED_TTL_HOURS",
+      "foo_bar",
+      "Promise<void>",
+      "Map<string, number>",
+      "<div className=\"card\">",
+      "a < b and c > d",
+      "src/*.ts",
+    ];
+    for (const query of queries) {
+      const matches = await search.search({
+        query,
+        candidates: [{ threadId: "thread-markdown", projectId: "hub-project-1" }],
+      });
+      expect(matches).toHaveLength(1);
+      expect(matches[0]?.snippet).toContain(query);
+      expect(finder.find("thread-markdown", { query }, 1)?.totalMatches).toBeGreaterThan(0);
+    }
+  });
+
+  test("a warm saved-search cache checks its version without loading the projection again", async () => {
+    const projection = makeProjection("thread-warm", "hub-project-1", [
+      { kind: "user", id: "warm-hit", text: "needle in a warm cache" },
+    ]);
+    let loads = 0;
+    const search = new SavedThreadSearch(projectionSource(projection, "warm-v1", () => {
+      loads += 1;
+    }));
+    const options = {
+      query: "needle",
+      candidates: [{ threadId: "thread-warm", projectId: "hub-project-1" }],
+    };
+    await search.search(options);
+    expect(loads).toBe(1);
+    await search.search(options);
+    expect(loads).toBe(1);
+  });
+
+  test("HubVmBridge.callUnary aborts its upstream request", async () => {
+    const bridge = new HubVmBridge(sandboxRecord("sb-bridge", "running"), () => {}, () => {}, () => {});
+    const sent: Array<Record<string, unknown>> = [];
+    (bridge as unknown as { ws: unknown }).ws = {
+      readyState: WebSocket.OPEN,
+      send: (data: string) => {
+        sent.push(JSON.parse(data) as Record<string, unknown>);
+      },
+    };
+    const controller = new AbortController();
+    const promise = bridge.callUnary("orchestration.searchThreads", { query: "needle" }, 60_000, controller.signal);
+    controller.abort();
+    const exit = await promise;
+    expect(exit._tag).toBe("Failure");
+    expect(sent[0]).toMatchObject({ _tag: "Request", tag: "orchestration.searchThreads" });
+    expect(sent[1]).toEqual({ _tag: "Interrupt", requestId: sent[0]?.id });
   });
 
   test("extracts user and assistant messages but excludes attachment-only prompts and folded answers", async () => {
@@ -436,7 +545,10 @@ describe("hub-search pure engine", () => {
     const extracted = extractSearchableMessages(projection, "thread-pure", "hub-project-1");
     expect(extracted.map((message) => message.messageId)).toEqual(["user-1", "assistant-1"]);
 
-    const search = new SavedThreadSearch((tid) => (tid === "thread-pure" ? projection : null));
+    const search = new SavedThreadSearch({
+      version: () => "test-v1",
+      load: (threadId) => (threadId === "thread-pure" ? projection : null),
+    });
     const matches = await search.search({
       query: "needle",
       candidates: [{ threadId: "thread-pure", projectId: "hub-project-1" }],
@@ -457,7 +569,7 @@ describe("hub-search pure engine", () => {
     const projection = makeProjection("thread-x", "hub-project-1", [
       { kind: "user", id: "u", text: "needle text" },
     ]);
-    const search = new SavedThreadSearch(() => projection);
+    const search = new SavedThreadSearch(projectionSource(projection));
     const candidates = Array.from({ length: 20 }, (_, index) => ({
       threadId: `thread-${index}`,
       projectId: "hub-project-1",
@@ -474,9 +586,9 @@ describe("hub-search pure engine", () => {
       { kind: "assistant", id: "assistant-1", text: "target alpha\nmiddle\ntarget beta", runId: "run-assistant" },
       { kind: "plan", id: "plan-1", title: "Release checklist", markdown: "# Release checklist\ntarget in plan" },
     ]);
-    const finder = new SavedThreadFind();
+    const finder = new SavedThreadFind(projectionSource(projection));
 
-    const first = finder.find(projection, { threadId: "thread-find", query: "target" }, 42);
+    const first = finder.find("thread-find", { threadId: "thread-find", query: "target" }, 42)!;
     expect(first).toMatchObject({
       snapshotSequence: 42,
       totalMatches: 3,
@@ -488,18 +600,18 @@ describe("hub-search pure engine", () => {
       { entryId: "item-plan-1", runId: "run-3", startIndex: 2, count: 1 },
     ]);
 
-    expect(finder.find(projection, { query: "target", offset: 1 }, 42).match).toMatchObject({ entryId: "assistant-1", occurrence: 1 });
-    expect(finder.find(projection, { query: "target", offset: -1 }, 42).match).toMatchObject({ entryId: "item-plan-1", occurrence: 0 });
-    expect(finder.find(projection, { query: "target", index: 2 }, 42).match).toMatchObject({ entryId: "item-plan-1", occurrence: 0 });
+    expect(finder.find("thread-find", { query: "target", offset: 1 }, 42)!.match).toMatchObject({ entryId: "assistant-1", occurrence: 1 });
+    expect(finder.find("thread-find", { query: "target", offset: -1 }, 42)!.match).toMatchObject({ entryId: "item-plan-1", occurrence: 0 });
+    expect(finder.find("thread-find", { query: "target", index: 2 }, 42)!.match).toMatchObject({ entryId: "item-plan-1", occurrence: 0 });
 
     const near = finder.find(
-      projection,
+      "thread-find",
       {
         query: "target",
         start: { entryId: "assistant-1", occurrence: 0, near: { before: "middle", after: " beta" } },
       },
       42,
-    );
+    )!;
     expect(near.match).toMatchObject({ entryId: "assistant-1", occurrence: 1 });
   });
 
@@ -510,9 +622,9 @@ describe("hub-search pure engine", () => {
       { kind: "user", id: "async-answer:req-9", text: "needle in folded answer", runId: "run-question" },
       { kind: "assistant", id: "empty", text: "" },
     ]);
-    const finder = new SavedThreadFind();
-    expect(finder.find(projection, { query: "needle" }, 7).totalMatches).toBe(0);
-    expect(finder.find(projection, { query: "(empty response)" }, 7).match).toMatchObject({ entryId: "empty", occurrence: 0 });
+    const finder = new SavedThreadFind(projectionSource(projection));
+    expect(finder.find("thread-folded", { query: "needle" }, 7)!.totalMatches).toBe(0);
+    expect(finder.find("thread-folded", { query: "(empty response)" }, 7)!.match).toMatchObject({ entryId: "empty", occurrence: 0 });
   });
 });
 
@@ -573,8 +685,8 @@ describe("Hub orchestration.searchThreads", () => {
         matches: [
           messageHit("thread-live"),
           // Foreign VM hits and duplicate thread hits must not survive the merge.
-          messageHit("thread-foreign", { quality: 1000 }),
-          messageHit("thread-live", { snippet: "duplicate live hit", quality: 1 }),
+          messageHit("thread-foreign", { quality: 1.0 }),
+          messageHit("thread-live", { snippet: "duplicate live hit", quality: 0.3 }),
         ],
       },
     });
@@ -582,7 +694,7 @@ describe("Hub orchestration.searchThreads", () => {
     bridgeTwo.unaryResponder = () => ({
       _tag: "Success",
       value: {
-        matches: [messageHit("thread-live-two", { projectId: "vm-project-live-two", quality: 998 })],
+        matches: [messageHit("thread-live-two", { projectId: "vm-project-live-two", quality: 1.0 })],
       },
     });
     h.internals.bridges.set("sb-live", bridge);
@@ -611,6 +723,69 @@ describe("Hub orchestration.searchThreads", () => {
     expect(h.provider.resumeCalls).toEqual([]);
   });
 
+  test("a live exact phrase outranks a sleeping substring match and survives limit one", async () => {
+    const h = makeHubHarness();
+    const liveSandbox = h.addSandbox("sb-live-phrase", "running", "hub-project-1", "vm-live-phrase");
+    const sleepingSandbox = h.addSandbox("sb-sleeping-phrase", "sleeping");
+    h.addShell("thread-live-phrase");
+    h.assignThread("thread-live-phrase", liveSandbox);
+    h.addShell("thread-sleeping-phrase");
+    h.assignThread("thread-sleeping-phrase", sleepingSandbox);
+    const sleepingText = `xxphrasexx ${"far apart words ".repeat(12)}xxneedlexx`;
+    expect(scoreSearchText(sleepingText, "needle phrase")?.quality).toBe(0.3);
+    h.seedProjection(
+      "thread-sleeping-phrase",
+      makeProjection("thread-sleeping-phrase", "hub-project-1", [
+        { kind: "user", id: "sleeping-substring", text: sleepingText, createdAt: "2024-01-04T00:00:00.000Z" },
+      ]),
+    );
+    const bridge = new FakeBridge(liveSandbox);
+    bridge.unaryResponder = () => ({
+      _tag: "Success",
+      value: { matches: [messageHit("thread-live-phrase", { quality: 1.25 })] },
+    });
+    h.internals.bridges.set("sb-live-phrase", bridge);
+
+    const ws = new FakeSocket();
+    const socket = ws as unknown as Parameters<HubServer["onWsMessage"]>[0];
+    h.hub.onWsMessage(socket, rpcRequest("ranked", "orchestration.searchThreads", { query: "needle phrase", limit: 10 }));
+    await flush(20);
+    let value = successValue(ws, "ranked") as { matches: Array<Record<string, unknown>> };
+    expect(value.matches.map((match) => match.threadId)).toEqual(["thread-live-phrase", "thread-sleeping-phrase"]);
+    expect(value.matches[1]?.quality).toBe(0.3);
+
+    h.hub.onWsMessage(socket, rpcRequest("ranked-one", "orchestration.searchThreads", { query: "needle phrase", limit: 1 }));
+    await flush(20);
+    value = successValue(ws, "ranked-one") as { matches: Array<Record<string, unknown>> };
+    expect(value.matches.map((match) => match.threadId)).toEqual(["thread-live-phrase"]);
+    expect(h.provider.resumeCalls).toEqual([]);
+  });
+
+  test("searching sleeping threads does not pin their projections in memory", async () => {
+    const h = makeHubHarness();
+    const sleepingSandbox = h.addSandbox("sb-sleeping-cold", "sleeping");
+    for (let index = 0; index < 4; index++) {
+      const threadId = `thread-cold-${index}`;
+      h.addShell(threadId);
+      h.assignThread(threadId, sleepingSandbox);
+      h.seedProjectionFile(
+        threadId,
+        makeProjection(threadId, "hub-project-1", [
+          { kind: "user", id: `cold-${index}`, text: `needle cold ${index}` },
+        ]),
+      );
+    }
+    expect(h.internals.projectionCache.size).toBe(0);
+
+    const ws = new FakeSocket();
+    h.hub.onWsMessage(ws as unknown as Parameters<HubServer["onWsMessage"]>[0], rpcRequest("cold-scan", "orchestration.searchThreads", { query: "needle", limit: 10 }));
+    await flush(20);
+    const value = successValue(ws, "cold-scan") as { matches: Array<Record<string, unknown>> };
+    expect(value.matches).toHaveLength(4);
+    expect(h.internals.projectionCache.size).toBe(0);
+    expect(h.provider.resumeCalls).toEqual([]);
+  });
+
   test("respects projectIds, limit, and titlesOnly without scanning cached messages", async () => {
     const h = setupMergedSearch();
     const ws = new FakeSocket();
@@ -636,10 +811,14 @@ describe("Hub orchestration.searchThreads", () => {
     value = successValue(ws, "limited") as { matches: Array<Record<string, unknown>> };
     expect(value.matches).toHaveLength(2);
 
+    h.bridge.unaryCalls.length = 0;
+    h.bridgeTwo.unaryCalls.length = 0;
     h.hub.onWsMessage(ws as unknown as Parameters<HubServer["onWsMessage"]>[0], rpcRequest("titles", "orchestration.searchThreads", { query: "needle", titlesOnly: true }));
     await flush(20);
     value = successValue(ws, "titles") as { matches: Array<Record<string, unknown>> };
-    expect(value.matches.map((match) => match.threadId)).toEqual(["thread-live", "thread-live-two"]);
+    expect(value.matches).toEqual([]);
+    expect(h.bridge.unaryCalls).toHaveLength(0);
+    expect(h.bridgeTwo.unaryCalls).toHaveLength(0);
     expect(h.provider.resumeCalls).toEqual([]);
   });
 
@@ -750,6 +929,41 @@ describe("Hub offline in-thread search", () => {
     expect(h.provider.resumeCalls).toEqual([]);
   });
 
+  test("updating a saved projection invalidates warm search and find caches despite identical metadata", async () => {
+    const h = makeHubHarness();
+    const sleepingSandbox = h.addSandbox("sb-revision", "sleeping");
+    h.addShell("thread-revision");
+    h.assignThread("thread-revision", sleepingSandbox);
+    const projectionFor = (word: string) =>
+      makeProjection("thread-revision", "hub-project-1", [
+        { kind: "user", id: "revision-user", text: `offline ${word}` },
+      ]);
+    h.seedProjection("thread-revision", projectionFor("alpha"));
+    h.internals.projectionCache.clear();
+
+    const ws = new FakeSocket();
+    const socket = ws as unknown as Parameters<HubServer["onWsMessage"]>[0];
+    h.hub.onWsMessage(socket, rpcRequest("warm-global", "orchestration.searchThreads", { query: "alpha", limit: 10 }));
+    h.hub.onWsMessage(socket, rpcRequest("warm-find", "orchestration.searchThread", { threadId: "thread-revision", query: "alpha" }));
+    await flush(20);
+    expect((successValue(ws, "warm-global") as { matches: unknown[] }).matches).toHaveLength(1);
+    expect((successValue(ws, "warm-find") as { totalMatches: number }).totalMatches).toBe(1);
+
+    h.seedProjection("thread-revision", projectionFor("omega"));
+    h.internals.projectionCache.clear();
+    h.hub.onWsMessage(socket, rpcRequest("new-global", "orchestration.searchThreads", { query: "omega", limit: 10 }));
+    h.hub.onWsMessage(socket, rpcRequest("new-find", "orchestration.searchThread", { threadId: "thread-revision", query: "omega" }));
+    h.hub.onWsMessage(socket, rpcRequest("old-find", "orchestration.searchThread", { threadId: "thread-revision", query: "alpha" }));
+    await flush(20);
+
+    const globalValue = successValue(ws, "new-global") as { matches: Array<Record<string, unknown>> };
+    expect(globalValue.matches.map((match) => match.threadId)).toEqual(["thread-revision"]);
+    expect(globalValue.matches[0]?.snippet).toContain("omega");
+    expect((successValue(ws, "new-find") as { totalMatches: number }).totalMatches).toBe(1);
+    expect((successValue(ws, "old-find") as { totalMatches: number }).totalMatches).toBe(0);
+    expect(h.internals.projectionCache.size).toBe(0);
+  });
+
   test("searchThreadStream emits one chunk then a null success exit from cache", async () => {
     const h = makeHubHarness();
     const sleepingSandbox = h.addSandbox("sb-sleeping", "sleeping");
@@ -819,6 +1033,60 @@ describe("Hub offline in-thread search", () => {
       ["live-find", "orchestration.searchThread"],
       ["live-stream", "orchestration.searchThreadStream"],
     ]);
+    expect(h.provider.resumeCalls).toEqual([]);
+  });
+
+  test("opens a closed bridge for an already running VM and forwards the search", async () => {
+    const h = makeHubHarness();
+    const liveSandbox = h.addSandbox("sb-live-closed", "running", "hub-project-1", "vm-live-closed");
+    h.addShell("thread-live-closed");
+    h.assignThread("thread-live-closed", liveSandbox);
+    h.seedProjection(
+      "thread-live-closed",
+      makeProjection("thread-live-closed", "hub-project-1", [
+        { kind: "user", id: "cached-copy", text: "cached needle" },
+      ]),
+    );
+    const bridge = new FakeBridge(liveSandbox);
+    bridge.open = false;
+    h.internals.bridges.set("sb-live-closed", bridge);
+
+    const ws = new FakeSocket();
+    h.hub.onWsMessage(
+      ws as unknown as Parameters<HubServer["onWsMessage"]>[0],
+      rpcRequest("reopen-find", "orchestration.searchThread", { threadId: "thread-live-closed", query: "needle" }),
+    );
+    await flush(20);
+    expect(bridge.waitUntilOpenCalls).toBe(1);
+    expect(bridge.forwarded.map((call) => [call.requestId, call.tag])).toEqual([["reopen-find", "orchestration.searchThread"]]);
+    expect(h.provider.resumeCalls).toEqual([]);
+  });
+
+  test("uses the saved projection when a running VM's bridge cannot reopen", async () => {
+    const h = makeHubHarness();
+    const liveSandbox = h.addSandbox("sb-live-unreachable", "running", "hub-project-1", "vm-live-unreachable");
+    h.addShell("thread-live-unreachable");
+    h.assignThread("thread-live-unreachable", liveSandbox);
+    h.seedProjection(
+      "thread-live-unreachable",
+      makeProjection("thread-live-unreachable", "hub-project-1", [
+        { kind: "user", id: "cached-copy", text: "cached needle" },
+      ]),
+    );
+    const bridge = new FakeBridge(liveSandbox);
+    bridge.open = false;
+    bridge.waitUntilOpenError = new Error("connect failed");
+    h.internals.bridges.set("sb-live-unreachable", bridge);
+
+    const ws = new FakeSocket();
+    h.hub.onWsMessage(
+      ws as unknown as Parameters<HubServer["onWsMessage"]>[0],
+      rpcRequest("fallback-find", "orchestration.searchThread", { threadId: "thread-live-unreachable", query: "needle" }),
+    );
+    await flush(20);
+    expect(bridge.waitUntilOpenCalls).toBe(1);
+    expect(bridge.forwarded).toHaveLength(0);
+    expect((successValue(ws, "fallback-find") as { totalMatches: number }).totalMatches).toBe(1);
     expect(h.provider.resumeCalls).toEqual([]);
   });
 });

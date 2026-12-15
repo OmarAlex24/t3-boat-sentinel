@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { ServerWebSocket } from "bun";
@@ -160,7 +160,15 @@ import {
   type UsageSummary,
   type UsageSummaryInput,
 } from "./hub-usage.ts";
-import { SavedThreadFind, SavedThreadSearch, SearchAbortError, compareSearchMatches, type SearchMatch } from "./hub-search.ts";
+import {
+  SavedThreadFind,
+  SavedThreadSearch,
+  SearchAbortError,
+  compareSearchMatches,
+  dedupeSearchMatches,
+  normalizeSearchQuery,
+  type SearchMatch,
+} from "./hub-search.ts";
 import {
   buildPlaceholderThread,
   failPlaceholderThread,
@@ -524,7 +532,7 @@ interface ProjectCloneRun {
  * - Multiplexes arbitrary unary and streaming RPC requests from any connected T3 client.
  * - Rewrites `vmProjectId <-> hubProjectId` transparently on every frame.
  */
-class HubVmBridge implements TerminalBridge {
+export class HubVmBridge implements TerminalBridge {
   private ws: WebSocket | null = null;
   private closed = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1306,10 +1314,16 @@ export class HubServer {
   private readonly wakeStatus = new Map<string, WakeStatus>();
   /** Each thread's projection, read from its VM before the VM went to sleep (also on disk). */
   private readonly projectionCache = new Map<string, Record<string, unknown>>();
+  private readonly projectionRevisions = new Map<string, string>();
+  private readonly projectionRevisionCounters = new Map<string, number>();
+  private readonly savedProjectionSource = {
+    version: (threadId: string) => this.projectionRevision(threadId),
+    load: (threadId: string) => this.readProjectionCache(threadId, false),
+  };
   /** Offline cross-thread message search over those saved projections. */
-  private readonly savedThreadSearch = new SavedThreadSearch((threadId) => this.readProjectionCache(threadId));
+  private readonly savedThreadSearch = new SavedThreadSearch(this.savedProjectionSource);
   /** Offline in-thread find over one saved projection. */
-  private readonly savedThreadFind = new SavedThreadFind();
+  private readonly savedThreadFind = new SavedThreadFind(this.savedProjectionSource);
   /** In-flight offline cross-thread scans per client request, aborted by Interrupt or disconnect. */
   private readonly searchScanControllers = new WeakMap<ServerWebSocket<HubWsData>, Map<string, AbortController>>();
   /** What each sleeping chat's panels showed when its VM went to sleep: git status, diff, refs, attachments. */
@@ -1599,6 +1613,7 @@ export class HubServer {
         providerName: () => this.boat.name,
         anyRunningSandbox: () => this.anyRunningSandbox(),
         getCachedProjection: (threadId) => this.readProjectionCache(threadId) ?? undefined,
+        savedThreadSearch: this.savedThreadSearch,
         getServerConfig: () => this.buildHubServerConfig(),
         refreshProviders: () => this.refreshProvidersForMcp(),
         updateSettings: (patch) => this.runSettingsUpdateForMcp(patch),
@@ -3548,7 +3563,7 @@ export class HubServer {
 
     // 5. Thread-scoped RPCs (`orchestration.subscribeThread`, projections, searches, etc.)
     if (tag === "orchestration.searchThread" || tag === "orchestration.searchThreadStream") {
-      this.serveThreadSearch(ws, reqId, tag, payload, headers);
+      await this.serveThreadSearch(ws, reqId, tag, payload, headers);
       return;
     }
     if (THREAD_ROUTED_METHODS.has(tag)) {
@@ -3717,7 +3732,7 @@ export class HubServer {
 
   private searchThreadsInput(payload: unknown): { query: string; limit: number; projectIds?: string[]; titlesOnly: boolean } {
     const obj = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
-    const query = typeof obj.query === "string" ? obj.query.trim().slice(0, 200) : "";
+    const query = typeof obj.query === "string" ? normalizeSearchQuery(obj.query) : "";
     const rawLimit = typeof obj.limit === "number" && Number.isFinite(obj.limit) ? Math.floor(obj.limit) : 50;
     const limit = Math.max(1, Math.min(50, rawLimit));
     const projectIds = Array.isArray(obj.projectIds)
@@ -3756,7 +3771,7 @@ export class HubServer {
    */
   private async handleSearchThreads(ws: ServerWebSocket<HubWsData>, reqId: string | number, payload: unknown): Promise<void> {
     const input = this.searchThreadsInput(payload);
-    if (!input.query) {
+    if (!input.query || input.titlesOnly) {
       sendRpcExitSuccess(ws, reqId, { matches: [] });
       return;
     }
@@ -3793,7 +3808,6 @@ export class HubServer {
         Array.from(liveGroups.values()).map(async (group) => {
           try {
             const forwarded: Record<string, unknown> = { query: input.query, limit: input.limit };
-            if (input.titlesOnly) forwarded.titlesOnly = true;
             const exit = await group.bridge.callUnary("orchestration.searchThreads", forwarded, 15_000, controller.signal);
             if (exit._tag !== "Success" || !exit.value || typeof exit.value !== "object") return { ok: false as const, matches: [] as SearchMatch[] };
             const rawMatches = (exit.value as { matches?: unknown }).matches;
@@ -3826,26 +3840,16 @@ export class HubServer {
           }
         }),
       );
-      const savedPromise = input.titlesOnly
-        ? Promise.resolve([] as SearchMatch[])
-        : this.savedThreadSearch.search({
-            query: input.query,
-            candidates: savedCandidates,
-            ...(input.projectIds ? { projectIds: input.projectIds } : {}),
-            signal: controller.signal,
-          });
+      const savedPromise = this.savedThreadSearch.search({
+        query: input.query,
+        candidates: savedCandidates,
+        signal: controller.signal,
+      });
       const [liveResults, savedMatches] = await Promise.all([livePromise, savedPromise]);
       if (controller.signal.aborted) return;
 
       const allMatches = [...liveResults.flatMap((result) => result.matches), ...savedMatches].sort(compareSearchMatches);
-      const seen = new Set<string>();
-      const matches: SearchMatch[] = [];
-      for (const match of allMatches) {
-        if (seen.has(match.threadId)) continue;
-        seen.add(match.threadId);
-        matches.push(match);
-        if (matches.length >= input.limit) break;
-      }
+      const matches = dedupeSearchMatches(allMatches, input.limit);
 
       const everyLiveFailed = liveGroups.size > 0 && liveResults.every((result) => !result.ok);
       if (everyLiveFailed && savedCandidates.length === 0 && savedMatches.length === 0) {
@@ -3862,16 +3866,16 @@ export class HubServer {
   }
 
   /**
-   * Answers in-thread find from the live VM when it is already connected, otherwise from the saved
-   * projection. Unlike the generic thread route this never resolves (and therefore never wakes) a VM.
+   * Answers in-thread find from the live VM when it is running, otherwise from the saved projection.
+   * Unlike the generic thread route this never resolves (and therefore never wakes) a VM.
    */
-  private serveThreadSearch(
+  private async serveThreadSearch(
     ws: ServerWebSocket<HubWsData>,
     reqId: string | number,
     tag: "orchestration.searchThread" | "orchestration.searchThreadStream",
     payload: unknown,
     headers: unknown,
-  ): void {
+  ): Promise<void> {
     const threadId = extractThreadId(payload);
     if (!threadId) {
       sendRpcExitFailure(ws, reqId, `Missing threadId for ${tag}`);
@@ -3880,25 +3884,29 @@ export class HubServer {
     const sandboxId = this.threadToSandbox.get(threadId);
     const sandbox = sandboxId ? this.state.getHubSandbox(sandboxId) : undefined;
     const bridge = sandboxId ? this.bridges.get(sandboxId) : undefined;
-    if (sandbox?.phase === "running" && !this.destroyingSandboxes.has(sandbox.sandboxId) && bridge?.isOpen()) {
+    if (sandbox && this.canUseRunningSandboxForSearch(threadId, sandbox) && bridge?.isOpen()) {
       bridge.forwardToClient(ws, reqId, tag, payload, headers);
       return;
     }
 
-    const projection = this.readProjectionCache(threadId);
-    if (!projection) {
-      sendRpcExitFail(ws, reqId, {
-        _tag: "OrchestrationV2SearchThreadError",
-        cause: "This thread has no saved copy to search while its VM sleeps.",
-      });
-      return;
+    if (sandbox && this.canUseRunningSandboxForSearch(threadId, sandbox)) {
+      const openBridge = await this.ensureBridgeOpen(sandbox).catch(() => null);
+      const current = this.state.getHubSandbox(sandbox.sandboxId);
+      if (openBridge && current && this.canUseRunningSandboxForSearch(threadId, current) && openBridge.isOpen()) {
+        openBridge.forwardToClient(ws, reqId, tag, payload, headers);
+        return;
+      }
     }
+
     try {
-      const projectionSequence =
-        typeof projection.sequence === "number" && Number.isFinite(projection.sequence)
-          ? projection.sequence
-          : this.state.ensureHub().sequence;
-      const result = this.savedThreadFind.find(projection, payload, projectionSequence);
+      const result = this.savedThreadFind.find(threadId, payload, this.state.ensureHub().sequence);
+      if (!result) {
+        sendRpcExitFail(ws, reqId, {
+          _tag: "OrchestrationV2SearchThreadError",
+          cause: "This thread has no saved copy to search while its VM sleeps.",
+        });
+        return;
+      }
       if (tag === "orchestration.searchThread") {
         sendRpcExitSuccess(ws, reqId, result);
       } else {
@@ -3911,6 +3919,17 @@ export class HubServer {
         cause: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  private canUseRunningSandboxForSearch(threadId: string, sandbox: HubSandboxRecord): boolean {
+    return (
+      sandbox.phase === "running" &&
+      this.threadToSandbox.get(threadId) === sandbox.sandboxId &&
+      !this.destroyingSandboxes.has(sandbox.sandboxId) &&
+      !this.inFlightSleeps.has(sandbox.sandboxId) &&
+      !sandbox.parkedAt &&
+      !this.expiredThread(threadId)
+    );
   }
 
   /** Applies one settings patch through the Hub's typed settings path for MCP tools. */
@@ -6241,6 +6260,26 @@ export class HubServer {
     return join(this.config.stateDir, "hub-thread-cache", `${encodeURIComponent(threadId)}.json`);
   }
 
+  private projectionRevision(threadId: string): string {
+    const existing = this.projectionRevisions.get(threadId);
+    if (existing) return existing;
+    let initial = "missing:0";
+    try {
+      const stat = statSync(this.projectionCacheFile(threadId));
+      if (stat.isFile()) initial = `disk:${stat.mtimeMs}:${stat.size}`;
+    } catch {
+      initial = "missing:0";
+    }
+    this.projectionRevisions.set(threadId, initial);
+    return initial;
+  }
+
+  private bumpProjectionRevision(threadId: string): void {
+    const next = (this.projectionRevisionCounters.get(threadId) ?? 0) + 1;
+    this.projectionRevisionCounters.set(threadId, next);
+    this.projectionRevisions.set(threadId, `hub:${next}`);
+  }
+
   private readProjectionCache(threadId: string, cache = true): Record<string, unknown> | null {
     const hit = this.projectionCache.get(threadId);
     if (hit) return hit;
@@ -6285,6 +6324,7 @@ export class HubServer {
 
   /** Keeps a copy of a chat's projection (Hub project ids) for when the Hub answers its view. */
   private storeProjectionCache(threadId: string, projection: Record<string, unknown>): void {
+    this.bumpProjectionRevision(threadId);
     this.projectionCache.set(threadId, projection);
     try {
       const file = this.projectionCacheFile(threadId);
@@ -6296,6 +6336,7 @@ export class HubServer {
   }
 
   private dropProjectionCache(threadId: string): void {
+    this.bumpProjectionRevision(threadId);
     this.projectionCache.delete(threadId);
     rmSync(this.projectionCacheFile(threadId), { force: true });
     this.discardReadCache(threadId);

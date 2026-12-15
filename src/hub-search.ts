@@ -83,10 +83,6 @@ function stringOf(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
-function isoOf(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
-}
-
 const ATTACHMENT_ONLY_BOOTSTRAP_PROMPT =
   "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]";
 
@@ -100,30 +96,77 @@ export function isAttachmentOnlyPrompt(text: unknown, attachments: unknown): boo
 /** Lightweight Markdown-to-readable-text conversion for find-in-thread documents. */
 export function markdownToReadableSegments(markdown: string): string[] {
   const segments: string[] = [];
+  const codeSpans: string[] = [];
+  const restoreCode = (text: string) => text.replace(/\uE000(\d+)\uE001/g, (_match, index) => codeSpans[Number(index)] ?? "");
   let inFence = false;
   let paragraph: string[] = [];
   const flushParagraph = () => {
     if (paragraph.length === 0) return;
-    segments.push(paragraph.join(" ").replace(/[ \t]+/g, " ").trim());
+    segments.push(restoreCode(paragraph.join(" ").replace(/[ \t]+/g, " ").trim()));
     paragraph = [];
   };
   const inlineText = (line: string): string => {
-    let text = line
-      .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
-      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-      .replace(/\[([^\]]+)\]\[[^\]]*\]/g, "$1")
-      .replace(/<((?:https?|mailto):[^>\s]+)>/g, "$1");
-    let previous = "";
-    while (previous !== text) {
-      previous = text;
-      text = text.replace(/`([^`]*)`/g, "$1");
+    const plainText = (text: string): string => {
+      const globTokens: string[] = [];
+      const protectedText = text.replace(/\S+/g, (token) => {
+        if (!token.includes("*") || (!token.includes("/") && !/^\*\*?\./.test(token))) return token;
+        globTokens.push(token);
+        return `\uE100${globTokens.length - 1}\uE101`;
+      });
+      return protectedText
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+        .replace(/\[([^\]]+)\]\[[^\]]*\]/g, "$1")
+        .replace(/<((?:https?|mailto):[^>\s]+)>/g, "$1")
+        .replace(/(?<![\p{L}\p{N}_])__(?=\S)(.*?\S)__(?![\p{L}\p{N}_])/gu, "$1")
+        .replace(/(?<![\p{L}\p{N}*/.])\*\*(?=\S)(?!\.)(.*?\S)\*\*(?![\p{L}\p{N}*])/gu, "$1")
+        .replace(/(?<![\p{L}\p{N}~])~~(?=\S)(.*?\S)~~(?![\p{L}\p{N}~])/gu, "$1")
+        .replace(/(?<![\p{L}\p{N}_])_(\S(?:.*?\S)?)_(?![\p{L}\p{N}_])/gu, "$1")
+        .replace(/(?<![\p{L}\p{N}*/.])\*(?=\S)(?![.*])(\S(?:.*?\S)?)\*(?![\p{L}\p{N}*])/gu, "$1")
+        .replace(/\uE100(\d+)\uE101/g, (_match, index) => globTokens[Number(index)] ?? "")
+        .replace(/[ \t]+/g, " ");
+    };
+
+    const parts: Array<{ text: string; code: boolean }> = [];
+    let plain = "";
+    let at = 0;
+    const pushPlain = () => {
+      if (!plain) return;
+      parts.push({ text: plain, code: false });
+      plain = "";
+    };
+    while (at < line.length) {
+      if (line[at] !== "`") {
+        plain += line[at];
+        at += 1;
+        continue;
+      }
+      let openEnd = at;
+      while (line[openEnd] === "`") openEnd += 1;
+      const ticks = openEnd - at;
+      let close = -1;
+      for (let scan = openEnd; scan < line.length; scan += 1) {
+        if (line[scan] !== "`") continue;
+        let closeEnd = scan;
+        while (line[closeEnd] === "`") closeEnd += 1;
+        if (closeEnd - scan === ticks) {
+          close = scan;
+          break;
+        }
+        scan = closeEnd - 1;
+      }
+      if (close < 0) {
+        plain += line.slice(at, openEnd);
+        at = openEnd;
+        continue;
+      }
+      pushPlain();
+      codeSpans.push(line.slice(openEnd, close));
+      parts.push({ text: `\uE000${codeSpans.length - 1}\uE001`, code: true });
+      at = close + ticks;
     }
-    return text
-      .replace(/(\*\*|__)(.*?)\1/g, "$2")
-      .replace(/(\*|_)([^*_]+)\1/g, "$2")
-      .replace(/<[^>]+>/g, "")
-      .replace(/[ \t]+/g, " ")
-      .trim();
+    pushPlain();
+    return parts.map((part) => (part.code ? part.text : plainText(part.text))).join("").trim();
   };
 
   for (const originalLine of markdown.replace(/\r\n|\r/g, "\n").split("\n")) {
@@ -158,7 +201,7 @@ export function markdownToReadableSegments(markdown: string): string[] {
     if (!text) continue;
     if (isBlock) {
       flushParagraph();
-      segments.push(text);
+      segments.push(restoreCode(text));
     } else {
       paragraph.push(text);
     }
@@ -209,14 +252,14 @@ function isWordChar(char: string | undefined): boolean {
   return char !== undefined && /[\p{L}\p{N}]/u.test(char);
 }
 
-function boundaryScore(text: string, start: number, length: number, exactPhrase: boolean): number {
+function boundaryQuality(text: string, start: number, length: number): number {
   const before = start > 0 ? text[start - 1] : undefined;
   const after = start + length < text.length ? text[start + length] : undefined;
   const startsAtBoundary = !isWordChar(before);
   const endsAtBoundary = !isWordChar(after);
-  if (startsAtBoundary && endsAtBoundary) return exactPhrase ? 400 : 360;
-  if (startsAtBoundary) return 320;
-  return exactPhrase ? 280 : 240;
+  if (startsAtBoundary && endsAtBoundary) return 1.0;
+  if (startsAtBoundary) return 0.8;
+  return 0.3;
 }
 
 function phrasePattern(query: string): RegExp | null {
@@ -227,22 +270,20 @@ function phrasePattern(query: string): RegExp | null {
   return new RegExp(leading + terms.map(escapeRegExp).join("\\s+"), "g");
 }
 
-function occurrencesOf(text: string, query: string): Array<{ index: number; length: number }> {
-  if (!text || !query) return [];
-  const folded = foldSearchText(text);
-  const foldedQuery = foldSearchText(query);
+function occurrencesInFoldedText(foldedText: string, foldedQuery: string): Array<{ index: number; length: number }> {
+  if (!foldedText || !foldedQuery) return [];
   const pattern = phrasePattern(foldedQuery);
   const out: Array<{ index: number; length: number }> = [];
   if (pattern) {
     pattern.lastIndex = 0;
-    for (let match = pattern.exec(folded); match !== null; match = pattern.exec(folded)) {
+    for (let match = pattern.exec(foldedText); match !== null; match = pattern.exec(foldedText)) {
       if (match[0].length === 0) pattern.lastIndex += 1;
       else out.push({ index: match.index, length: match[0].length });
     }
     return out;
   }
-  for (let at = 0; at <= folded.length - foldedQuery.length; ) {
-    const index = folded.indexOf(foldedQuery, at);
+  for (let at = 0; at <= foldedText.length - foldedQuery.length; ) {
+    const index = foldedText.indexOf(foldedQuery, at);
     if (index < 0) break;
     out.push({ index, length: foldedQuery.length });
     at = index + Math.max(1, foldedQuery.length);
@@ -250,49 +291,88 @@ function occurrencesOf(text: string, query: string): Array<{ index: number; leng
   return out;
 }
 
+function occurrencesOf(text: string, query: string): Array<{ index: number; length: number }> {
+  return occurrencesInFoldedText(foldSearchText(text), foldSearchText(query));
+}
+
 function countOccurrences(text: string, query: string): number {
   return occurrencesOf(text, query).length;
 }
 
-/** Scores a message for the cross-thread search: exact phrase > word-start matches > substrings. */
-export function scoreSearchText(text: string, rawQuery: string): { quality: number; offset: number; hits: number } | null {
-  const query = rawQuery.trim();
-  if (!query) return null;
+export function normalizeSearchQuery(query: string): string {
+  return query.trim().slice(0, 200);
+}
+
+interface PreparedSearchQuery {
+  foldedQuery: string;
+  terms: string[];
+  foldedTerms: string[];
+}
+
+function prepareSearchQuery(query: string): PreparedSearchQuery {
+  const terms = query.split(/\s+/).filter(Boolean);
+  return { foldedQuery: foldSearchText(query), terms, foldedTerms: terms.map((term) => foldSearchText(term)) };
+}
+
+function scorePreparedSearchText(text: string, query: PreparedSearchQuery): { quality: number; offset: number; hits: number } | null {
   const foldedText = foldSearchText(text);
-  const exact = occurrencesOf(text, query);
+  const exact = occurrencesInFoldedText(foldedText, query.foldedQuery);
   if (exact.length > 0) {
     let best = exact[0]!;
     let bestQuality = -1;
     for (const hit of exact) {
-      const quality = boundaryScore(foldedText, hit.index, hit.length, true);
+      const quality = boundaryQuality(foldedText, hit.index, hit.length);
       if (quality > bestQuality) {
         bestQuality = quality;
         best = hit;
       }
     }
-    return { quality: bestQuality, offset: best.index, hits: exact.length };
+    const phraseBoost = query.terms.length > 1 ? 0.25 : 0;
+    return { quality: Math.min(1.25, bestQuality + phraseBoost), offset: best.index, hits: exact.length };
   }
 
-  const terms = query.split(/\s+/).filter(Boolean);
-  if (terms.length <= 1) return null;
+  if (query.terms.length <= 1) return null;
   let hits = 0;
-  let firstOffset = Number.POSITIVE_INFINITY;
-  let allAtWordStart = true;
-  let lastEnd = -1;
-  let orderedAndClose = true;
-  for (const term of terms) {
-    const hitsForTerm = occurrencesOf(text, term);
+  let baseQuality = Number.POSITIVE_INFINITY;
+  const positions: number[][] = [];
+  for (const foldedTerm of query.foldedTerms) {
+    const hitsForTerm = occurrencesInFoldedText(foldedText, foldedTerm);
     if (hitsForTerm.length === 0) return null;
     hits += hitsForTerm.length;
-    const first = hitsForTerm[0]!;
-    firstOffset = Math.min(firstOffset, first.index);
-    const before = first.index > 0 ? foldSearchText(text)[first.index - 1] : undefined;
-    if (isWordChar(before)) allAtWordStart = false;
-    if (lastEnd >= 0 && (first.index < lastEnd || first.index - lastEnd > 120)) orderedAndClose = false;
-    lastEnd = Math.max(lastEnd, first.index + first.length);
+    const scored = hitsForTerm.map((hit) => ({ ...hit, quality: boundaryQuality(foldedText, hit.index, hit.length) }));
+    const bestForTerm = Math.max(...scored.map((hit) => hit.quality));
+    baseQuality = Math.min(baseQuality, bestForTerm);
+    positions.push(scored.filter((hit) => hit.quality === bestForTerm).map((hit) => hit.index));
   }
-  const quality = (allAtWordStart ? 200 : 100) + (orderedAndClose ? 20 : 0);
-  return { quality, offset: firstOffset === Number.POSITIVE_INFINITY ? 0 : firstOffset, hits };
+  const near = shortestSpan(positions);
+  const quality = Math.min(1.25, baseQuality + (near.length <= 60 ? 0.1 : 0));
+  return { quality, offset: near.start, hits };
+}
+
+function shortestSpan(places: ReadonlyArray<ReadonlyArray<number>>): { start: number; length: number } {
+  const hits = places.flatMap((at, word) => at.map((index) => ({ index, word }))).sort((left, right) => left.index - right.index);
+  const counts = places.map(() => 0);
+  let covered = 0;
+  let best = { start: hits[0]?.index ?? 0, length: Number.POSITIVE_INFINITY };
+  let left = 0;
+  for (const hit of hits) {
+    counts[hit.word] = (counts[hit.word] ?? 0) + 1;
+    if (counts[hit.word] === 1) covered += 1;
+    while (covered === places.length) {
+      const first = hits[left]!;
+      if (hit.index - first.index < best.length) best = { start: first.index, length: hit.index - first.index };
+      counts[first.word] = (counts[first.word] ?? 1) - 1;
+      if (counts[first.word] === 0) covered -= 1;
+      left += 1;
+    }
+  }
+  return best;
+}
+
+/** Scores a message on T3's cross-thread quality scale: 0.3 substring, 0.8 word start, 1.0 whole word, capped at 1.25. */
+export function scoreSearchText(text: string, rawQuery: string): { quality: number; offset: number; hits: number } | null {
+  const query = normalizeSearchQuery(rawQuery);
+  return query ? scorePreparedSearchText(text, prepareSearchQuery(query)) : null;
 }
 
 /** Builds a bounded, readable snippet centered on a hit, never cutting words when avoidable. */
@@ -444,7 +524,7 @@ export function extractSearchableMessages(
       projectId,
       source,
       text,
-      messageCreatedAt: isoOf(createdAt),
+      messageCreatedAt: stringOf(createdAt),
       ...(id ? { messageId: id } : {}),
       ordinal,
     });
@@ -475,28 +555,14 @@ export function extractSearchableMessages(
   return out.sort((a, b) => a.ordinal - b.ordinal);
 }
 
-/**
- * Version key for a saved projection. Hub cache writes replace the whole object and bump
- * `updatedAt`; shape counts make the key deterministic for older copies that lack one timestamp.
- */
-function projectionVersion(projection: JsonObject): string {
-  const thread = objectOf(projection.thread);
-  return [
-    projection.updatedAt,
-    thread?.updatedAt,
-    thread?.createdAt,
-    Array.isArray(projection.visibleTurnItems) ? projection.visibleTurnItems.length : 0,
-    Array.isArray(projection.messages) ? projection.messages.length : 0,
-    Array.isArray(projection.turnItems) ? projection.turnItems.length : 0,
-  ]
-    .map((part) => String(part ?? ""))
-    .join(":");
+export interface SavedProjectionSource {
+  version(threadId: string): string;
+  load(threadId: string, version: string): Record<string, unknown> | null | undefined;
 }
 
 export interface SavedThreadSearchOptions {
   query: string;
   candidates: readonly SavedSearchCandidate[];
-  projectIds?: readonly string[];
   signal?: AbortSignal;
 }
 
@@ -511,16 +577,14 @@ export class SavedThreadSearch {
   private readonly entries = new Map<string, MessageCacheEntry>();
   private cachedChars = 0;
 
-  constructor(private readonly readProjection: (threadId: string) => Record<string, unknown> | null | undefined) {}
+  constructor(private readonly source: SavedProjectionSource) {}
 
   private static abort(signal?: AbortSignal): void {
     if (signal?.aborted) throw new SearchAbortError();
   }
 
   private messagesFor(candidate: SavedSearchCandidate): ExtractedMessage[] {
-    const projection = this.readProjection(candidate.threadId);
-    if (!projection) return [];
-    const version = projectionVersion(projection);
+    const version = this.source.version(candidate.threadId);
     const hit = this.entries.get(candidate.threadId);
     if (hit?.version === version) {
       this.entries.delete(candidate.threadId);
@@ -530,6 +594,8 @@ export class SavedThreadSearch {
     if (hit) this.cachedChars -= hit.chars;
     this.entries.delete(candidate.threadId);
 
+    const projection = this.source.load(candidate.threadId, version);
+    if (!projection) return [];
     const messages = extractSearchableMessages(projection, candidate.threadId, candidate.projectId);
     const chars = messages.reduce((total, message) => total + message.text.length, 0);
     if (chars > 0 && chars <= MESSAGE_CACHE_THREAD_CHARS) {
@@ -548,18 +614,17 @@ export class SavedThreadSearch {
   }
 
   async search(options: SavedThreadSearchOptions): Promise<SearchMatch[]> {
-    const query = options.query.trim().slice(0, 200);
+    const query = options.query;
     if (!query) return [];
-    const projectFilter = options.projectIds !== undefined ? new Set(options.projectIds) : null;
-    const candidates = options.candidates.filter((candidate) => !projectFilter || projectFilter.has(candidate.projectId));
+    const preparedQuery = prepareSearchQuery(query);
     const matches: SearchMatch[] = [];
     let scanned = 0;
-    for (const candidate of candidates) {
+    for (const candidate of options.candidates) {
       SavedThreadSearch.abort(options.signal);
       let best: { message: ExtractedMessage; score: NonNullable<ReturnType<typeof scoreSearchText>> } | null = null;
       let bestQualityHits = 0;
       for (const message of this.messagesFor(candidate)) {
-        const score = scoreSearchText(message.text, query);
+        const score = scorePreparedSearchText(message.text, preparedQuery);
         if (!score) continue;
         if (!best || score.quality > best.score.quality) bestQualityHits = 1;
         else if (score.quality === best.score.quality) bestQualityHits += 1;
@@ -608,6 +673,18 @@ export function compareSearchMatches(left: SearchMatch, right: SearchMatch): num
     Number(left.source !== "user") - Number(right.source !== "user") ||
     (right.messageCreatedAt ?? "").localeCompare(left.messageCreatedAt ?? "")
   );
+}
+
+export function dedupeSearchMatches<T extends { threadId: string }>(allMatches: readonly T[], limit: number): T[] {
+  const seen = new Set<string>();
+  const matches: T[] = [];
+  for (const match of allMatches) {
+    if (seen.has(match.threadId)) continue;
+    seen.add(match.threadId);
+    matches.push(match);
+    if (matches.length >= limit) break;
+  }
+  return matches;
 }
 
 function normalizeFindInput(raw: unknown): OrchestrationV2SearchThreadInput {
@@ -760,14 +837,13 @@ function startOccurrence(segments: readonly string[], query: string, start: NonN
   let segmentOffset = 0;
   for (const segment of segments) {
     const hits = occurrencesOf(segment, query);
-    for (const [index, hit] of hits.entries()) {
+    for (const hit of hits) {
       const absolute = segmentOffset + hit.index;
       const shared =
         sharedRun(near.before, near.before.length - 1, allText, absolute - 1, -1) +
         sharedRun(near.after, 0, allText, absolute + hit.length, 1);
       if (shared > best.shared) best = { occurrence, shared };
       occurrence += 1;
-      void index;
     }
     segmentOffset += segment.length + 1;
   }
@@ -837,9 +913,15 @@ interface ParsedFindCache {
 export class SavedThreadFind {
   private cached: ParsedFindCache | null = null;
 
-  private documentsFor(threadId: string, projection: JsonObject): Array<Omit<FindDocument, "count">> {
-    const version = projectionVersion(projection);
+  constructor(private readonly source: SavedProjectionSource) {}
+
+  private documentsFor(threadId: string, version: string): Array<Omit<FindDocument, "count">> | null {
     if (this.cached?.threadId === threadId && this.cached.version === version) return this.cached.documents;
+    const projection = this.source.load(threadId, version);
+    if (!projection) {
+      if (this.cached?.threadId === threadId) this.cached = null;
+      return null;
+    }
     const documents = parseFindDocuments(projection);
     const chars = documents.reduce(
       (total, doc) => total + doc.sourceLength + doc.segments.reduce((sum, segment) => sum + segment.length, 0),
@@ -851,14 +933,14 @@ export class SavedThreadFind {
   }
 
   find(
-    projection: Record<string, unknown>,
+    threadId: string,
     rawInput: unknown,
     snapshotSequence: number,
-  ): OrchestrationV2SearchThreadResult {
+  ): OrchestrationV2SearchThreadResult | null {
+    const version = this.source.version(threadId);
     const input = normalizeFindInput(rawInput);
-    const thread = objectOf(projection.thread);
-    const threadId = stringOf(thread?.id) ?? stringOf(thread?.threadId) ?? stringOf(objectOf(rawInput)?.threadId) ?? "";
-    const parsed = this.documentsFor(threadId, projection);
+    const parsed = this.documentsFor(threadId, version);
+    if (parsed === null) return null;
     const documents: FindDocument[] = parsed.map((doc) => ({ ...doc, count: countSegments(doc.segments, input.query) }));
     let effectiveInput = input;
     if (input.start?.near) {
