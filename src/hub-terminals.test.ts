@@ -84,7 +84,7 @@ function sandboxRecord(sandboxId: string, phase: HubSandboxRecord["phase"]): Hub
 }
 
 class FakeSocket {
-  readonly data: { clientId: string; frameParts: false; upstreamRequests: Map<string, unknown> };
+  readonly data: { clientId: string; frameParts: false; upstreamRequests: Map<string, { sandboxId: string; upReqId: string }> };
   readonly frames: Array<Record<string, unknown>> = [];
 
   constructor(readonly clientId = "client-1") {
@@ -129,6 +129,10 @@ class FakeBridge {
 
   isOpen(): boolean {
     return this.open;
+  }
+
+  waitUntilOpen(): Promise<void> {
+    return this.open ? Promise.resolve() : Promise.reject(new Error("fake bridge is closed"));
   }
 
   openStream(
@@ -211,6 +215,9 @@ class FakeBridge {
   }
 }
 
+const PARKED_DETAIL =
+  "This chat is settled and its VM is parked, so it cannot answer this. Unsettle the chat or send a message to wake it.";
+
 function exitSuccess(exit: Record<string, unknown> | undefined): boolean {
   return exit?._tag === "Success";
 }
@@ -249,6 +256,12 @@ function makeHarness(existingStateDir?: string) {
     getSandbox: (sandboxId) => state.getHubSandbox(sandboxId),
     threadToSandbox: (threadId) => threadMap.get(threadId),
     expiredThread: (threadId) => !!state.getHub()?.expiredThreads?.[threadId],
+    parkedSandboxForThread: (threadId) => {
+      const sandboxId = threadMap.get(threadId);
+      const sandbox = sandboxId ? state.getHubSandbox(sandboxId) : undefined;
+      return sandbox?.phase === "sleeping" && sandbox.parkedAt ? sandbox : undefined;
+    },
+    parkedRpcDetail: PARKED_DETAIL,
     resolveSandboxForThread: async (threadId) => {
       resolveCalls.push(threadId);
       const sandboxId = threadMap.get(threadId);
@@ -320,7 +333,11 @@ class FakeProvider implements SandboxProvider {
   async execOk(): Promise<string> { return ""; }
   async upload(): Promise<void> {}
   async pause(): Promise<void> {}
-  async resume(): Promise<"resumed"> { return "resumed"; }
+  readonly resumeCalls: string[] = [];
+  async resume(id: string): Promise<"resumed"> {
+    this.resumeCalls.push(id);
+    return "resumed";
+  }
   async saveSnapshot(): Promise<void> {}
   async listSnapshots(): Promise<string[]> { return []; }
 }
@@ -512,7 +529,7 @@ describe("HubTerminalManager attach and observe streams", () => {
     h.state.updateHubSandbox("sb-1", (record) => {
       record.phase = "sleeping";
     });
-    h.manager.onSandboxSleeping("sb-1");
+    h.manager.handleBridgeLost("sb-1");
     bridge1.drop();
     await flush();
     expect(ws.exits("attach")).toEqual([]);
@@ -553,7 +570,7 @@ describe("HubTerminalManager attach and observe streams", () => {
     h.state.updateHubSandbox("sb-1", (record) => {
       record.phase = "sleeping";
     });
-    h.manager.onSandboxSleeping("sb-1");
+    h.manager.handleBridgeLost("sb-1");
     bridge3.drop();
     const wakesBeforeObserve = h.wakeCalls.length;
     h.manager.handleRequest(ws as unknown as TerminalClientSocket, "observe", "terminal.observe", {
@@ -572,7 +589,9 @@ describe("HubTerminalManager attach and observe streams", () => {
     h.manager.adoptBridge(bridge4 as TerminalBridge);
     await flush(10);
     const observe = bridge4.allStreams("terminal.observe").at(-1)!;
-    expect(observe.payload).toMatchObject({ threadId: "thread-a", terminalId: "term-a", cols: 120, rows: 40 });
+    expect(observe.payload).toMatchObject({ threadId: "thread-a", terminalId: "term-a" });
+    expect(observe.payload).not.toHaveProperty("cols");
+    expect(observe.payload).not.toHaveProperty("rows");
     expect(observe.payload).not.toHaveProperty("resume");
 
     h.manager.onSandboxDestroyed("sb-1");
@@ -619,7 +638,7 @@ describe("HubTerminalManager stream cleanup", () => {
     const bridge = h.bridges.get("sb-1")!;
     const upstream = bridge.allStreams("terminal.attach").at(-1)!;
 
-    expect(h.manager.handleInterrupt(ws as unknown as TerminalClientSocket, "attach")).toBe(true);
+    h.manager.handleInterrupt(ws as unknown as TerminalClientSocket, "attach");
     expect(bridge.interrupts).toContain(upstream.id);
 
     const replacement = new FakeBridge(h.state.getHubSandbox("sb-1")!);
@@ -683,6 +702,7 @@ describe("Hub watchdog terminal holds", () => {
     const config = makeConfig(stateDir);
     const state = new StateStore(stateDir, config);
     state.ensureHub("Boat", Object.keys(config.projects));
+    state.setHubDraftTerminal({ threadId: "draft-thread", terminalId: "term-a", sandboxId: "sb-1" });
     const provider = new FakeProvider();
     const lifecycle = new LifecycleManager(config, state, provider);
     const hub = new HubServer(config, state, provider, lifecycle);
@@ -690,7 +710,6 @@ describe("Hub watchdog terminal holds", () => {
 
     const sb = sandboxRecord("sb-1", "running");
     state.setHubSandbox(sb);
-    state.setHubDraftTerminal({ threadId: "draft-thread", terminalId: "term-a", sandboxId: "sb-1" });
     const manager = (hub as unknown as { terminals: HubTerminalManager }).terminals;
     const bridges = (hub as unknown as { bridges: Map<string, FakeBridge> }).bridges;
     const bridge = new FakeBridge(sb);
@@ -715,6 +734,13 @@ describe("Hub watchdog terminal holds", () => {
     await hub.handleWatchdogEvent({ slot: "hub:sb-1", sandboxId: "sb-1", event: "idle" });
     expect(sleepCalls).toBe(0);
 
+    // A T3-unreachable idle report must not keep the VM awake merely because terminal metadata
+    // still says a subprocess is running; normal terminal activity remains a hold for ordinary idle events.
+    expect(hub.watchdogEventAck({ slot: "hub:sb-1", sandboxId: "sb-1", event: "idle", detail: { reason: "t3-unreachable" } })).toEqual({});
+    await hub.handleWatchdogEvent({ slot: "hub:sb-1", sandboxId: "sb-1", event: "idle", detail: { reason: "t3-unreachable" } });
+    expect(sleepCalls).toBe(1);
+    sleepCalls = 0;
+
     bridge.emitTag("subscribeTerminalMetadata", [
       { type: "upsert", terminal: { threadId: "draft-thread", terminalId: "term-a", status: "exited", hasRunningSubprocess: false } },
     ]);
@@ -732,5 +758,384 @@ describe("Hub watchdog terminal holds", () => {
     expect(exitSuccess(ws.exits("write").at(-1))).toBe(true);
     expect(hub.watchdogEventAck({ slot: "hub:sb-1", sandboxId: "sb-1", event: "idle" }).hold).toBe(true);
     expect(manager.holdUntilMs("sb-1", Date.now() + 61_000)).toBeUndefined();
+  });
+});
+
+function failureDetail(ws: FakeSocket, requestId: string): string | undefined {
+  const exit = ws.exits(requestId).at(-1);
+  const cause = exit?.cause;
+  const first = Array.isArray(cause) ? cause[0] : undefined;
+  return first && typeof first === "object" ? String((first as { defect?: unknown }).defect) : undefined;
+}
+
+describe("HubTerminalManager review regressions", () => {
+  test("A1: two manager lifetimes on one state dir emit per-boot unique merged manager ids", () => {
+    const managerIdForLifetime = (stateDir?: string) => {
+      const h = makeHarness(stateDir);
+      const sb = h.addSandbox("sb-meta", "running");
+      const bridge = new FakeBridge(sb);
+      h.bridges.set(sb.sandboxId, bridge);
+      const ws = new FakeSocket();
+      h.manager.handleRequest(ws as unknown as TerminalClientSocket, "meta", "subscribeTerminalMetadata", {});
+      h.manager.adoptBridge(bridge as TerminalBridge);
+      bridge.endTag(
+        "subscribeTerminalMetadata",
+        { _tag: "Failure", cause: [{ _tag: "Die", defect: "Upstream VM disconnected" }] },
+        true,
+      );
+      const snapshots = ws.values("meta").filter((value) => (value as { type?: unknown }).type === "snapshot") as Array<Record<string, unknown>>;
+      return { stateDir: h.stateDir, managerId: snapshots.at(-1)?.managerId };
+    };
+
+    const first = managerIdForLifetime();
+    const second = managerIdForLifetime(first.stateDir);
+    expect(first.managerId).toMatch(/^hub-terminals-[0-9a-f]{12}-1$/);
+    expect(second.managerId).toMatch(/^hub-terminals-[0-9a-f]{12}-1$/);
+    expect(second.managerId).not.toBe(first.managerId);
+  });
+
+  test("A2: first attach and observe preserve a client resume cursor, and observe carries no grid", async () => {
+    const h = makeHarness();
+    h.addSandbox("sb-1", "running");
+    h.threadMap.set("thread-a", "sb-1");
+    const ws = new FakeSocket();
+
+    h.manager.handleRequest(ws as unknown as TerminalClientSocket, "attach-resume", "terminal.attach", {
+      threadId: "thread-a",
+      terminalId: "term-a",
+      sessionGeneration: "client-gen",
+      afterSequence: 41,
+      resume: true,
+      cols: 90,
+      rows: 25,
+    });
+    h.manager.handleRequest(ws as unknown as TerminalClientSocket, "observe-resume", "terminal.observe", {
+      threadId: "thread-a",
+      terminalId: "term-a",
+      sessionGeneration: "client-gen",
+      afterSequence: 41,
+      cols: 90,
+      rows: 25,
+    });
+    await flush(10);
+
+    const bridge = h.bridges.get("sb-1")!;
+    const attach = bridge.allStreams("terminal.attach").at(-1)!;
+    expect(attach.payload).toMatchObject({
+      threadId: "thread-a",
+      terminalId: "term-a",
+      sessionGeneration: "client-gen",
+      afterSequence: 41,
+      resume: true,
+      cols: 90,
+      rows: 25,
+    });
+    const observe = bridge.allStreams("terminal.observe").at(-1)!;
+    expect(observe.payload).toMatchObject({
+      threadId: "thread-a",
+      terminalId: "term-a",
+      sessionGeneration: "client-gen",
+      afterSequence: 41,
+    });
+    expect(observe.payload).not.toHaveProperty("cols");
+    expect(observe.payload).not.toHaveProperty("rows");
+  });
+
+  test("A3: parked chats fail every terminal RPC with the parked detail and never wake", async () => {
+    const h = makeHarness();
+    const parked = h.addSandbox("sb-parked", "sleeping");
+    h.state.updateHubSandbox(parked.sandboxId, (sb) => {
+      sb.parkedAt = new Date().toISOString();
+    });
+    h.threadMap.set("thread-parked", parked.sandboxId);
+    const ws = new FakeSocket();
+
+    const requests: Array<[string, string, Record<string, unknown>]> = [
+      ["attach", "terminal.attach", { threadId: "thread-parked", terminalId: "term-a" }],
+      ["observe", "terminal.observe", { threadId: "thread-parked", terminalId: "term-a" }],
+      ["open", "terminal.open", { threadId: "thread-parked", terminalId: "term-a" }],
+      ["open-no-id", "terminal.open", { threadId: "thread-parked" }],
+      ["close", "terminal.close", { threadId: "thread-parked", terminalId: "term-a" }],
+      ["close-all", "terminal.close", { threadId: "thread-parked" }],
+      ["write", "terminal.write", { threadId: "thread-parked", terminalId: "term-a", data: "x" }],
+      ["resize", "terminal.resize", { threadId: "thread-parked", terminalId: "term-a", cols: 80, rows: 24 }],
+      ["clear", "terminal.clear", { threadId: "thread-parked", terminalId: "term-a" }],
+    ];
+    for (const [requestId, tag, payload] of requests) {
+      h.manager.handleRequest(ws as unknown as TerminalClientSocket, requestId, tag, payload);
+    }
+    await flush(14);
+
+    for (const [requestId] of requests) {
+      expect(ws.exits(requestId).at(-1)?._tag).toBe("Failure");
+      expect(failureDetail(ws, requestId)).toBe(PARKED_DETAIL);
+    }
+    expect(h.wakeCalls).toEqual([]);
+    expect(h.resolveCalls).toEqual([]);
+    expect(h.bridges.size).toBe(0);
+  });
+
+  test("A3 integration: HubServer client frames for a parked chat fail without resuming its VM", async () => {
+    const stateDir = tempDir();
+    const config = makeConfig(stateDir);
+    const state = new StateStore(stateDir, config);
+    state.ensureHub("Boat", Object.keys(config.projects));
+    const parked = sandboxRecord("sb-parked", "sleeping");
+    parked.threadIds = ["thread-parked"];
+    parked.parkedAt = new Date().toISOString();
+    state.setHubSandbox(parked);
+    const provider = new FakeProvider();
+    const lifecycle = new LifecycleManager(config, state, provider);
+    const hub = new HubServer(config, state, provider, lifecycle);
+    cleanups.push(() => hub.stop());
+
+    const ws = new FakeSocket();
+    hub.onWsMessage(
+      ws as unknown as Parameters<HubServer["onWsMessage"]>[0],
+      JSON.stringify({
+        _tag: "Request",
+        id: "attach-parked",
+        tag: "terminal.attach",
+        payload: { threadId: "thread-parked", terminalId: "term-a" },
+      }),
+    );
+    await flush(12);
+
+    expect(provider.resumeCalls).toEqual([]);
+    expect(ws.exits("attach-parked").at(-1)?._tag).toBe("Failure");
+    expect(failureDetail(ws, "attach-parked")).toBe(PARKED_DETAIL);
+  });
+
+  test("A4: a dead metadata stream releases the running-subprocess hold", async () => {
+    const h = makeHarness();
+    const sb = h.addSandbox("sb-1", "running");
+    h.threadMap.set("thread-a", "sb-1");
+    const bridge = new FakeBridge(sb);
+    h.bridges.set("sb-1", bridge);
+    h.manager.adoptBridge(bridge as TerminalBridge);
+    bridge.emitTag("subscribeTerminalMetadata", [
+      {
+        type: "snapshot",
+        managerId: "vm-manager",
+        terminals: [{ threadId: "thread-a", terminalId: "term-a", status: "running", hasRunningSubprocess: true }],
+      },
+    ]);
+
+    const now = Date.now();
+    expect(h.manager.holdUntilMs("sb-1", now)).toBeGreaterThan(now);
+    bridge.drop();
+    await flush();
+    expect(h.manager.holdUntilMs("sb-1", Date.now())).toBeUndefined();
+  });
+
+  test("A5: two sockets with one client id keep independent grids and disconnect cleans up", async () => {
+    const h = makeHarness();
+    const sb = h.addSandbox("sb-1", "running");
+    h.threadMap.set("thread-a", "sb-1");
+    const ws1 = new FakeSocket("same-client");
+    const ws2 = new FakeSocket("same-client");
+
+    h.manager.handleRequest(ws1 as unknown as TerminalClientSocket, "attach-1", "terminal.attach", {
+      threadId: "thread-a",
+      terminalId: "term-a",
+      cols: 80,
+      rows: 24,
+    });
+    h.manager.handleRequest(ws2 as unknown as TerminalClientSocket, "attach-2", "terminal.attach", {
+      threadId: "thread-a",
+      terminalId: "term-a",
+      cols: 120,
+      rows: 40,
+    });
+    await flush(10);
+    const bridge1 = h.bridges.get("sb-1")!;
+    for (const stream of bridge1.activeStreams("terminal.attach")) {
+      bridge1.emit(stream, [{ type: "snapshot", snapshot: { sessionGeneration: "gen", sequence: 1, incremental: false } }]);
+    }
+
+    bridge1.drop();
+    await flush();
+    const bridge2 = new FakeBridge(sb);
+    h.bridges.set("sb-1", bridge2);
+    h.manager.adoptBridge(bridge2 as TerminalBridge);
+    await flush(10);
+    const grids = bridge2
+      .allStreams("terminal.attach")
+      .map((stream) => [(stream.payload as { cols?: unknown }).cols, (stream.payload as { rows?: unknown }).rows])
+      .sort((a, b) => Number(a[0]) - Number(b[0]));
+    expect(grids).toEqual([[80, 24], [120, 40]]);
+
+    h.manager.handleClientClose(ws1 as unknown as TerminalClientSocket);
+    bridge2.drop();
+    await flush();
+    const bridge3 = new FakeBridge(sb);
+    h.bridges.set("sb-1", bridge3);
+    h.manager.adoptBridge(bridge3 as TerminalBridge);
+    await flush(10);
+    const remaining = bridge3.allStreams("terminal.attach");
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]!.payload).toMatchObject({ cols: 120, rows: 40 });
+  });
+
+  test("A6: interrupting an unconfirmed draft attach forgets it so a later open uses the thread VM", async () => {
+    const h = makeHarness();
+    h.addSandbox("sb-draft", "running");
+    h.addSandbox("sb-real", "running");
+    const ws = new FakeSocket();
+
+    h.manager.handleRequest(ws as unknown as TerminalClientSocket, "attach-draft", "terminal.attach", {
+      threadId: "thread-a",
+      terminalId: "term-a",
+    });
+    await flush(10);
+    const draftBridge = h.bridges.get("sb-draft")!;
+    expect(draftBridge.activeStreams("terminal.attach")).toHaveLength(1);
+    expect(h.state.getHubDraftTerminal("thread-a", "term-a")).toBeUndefined();
+
+    h.manager.handleInterrupt(ws as unknown as TerminalClientSocket, "attach-draft");
+    h.threadMap.set("thread-a", "sb-real");
+    h.manager.handleRequest(ws as unknown as TerminalClientSocket, "open-real", "terminal.open", {
+      threadId: "thread-a",
+      terminalId: "term-a",
+    });
+    await flush(10);
+
+    expect(exitSuccess(ws.exits("open-real").at(-1))).toBe(true);
+    expect(h.bridges.get("sb-real")?.forwarded.filter((call) => call.tag === "terminal.open")).toHaveLength(1);
+    expect(draftBridge.forwarded.filter((call) => call.tag === "terminal.open")).toHaveLength(0);
+    expect(h.state.getHubDraftTerminal("thread-a", "term-a")).toBeUndefined();
+  });
+
+  test("A6: disconnecting an unconfirmed draft open forgets it", async () => {
+    const h = makeHarness();
+    const draftSandbox = h.addSandbox("sb-draft", "running");
+    h.addSandbox("sb-real", "running");
+    const draftBridge = new FakeBridge(draftSandbox);
+    h.bridges.set("sb-draft", draftBridge);
+    let exitHook: ((exit: TerminalRpcExit) => void) | undefined;
+    draftBridge.forwardToClient = ((...args: unknown[]) => {
+      exitHook = args[5] as (exit: TerminalRpcExit) => void;
+      return "manual-open";
+    }) as typeof draftBridge.forwardToClient;
+    const ws = new FakeSocket();
+
+    h.manager.handleRequest(ws as unknown as TerminalClientSocket, "open-draft", "terminal.open", {
+      threadId: "thread-a",
+      terminalId: "term-a",
+    });
+    await flush(10);
+    expect(exitHook).toBeDefined();
+    expect(ws.exits("open-draft")).toHaveLength(0);
+
+    h.manager.handleClientClose(ws as unknown as TerminalClientSocket);
+    exitHook?.({ _tag: "Success", value: { terminalId: "term-a", status: "running" } });
+    expect(h.state.getHubDraftTerminal("thread-a", "term-a")).toBeUndefined();
+
+    h.threadMap.set("thread-a", "sb-real");
+    const ws2 = new FakeSocket();
+    h.manager.handleRequest(ws2 as unknown as TerminalClientSocket, "open-real", "terminal.open", {
+      threadId: "thread-a",
+      terminalId: "term-a",
+    });
+    await flush(10);
+    expect(exitSuccess(ws2.exits("open-real").at(-1))).toBe(true);
+    expect(h.bridges.get("sb-real")?.forwarded.filter((call) => call.tag === "terminal.open")).toHaveLength(1);
+  });
+
+  test("close-all partial failure forgets successful draft owners and preserves the upstream error", async () => {
+    const seed = makeHarness();
+    seed.addSandbox("sb-fail", "running");
+    seed.addSandbox("sb-ok", "running");
+    seed.state.setHubDraftTerminal({ threadId: "draft-thread", terminalId: "term-fail", sandboxId: "sb-fail" });
+    seed.state.setHubDraftTerminal({ threadId: "draft-thread", terminalId: "term-ok", sandboxId: "sb-ok" });
+
+    const h = makeHarness(seed.stateDir);
+    const failSandbox = h.state.getHubSandbox("sb-fail")!;
+    const okSandbox = h.state.getHubSandbox("sb-ok")!;
+    const failBridge = new FakeBridge(failSandbox);
+    const okBridge = new FakeBridge(okSandbox);
+    failBridge.callUnary = async () => ({ _tag: "Failure", cause: [{ _tag: "Die", defect: "upstream close exploded" }] });
+    h.bridges.set("sb-fail", failBridge);
+    h.bridges.set("sb-ok", okBridge);
+    const ws = new FakeSocket();
+
+    h.manager.handleRequest(ws as unknown as TerminalClientSocket, "close-all", "terminal.close", { threadId: "draft-thread" });
+    await flush(12);
+
+    expect(ws.exits("close-all").at(-1)?._tag).toBe("Failure");
+    expect(failureDetail(ws, "close-all")).toContain("upstream close exploded");
+    expect(h.state.getHubDraftTerminal("draft-thread", "term-fail")).toBeDefined();
+    expect(h.state.getHubDraftTerminal("draft-thread", "term-ok")).toBeUndefined();
+  });
+});
+
+describe("HubServer terminal draft project selection", () => {
+  test("a cwd that identifies a project never falls back to a running VM from another project", async () => {
+    const stateDir = tempDir();
+    const config = makeConfig(stateDir);
+    config.projects["other-app"] = {
+      repo: "https://github.com/example/other-app.git",
+      snapshot: "env-other-app",
+      workdir: "/home/user/other-app",
+    };
+    const state = new StateStore(stateDir, config);
+    state.ensureHub("Boat", Object.keys(config.projects));
+    const provider = new FakeProvider();
+    const lifecycle = new LifecycleManager(config, state, provider);
+    const hub = new HubServer(config, state, provider, lifecycle);
+    cleanups.push(() => hub.stop());
+
+    const wrong = sandboxRecord("sb-wrong-project", "running");
+    wrong.project = "other-app";
+    state.setHubSandbox(wrong);
+    const wrongBridge = new FakeBridge(wrong);
+    const bridges = (hub as unknown as { bridges: Map<string, FakeBridge> }).bridges;
+    bridges.set(wrong.sandboxId, wrongBridge);
+    const ws = new FakeSocket();
+
+    hub.onWsMessage(
+      ws as unknown as Parameters<HubServer["onWsMessage"]>[0],
+      JSON.stringify({
+        _tag: "Request",
+        id: "open-wrong-guard",
+        tag: "terminal.open",
+        payload: { threadId: "draft-thread", terminalId: "term-a", cwd: "/home/user/my-app" },
+      }),
+    );
+    await flush(12);
+    expect(ws.exits("open-wrong-guard").at(-1)?._tag).toBe("Failure");
+    expect(wrongBridge.forwarded).toHaveLength(0);
+
+    const myProjectId = state.getHub()!.projectIds["my-app"]!;
+    hub.onWsMessage(
+      ws as unknown as Parameters<HubServer["onWsMessage"]>[0],
+      JSON.stringify({
+        _tag: "Request",
+        id: "open-project-wrong-guard",
+        tag: "terminal.open",
+        payload: { threadId: "draft-thread", terminalId: "term-project", projectId: myProjectId },
+      }),
+    );
+    await flush(12);
+    expect(ws.exits("open-project-wrong-guard").at(-1)?._tag).toBe("Failure");
+    expect(wrongBridge.forwarded).toHaveLength(0);
+
+    const right = sandboxRecord("sb-right-project", "running");
+    state.setHubSandbox(right);
+    const rightBridge = new FakeBridge(right);
+    bridges.set(right.sandboxId, rightBridge);
+    hub.onWsMessage(
+      ws as unknown as Parameters<HubServer["onWsMessage"]>[0],
+      JSON.stringify({
+        _tag: "Request",
+        id: "open-right",
+        tag: "terminal.open",
+        payload: { threadId: "draft-thread", terminalId: "term-b", cwd: "/home/user/my-app" },
+      }),
+    );
+    await flush(12);
+    expect(exitSuccess(ws.exits("open-right").at(-1))).toBe(true);
+    expect(rightBridge.forwarded.filter((call) => call.tag === "terminal.open")).toHaveLength(1);
+    expect(wrongBridge.forwarded).toHaveLength(0);
   });
 });

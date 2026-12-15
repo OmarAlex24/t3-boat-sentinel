@@ -71,7 +71,7 @@ import {
   type HubQueuedCommand,
 } from "./hub-asleep-commands.ts";
 import { HubStagedAttachmentStore } from "./hub-staged-store.ts";
-import { HubTerminalManager } from "./hub-terminals.ts";
+import { HubTerminalManager, type TerminalBridge, type TerminalClientSocket, type TerminalRpcExit } from "./hub-terminals.ts";
 import {
   CACHED_READ_STREAMS,
   CACHED_READ_TAGS,
@@ -315,15 +315,15 @@ interface RpcServerFrame {
 }
 
 interface PendingUpstreamCall {
-  resolve?: (exit: { _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }) => void;
+  resolve?: (exit: TerminalRpcExit) => void;
   onChunk?: (values: unknown[]) => void;
-  clientWs?: ServerWebSocket<HubWsData>;
+  clientWs?: TerminalClientSocket;
   clientReqId?: string | number;
   vmProjectId?: string;
   hubProjectId?: string;
   tag?: string;
   /** Called with the upstream Exit before it is relayed to the client; it may replace a Success `value`. */
-  onExit?: (exit: { _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }) => void;
+  onExit?: (exit: TerminalRpcExit) => void;
   /** Called instead of failing the client's request when the VM connection is lost before the call ends. */
   onLost?: (detail: "Sandbox stopped" | "Upstream VM disconnected") => void;
   /** Sees each chunk's values before they are relayed to the client; it may replace entries of `values`. */
@@ -525,7 +525,7 @@ interface ProjectCloneRun {
  * - Multiplexes arbitrary unary and streaming RPC requests from any connected T3 client.
  * - Rewrites `vmProjectId <-> hubProjectId` transparently on every frame.
  */
-class HubVmBridge {
+class HubVmBridge implements TerminalBridge {
   private ws: WebSocket | null = null;
   private closed = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -881,11 +881,7 @@ class HubVmBridge {
     });
   }
 
-  callUnary(
-    tag: string,
-    payload: unknown,
-    timeoutMs = 60_000,
-  ): Promise<{ _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }> {
+  callUnary(tag: string, payload: unknown, timeoutMs = 60_000): Promise<TerminalRpcExit> {
     return new Promise((resolve) => {
       if (!this.isOpen()) {
         return resolve({ _tag: "Failure", cause: hubDefectCause("VM not connected") });
@@ -908,7 +904,7 @@ class HubVmBridge {
   }
 
   forwardToClient(
-    clientWs: ServerWebSocket<HubWsData>,
+    clientWs: TerminalClientSocket,
     clientReqId: string | number,
     tag: string,
     payload: unknown,
@@ -951,7 +947,7 @@ class HubVmBridge {
     tag: string,
     payload: unknown,
     onValues: (values: unknown[]) => void,
-    onEnd: (exit?: { _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }, transportFailure?: boolean) => void,
+    onEnd: (exit?: TerminalRpcExit, transportFailure?: boolean) => void,
   ): string {
     const upReqId = `hub-s-${++this.reqCounter}`;
     this.pending.set(upReqId, {
@@ -1485,6 +1481,8 @@ export class HubServer {
       getSandbox: (sandboxId) => this.state.getHubSandbox(sandboxId),
       threadToSandbox: (threadId) => this.threadToSandbox.get(threadId),
       expiredThread: (threadId) => !!this.expiredThread(threadId),
+      parkedSandboxForThread: (threadId) => this.parkedSandboxForThread(threadId),
+      parkedRpcDetail: PARKED_RPC_DETAIL,
       resolveSandboxForThread: (threadId) => this.resolveSandboxForThread(threadId),
       wakeSandbox: (sandboxId) => this.wakeHubSandbox(sandboxId),
       selectDraftSandbox: (threadId, payload) => this.selectTerminalDraftSandbox(threadId, payload),
@@ -7881,7 +7879,7 @@ export class HubServer {
     const captured = harvest ? (await harvest || unused) : !sb.usageCaptureFailed;
     if (!captured) console.warn(`[hub] final usage read failed for ${sandboxId}; retry with usage-backfill before idle auto-archive`);
 
-    this.terminals.onSandboxSleeping(sandboxId);
+    this.terminals.handleBridgeLost(sandboxId);
     this.bridges.get(sandboxId)?.stop();
     this.bridges.delete(sandboxId);
     // A paused VM sends no close: end its media sockets here; the preview reconnects once it wakes
@@ -8357,7 +8355,9 @@ export class HubServer {
   watchdogEventAck(payload: WatchdogEventPayload): { hold?: boolean; holdUntilMs?: number } {
     if (payload.event !== "idle") return {};
     const now = Date.now();
-    const holds = [this.devinAuthCallbacks.holdUntilMs(payload.sandboxId, now), this.terminals.holdUntilMs(payload.sandboxId, now)].filter(
+    const terminalHold =
+      payload.detail?.reason === "t3-unreachable" ? undefined : this.terminals.holdUntilMs(payload.sandboxId, now);
+    const holds = [this.devinAuthCallbacks.holdUntilMs(payload.sandboxId, now), terminalHold].filter(
       (value): value is number => value !== undefined,
     );
     return holds.length === 0 ? {} : { hold: true, holdUntilMs: Math.max(...holds) };
@@ -8418,7 +8418,7 @@ export class HubServer {
           console.log(`[hub] not pausing idle sandbox ${sb.sandboxId}: a Devin sign-in is still pending`);
           break;
         }
-        if (this.terminals.holdUntilMs(sb.sandboxId, now) !== undefined) {
+        if (payload.detail?.reason !== "t3-unreachable" && this.terminals.holdUntilMs(sb.sandboxId, now) !== undefined) {
           console.log(`[hub] not pausing idle sandbox ${sb.sandboxId}: terminal activity is still active`);
           break;
         }
@@ -10405,13 +10405,14 @@ export class HubServer {
     if (cwd) {
       const byCwd = this.findSandboxByCwd(cwd);
       if (byCwd) return byCwd;
+      if (this.projectKeyFromWorkdir(cwd)) return undefined;
     }
+    const payloadProjectId = typeof payload.projectId === "string" && payload.projectId.trim().length > 0 ? payload.projectId : null;
+    const payloadProjectKey = payloadProjectId ? this.projectKeyFromHubId(payloadProjectId) : null;
+    if (payloadProjectKey) return this.anyRunningSandboxForProject(payloadProjectKey);
     const shellProjectId = this.threadShells.get(threadId)?.projectId;
     const projectKey = typeof shellProjectId === "string" ? this.projectKeyFromHubId(shellProjectId) : null;
-    if (projectKey) {
-      const byProject = this.anyRunningSandboxForProject(projectKey);
-      if (byProject) return byProject;
-    }
+    if (projectKey) return this.anyRunningSandboxForProject(projectKey);
     return this.anyRunningSandbox();
   }
 
