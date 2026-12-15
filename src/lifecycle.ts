@@ -42,7 +42,14 @@ import {
   type ProvisionBundle,
 } from "./provision-bundle.ts";
 import { buildVmMcpServersManifest } from "./mcp-proxy.ts";
-import { buildRepoSyncScript, describeRepoSync, parseRepoSyncOutput, type RepoSyncResult } from "./repo-sync.ts";
+import {
+  buildRepoSyncScript,
+  describeRepoSync,
+  gitCheckoutOutcomeFromRepoSync,
+  parseRepoSyncOutput,
+  type GitCheckoutOutcome,
+  type RepoSyncResult,
+} from "./repo-sync.ts";
 import {
   buildRemoveSyncCacheFilesScript,
   buildRemoveSyncedFilesScript,
@@ -1519,6 +1526,11 @@ export class LifecycleManager {
      * available. That exact cold-boot command gets the bake budget; ordinary bootCmds never do.
      */
     coldBakeBoot?: boolean;
+    /**
+     * Fresh Hub VMs only: receives the safe checkout outcome as soon as repo sync/recovery has one,
+     * before later boot steps can fail. Slot and bake provisioning leave this unset.
+     */
+    onGitCheckout?: (outcome: GitCheckoutOutcome) => void;
   }): Promise<{
     descriptor?: Record<string, unknown>;
     authSession?: Record<string, unknown>;
@@ -1528,6 +1540,8 @@ export class LifecycleManager {
     injectedProviderSessions?: string[];
     /** Outcome of `syncRepoToRemote`, when it ran. */
     repoSync?: RepoSyncResult;
+    /** Safe final checkout outcome after any checkout recovery decision, when repo sync ran. */
+    gitCheckout?: GitCheckoutOutcome;
     /** How long `syncRepoToRemote` took, when it ran. */
     repoSyncMs?: number;
     /** How long putting the provisioning files in place took (the bundle, or one upload per file). */
@@ -1676,6 +1690,17 @@ export class LifecycleManager {
     const repoSyncStartedAt = Date.now();
     const repoSync = runsRepoSync ? await this.syncRepoToRemote(sandboxId, projectName, project!) : undefined;
     const repoSyncMs = Date.now() - repoSyncStartedAt;
+    let gitCheckout = repoSync ? gitCheckoutOutcomeFromRepoSync(repoSync) : undefined;
+    let gitCheckoutReported = false;
+    const reportGitCheckout = () => {
+      if (!gitCheckout || gitCheckoutReported) return;
+      gitCheckoutReported = true;
+      try {
+        opts.onGitCheckout?.(gitCheckout);
+      } catch {
+        console.warn(`[sync] ${projectName} on ${sandboxId}: checkout outcome could not be recorded`);
+      }
+    };
 
     // Self-heal if a project snapshot somehow missed `project.workdir` (prevents T3 project.create HTTP 500), or
     // kept the folder without its `.git` (a snapshot that lost the bake's early writes, its Bun cache truncated too)
@@ -1685,15 +1710,24 @@ export class LifecycleManager {
         console.warn(
           `[sync] ${projectName} on ${sandboxId}: ${project.workdir} ${lostCheckout ? "is not a git repository" : "missing"} in snapshot; cloning the project repository as fallback`,
         );
-        await this.boat.execOk(
-          sandboxId,
-          `rm -rf ${shellQuote(project.workdir)} ~/.bun/install/cache && mkdir -p "$(dirname ${shellQuote(project.workdir)})" && git clone ${shellQuote(project.repo)} ${shellQuote(project.workdir)}`,
-          BAKE_CMD_TIMEOUT_SECS,
-        ).catch(err => { throw gitRecoverySetupError(err, klavRouting?.gitProfile, BAKE_CMD_TIMEOUT_SECS); });
+        try {
+          await this.boat.execOk(
+            sandboxId,
+            `rm -rf ${shellQuote(project.workdir)} ~/.bun/install/cache && mkdir -p "$(dirname ${shellQuote(project.workdir)})" && git clone ${shellQuote(project.repo)} ${shellQuote(project.workdir)}`,
+            BAKE_CMD_TIMEOUT_SECS,
+          );
+        } catch (err) {
+          gitCheckout = { status: "failed", reason: "recovery-failed" };
+          reportGitCheckout();
+          throw gitRecoverySetupError(err, klavRouting?.gitProfile, BAKE_CMD_TIMEOUT_SECS);
+        }
+        // exec success alone is not Git evidence: no post-clone ref/SHA was read, so this is never "synced".
+        gitCheckout = { status: "unverified", reason: "recovery-clone-unverified" };
       } else {
         await this.boat.execOk(sandboxId, `mkdir -p ${shellQuote(project.workdir)}`, 15);
       }
     }
+    reportGitCheckout();
 
     if (placeEnvAfterSync) await placeEnvAfterSync();
 
@@ -1790,6 +1824,7 @@ export class LifecycleManager {
       klavWaitMs,
       ...(syncScan ? { syncManifest: syncScan.manifest } : {}),
       ...(repoSync ? { repoSync, repoSyncMs } : {}),
+      ...(gitCheckout ? { gitCheckout } : {}),
     };
   }
 
@@ -2084,6 +2119,7 @@ export class LifecycleManager {
       project.workdir,
       Math.max(1, Math.floor(ms / 1000) - 5),
       this.config.boat.injectFiles.map((f) => f.to),
+      project.repo,
     );
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timedOut = new Promise<RepoSyncResult>((resolve) => {
@@ -2091,7 +2127,7 @@ export class LifecycleManager {
     });
     const run = this.boat
       .exec(sandboxId, script, Math.ceil(ms / 1000))
-      .then((r): RepoSyncResult => (r.exitCode === 0 ? parseRepoSyncOutput(r.stdout) : { status: "failed", reason: "exec-failed" }))
+      .then((r): RepoSyncResult => (r.exitCode === 0 ? parseRepoSyncOutput(r.stdout, !!project.repo) : { status: "failed", reason: "exec-failed" }))
       // Never log the provider's message: it can echo the script or git's output
       .catch((): RepoSyncResult => ({ status: "failed", reason: "exec-failed" }));
     const result = await Promise.race([run, timedOut]);
