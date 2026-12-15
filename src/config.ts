@@ -642,6 +642,8 @@ export interface BoatConfig {
 export type VmHealthConfig = Partial<VmHealthThresholds>;
 
 export interface EnvironmentEntryConfig {
+  /** Klav Git profile by GitHub owner, for repositories registered in this environment. */
+  githubGitProfiles?: Record<string, string>;
   /** Override Git for named YAML projects in this environment only. */
   projectGitProfiles?: Record<string, string>;
   /** Default control target. The initial default inherits the legacy state and snapshot namespace. */
@@ -699,6 +701,8 @@ export interface SentinelConfig {
   mcpProxy?: McpProxyConfig;
   /** Optional unified single-environment Hub multiplexer (1 T3 Environment -> N parallel Boat VMs, 1 chat = 1 VM). */
   hub?: HubConfig;
+  /** Resolved environment setting for dynamic project registration only. */
+  githubGitProfiles?: EnvironmentEntryConfig["githubGitProfiles"];
   /** Optional isolated Hub environments hosted by this one Sentinel process. */
   environments?: Record<string, EnvironmentEntryConfig>;
   /** Optional modular sandbox provider backend (defaults to native Boat CLI when omitted). */
@@ -1409,7 +1413,19 @@ function parseEnvironmentsConfig(
       Object.entries(configObject(raw.projectGitProfiles, `${path}.projectGitProfiles`)).map(([name, profile]) =>
         [name, validateKlavProfileName(profile, `${path}.projectGitProfiles.${name}`)]),
     );
+    const githubGitProfiles: Record<string, string> = {};
+    if (raw.githubGitProfiles !== undefined) {
+      const field = `${path}.githubGitProfiles`;
+      for (const [owner, profile] of Object.entries(configObject(raw.githubGitProfiles, field))) {
+        const login = owner.toLowerCase();
+        if (!/^[a-z0-9](?:-?[a-z0-9])*$/.test(login) || login.length > 39 || Object.hasOwn(githubGitProfiles, login)) {
+          throw new Error(`Invalid or duplicate GitHub owner in ${field}: ${owner}`);
+        }
+        githubGitProfiles[login] = validateKlavProfileName(profile, `${field}.${owner}`);
+      }
+    }
     const entry: EnvironmentEntryConfig = {
+      ...(Object.keys(githubGitProfiles).length ? { githubGitProfiles } : {}),
       ...(projectGitProfiles ? { projectGitProfiles } : {}),
       ...(raw.default === true ? { default: true } : {}),
       host,
@@ -1719,8 +1735,10 @@ export function resolveEnvironmentConfigs(config: SentinelConfig, opts: { initia
       validateKlavGitRemote(config.klav, project.repo);
       projects[name] = { ...project, klav: { ...project.klav, gitProfile } };
     }
+    if (entry.githubGitProfiles) validateKlavGitRemote(config.klav, "https://github.com/");
     const envConfig: SentinelConfig = {
       ...inherited,
+      ...(entry.githubGitProfiles ? { githubGitProfiles: entry.githubGitProfiles } : {}),
       stateDir,
       t3: mergeDefined(rootT3, entry.t3),
       boat,
@@ -2107,9 +2125,9 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     parsed.klav?.gitHosts !== undefined &&
     !klav.gitProfile &&
     !Object.values(projects).some((proj) => proj.klav?.gitProfile) &&
-    !Object.values(environments ?? {}).some((env) => Object.keys(env.projectGitProfiles ?? {}).length)
+    !Object.values(environments ?? {}).some((env) => Object.keys(env.projectGitProfiles ?? {}).length || env.githubGitProfiles)
   ) {
-    throw new Error('Config "klav.gitHosts" requires klav.gitProfile, projects.<name>.klav.gitProfile or environments.<id>.projectGitProfiles');
+    throw new Error('Config "klav.gitHosts" requires klav.gitProfile, projects.<name>.klav.gitProfile, environments.<id>.projectGitProfiles, or environments.<id>.githubGitProfiles');
   }
 
   const resolvedConfig: SentinelConfig = {
