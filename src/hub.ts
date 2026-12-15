@@ -194,7 +194,7 @@ import {
   VM_SETTINGS_PATH,
   type SettingsUpdateInput,
 } from "./hub-settings.ts";
-import { releaseVmForwarder, type KlavClient } from "./klav.ts";
+import { isKlavSandboxId, releaseVmForwarder, type KlavClient } from "./klav.ts";
 import {
   HubWakeCooldownError,
   redactForLog,
@@ -6860,10 +6860,12 @@ export class HubServer {
     const watchdogSecret = randomToken(32);
     const llmToken = hasAnyLlmProxy(this.config) ? `t3llm_${randomToken(24)}` : null;
     const mcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
+    const checkoutKlavProject = effectiveProjectKlav(this.config.klav, effectiveProject);
     const checkoutGitProfile =
       this.config.klav?.mode === "proxy"
-        ? resolveKlavRouting(this.config.klav, effectiveProjectKlav(this.config.klav, project) ?? undefined).gitProfile ?? null
+        ? resolveKlavRouting(this.config.klav, checkoutKlavProject ?? undefined).gitProfile ?? null
         : null;
+    const requiresKlavCheckoutProof = this.config.klav?.mode === "proxy" && checkoutKlavProject !== null;
     const checkoutFingerprint = gitCheckoutFingerprint({
       projectKey,
       projectId: hubProjectId,
@@ -6872,8 +6874,24 @@ export class HubServer {
       gitProfile: checkoutGitProfile,
       syncEnabled: project.syncToRemoteOnStart !== false,
     });
+    // Git evidence and its Klav attribution decision are committed in one state write. The two
+    // operations finish asynchronously, but neither half is persisted by itself; when exact proof
+    // is unavailable the outcome is still recorded with no attribution rather than guessed.
+    let checkoutOutcome: GitCheckoutOutcome | null = null;
+    // undefined waits for this boot's proxy, null is a final decision without attribution.
+    let checkoutKlavSandboxId: string | null | undefined = requiresKlavCheckoutProof ? undefined : null;
+    const flushGitCheckout = () => {
+      if (!checkoutOutcome || checkoutKlavSandboxId === undefined) return;
+      this.state.recordHubGitCheckout(projectKey, hubProjectId, checkoutFingerprint, checkoutAttempt, checkoutOutcome, checkoutKlavSandboxId);
+    };
     const recordGitCheckout = (outcome: GitCheckoutOutcome) => {
-      this.state.recordHubGitCheckout(projectKey, hubProjectId, checkoutFingerprint, checkoutAttempt, outcome);
+      checkoutOutcome = outcome;
+      flushGitCheckout();
+    };
+    const settleCheckoutBinding = (value?: string) => {
+      if (checkoutKlavSandboxId !== undefined) return;
+      checkoutKlavSandboxId = isKlavSandboxId(value) ? value : null;
+      flushGitCheckout();
     };
 
     let sandboxId: string | null = null;
@@ -6997,23 +7015,31 @@ export class HubServer {
       lap("create");
       await this.lifecycle.materializeSyncCacheInSandbox(sandboxId);
 
-      const klavProject = effectiveProjectKlav(this.config.klav, effectiveProject);
+      const klavProject = checkoutKlavProject;
       if (klavProject && this.klav) {
         emitStage("checkout", `VM ${sandboxId} created — attaching zero-trust Klav proxy...`, 40);
         notifyProgress("booting", `VM ${sandboxId} created — attaching zero-trust Klav proxy...`);
         // Runs alongside the file upload and repo sync; provisioning waits for it before T3 starts
         const klavStartedAt = Date.now();
-        klavTask = this.klav.provisionForSandbox(this.boat, sandboxId, klavProject).then((prov) => {
-          klavAgentName = prov.agentName;
-          parallelMs.klav = Date.now() - klavStartedAt;
-          return prov;
-        });
+        klavTask = this.klav.provisionForSandbox(this.boat, sandboxId, klavProject).then(
+          (prov) => {
+            klavAgentName = prov.agentName;
+            settleCheckoutBinding(prov.klavSandboxId);
+            parallelMs.klav = Date.now() - klavStartedAt;
+            return prov;
+          },
+          (err) => {
+            settleCheckoutBinding();
+            throw err;
+          },
+        );
         // Its rejection surfaces through provisioning (or the failure path below), never unhandled
         klavTask.catch(() => {});
       } else {
         emitStage("checkout", `VM ${sandboxId} created — preparing workspace...`, 40);
         notifyProgress("booting", `VM ${sandboxId} created — preparing workspace...`);
       }
+      if (!klavTask) settleCheckoutBinding();
 
       emitStage(
         "setup-script",
@@ -7151,16 +7177,19 @@ export class HubServer {
       console.log(`[hub] sandbox ${sandboxId} ready for thread=${threadId} (project=${projectKey}): ${timings()}`);
       return record;
     } catch (err) {
-      if (this.state.getHub()?.projectGitCheckouts?.[hubProjectId]?.attempt !== checkoutAttempt) {
-        // The fresh boot produced no Git evidence at all (for example upload or Klav failed before the sync).
-        // Do not leave an older success standing as if it described this attempt.
-        recordGitCheckout({ status: "failed", reason: "no-result" });
-      }
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`[hub] VM boot for thread=${threadId} failed after ${timings()}`);
       emitStage("failed", `Boat VM boot failed`, 100, msg);
-      // Klav may still be running (the upload failed first): let it settle so the agent it made is revoked
+      // Klav may still be running (the upload failed first): let it settle so the agent it made is revoked.
+      // If boot failed before provisioning could even start, that absent proof is also a terminal decision.
       if (klavTask) await klavTask.catch(() => {});
+      else settleCheckoutBinding();
+      if (!checkoutOutcome) {
+        // The fresh boot produced no Git evidence at all (for example upload or Klav failed before the sync).
+        // Do not leave an older success standing as if it described this attempt. When Klav proof is
+        // required but missing, this local failure is recorded without attribution.
+        recordGitCheckout({ status: "failed", reason: "no-result" });
+      }
       if (sandboxId) {
         this.state.removeHubSandbox(sandboxId);
         this.state.queueDelete(sandboxId, "hub-failed-spawn", klavAgentName);

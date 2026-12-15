@@ -593,7 +593,7 @@ class LocalExecutingTransport {
   }
 }
 
-function writeFakeKlavForward(dir: string): string {
+function writeFakeKlavForward(dir: string, sandboxId = "sb-test"): string {
   const binDir = join(dir, "forward-bin");
   mkdirSync(binDir, { recursive: true });
   const bin = join(binDir, "klav-forward");
@@ -602,6 +602,7 @@ function writeFakeKlavForward(dir: string): string {
     `#!/bin/sh
 case "$1" in
   env) printf '%s\\n' "export KLAV_FORWARD_URL='http://127.0.0.1:8790'" ;;
+  status) [ "$2" = "--json" ] && printf '%s\\n' '{"sandbox":{"sandbox_id":"${sandboxId}","hosts":[],"profiles":[],"expires_at":0},"status":"live","url":"http://127.0.0.1:8790"}' ;;
   *) exit 0 ;;
 esac
 `,
@@ -790,6 +791,50 @@ describe("KlavCliProvider proxy sandbox delivery", () => {
       const key = "url.http://127.0.0.1:8790/github-git/.insteadOf";
       expect(gitOutput(home, ["config", "--global", "--get-all", key]).split("\n")).toEqual(["https://github.com/", "https://gitee.com/"]);
       expect(gitOutput(home, ["ls-remote", "--get-url", "https://github.com/o/r"])).toBe("http://127.0.0.1:8790/github-git/o/r");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  const proxyId = "aaaaaaaa-0000-4000-8000-000000000001";
+
+  test("returns the proxy sandbox id for checkout binding only when the VM forwarder exactly matches it", async () => {
+    const dir = tempDir("t3-klav-exact-match-");
+    try {
+      const { bin } = writeFakeKlav(dir, undefined, { sandbox_id: proxyId, setup: KLAV_BASE_SETUP });
+      const forwardBin = writeFakeKlavForward(dir, proxyId);
+      const home = join(dir, "home");
+      mkdirSync(home);
+      const provider = new KlavCliProvider({ ...globalKlav, bin, gitProfile: "github-git" });
+      const boat = new LocalExecutingTransport(home, forwardBin) as LocalExecutingTransport & KlavSandboxTransport;
+
+      const result = await provider.provisionForSandbox(boat, "vm1", { profiles: ["github-git"], gitProfile: "github-git" }, home);
+
+      expect(result.agentName).toBe(proxyId);
+      expect(result.klavSandboxId).toBe(proxyId);
+      const script = boat.scripts.join("\n");
+      expect(script).toContain("klav-forward status --json");
+      expect(script).not.toContain(proxyId);
+      expect(script.indexOf("klav-forward up --daemon")).toBeLessThan(script.indexOf("klav-forward status --json"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a forwarder status mismatch is missing proof: provisioning continues without a binding id", async () => {
+    const dir = tempDir("t3-klav-exact-mismatch-");
+    try {
+      const { bin } = writeFakeKlav(dir, undefined, { sandbox_id: proxyId, setup: KLAV_BASE_SETUP });
+      const forwardBin = writeFakeKlavForward(dir, "aaaaaaaa-0000-4000-8000-000000000002");
+      const home = join(dir, "home");
+      mkdirSync(home);
+      const provider = new KlavCliProvider({ ...globalKlav, bin });
+      const boat = new LocalExecutingTransport(home, forwardBin) as LocalExecutingTransport & KlavSandboxTransport;
+
+      const result = await provider.provisionForSandbox(boat, "vm1", { profiles: ["github"] }, home);
+
+      expect(result.agentName).toBe(proxyId);
+      expect(result.klavSandboxId).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

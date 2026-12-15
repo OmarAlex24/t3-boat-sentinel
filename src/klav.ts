@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,9 +8,26 @@ import { KLAV_DEFAULT_GIT_HOSTS, resolveKlavRouting, type KlavGlobalConfig, type
 export type KlavSandboxTransport = Pick<SandboxProvider, "upload" | "execOk">;
 
 export interface KlavProvisionResult {
-  /** In proxy mode: Klav `sandbox_id`; in agent mode: ephemeral agent name (`boat-<sandboxId>`). */
+  /**
+   * Revocation handle for the provisioned Klav identity. In proxy mode this is the Klav
+   * `sandbox_id`; in agent mode it is only the ephemeral agent name (`boat-<sandboxId>`),
+   * never a proxy sandbox identifier.
+   */
   agentName: string;
+  /**
+   * Proxy mode only: the exact Klav sandbox identifier after the VM's forwarder has proven
+   * that it is live for the same identifier. Omitted in agent mode and when proof is missing.
+   */
+  klavSandboxId?: string;
   project: string;
+}
+
+// Match klav_core::ids::SandboxId on the wire. An agent name is never a sandbox ID.
+const KLAV_SANDBOX_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Validates the opaque Klav proxy sandbox identifier before Sentinel persists or compares it. */
+export function isKlavSandboxId(value: unknown): value is string {
+  return typeof value === "string" && KLAV_SANDBOX_ID_RE.test(value);
 }
 
 export interface KlavProvisionOptions {
@@ -113,6 +131,42 @@ function setupLinesWithGitProxy(setupLines: readonly string[], gitCommands: read
   const upIndex = setupLines.findIndex((line) => line.trim().startsWith("klav-forward up --daemon"));
   if (upIndex < 0) return [...setupLines, ...gitLines];
   return [...setupLines.slice(0, upIndex + 1), ...gitLines, ...setupLines.slice(upIndex + 1)];
+}
+
+const KLAV_FORWARD_EXACT_MATCH_MARKER = "t3-klav-forward-exact-match";
+
+/**
+ * Constant-output exact proof that the forwarder live in this VM belongs to the sandbox just
+ * issued on the host. The expected identifier never appears in stdout; a mismatch or an older
+ * forwarder simply produces no marker, so callers can withhold attribution without changing boot.
+ */
+function klavForwardExactMatchCommand(expectedSandboxId: string): string {
+  // The raw sandbox id never enters the provider-visible command. The VM proves possession of
+  // exactly that id by answering a per-provisioning salted digest challenge; stdout stays constant.
+  const proofSalt = randomUUID();
+  const proofHash = createHash("sha256").update(`${proofSalt}\0${expectedSandboxId}`).digest("hex");
+  const nodeScript = `
+const { createHash } = require("crypto");
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+process.stdin.on("end", () => {
+  let parsed;
+  try { parsed = JSON.parse(input); } catch {}
+  const actual = parsed?.sandbox?.sandbox_id;
+  const digest = typeof actual === "string" ? createHash("sha256").update(process.env.KLAV_FORWARD_PROOF_SALT + "\\0" + actual).digest("hex") : "";
+  process.exit(parsed?.status === "live" && digest === process.env.KLAV_FORWARD_PROOF_HASH ? 0 : 1);
+});
+`;
+  return [
+    `for proof_attempt in 1 2 3 4 5; do`,
+    `  if klav-forward status --json 2>/dev/null | KLAV_FORWARD_PROOF_SALT=${shellQuote(proofSalt)} KLAV_FORWARD_PROOF_HASH=${shellQuote(proofHash)} node -e ${shellQuote(nodeScript)}; then`,
+    `    printf '%s\n' ${shellQuote(KLAV_FORWARD_EXACT_MATCH_MARKER)}`,
+    `    break`,
+    `  fi`,
+    `  if [ "$proof_attempt" -lt 5 ]; then sleep 0.2; fi`,
+    `done`,
+  ].join("\n");
 }
 
 export function buildKlavT3McpMergeCommand(input: {
@@ -519,7 +573,8 @@ export class KlavCliProvider implements KlavClient {
         statePath: `${remoteHome}/.klav-forward/t3-mcp-servers.json`,
         servers: klavT3McpServersFromSetup(setupLines),
       });
-      await boat.execOk(
+      const exactMatchProof = isKlavSandboxId(klavSandboxId);
+      const provisionOutput = await boat.execOk(
         sandboxId,
         [
           `set -euo pipefail`,
@@ -530,6 +585,7 @@ export class KlavCliProvider implements KlavClient {
           `rm -f /dev/shm/klav-sandbox.pkg`,
           `export KLAV_SANDBOX`,
           ...setupLines,
+          ...(exactMatchProof ? [klavForwardExactMatchCommand(klavSandboxId)] : []),
           `unset KLAV_SANDBOX`,
           `mkdir -p ${remoteHome}/.klav-forward`,
           t3McpMerge,
@@ -547,8 +603,16 @@ export class KlavCliProvider implements KlavClient {
         90,
       );
 
-      console.log(`[klav-proxy] started sandbox "${klavSandboxId}" (profiles=${profiles.join(",")}) for Boat ${sandboxId}`);
-      return { agentName: klavSandboxId, project: profiles.join(",") };
+      console.log(`[klav-proxy] started sandbox (profiles=${profiles.join(",")}) for Boat ${sandboxId}`);
+      const forwarderExactMatch =
+        exactMatchProof &&
+        typeof provisionOutput === "string" &&
+        provisionOutput.split(/\r?\n/).some((line) => line.trim() === KLAV_FORWARD_EXACT_MATCH_MARKER);
+      return {
+        agentName: klavSandboxId,
+        ...(forwarderExactMatch ? { klavSandboxId } : {}),
+        project: profiles.join(","),
+      };
     } catch (err) {
       if (klavSandboxId) {
         await this.revokeForSandbox(klavSandboxId).catch(() => {});
