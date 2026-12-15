@@ -25,6 +25,7 @@ import {
   type ResolvedAutoUpsizeConfig,
   type SentinelConfig,
 } from "./config.ts";
+import { mergeProviderCatalogMetadata, serverConfigT3Version } from "./hub-providers.ts";
 import { applySettingsOverlay, isFullServerSettings } from "./hub-settings.ts";
 import { parseRunawayKilledDetail } from "./hub-vm-health.ts";
 import { KLAV_FORWARD_PORT, buildKlavGitProxyCleanupScript, releaseVmForwarder, type KlavClient } from "./klav.ts";
@@ -67,7 +68,7 @@ import {
   type SyncedFilesManifest,
 } from "./sync-dirs.ts";
 import type { SlotRecord, StateStore } from "./state.ts";
-import { T3ReleaseResolver, compareT3Versions, sameT3Version } from "./t3-release.ts";
+import { T3ReleaseResolver, compareT3Versions, normalizeT3Version, sameT3Version } from "./t3-release.ts";
 import { ensureT3Project, launchT3Thread, type LaunchThreadOptions } from "./t3rpc.ts";
 import { templateVcsRefs } from "./vcs-refs.ts";
 import { BAKE_STEPS, formatElapsed, type BakeStep } from "./bake-progress.ts";
@@ -888,7 +889,7 @@ export class LifecycleManager {
     }
   }
 
-  private seedBakedServerConfig(serverConfig: Record<string, unknown>): boolean {
+  private seedBakedServerConfig(serverConfig: Record<string, unknown>, bakedVersionHint?: string | null): boolean {
     if (!this.config.hub && !this.state.getHub()) return false;
 
     let changed = false;
@@ -896,11 +897,19 @@ export class LifecycleManager {
       const existing = h.serverConfig && typeof h.serverConfig === "object" && !Array.isArray(h.serverConfig) ? h.serverConfig : null;
       const bakedSettings = serverConfig.settings;
       const bakedFullSettings = isFullServerSettings(bakedSettings);
+      const bakedVersion = serverConfigT3Version(serverConfig) ?? normalizeT3Version(bakedVersionHint);
       const settingsWithOverlay = () =>
         h.settingsOverlay && bakedFullSettings ? applySettingsOverlay(bakedSettings, h.settingsOverlay) : bakedSettings;
 
       if (!existing) {
         const next = { ...serverConfig };
+        if (bakedVersion) {
+          const environment =
+            next.environment && typeof next.environment === "object" && !Array.isArray(next.environment)
+              ? (next.environment as Record<string, unknown>)
+              : {};
+          next.environment = { ...environment, serverVersion: bakedVersion };
+        }
         if (bakedFullSettings) next.settings = settingsWithOverlay();
         else delete next.settings;
         if (Object.keys(next).length > 0) {
@@ -916,10 +925,22 @@ export class LifecycleManager {
         if (key === "providers" || key === "settings") continue;
         if (missing(key)) next[key] = value;
       }
+      const existingVersion = serverConfigT3Version(existing);
+      const newerBakedCatalog = compareT3Versions(bakedVersion, existingVersion) > 0;
       // A bake VM's provider probe is throwaway: once any real config carries a provider list,
-      // live VM statuses own it and a rebake must never downgrade them.
+      // live VM statuses own it and a rebake must never downgrade them. A newer bake does own the
+      // model catalog though: copy only catalog metadata, never live auth/status/usage state.
       if (!Array.isArray(existing.providers) && Array.isArray(serverConfig.providers)) {
         next.providers = serverConfig.providers;
+      } else if (newerBakedCatalog && Array.isArray(existing.providers) && Array.isArray(serverConfig.providers)) {
+        next.providers = mergeProviderCatalogMetadata(existing.providers, serverConfig.providers);
+      }
+      if (newerBakedCatalog && bakedVersion) {
+        const environment =
+          existing.environment && typeof existing.environment === "object" && !Array.isArray(existing.environment)
+            ? (existing.environment as Record<string, unknown>)
+            : {};
+        next.environment = { ...environment, serverVersion: bakedVersion };
       }
       // Only a complete ServerSettings object is seedable. Partial bake output (notably `{}`)
       // must never replace the Hub fallback or an existing settings object.
@@ -1257,8 +1278,10 @@ export class LifecycleManager {
       if ((isBase || !this.state.getTemplates().descriptor) && (parsed.descriptor || parsed.authSession)) {
         this.state.setTemplates(parsed.descriptor ?? null, parsed.authSession ?? null);
       }
-      if (isBase && parsed.serverConfig && this.seedBakedServerConfig(parsed.serverConfig)) {
-        this.onServerConfigSeeded?.();
+      if (isBase && parsed.serverConfig) {
+        const bakedServerVersion =
+          typeof parsed.descriptor?.serverVersion === "string" ? parsed.descriptor.serverVersion : (parsed.t3Version ?? null);
+        if (this.seedBakedServerConfig(parsed.serverConfig, bakedServerVersion)) this.onServerConfigSeeded?.();
       }
       // The project as the bake VM's T3 reported it: the Hub's no-VM answers start from these
       if (!isBase && this.state.getHub() && (parsed.projectShell || parsed.vcsRefs || parsed.defaultBranch)) {

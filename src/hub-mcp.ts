@@ -153,6 +153,8 @@ export interface HubMcpBridge {
   getCachedProjection?: (threadId: string) => Record<string, unknown> | undefined;
   /** Cached Hub ServerConfig (contains harvested providers/models, works at 0 VMs). */
   getServerConfig?: () => Record<string, unknown>;
+  /** Re-probes provider catalogs on an already-running VM. Must never wake a sleeping VM or throw. */
+  refreshProviders?: () => Promise<void>;
   /** Applies a settings patch through the Hub's typed settings path. */
   updateSettings?: (patch: Record<string, unknown>) => Promise<{ _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }>;
   /** Dispatches one non-turn organization/configuration thread command through the Hub. */
@@ -294,6 +296,7 @@ const MCP_TOOLS = [
       type: "object",
       properties: {
         search: { type: "string" },
+        refresh: { type: "boolean", description: "Re-probe provider model catalogs on a running VM (never wakes sleeping VMs)." },
       },
     },
   },
@@ -1775,7 +1778,14 @@ export class HubMcpHandler {
     };
   }
 
-  private toolCapabilities(args: Record<string, unknown>, caller: HubMcpCaller): Record<string, unknown> {
+  private async toolCapabilities(args: Record<string, unknown>, caller: HubMcpCaller): Promise<Record<string, unknown>> {
+    if (args.refresh === true) {
+      try {
+        await this.bridge.refreshProviders?.();
+      } catch {
+        // A refresh is best-effort: with 0 running VMs, or a busy VM, answer from the Hub cache.
+      }
+    }
     const searchRaw = typeof args.search === "string" ? args.search.trim().toLowerCase() : "";
     const searchTerms = searchRaw ? searchRaw.split(/\s+/).filter(Boolean) : [];
     const rawProviders = this.rawServerProviders();

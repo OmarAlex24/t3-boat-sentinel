@@ -1,3 +1,5 @@
+import { compareT3Versions } from "./t3-release.ts";
+
 /**
  * Provider status and provider setup across the Hub's chat VMs.
  *
@@ -39,6 +41,66 @@ function modelCount(p: ProviderEntry): number {
   return Array.isArray(p.models) ? p.models.length : 0;
 }
 
+/** The T3 server version stamped on a harvested ServerConfig, when it carries one. */
+export function serverConfigT3Version(serverConfig: Record<string, unknown> | null | undefined): string | null {
+  const environment = serverConfig?.environment;
+  if (!environment || typeof environment !== "object" || Array.isArray(environment)) return null;
+  const version = (environment as { serverVersion?: unknown }).serverVersion;
+  return typeof version === "string" && version.trim() ? version : null;
+}
+
+/**
+ * Merges catalog metadata from a newer provider list into live provider reports.
+ *
+ * `liveProviders` owns runtime state (`auth`, `status`, `enabled`, `installed`, `message`,
+ * `usageLimits`, ...). `catalogProviders` may only replace catalog metadata (`models`,
+ * `supportedRuntimeModes`, `displayName`) and contribute instances the live list does not have.
+ * Nothing else is copied, so an unauthenticated bake or an older VM cannot sign a provider out or
+ * otherwise overwrite live state.
+ */
+export function mergeProviderCatalogMetadata(liveProviders: unknown[], catalogProviders: unknown[]): unknown[] {
+  const catalogById = new Map<string, Record<string, unknown>>();
+  for (const raw of catalogProviders) {
+    const entry = entryOf(raw);
+    if (entry) catalogById.set(entry.instanceId, raw as Record<string, unknown>);
+  }
+
+  let changed = false;
+  const merged = liveProviders.map((raw) => {
+    const entry = entryOf(raw);
+    if (!entry) return raw;
+    const catalog = catalogById.get(entry.instanceId);
+    if (!catalog) return raw;
+    const live = raw as Record<string, unknown>;
+    let next: Record<string, unknown> | null = null;
+    const copy = (key: "models" | "displayName" | "supportedRuntimeModes", value: unknown) => {
+      if (JSON.stringify(live[key]) === JSON.stringify(value)) return;
+      next ??= { ...live };
+      next[key] = value;
+    };
+    if (Array.isArray(catalog.models) && catalog.models.length > 0) {
+      copy("models", catalog.models);
+      if (typeof catalog.displayName === "string") copy("displayName", catalog.displayName);
+      if (Array.isArray(catalog.supportedRuntimeModes)) copy("supportedRuntimeModes", catalog.supportedRuntimeModes);
+    }
+    if (!next) return raw;
+    changed = true;
+    return next;
+  });
+
+  const liveIds = new Set(liveProviders.map((raw) => entryOf(raw)?.instanceId).filter((id): id is string => typeof id === "string"));
+  const additions: unknown[] = [];
+  for (const raw of catalogProviders) {
+    const entry = entryOf(raw);
+    if (entry && !liveIds.has(entry.instanceId)) additions.push(raw);
+  }
+  if (additions.length > 0) {
+    changed = true;
+    merged.push(...additions);
+  }
+  return changed ? merged : liveProviders;
+}
+
 /** A VM confirmed this provider works: signed in or ready, with models to pick. */
 export function isConfirmedProvider(p: ProviderEntry): boolean {
   return p.enabled !== false && p.installed !== false && modelCount(p) > 0 && (p.auth?.status === "authenticated" || p.status === "ready");
@@ -70,6 +132,8 @@ export function isLessInformedProvider(p: ProviderEntry): boolean {
  */
 export class ProviderStatusBook {
   private readonly byVm = new Map<string, Map<string, Record<string, unknown>>>();
+  /** Latest T3 version each VM reported, for catalog freshness across mixed-version VMs. */
+  private readonly reportVersions = new Map<string, string | null>();
   /** `(instanceId, elicitationId) -> the VM whose provider status raised that elicitation. */
   private readonly elicitations = new Map<string, string>();
 
@@ -78,7 +142,8 @@ export class ProviderStatusBook {
   }
 
   /** Stores a VM's report. A partial list (one instance refreshed) updates only those instances. */
-  record(sandboxId: string, providers: unknown[]): void {
+  record(sandboxId: string, providers: unknown[], reportVersion?: string | null): void {
+    if (reportVersion !== undefined) this.reportVersions.set(sandboxId, reportVersion);
     let entries = this.byVm.get(sandboxId);
     if (!entries) {
       entries = new Map();
@@ -105,8 +170,8 @@ export class ProviderStatusBook {
    * Records a VM's report and returns it with less informed entries replaced as described above.
    * Returns the same array when nothing is replaced.
    */
-  merge(sandboxId: string, providers: unknown[], isLive: (sandboxId: string) => boolean): unknown[] {
-    this.record(sandboxId, providers);
+  merge(sandboxId: string, providers: unknown[], isLive: (sandboxId: string) => boolean, reportVersion?: string | null): unknown[] {
+    this.record(sandboxId, providers, reportVersion);
     let changed = false;
     const merged = providers.map((raw) => {
       const p = entryOf(raw);
@@ -117,6 +182,16 @@ export class ProviderStatusBook {
       return voucher;
     });
     return changed ? merged : providers;
+  }
+
+  /** Newest T3 version that any currently live reporting VM has already reported, if known. */
+  newestReportedVersion(isLive: (sandboxId: string) => boolean): string | null {
+    let newest: string | null = null;
+    for (const [sandboxId, version] of this.reportVersions) {
+      if (!isLive(sandboxId)) continue;
+      if (compareT3Versions(version, newest) > 0) newest = version;
+    }
+    return newest;
   }
 
   private voucherFor(
@@ -142,6 +217,7 @@ export class ProviderStatusBook {
 
   forgetSandbox(sandboxId: string): void {
     this.byVm.delete(sandboxId);
+    this.reportVersions.delete(sandboxId);
     for (const [key, owner] of this.elicitations) {
       if (owner === sandboxId) this.elicitations.delete(key);
     }

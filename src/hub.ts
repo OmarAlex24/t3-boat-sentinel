@@ -93,7 +93,9 @@ import {
   FLOW_CONTINUATION_COMMANDS,
   ProviderSetupRouter,
   ProviderStatusBook,
+  mergeProviderCatalogMetadata,
   providerSetupBusyDetail,
+  serverConfigT3Version,
   succeededSignIn,
   threadRunLoad,
   type VmRunLoad,
@@ -1526,6 +1528,13 @@ export class HubServer {
         anyRunningSandbox: () => this.anyRunningSandbox(),
         getCachedProjection: (threadId) => this.readProjectionCache(threadId) ?? undefined,
         getServerConfig: () => this.buildHubServerConfig(),
+        refreshProviders: async () => {
+          try {
+            await this.forwardRefreshProviders({}, "hub-mcp");
+          } catch {
+            // Best-effort only: no running VM, an unhealthy VM or a refused refresh still leaves the cache usable.
+          }
+        },
         updateSettings: (patch) => this.runSettingsUpdateForMcp(patch),
         dispatchThreadCommand: (command) => this.dispatchManagedThreadCommand(command),
         buildProjectShell: (key, proj) => this.buildProjectShell(key, proj),
@@ -8553,6 +8562,11 @@ export class HubServer {
     return true;
   }
 
+  private catalogVersionForSandbox(sandboxId: string): string | null {
+    const sb = this.state.getHubSandbox(sandboxId);
+    return sb ? this.sandboxT3Version(sb) : null;
+  }
+
   private handleVmProviderStatuses(sandboxId: string, providers: unknown[]): void {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb) return;
@@ -8585,8 +8599,15 @@ export class HubServer {
   }
 
   /** Records a VM's provider list and returns it merged with what other live VMs confirmed. */
-  private mergeVmProviders(sandboxId: string, providers: unknown[]): unknown[] {
-    return this.providerBook.merge(sandboxId, this.withProviderAccountEmails(providers), (id) => this.isLiveSandbox(id));
+  private mergeVmProviders(sandboxId: string, providers: unknown[], reportVersion?: string | null): unknown[] {
+    const version = reportVersion ?? this.catalogVersionForSandbox(sandboxId);
+    const merged = this.providerBook.merge(sandboxId, this.withProviderAccountEmails(providers), (id) => this.isLiveSandbox(id), version);
+    const cached = this.state.getHub()?.serverConfig;
+    if (!cached || typeof cached !== "object" || !Array.isArray(cached.providers)) return merged;
+    const cachedVersion = serverConfigT3Version(cached);
+    const newerLiveReport = this.providerBook.newestReportedVersion((id) => this.isLiveSandbox(id));
+    if (compareT3Versions(version, cachedVersion) >= 0 && compareT3Versions(version, newerLiveReport) >= 0) return merged;
+    return mergeProviderCatalogMetadata(merged, cached.providers);
   }
 
   /** Feeds a booted VM's provider list to the session store (capture on `authenticated`). */
@@ -8670,7 +8691,8 @@ export class HubServer {
     const candidates = this.liveSandboxIds()
       .filter((id) => !this.inFlightSleeps.has(id) && !this.upsizeProgress.has(id))
       .map((id) => this.bridges.get(id))
-      .filter((b): b is HubVmBridge => b?.isOpen() === true);
+      .filter((b): b is HubVmBridge => b?.isOpen() === true)
+      .sort((a, b) => compareT3Versions(this.sandboxT3Version(b.sandbox), this.sandboxT3Version(a.sandbox)));
     if (candidates.length === 0) return null;
 
     const healthy = (b: HubVmBridge) => this.providerSetupVmHealthy(b.sandbox.sandboxId);
@@ -8750,16 +8772,34 @@ export class HubServer {
     }
     // The harvested list is this VM's report: merged like any other, so it does not erase another VM's
     let serverConfig = templates.serverConfig;
+    const reportedCatalogVersion = serverConfigT3Version(serverConfig) ?? normalizeT3Version(sandbox.t3Version);
     if (serverConfig && Array.isArray(serverConfig.providers)) {
-      const merged = this.mergeVmProviders(sandbox.sandboxId, serverConfig.providers);
+      const merged = this.mergeVmProviders(sandbox.sandboxId, serverConfig.providers, reportedCatalogVersion);
       if (merged !== serverConfig.providers) serverConfig = { ...serverConfig, providers: merged };
     }
+    const cachedBeforeHarvest = this.state.getHub()?.serverConfig ?? null;
+    const cachedVersion = serverConfigT3Version(cachedBeforeHarvest);
+    const olderReportedConfig = Boolean(
+      serverConfig && cachedBeforeHarvest && compareT3Versions(reportedCatalogVersion, cachedVersion) < 0,
+    );
     this.state.updateHub((h) => {
       if (serverConfig) {
-        const replayed = this.replayedSettings.get(sandbox.sandboxId);
-        h.serverConfig = replayed
-          ? { ...serverConfig, settings: replayed }
-          : this.withSettingsOverlay(serverConfig, h.settingsOverlay);
+        if (olderReportedConfig && h.serverConfig && typeof h.serverConfig === "object") {
+          // A stale VM (booted from an older snapshot) may report live auth/status changes, but its
+          // T3 must not roll the environment back to its older model catalog or server version.
+          const next: Record<string, unknown> = { ...h.serverConfig };
+          if (Array.isArray(serverConfig.providers)) {
+            next.providers = Array.isArray(h.serverConfig.providers)
+              ? mergeProviderCatalogMetadata(serverConfig.providers, h.serverConfig.providers)
+              : serverConfig.providers;
+          }
+          h.serverConfig = next;
+        } else {
+          const replayed = this.replayedSettings.get(sandbox.sandboxId);
+          h.serverConfig = replayed
+            ? { ...serverConfig, settings: replayed }
+            : this.withSettingsOverlay(serverConfig, h.settingsOverlay);
+        }
         changed = true;
       }
       if (templates.lifecycleEvents && templates.lifecycleEvents.length > 0) {
