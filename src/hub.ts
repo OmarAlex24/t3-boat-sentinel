@@ -1483,8 +1483,21 @@ export class HubServer {
       expiredThread: (threadId) => !!this.expiredThread(threadId),
       parkedSandboxForThread: (threadId) => this.parkedSandboxForThread(threadId),
       parkedRpcDetail: PARKED_RPC_DETAIL,
-      resolveSandboxForThread: (threadId) => this.resolveSandboxForThread(threadId),
-      wakeSandbox: (sandboxId) => this.wakeHubSandbox(sandboxId),
+      resolveSandboxForThread: async (threadId) => {
+        const sbId = this.threadToSandbox.get(threadId);
+        if (sbId) {
+          await this.inFlightSleeps.get(sbId)?.catch(() => {});
+          if (this.parkedSandboxForThread(threadId)) throw new Error(PARKED_RPC_DETAIL);
+        }
+        return this.resolveSandboxForThread(threadId);
+      },
+      wakeSandbox: async (sandboxId) => {
+        await this.inFlightSleeps.get(sandboxId)?.catch(() => {});
+        const current = this.state.getHubSandbox(sandboxId);
+        if (!current) throw new Error(THREAD_VM_GONE_DETAIL);
+        if (current.parkedAt) throw new Error(PARKED_RPC_DETAIL);
+        return this.wakeHubSandbox(sandboxId);
+      },
       selectDraftSandbox: (threadId, payload) => this.selectTerminalDraftSandbox(threadId, payload),
       ensureBridgeOpen: (sandbox) => this.ensureBridgeOpen(sandbox),
       bridgeForSandbox: (sandboxId) => this.bridges.get(sandboxId),
@@ -10402,14 +10415,12 @@ export class HubServer {
   /** Best running VM for a terminal opened before its draft chat is bound to a thread's VM. */
   private selectTerminalDraftSandbox(threadId: string, payload: Record<string, unknown>): HubSandboxRecord | undefined {
     const cwd = [payload.cwd, payload.worktreePath].find((value): value is string => typeof value === "string" && value.trim().length > 0);
-    if (cwd) {
-      const byCwd = this.findSandboxByCwd(cwd);
-      if (byCwd) return byCwd;
-      if (this.projectKeyFromWorkdir(cwd)) return undefined;
-    }
+    if (cwd) return this.findSandboxByCwd(cwd);
     const payloadProjectId = typeof payload.projectId === "string" && payload.projectId.trim().length > 0 ? payload.projectId : null;
-    const payloadProjectKey = payloadProjectId ? this.projectKeyFromHubId(payloadProjectId) : null;
-    if (payloadProjectKey) return this.anyRunningSandboxForProject(payloadProjectKey);
+    if (payloadProjectId) {
+      const payloadProjectKey = this.projectKeyFromHubId(payloadProjectId);
+      return payloadProjectKey ? this.anyRunningSandboxForProject(payloadProjectKey) : undefined;
+    }
     const shellProjectId = this.threadShells.get(threadId)?.projectId;
     const projectKey = typeof shellProjectId === "string" ? this.projectKeyFromHubId(shellProjectId) : null;
     if (projectKey) return this.anyRunningSandboxForProject(projectKey);
