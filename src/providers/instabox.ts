@@ -8,7 +8,15 @@
 import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { ExecResult, ExposedEndpoint, ProviderCapability, ResumeResult, SandboxInfo, SandboxProvider } from "./types.ts";
+import type {
+  ExecResult,
+  ExposedEndpoint,
+  ProviderCapability,
+  ResizeDiskResult,
+  ResumeResult,
+  SandboxInfo,
+  SandboxProvider,
+} from "./types.ts";
 
 export const INSTABOX_DEFAULT_BASE_URL = "https://api.instabox.sh";
 export const INSTABOX_DEFAULT_TEMPLATE_ID = "agent-browser";
@@ -23,6 +31,24 @@ const INSTABOX_PORT_COOKIE = "__Host-instabox_port_auth";
 const SIZE_METADATA_KEY = "t3-sentinel-size";
 const SIZE_LOCKED_METADATA_KEY = "t3-sentinel-size-locked";
 const MAX_RETRY_AFTER_MS = 30_000;
+/** InstaBox's largest persistent disk; the plan may cap it lower (refused as a permanent failure). */
+const MAX_PERSISTENT_DISK_GIB = 1024;
+/** The guest mount the persistent disk backs (`/data/home` is the login home). */
+const PERSISTENT_DISK_MOUNT = "/data";
+/** Error codes of a disk growth the plan, quota or spec refuses for good: never retried automatically. */
+const PERMANENT_DISK_ERROR_CODES = new Set([
+  "spec_not_allowed",
+  "plan_limit_exceeded",
+  "plan_limit",
+  "disk_too_small",
+  "disk_too_large",
+  "disk_shrink_not_allowed",
+  "quota_exceeded",
+  "invalid_request",
+  "invalid_disk_size",
+  "payment_required",
+  "forbidden",
+]);
 
 /** Sentinel's Boat sizes, translated into InstaBox's machine-spec units. */
 export const INSTABOX_SIZE_MAP: Record<string, InstaBoxSizeSpec> = {
@@ -100,7 +126,7 @@ interface InstaBoxMachine {
   state: string;
   desiredState?: string;
   operationId?: string | null;
-  spec?: { vcpus?: number; memMiB?: number };
+  spec?: { vcpus?: number; memMiB?: number; persistentDiskGiB?: number; rootDiskGiB?: number };
   runtime?: { ready?: boolean; processesPreserved?: boolean };
   metadata?: Record<string, string>;
   snapshot?: { id?: string };
@@ -114,7 +140,7 @@ interface InstaBoxSnapshot {
   status: "pending" | "ready" | "failed" | string;
   sizeLocked?: boolean;
   error?: string;
-  defaultSpec?: { vcpus?: number; memMiB?: number };
+  defaultSpec?: { vcpus?: number; memMiB?: number; persistentDiskGiB?: number; rootDiskGiB?: number };
   createdAt?: string;
 }
 
@@ -161,7 +187,7 @@ interface CachedPrivatePort {
 
 export class InstaBoxProvider implements SandboxProvider {
   readonly name = "instabox";
-  readonly capabilities: ReadonlySet<ProviderCapability> = new Set(["pause", "snapshots", "private-preview"]);
+  readonly capabilities: ReadonlySet<ProviderCapability> = new Set(["pause", "snapshots", "private-preview", "resize-disk"]);
 
   private readonly baseUrl: string;
   private readonly templateId: string;
@@ -853,6 +879,102 @@ export class InstaBoxProvider implements SandboxProvider {
   }
 
   /**
+   * Grows the machine's persistent disk (`/data`) to `targetDiskGiB` with `PATCH /v1/machines/{id}`
+   * (`{ persistentDiskGiB }`). InstaBox applies it online, without a restart, where the host can; a
+   * `409 grow_needs_stop` asks for the stop/patch/start fallback (`needsStop`), left to the caller.
+   * Never shrinks: a disk already at least that large is a no-op. Plan, quota and spec refusals are
+   * `permanent`; anything else (5xx, timeouts) is a transient failure. Refusals are results, not throws.
+   * After an online growth of a running machine the guest's ext4 is checked (and grown when the
+   * guest agent did not), so `/data` shows the new size at once.
+   */
+  async resizeDisk(id: string, targetDiskGiB: number, opts?: { signal?: AbortSignal }): Promise<ResizeDiskResult> {
+    if (!Number.isInteger(targetDiskGiB) || targetDiskGiB < 1 || targetDiskGiB > MAX_PERSISTENT_DISK_GIB) {
+      return {
+        ok: false,
+        permanent: true,
+        reason: `instabox persistentDiskGiB must be a whole number from 1 through ${MAX_PERSISTENT_DISK_GIB}, got ${targetDiskGiB}`,
+      };
+    }
+    try {
+      const current = await this.getMachine(id, opts);
+      if (!current || current.state === "deleted" || current.state === "deleting") {
+        return { ok: false, permanent: true, reason: `instabox machine ${id} ${current ? `is ${current.state}` : "not found"}` };
+      }
+      const previousDiskGiB = diskGiBOf(current);
+      if (previousDiskGiB !== null && previousDiskGiB >= targetDiskGiB) {
+        // Already that large: only make sure the guest sees it (a growth the guest agent did not apply)
+        if (current.state === "running") await this.ensureGuestFilesystemGrown(id, opts?.signal);
+        return { ok: true, previousDiskGiB, diskGiB: previousDiskGiB };
+      }
+
+      const path = `/machines/${encodeURIComponent(id)}`;
+      const patch = () =>
+        this.requestIdempotent<InstaBoxOperation | InstaBoxMachine>("PATCH", path, {
+          body: { persistentDiskGiB: targetDiskGiB },
+          timeoutMs: 30_000,
+          signal: opts?.signal,
+        });
+      let res: { status: number; headers: Headers; data: InstaBoxOperation | InstaBoxMachine | null };
+      try {
+        res = await patch();
+      } catch (err) {
+        // Another lifecycle operation holds the machine: wait for it once, then patch again
+        if (!(err instanceof InstaBoxHttpError) || err.status !== 409 || err.code !== "operation_conflict" || !err.operationId) throw err;
+        await this.waitOperation({ id: err.operationId, state: "queued" }, this.operationTimeoutMs, `conflicting resize-disk of ${id}`, opts?.signal);
+        res = await patch();
+      }
+
+      let reported: number | null = null;
+      let machine: InstaBoxMachine | null = null;
+      const data = res.data;
+      if (data && (res.status === 202 || isOperationShape(data))) {
+        const done = await this.waitOperation(data as InstaBoxOperation, this.operationTimeoutMs, "resize-disk", opts?.signal);
+        machine = done.machine ?? null;
+      } else if (data && !isOperationShape(data)) {
+        machine = data as InstaBoxMachine;
+      }
+      reported = machine ? diskGiBOf(machine) : null;
+      if (reported === null || !machine?.state) {
+        machine = (await this.getMachine(id, opts)) ?? machine;
+        reported = machine ? (diskGiBOf(machine) ?? reported) : reported;
+      }
+      const diskGiB = reported ?? targetDiskGiB;
+      if (diskGiB < targetDiskGiB) {
+        return {
+          ok: false,
+          permanent: false,
+          reason: `instabox machine ${id} still reports persistentDiskGiB ${diskGiB} after growing it to ${targetDiskGiB}`,
+        };
+      }
+      if (machine?.state === "running") await this.ensureGuestFilesystemGrown(id, opts?.signal);
+      return { ok: true, previousDiskGiB, diskGiB };
+    } catch (err) {
+      if (opts?.signal?.aborted) throw err;
+      return classifyDiskResizeError(err);
+    }
+  }
+
+  /**
+   * Best effort, never throws: when the block device behind `/data` is larger than its mounted ext4
+   * filesystem (by more than ext4's own overhead), grows the filesystem online with `resize2fs`.
+   * InstaBox's guest agent normally does this itself; this covers images where it does not.
+   */
+  private async ensureGuestFilesystemGrown(id: string, signal?: AbortSignal): Promise<string> {
+    let outcome: string;
+    try {
+      const r = await this.rawExec(id, guestFilesystemGrowScript(PERSISTENT_DISK_MOUNT), 120, signal);
+      outcome = /^fs:\S+/m.exec(r.stdout)?.[0] ?? `fs:unknown(exit ${r.exitCode})`;
+    } catch (err) {
+      outcome = `fs:check-failed(${err instanceof Error ? err.message : String(err)})`;
+    }
+    if (outcome === "fs:expanded") console.log(`[instabox] ${id}: grew the ${PERSISTENT_DISK_MOUNT} filesystem to its new disk size`);
+    else if (!outcome.startsWith("fs:ok") && !outcome.startsWith("fs:skip")) {
+      console.warn(`[instabox] ${id}: ${PERSISTENT_DISK_MOUNT} filesystem check after the disk growth: ${outcome.slice(0, 300)}`);
+    }
+    return outcome;
+  }
+
+  /**
    * `diskOnly` stops the machine first (discarding its memory), so restores boot fresh instead of
    * resuming the source's processes. Meant for throwaway VMs.
    */
@@ -1329,6 +1451,71 @@ function retryDelayMs(err: unknown, fallbackMs: number): number {
     return Math.min(MAX_RETRY_AFTER_MS, Math.max(1, Math.ceil(err.retryAfterSeconds * 1000)));
   }
   return fallbackMs;
+}
+
+/** `spec.persistentDiskGiB` of a machine, when it reports a positive whole size. */
+function diskGiBOf(m: InstaBoxMachine): number | null {
+  const value = m.spec?.persistentDiskGiB;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/** An operation body (`id` + an operation state), as opposed to a machine (which has `name`/`spec`). */
+function isOperationShape(data: unknown): boolean {
+  if (!data || typeof data !== "object") return false;
+  const d = data as Record<string, unknown>;
+  return (
+    typeof d.id === "string" &&
+    typeof d.state === "string" &&
+    ["queued", "running", "succeeded", "failed"].includes(d.state) &&
+    !("spec" in d) &&
+    !("name" in d)
+  );
+}
+
+/** A failed disk growth as a `ResizeDiskResult`: stop needed, refused for good, or transient. */
+function classifyDiskResizeError(err: unknown): ResizeDiskResult {
+  const reason = (err instanceof Error ? err.message : String(err)).slice(0, 600);
+  const code =
+    err instanceof InstaBoxHttpError ? err.code : err instanceof InstaBoxOperationError ? (err.operation.error?.code ?? undefined) : undefined;
+  if (code === "grow_needs_stop" || (!code && /\bgrow_needs_stop\b/.test(reason))) return { ok: false, needsStop: true, reason };
+  if (code && PERMANENT_DISK_ERROR_CODES.has(code)) return { ok: false, permanent: true, reason };
+  if (err instanceof InstaBoxHttpError) {
+    if ([400, 402, 403, 404, 422].includes(err.status)) return { ok: false, permanent: true, reason };
+    if (err.status === 401) return { ok: false, permanent: false, reason };
+  }
+  if (err instanceof InstaBoxOperationError && err.operation.error?.retryable === false) return { ok: false, permanent: true, reason };
+  return { ok: false, permanent: false, reason };
+}
+
+/**
+ * Guest script for `ensureGuestFilesystemGrown`. Prints one `fs:<outcome>` line and always exits 0.
+ * Grows only ext2/3/4 on a whole block device, only when the device is larger than the filesystem
+ * by more than max(512 MiB, 5 %) (more than ext4's inode tables and journal take).
+ */
+function guestFilesystemGrowScript(mount: string): string {
+  return [
+    `mnt=${shellQuote(mount)}`,
+    'dev="$(findmnt -n -o SOURCE --target "$mnt" 2>/dev/null || awk -v m="$mnt" \'$2 == m { print $1; exit }\' /proc/mounts)"',
+    'fstype="$(findmnt -n -o FSTYPE --target "$mnt" 2>/dev/null || awk -v m="$mnt" \'$2 == m { print $3; exit }\' /proc/mounts)"',
+    'if [ -z "$dev" ] || [ ! -b "$dev" ]; then echo "fs:skip:no-block-device"; exit 0; fi',
+    'case "$fstype" in ext2|ext3|ext4) ;; *) echo "fs:skip:fstype-${fstype:-unknown}"; exit 0;; esac',
+    'dev_bytes="$(sudo -n blockdev --getsize64 "$dev" 2>/dev/null || blockdev --getsize64 "$dev" 2>/dev/null)"',
+    'if [ -z "$dev_bytes" ]; then name="$(basename "$(readlink -f "$dev")")"; sectors="$(cat "/sys/class/block/$name/size" 2>/dev/null)"; [ -n "$sectors" ] && dev_bytes=$((sectors * 512)); fi',
+    'fs_bytes="$(df -B1 --output=size "$mnt" 2>/dev/null | tail -n 1 | tr -d \' \')"',
+    'case "$dev_bytes$fs_bytes" in ""|*[!0-9]*) echo "fs:skip:unknown-sizes"; exit 0;; esac',
+    "gap=$((dev_bytes - fs_bytes))",
+    "min_gap=$((512 * 1024 * 1024))",
+    "pct_gap=$((dev_bytes / 20))",
+    'if [ "$pct_gap" -gt "$min_gap" ]; then min_gap=$pct_gap; fi',
+    'if [ "$gap" -le "$min_gap" ]; then echo "fs:ok:already-expanded"; exit 0; fi',
+    'if ! command -v resize2fs >/dev/null 2>&1 && [ ! -x /sbin/resize2fs ] && [ ! -x /usr/sbin/resize2fs ]; then echo "fs:skip:no-resize2fs"; exit 0; fi',
+    'r2fs="$(command -v resize2fs 2>/dev/null || { [ -x /usr/sbin/resize2fs ] && echo /usr/sbin/resize2fs; } || echo /sbin/resize2fs)"',
+    'out="$(sudo -n "$r2fs" "$dev" 2>&1)"; rc=$?',
+    'if [ "$rc" -eq 0 ]; then case "$out" in *"Nothing to do"*) echo "fs:ok:nothing-to-do";; *) echo "fs:expanded";; esac; exit 0; fi',
+    'case "$out" in *"Nothing to do"*) echo "fs:ok:nothing-to-do"; exit 0;; esac',
+    'printf "fs:failed:%s\\n" "$(printf "%s" "$out" | tr "\\n" " " | cut -c1-240)"',
+    "exit 0",
+  ].join("\n");
 }
 
 function specNotAllowedHint(): string {

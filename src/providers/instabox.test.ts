@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, resolveProviderPortVisibility } from "../config.ts";
@@ -19,7 +19,7 @@ interface FakeMachine {
   id: string;
   name: string;
   state: string;
-  spec: { vcpus: number; memMiB: number };
+  spec: { vcpus: number; memMiB: number; persistentDiskGiB?: number };
   runtime: { ready: boolean };
   metadata?: Record<string, string>;
   snapshot?: { id: string };
@@ -61,6 +61,14 @@ class FakeInstaBox {
   rejectStartSpec = false;
   snapshotPendingGets = 1;
   operationPendingPolls = 1;
+  /** `PATCH /machines/{id}` answers 202 with an operation, or 200 with the machine (`inline`). */
+  patchMode: "operation" | "inline" = "operation";
+  /** Errors the next PATCHes answer, in order. */
+  patchFailures: Array<{ status: number; code: string; message: string; retryable?: boolean }> = [];
+  /** PATCHes refused with `409 operation_conflict` naming a running operation, like deletes. */
+  patchConflicts = 0;
+  /** An inline PATCH answer without `spec.persistentDiskGiB` (the provider then reads the machine). */
+  patchOmitsDisk = false;
   execHandler: (
     cmd: string,
     timeout: number,
@@ -70,7 +78,7 @@ class FakeInstaBox {
   private snapshotSeq = 1;
   private portTokenSeq = 1;
 
-  seedMachine(id: string, state = "running", spec = { vcpus: 4, memMiB: 8192 }): FakeMachine {
+  seedMachine(id: string, state = "running", spec: FakeMachine["spec"] = { vcpus: 4, memMiB: 8192 }): FakeMachine {
     const machine: FakeMachine = {
       id,
       name: `box-${id}`,
@@ -123,7 +131,8 @@ class FakeInstaBox {
     };
     const needsIdempotency =
       (call.method === "POST" && (path === "/machines" || /^\/machines\/[^/]+\/(start|stop|suspend|resume|snapshots)$/.test(path))) ||
-      (call.method === "DELETE" && (/^\/machines\/[^/]+$/.test(path) || /^\/snapshots\/[^/]+$/.test(path)));
+      (call.method === "DELETE" && (/^\/machines\/[^/]+$/.test(path) || /^\/snapshots\/[^/]+$/.test(path))) ||
+      (call.method === "PATCH" && /^\/machines\/[^/]+$/.test(path));
     if (needsIdempotency && !header("idempotency-key")) return error(400, "bad_request", "missing Idempotency-Key");
 
     if (call.method === "POST" && path === "/machines") {
@@ -205,6 +214,26 @@ class FakeInstaBox {
     const sub = machineMatch[2];
 
     if (!sub && call.method === "GET") return json(200, machine);
+    if (!sub && call.method === "PATCH") {
+      const failure = this.patchFailures.shift();
+      if (failure) {
+        return error(failure.status, failure.code, failure.message, failure.retryable !== undefined ? { retryable: failure.retryable } : {});
+      }
+      if (this.patchConflicts > 0) {
+        this.patchConflicts--;
+        const active = newOperation("start", machine.id);
+        return error(409, "operation_conflict", "another operation is active", { operationId: active.id, retryable: true });
+      }
+      const target = Number(body?.persistentDiskGiB);
+      if (!Number.isInteger(target)) return error(400, "invalid_request", "persistentDiskGiB must be an integer");
+      if (target < (machine.spec.persistentDiskGiB ?? 20)) return error(400, "disk_too_small", "disks cannot shrink");
+      machine.spec.persistentDiskGiB = target;
+      if (this.patchMode === "inline") {
+        const shown = this.patchOmitsDisk ? { ...machine, spec: { vcpus: machine.spec.vcpus, memMiB: machine.spec.memMiB } } : machine;
+        return json(200, shown);
+      }
+      return json(202, newOperation("resize-disk", machine.id));
+    }
     if (!sub && call.method === "DELETE") {
       if (header("x-confirm-delete") !== machine.id && header("x-confirm-delete") !== machine.name) {
         return error(409, "delete_confirmation_required", "send the machine ID or exact name");
@@ -343,9 +372,9 @@ function header(call: Call | undefined, name: string): string | undefined {
 }
 
 describe("InstaBoxProvider", () => {
-  test("declares pause, snapshots and private-preview; missing key fails lazily", async () => {
+  test("declares pause, snapshots, private-preview and resize-disk; missing key fails lazily", async () => {
     const { provider } = setup();
-    expect([...provider.capabilities].sort()).toEqual(["pause", "private-preview", "snapshots"]);
+    expect([...provider.capabilities].sort()).toEqual(["pause", "private-preview", "resize-disk", "snapshots"]);
     const keyless = new InstaBoxProvider({ apiKey: " ", fetch: async () => new Response("{}") });
     await expect(keyless.info("m_missing")).rejects.toThrow(INSTABOX_MISSING_KEY_MESSAGE);
   });
@@ -1325,5 +1354,226 @@ describe("instabox provider config", () => {
     expect(() => loadConfig(writeYaml("provider:\n  type: instabox\n  sizeMap: { huge: { vcpus: 0, memMiB: 1024 } }\n"))).toThrow(
       /sizeMap\.huge/,
     );
+  });
+});
+
+describe("InstaBoxProvider.resizeDisk (online /data growth)", () => {
+  /** A running machine with a 20 GiB persistent disk, and the guest scripts the provider ran on it. */
+  function diskSetup(opts: { state?: string; diskGiB?: number; fsOutcome?: string } = {}) {
+    const { fake, provider } = setup();
+    const machine = fake.seedMachine("m_disk", opts.state ?? "running", { vcpus: 4, memMiB: 8192, persistentDiskGiB: opts.diskGiB ?? 20 });
+    const guestScripts: string[] = [];
+    fake.execHandler = (cmd) => {
+      guestScripts.push(cmd);
+      return { stdout: `${opts.fsOutcome ?? "fs:ok:already-expanded"}\n`, exitCode: 0 };
+    };
+    const patches = () => fake.calls.filter((c) => c.method === "PATCH");
+    return { fake, provider, machine, guestScripts, patches };
+  }
+
+  test("202: PATCHes persistentDiskGiB with an idempotency key, waits for the operation, then checks the guest filesystem", async () => {
+    const { fake, provider, machine, guestScripts, patches } = diskSetup();
+    const res = await provider.resizeDisk("m_disk", 40);
+    expect(res).toEqual({ ok: true, previousDiskGiB: 20, diskGiB: 40 });
+    expect(patches()).toHaveLength(1);
+    expect(patches()[0]!.path).toBe("/machines/m_disk");
+    expect(patches()[0]!.body).toEqual({ persistentDiskGiB: 40 });
+    expect(patches()[0]!.body).not.toHaveProperty("diskGiB");
+    expect(header(patches()[0], "idempotency-key")).toBeTruthy();
+    expect(fake.callsTo("/operations/").length).toBeGreaterThanOrEqual(1);
+    expect(machine.spec.persistentDiskGiB).toBe(40);
+    // The guest check compares the block device with the mounted filesystem before any resize2fs
+    expect(guestScripts).toHaveLength(1);
+    expect(guestScripts[0]).toContain("mnt='/data'");
+    expect(guestScripts[0]).toContain("blockdev --getsize64");
+    expect(guestScripts[0]).toContain("df -B1 --output=size");
+    expect(guestScripts[0]).toContain('sudo -n "$r2fs" "$dev"');
+    expect(guestScripts[0]).toContain("512 * 1024 * 1024");
+  });
+
+  test("200: an inline machine answer is read directly; without the disk field the machine is read again", async () => {
+    const inline = diskSetup();
+    inline.fake.patchMode = "inline";
+    expect(await inline.provider.resizeDisk("m_disk", 40)).toEqual({ ok: true, previousDiskGiB: 20, diskGiB: 40 });
+    expect(inline.fake.callsTo("/operations/")).toHaveLength(0);
+    const getsAfterPatch = (f: FakeInstaBox) => f.calls.slice(f.calls.findIndex((c) => c.method === "PATCH")).filter((c) => c.method === "GET");
+    expect(getsAfterPatch(inline.fake)).toHaveLength(0);
+
+    const omitted = diskSetup();
+    omitted.fake.patchMode = "inline";
+    omitted.fake.patchOmitsDisk = true;
+    expect(await omitted.provider.resizeDisk("m_disk", 60)).toEqual({ ok: true, previousDiskGiB: 20, diskGiB: 60 });
+    expect(getsAfterPatch(omitted.fake).map((c) => c.path)).toEqual(["/machines/m_disk"]);
+  });
+
+  test("a disk already at least the target is a no-op (no PATCH); a running one still gets its filesystem checked", async () => {
+    const { provider, patches, guestScripts } = diskSetup({ diskGiB: 40 });
+    expect(await provider.resizeDisk("m_disk", 40)).toEqual({ ok: true, previousDiskGiB: 40, diskGiB: 40 });
+    expect(await provider.resizeDisk("m_disk", 30)).toEqual({ ok: true, previousDiskGiB: 40, diskGiB: 40 });
+    expect(patches()).toHaveLength(0);
+    expect(guestScripts).toHaveLength(2);
+  });
+
+  test("a stopped machine grows without any guest command", async () => {
+    const { provider, guestScripts } = diskSetup({ state: "stopped" });
+    expect(await provider.resizeDisk("m_disk", 40)).toEqual({ ok: true, previousDiskGiB: 20, diskGiB: 40 });
+    expect(guestScripts).toHaveLength(0);
+  });
+
+  test("409 grow_needs_stop (HTTP, or the operation's error) asks for the stop fallback", async () => {
+    const http = diskSetup();
+    http.fake.patchFailures.push({ status: 409, code: "grow_needs_stop", message: "online growth is not available on this host" });
+    const res = await http.provider.resizeDisk("m_disk", 40);
+    expect(res).toMatchObject({ ok: false, needsStop: true });
+    expect(!res.ok && res.reason).toContain("grow_needs_stop");
+    expect(http.patches()).toHaveLength(1);
+    expect(http.machine.spec.persistentDiskGiB).toBe(20);
+
+    const op = diskSetup();
+    op.fake.failNextOperation = { code: "grow_needs_stop", message: "stop the machine to grow its disk" };
+    expect(await op.provider.resizeDisk("m_disk", 40)).toMatchObject({ ok: false, needsStop: true });
+    expect(op.guestScripts).toHaveLength(0);
+  });
+
+  test("409 operation_conflict waits for the conflicting operation once, then PATCHes again", async () => {
+    const { fake, provider, patches } = diskSetup();
+    fake.patchConflicts = 1;
+    expect(await provider.resizeDisk("m_disk", 40)).toEqual({ ok: true, previousDiskGiB: 20, diskGiB: 40 });
+    expect(patches()).toHaveLength(2);
+    const conflictOp = [...fake.operations.values()].find((o) => o.type === "start")!;
+    expect(fake.callsTo(`/operations/${conflictOp.id}`).length).toBeGreaterThanOrEqual(1);
+  });
+
+  test("plan, quota and spec refusals are permanent; 5xx and timeouts are transient; nothing throws", async () => {
+    for (const failure of [
+      { status: 403, code: "plan_limit_exceeded", message: "the free plan includes 20 GiB" },
+      { status: 400, code: "spec_not_allowed", message: "plan max disk exceeded" },
+      { status: 402, code: "payment_required", message: "add a card" },
+      { status: 422, code: "quota_exceeded", message: "workspace disk quota exceeded" },
+    ]) {
+      const { fake, provider, patches } = diskSetup();
+      fake.patchFailures.push(failure);
+      const res = await provider.resizeDisk("m_disk", 40);
+      expect(res).toMatchObject({ ok: false, permanent: true });
+      expect(!res.ok && res.reason).toContain(failure.code);
+      expect(patches()).toHaveLength(1);
+    }
+
+    const flaky = diskSetup();
+    flaky.fake.patchFailures.push({ status: 500, code: "internal", message: "host agent unavailable", retryable: false });
+    expect(await flaky.provider.resizeDisk("m_disk", 40)).toMatchObject({ ok: false, permanent: false });
+
+    // Retryable 5xx: retried with the same idempotency key, then reported transient
+    const retried = diskSetup();
+    for (let i = 0; i < 3; i++) retried.fake.patchFailures.push({ status: 503, code: "unavailable", message: "busy", retryable: true });
+    expect(await retried.provider.resizeDisk("m_disk", 40)).toMatchObject({ ok: false, permanent: false });
+    const keys = new Set(retried.patches().map((c) => header(c, "idempotency-key")));
+    expect(retried.patches()).toHaveLength(3);
+    expect(keys.size).toBe(1);
+
+    const thrown = setup({ fetch: async () => Promise.reject(new TypeError("fetch failed")) });
+    expect(await thrown.provider.resizeDisk("m_disk", 40)).toMatchObject({ ok: false, permanent: false });
+  });
+
+  test("invalid targets and missing machines are permanent refusals without a PATCH", async () => {
+    const { provider, patches } = diskSetup();
+    for (const bad of [0, -5, 20.5, 1025, Number.NaN]) {
+      expect(await provider.resizeDisk("m_disk", bad)).toMatchObject({ ok: false, permanent: true });
+    }
+    expect(await provider.resizeDisk("m_missing", 40)).toMatchObject({ ok: false, permanent: true });
+    expect(patches()).toHaveLength(0);
+  });
+
+  test("guest filesystem: resize2fs output or failure never fails the growth", async () => {
+    for (const outcome of ["fs:expanded", "fs:ok:nothing-to-do", "fs:skip:no-resize2fs", "fs:failed:resize2fs: Permission denied"]) {
+      const { provider } = diskSetup({ fsOutcome: outcome });
+      expect(await provider.resizeDisk("m_disk", 40)).toEqual({ ok: true, previousDiskGiB: 20, diskGiB: 40 });
+    }
+    const broken = diskSetup();
+    broken.fake.execFailureHandler = () => ({ status: 502, code: "bad_gateway", message: "guest agent down" });
+    expect(await broken.provider.resizeDisk("m_disk", 40)).toEqual({ ok: true, previousDiskGiB: 20, diskGiB: 40 });
+  });
+});
+
+describe("guest /data filesystem growth script", () => {
+  /** Runs the provider's guest script with stubbed findmnt/blockdev/df/resize2fs/sudo on PATH. */
+  async function runGuestScript(opts: { devBytes: number; fsBytes: number; fstype?: string; resize2fs?: { rc: number; out: string } | null }) {
+    const captured: string[] = [];
+    const { fake, provider } = setup();
+    fake.seedMachine("m_fs", "running", { vcpus: 4, memMiB: 8192, persistentDiskGiB: 20 });
+    fake.execHandler = (cmd) => {
+      captured.push(cmd);
+      return { stdout: "fs:ok:already-expanded\n", exitCode: 0 };
+    };
+    await provider.resizeDisk("m_fs", 40);
+    const script = captured[0]!;
+    const bin = mkdtempSync(join(tmpdir(), "t3-fsgrow-"));
+    dirs.push(bin);
+    const stub = (name: string, body: string) => {
+      writeFileSync(join(bin, name), `#!/bin/bash\n${body}\n`);
+      chmodSync(join(bin, name), 0o755);
+    };
+    stub("blockdev", `echo ${opts.devBytes}`);
+    stub("df", `echo "1B-blocks"; echo " ${opts.fsBytes}"`);
+    // Only ever runs the stubs in `bin`: never a real blockdev/resize2fs against a host device
+    stub(
+      "sudo",
+      `[ "$1" = "-n" ] && shift; echo "$*" >> "${join(bin, "sudo.log")}"; p="$(command -v "$1")"; ` +
+        `case "$p" in "${bin}"/*) exec "$@";; *) echo "sudo: refused $1" >&2; exit 1;; esac`,
+    );
+    if (opts.resize2fs) stub("resize2fs", `echo "${opts.resize2fs.out}"; exit ${opts.resize2fs.rc}`);
+    // `[ -b "$dev" ]` needs a block device: point the stubbed findmnt at a real one when the host has it
+    const blockDev = ["/dev/vdb", "/dev/vda", "/dev/sda", "/dev/nvme0n1", "/dev/loop0"].find((d) => {
+      try {
+        return statSync(d).isBlockDevice();
+      } catch {
+        return false;
+      }
+    });
+    if (!blockDev) return null;
+    stub("findmnt", `case "$*" in *SOURCE*) echo "${blockDev}";; *FSTYPE*) echo "${opts.fstype ?? "ext4"}";; esac`);
+    const proc = Bun.spawn(["bash", "-c", script], {
+      env: { PATH: `${bin}:/usr/bin:/bin`, HOME: bin },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    let sudoLog = "";
+    try {
+      sudoLog = readFileSync(join(bin, "sudo.log"), "utf8");
+    } catch {}
+    return { stdout: stdout.trim(), exitCode: proc.exitCode, sudoLog };
+  }
+
+  const GIB = 1024 ** 3;
+
+  test("runs resize2fs only when the device outgrew the filesystem; 'Nothing to do' and failures still exit 0", async () => {
+    const grown = await runGuestScript({ devBytes: 40 * GIB, fsBytes: 19.5 * GIB, resize2fs: { rc: 0, out: "The filesystem is now 10485760 blocks long." } });
+    if (!grown) return; // no block device on this host to stand in for /data
+    expect(grown).toMatchObject({ stdout: "fs:expanded", exitCode: 0 });
+    expect(grown.sudoLog).toContain("resize2fs");
+
+    // The real 20 GiB /data: ext4 metadata leaves df ~493 MiB under the device; no resize2fs then
+    const same = await runGuestScript({ devBytes: 20 * GIB, fsBytes: 20957446144, resize2fs: { rc: 0, out: "" } });
+    expect(same).toMatchObject({ stdout: "fs:ok:already-expanded", exitCode: 0, sudoLog: expect.not.stringContaining("resize2fs") });
+
+    const nothing = await runGuestScript({ devBytes: 40 * GIB, fsBytes: 19.5 * GIB, resize2fs: { rc: 0, out: "The filesystem is already 10485760 (4k) blocks long.  Nothing to do!" } });
+    expect(nothing).toMatchObject({ stdout: "fs:ok:nothing-to-do", exitCode: 0 });
+
+    const failed = await runGuestScript({ devBytes: 40 * GIB, fsBytes: 19.5 * GIB, resize2fs: { rc: 1, out: "resize2fs: Permission denied" } });
+    expect(failed!.stdout).toStartWith("fs:failed:");
+    expect(failed!.exitCode).toBe(0);
+
+    const missing = await runGuestScript({ devBytes: 40 * GIB, fsBytes: 19.5 * GIB, resize2fs: null });
+    if (["/sbin/resize2fs", "/usr/sbin/resize2fs"].some((p) => existsSync(p))) {
+      // The host's own resize2fs is found by path; the test's sudo refuses to run it
+      expect(missing!.stdout).toStartWith("fs:failed:sudo: refused");
+    } else {
+      expect(missing!.stdout).toBe("fs:skip:no-resize2fs");
+    }
+    expect(missing!.exitCode).toBe(0);
+
+    const xfs = await runGuestScript({ devBytes: 40 * GIB, fsBytes: 19.5 * GIB, fstype: "xfs", resize2fs: { rc: 0, out: "" } });
+    expect(xfs).toMatchObject({ stdout: "fs:skip:fstype-xfs", exitCode: 0 });
   });
 });
