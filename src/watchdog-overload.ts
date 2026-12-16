@@ -8,6 +8,8 @@ export interface WatchdogOverloadConfig {
   highLoadPerCpu?: number;
   sustainSecs?: number;
   onOomKill?: boolean;
+  /** `/proc/pressure/memory` `full avg60` at or above which memory counts as thrashing (default 50; 0 disables). */
+  minMemPressureFullPct?: number;
 }
 
 export interface WatchdogOverloadInput {
@@ -18,6 +20,9 @@ export interface WatchdogOverloadInput {
   load1: number | null;
   oomKill: number | null;
   baselineOomKill: number | null;
+  /** `/proc/pressure/memory` `full avg60`/`avg300`; null (or absent) without PSI. */
+  memFullAvg60?: number | null;
+  memFullAvg300?: number | null;
   shellFailingSince: number | null;
   overloadedSince: number | null;
 }
@@ -29,7 +34,7 @@ export interface WatchdogOverloadEvaluation {
   memAvailMb: number | null;
   pressure: boolean;
   trigger: {
-    reason: "oom-kill" | "shell-unresponsive-low-mem" | "sustained-pressure" | "sustained-high-load";
+    reason: "oom-kill" | "shell-unresponsive-low-mem" | "sustained-pressure" | "sustained-memory-pressure" | "sustained-high-load";
     detail: Record<string, unknown>;
   } | null;
 }
@@ -38,6 +43,7 @@ const DEFAULT_MIN_AVAILABLE_MEM_PCT = 15;
 const DEFAULT_MIN_LOAD_PER_CPU = 2.0;
 const DEFAULT_HIGH_LOAD_PER_CPU = 3.0;
 const DEFAULT_SUSTAIN_SECS = 180;
+const DEFAULT_MIN_MEM_PRESSURE_FULL_PCT = 50;
 
 export function evaluateWatchdogOverload(
   config: WatchdogOverloadConfig,
@@ -48,6 +54,9 @@ export function evaluateWatchdogOverload(
   const highLoadPerCpu = config.highLoadPerCpu ?? Math.max(DEFAULT_HIGH_LOAD_PER_CPU, minLoadPerCpu);
   const sustainSecs = config.sustainSecs ?? DEFAULT_SUSTAIN_SECS;
   const onOomKill = config.onOomKill !== false;
+  const minMemPressureFullPct = config.minMemPressureFullPct ?? DEFAULT_MIN_MEM_PRESSURE_FULL_PCT;
+  const memFullAvg60 = input.memFullAvg60 ?? null;
+  const memFullAvg300 = input.memFullAvg300 ?? null;
 
   const memAvailPct =
     input.memTotalKb !== null && input.memTotalKb > 0 && input.memAvailableKb !== null
@@ -85,7 +94,10 @@ export function evaluateWatchdogOverload(
   const highLoad =
     highLoadPerCpu > 0 && input.cpus > 0 && input.load1 !== null && input.load1 >= highLoadPerCpu * input.cpus;
   const lowMemPressure = lowMemory && (saturatedLoad || input.shellFailingSince !== null);
-  const pressure = lowMemPressure || highLoad;
+  // Memory stalls (swap full, or a cgroup throttled at memory.high) keep MemAvailable high while every
+  // task waits on reclaim: PSI `full` sees that thrashing where the free-memory rule cannot.
+  const memThrashing = minMemPressureFullPct > 0 && memFullAvg60 !== null && memFullAvg60 >= minMemPressureFullPct;
+  const pressure = lowMemPressure || memThrashing || highLoad;
   if (!pressure) {
     return { baselineOomKill, overloadedSince: null, memAvailPct, memAvailMb, pressure, trigger: null };
   }
@@ -101,12 +113,16 @@ export function evaluateWatchdogOverload(
       ? "shell-unresponsive-low-mem"
       : lowMemPressure
         ? "sustained-pressure"
-        : "sustained-high-load";
+        : memThrashing
+          ? "sustained-memory-pressure"
+          : "sustained-high-load";
   const detail = {
     reason,
     sustainedSecs: Math.floor(sustainedMs / 1000),
     memAvailPct,
     memAvailMb,
+    memFullAvg60,
+    memFullAvg300,
     load1: input.load1,
     cpus: input.cpus,
   };

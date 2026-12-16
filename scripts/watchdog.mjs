@@ -38,6 +38,7 @@ const DEFAULT_MIN_AVAILABLE_MEM_PCT = 15;
 const DEFAULT_MIN_LOAD_PER_CPU = 2.0;
 const DEFAULT_HIGH_LOAD_PER_CPU = 3.0;
 const DEFAULT_SUSTAIN_SECS = 180;
+const DEFAULT_MIN_MEM_PRESSURE_FULL_PCT = 50;
 // Health facts in the heartbeat (observational only: nothing here decides idle, sleep or archive)
 const CLK_TCK = 100;
 const PAGE_KB = 4;
@@ -54,11 +55,11 @@ const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "interrup
 const ORPHAN_CHILD_GRACE_SECS = 120;
 const ORPHAN_COMMAND_GRACE_SECS = 300;
 const ORPHAN_COMMAND_CONFIRM_SCANS = 2;
-const DEFAULT_AUTO_KILL_RUNAWAY = { saturatedIoSomeAvg300: 80, saturatedMemAvailPct: 10, saturatedLoadPerCpu: 3.0, confirmScans: 3, noProgressSecs: 900, termGraceMs: 5000, cooldownSecs: 300 };
+const DEFAULT_AUTO_KILL_RUNAWAY = { saturatedIoSomeAvg300: 80, saturatedMemAvailPct: 10, saturatedMemFullAvg300: 50, saturatedLoadPerCpu: 3.0, confirmScans: 3, noProgressSecs: 900, termGraceMs: 5000, cooldownSecs: 300 };
 const PROTECTED_RUNAWAY_COMMS = new Set(["t3", "klav-forward", "Xorg", "tailscaled", "systemd", "sshd", "dbus-daemon"]);
 const PROVIDER_AGENT_CLIS = new Set(["claude", "claude-code", "devin", "codex", "cursor", "cursor-agent", "grok", "opencode", "antigravity", "gemini", "kiro", "pi", "fx", "muse"]);
 const DEFAULT_RETIRED_HOME_PREFIX = "/var/lib/ascii-lazy/retired/home";
-const AUTO_KILL_RUNAWAY_KEYS = ["saturatedIoSomeAvg300", "saturatedMemAvailPct", "saturatedLoadPerCpu", "confirmScans", "noProgressSecs", "termGraceMs", "cooldownSecs"];
+const AUTO_KILL_RUNAWAY_KEYS = ["saturatedIoSomeAvg300", "saturatedMemAvailPct", "saturatedMemFullAvg300", "saturatedLoadPerCpu", "confirmScans", "noProgressSecs", "termGraceMs", "cooldownSecs"];
 const NON_PROVIDER_AGENT_COMMS = new Set(["t3", "t3-server", "t3-code", "bash", "zsh", "sh", "systemd", "sshd", "dbus-daemon", "klav-forward", "supervisord"]);
 const AGENT_RUNTIME_TOKENS = new Set(["node", "node-mainthread", "mainthread", "bun", "bun-mainthread", "deno", "python", "python3"]);
 const RUNTIME_FLAGS_WITH_VALUE = new Set(["--require", "-r", "--import", "--loader", "--experimental-loader", "--inspect-port", "--cpu-prof-name", "--diagnostic-dir"]);
@@ -69,6 +70,8 @@ function validAutoKillRunawayValue(key, value) {
       return value >= 0 && value <= 100;
     case "saturatedMemAvailPct":
       return value >= 0 && value <= 95;
+    case "saturatedMemFullAvg300":
+      return value >= 0 && value <= 100;
     case "saturatedLoadPerCpu":
       return value >= 0;
     case "confirmScans":
@@ -291,6 +294,15 @@ function readLoadAvg() {
   }
 }
 
+// `/proc/pressure/memory`, null without PSI. Same parser as `/proc/pressure/io` in the health facts.
+function readMemoryPressure() {
+  try {
+    return parsePressure(readFileSync("/proc/pressure/memory", "utf8"));
+  } catch {
+    return null;
+  }
+}
+
 function readOomKill() {
   try {
     const match = /^oom_kill\s+(\d+)$/m.exec(readFileSync("/proc/vmstat", "utf8"));
@@ -307,6 +319,9 @@ function evaluateOverload(auto, input) {
   const highLoadPerCpu = auto.highLoadPerCpu ?? Math.max(DEFAULT_HIGH_LOAD_PER_CPU, minLoadPerCpu);
   const sustainSecs = auto.sustainSecs ?? DEFAULT_SUSTAIN_SECS;
   const onOomKill = auto.onOomKill !== false;
+  const minMemPressureFullPct = auto.minMemPressureFullPct ?? DEFAULT_MIN_MEM_PRESSURE_FULL_PCT;
+  const memFullAvg60 = input.memFullAvg60 ?? null;
+  const memFullAvg300 = input.memFullAvg300 ?? null;
 
   const memAvailPct =
     input.memTotalKb !== null && input.memTotalKb > 0 && input.memAvailableKb !== null
@@ -346,7 +361,10 @@ function evaluateOverload(auto, input) {
   const highLoad =
     highLoadPerCpu > 0 && input.cpus > 0 && input.load1 !== null && input.load1 >= highLoadPerCpu * input.cpus;
   const lowMemPressure = lowMemory && (saturatedLoad || input.shellFailingSince !== null);
-  const pressure = lowMemPressure || highLoad;
+  // Memory stalls (swap full, or a cgroup throttled at memory.high) keep MemAvailable high while every
+  // task waits on reclaim: PSI `full` sees that thrashing where the free-memory rule cannot.
+  const memThrashing = minMemPressureFullPct > 0 && memFullAvg60 !== null && memFullAvg60 >= minMemPressureFullPct;
+  const pressure = lowMemPressure || memThrashing || highLoad;
   if (!pressure) return { baselineOomKill: baseline, overloadedSince: null, memAvailPct, memAvailMb, pressure, trigger: null };
 
   const nextOverloadedSince = input.overloadedSince ?? input.now;
@@ -360,7 +378,9 @@ function evaluateOverload(auto, input) {
       ? "shell-unresponsive-low-mem"
       : lowMemPressure
         ? "sustained-pressure"
-        : "sustained-high-load";
+        : memThrashing
+          ? "sustained-memory-pressure"
+          : "sustained-high-load";
   return {
     baselineOomKill: baseline,
     overloadedSince: nextOverloadedSince,
@@ -374,6 +394,8 @@ function evaluateOverload(auto, input) {
         sustainedSecs: Math.floor(sustainedMs / 1000),
         memAvailPct,
         memAvailMb,
+        memFullAvg60,
+        memFullAvg300,
         load1: input.load1,
         cpus: input.cpus,
       },
@@ -385,6 +407,7 @@ async function checkOverload(now) {
   const auto = config.autoUpsize;
   if (!auto || upsizeNotified) return;
   const mem = readMemInfo();
+  const memPsi = readMemoryPressure();
   const evaluation = evaluateOverload(auto, {
     now,
     cpus: CPU_COUNT,
@@ -393,6 +416,8 @@ async function checkOverload(now) {
     load1: readLoadAvg(),
     oomKill: readOomKill(),
     baselineOomKill,
+    memFullAvg60: memPsi?.fullAvg60 ?? null,
+    memFullAvg300: memPsi?.fullAvg300 ?? null,
     shellFailingSince,
     overloadedSince,
   });
@@ -693,6 +718,10 @@ function evaluateRunawayKill(cfg, state, input) {
   }
   if (cfg.saturatedMemAvailPct > 0 && input.vm.memAvailPct !== null && input.vm.memAvailPct <= cfg.saturatedMemAvailPct) {
     saturation.push(`memory available ${input.vm.memAvailPct}% <= ${cfg.saturatedMemAvailPct}%`);
+  }
+  const memFullAvg300 = input.vm.memFullAvg300 ?? null;
+  if (cfg.saturatedMemFullAvg300 > 0 && memFullAvg300 !== null && memFullAvg300 >= cfg.saturatedMemFullAvg300) {
+    saturation.push(`memory full avg300 ${memFullAvg300} >= ${cfg.saturatedMemFullAvg300}`);
   }
   if (cfg.saturatedLoadPerCpu > 0 && input.vm.load1PerCpu !== null && input.vm.load1PerCpu >= cfg.saturatedLoadPerCpu) {
     saturation.push(`load ${input.vm.load1PerCpu}/cpu >= ${cfg.saturatedLoadPerCpu}`);
@@ -1022,6 +1051,7 @@ function maybeKillRunaway(shell, chats, commandProcesses, vm, procs, nowMs, syst
       vm: {
         ioSomeAvg300: vm.io?.someAvg300 ?? null,
         memAvailPct: vm.memAvailPct ?? null,
+        memFullAvg300: vm.memPsi?.fullAvg300 ?? null,
         load1PerCpu: vm.load1PerCpu ?? null,
       },
       chats: chatInputs,
@@ -1360,11 +1390,18 @@ async function readVmFacts() {
   } catch {
     // no PSI on this kernel
   }
+  let memPsi = null;
+  try {
+    memPsi = parsePressure(await readFile("/proc/pressure/memory", "utf8"));
+  } catch {
+    // no PSI on this kernel
+  }
   return {
     cpus: CPU_COUNT,
     load1PerCpu: load1 === null || CPU_COUNT <= 0 ? null : Math.round((load1 / CPU_COUNT) * 100) / 100,
     memAvailPct: mem && mem.totalKb > 0 ? Math.round((mem.availableKb / mem.totalKb) * 1000) / 10 : null,
     io,
+    memPsi,
   };
 }
 

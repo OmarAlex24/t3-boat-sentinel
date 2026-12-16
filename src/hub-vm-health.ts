@@ -62,7 +62,14 @@ export interface HealthIo {
 export interface VmHealthFacts {
   shellUnavailable: boolean;
   windowSecs: number | null;
-  vm: { cpus: number | null; load1PerCpu: number | null; memAvailPct: number | null; io: HealthIo | null };
+  vm: {
+    cpus: number | null;
+    load1PerCpu: number | null;
+    memAvailPct: number | null;
+    io: HealthIo | null;
+    /** `/proc/pressure/memory`; null from a watchdog without it or a kernel without PSI. */
+    memPsi?: HealthIo | null;
+  };
   /** Null when the watchdog could not read T3's shell (or sent no chats). */
   chats: HealthChat[] | null;
   /** The top processes VM-wide by CPU, sent when T3's shell is unavailable. */
@@ -148,13 +155,18 @@ export function parseHeartbeatHealth(detail: unknown): VmHealthFacts | null {
   if (!isObj(detail)) return null;
   const h = detail.health;
   if (!isObj(h) || h.v !== 1 || !isObj(h.vm)) return null;
-  const io = isObj(h.vm.io)
-    ? { someAvg60: num(h.vm.io.someAvg60), someAvg300: num(h.vm.io.someAvg300), fullAvg60: num(h.vm.io.fullAvg60), fullAvg300: num(h.vm.io.fullAvg300) }
-    : null;
+  const pressure = (raw: unknown): HealthIo | null =>
+    isObj(raw) ? { someAvg60: num(raw.someAvg60), someAvg300: num(raw.someAvg300), fullAvg60: num(raw.fullAvg60), fullAvg300: num(raw.fullAvg300) } : null;
   return {
     shellUnavailable: detail.shellUnavailable === true,
     windowSecs: num(h.windowSecs),
-    vm: { cpus: num(h.vm.cpus), load1PerCpu: num(h.vm.load1PerCpu), memAvailPct: num(h.vm.memAvailPct), io },
+    vm: {
+      cpus: num(h.vm.cpus),
+      load1PerCpu: num(h.vm.load1PerCpu),
+      memAvailPct: num(h.vm.memAvailPct),
+      io: pressure(h.vm.io),
+      memPsi: pressure(h.vm.memPsi),
+    },
     chats: Array.isArray(h.chats) ? h.chats.slice(0, MAX_CHATS).map(parseChat).filter((c): c is HealthChat => c !== null) : null,
     top: parseTops(h.top),
   };
@@ -201,6 +213,11 @@ function saturation(vm: VmHealthFacts["vm"], t: VmHealthThresholds): string | nu
   if (io !== null && io >= t.saturatedIoSomeAvg300) reasons.push(`io some avg300 ${io} >= ${t.saturatedIoSomeAvg300}`);
   if (vm.memAvailPct !== null && vm.memAvailPct <= t.saturatedMemAvailPct) {
     reasons.push(`memory available ${vm.memAvailPct}% <= ${t.saturatedMemAvailPct}%`);
+  }
+  // Memory stalls (swap full, a cgroup throttled at memory.high) leave memory available looking healthy
+  const memFull = vm.memPsi?.fullAvg300 ?? null;
+  if (memFull !== null && memFull >= t.saturatedMemFullAvg300) {
+    reasons.push(`memory full avg300 ${memFull} >= ${t.saturatedMemFullAvg300}`);
   }
   return reasons.length > 0 ? reasons.join("; ") : null;
 }
@@ -290,6 +307,7 @@ export function classifyVmHealth(input: ClassifyInput): VmHealthClassification {
 export interface RunawayKillVm {
   ioSomeAvg300: number | null;
   memAvailPct: number | null;
+  memFullAvg300: number | null;
   load1PerCpu: number | null;
 }
 
@@ -315,7 +333,7 @@ const clampedKillCount = (value: unknown): number =>
 
 /**
  * A `runaway-killed` callback detail safe to store in memory and log: single-line bounded strings,
- * redacted/bounded commands, clamped counts, and only the three numeric VM fields the watchdog defines.
+ * redacted/bounded commands, clamped counts, and only the numeric VM fields the watchdog defines.
  */
 export function parseRunawayKilledDetail(detail: unknown): Omit<RunawayKillRecord, "at"> {
   const raw = isObj(detail) ? detail : {};
@@ -337,6 +355,7 @@ export function parseRunawayKilledDetail(detail: unknown): Omit<RunawayKillRecor
     out.vm = {
       ioSomeAvg300: num(raw.vm.ioSomeAvg300),
       memAvailPct: num(raw.vm.memAvailPct),
+      memFullAvg300: num(raw.vm.memFullAvg300),
       load1PerCpu: num(raw.vm.load1PerCpu),
     };
   }
@@ -374,8 +393,9 @@ const fmtSecs = (v: number | null) => (v === null ? "?" : `${v}s`);
 function vmFactsText(facts: VmHealthFacts): string {
   const { vm } = facts;
   const io = vm.io ? `${fmtNum(vm.io.someAvg300)}/${fmtNum(vm.io.fullAvg300)}` : "-";
+  const memPsi = vm.memPsi ? ` memPsi=${fmtNum(vm.memPsi.someAvg300)}/${fmtNum(vm.memPsi.fullAvg300)}` : "";
   const top = facts.shellUnavailable && facts.top.length > 0 ? ` top=${JSON.stringify(facts.top[0]!.cmd)}` : "";
-  return `io=${io} mem=${fmtNum(vm.memAvailPct, "%")} load=${fmtNum(vm.load1PerCpu)}/cpu cpus=${fmtNum(vm.cpus)}${top}`;
+  return `io=${io} mem=${fmtNum(vm.memAvailPct, "%")}${memPsi} load=${fmtNum(vm.load1PerCpu)}/cpu cpus=${fmtNum(vm.cpus)}${top}`;
 }
 
 const sandboxText = (sb: VmHealthSandbox) => `size=${sb.size} canUpsize=${sb.canUpsize}`;
@@ -521,6 +541,7 @@ export class VmHealthMonitor {
       heartbeatAgeSecs: out.vm.heartbeatAgeSecs,
       shellUnavailable: facts?.shellUnavailable ?? false,
       io: facts?.vm.io ?? null,
+      memPsi: facts?.vm.memPsi ?? null,
       memAvailPct: facts?.vm.memAvailPct ?? null,
       load1PerCpu: facts?.vm.load1PerCpu ?? null,
       cpus: facts?.vm.cpus ?? null,

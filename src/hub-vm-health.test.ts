@@ -158,6 +158,28 @@ describe("classifyVmHealth: rules", () => {
     expect(out.chats.map((c) => c.class)).toEqual(["saturated", "advancing"]);
   });
 
+  test("memory PSI full saturates a VM whose memory available still looks healthy (MemoryHigh / swap-full livelock)", () => {
+    // 2026-12-16: the agent slice throttled at MemoryHigh with swap full while 35 % of RAM was available
+    const memPsi = { someAvg60: 99, someAvg300: 98.2, fullAvg60: 96.5, fullAvg300: 91.3 };
+    const thrashing = facts([chat("frozen", { updatedAgeSecs: 95 * MIN, commands: { unknown: "no-worktree" } })], {
+      vm: vm({ memAvailPct: 35, memPsi }),
+    });
+    expect(thrashing.vm.memPsi).toEqual(memPsi);
+    const out = classify(thrashing);
+    expect(out.vm).toMatchObject({ class: "saturated", reason: "memory full avg300 91.3 >= 50" });
+    expect(out.chats[0]).toMatchObject({ class: "saturated", reason: "no progress 95m; VM saturated: memory full avg300 91.3 >= 50" });
+
+    // Below the threshold, or from an older watchdog without memPsi, it is not saturated
+    expect(classify(facts([], { vm: vm({ memPsi: { ...memPsi, fullAvg300: 49.9 } }) })).vm.class).toBe("ok");
+    expect(classify(facts([], { vm: vm() })).vm.class).toBe("ok");
+    expect(facts([], { vm: vm() }).vm.memPsi).toBeNull();
+    // The threshold is configurable
+    expect(classify(thrashing, { thresholds: { ...T, saturatedMemFullAvg300: 95 } }).vm.class).toBe("ok");
+    // IO and memory reasons are both listed
+    const both = classify(facts([], { vm: vm({ io: { someAvg60: 90, someAvg300: 85, fullAvg60: 50, fullAvg300: 40 }, memPsi }) }));
+    expect(both.vm.reason).toBe("io some avg300 85 >= 80; memory full avg300 91.3 >= 50");
+  });
+
   test("missing facts are unknown, never stuck", () => {
     const stale = 500 * MIN;
     expect(classOf(facts([chat("u", { updatedAgeSecs: stale, commands: { unknown: "shared-worktree" } })]), "u")).toMatchObject({
@@ -207,7 +229,7 @@ describe("parseHeartbeatHealth", () => {
     expect(parseHeartbeatHealth({ health: { v: 2, vm: vm() } })).toBeNull();
     expect(parseHeartbeatHealth({ health: { v: 1 } })).toBeNull();
     const odd = parseHeartbeatHealth({ health: { v: 1, vm: { cpus: "8" }, chats: [5, { threadId: 7 }, chat("ok")] } })!;
-    expect(odd.vm).toEqual({ cpus: null, load1PerCpu: null, memAvailPct: null, io: null });
+    expect(odd.vm).toEqual({ cpus: null, load1PerCpu: null, memAvailPct: null, io: null, memPsi: null });
     expect(odd.chats!.map((c) => c.threadId)).toEqual(["ok"]);
   });
 
@@ -269,6 +291,19 @@ describe("VmHealthMonitor", () => {
         " | updatedAge=181m items=40 blockedOnThreadWait=false status=running/running subagent=false tasks=0 cmds=0 D=0 cpu=0s/60s top=-" +
         " | vm io=1.5/0.5 mem=60% load=0.5/cpu cpus=8 size=large canUpsize=true",
     );
+  });
+
+  test("logs memPsi with the VM facts when the watchdog sends it, and shows it in status", () => {
+    const { m, lines } = monitor();
+    const memPsi = { someAvg60: 99, someAvg300: 98.2, fullAvg60: 96.5, fullAvg300: 91.3 };
+    const beat = heartbeat([chat("frozen", { updatedAgeSecs: 95 * MIN })], { vm: vm({ memAvailPct: 35, memPsi }) });
+    m.ingest(sb(), beat, NOW);
+    m.ingest(sb(), beat, NOW + 60_000);
+    expect(lines[0]).toBe(
+      "[vm-health] vm sb-1 (my-app) new -> saturated: memory full avg300 91.3 >= 50" +
+        " | heartbeatAge=0m io=1.5/0.5 mem=35% memPsi=98.2/91.3 load=0.5/cpu cpus=8 size=large canUpsize=true",
+    );
+    expect(m.status(sb(), NOW + 60_000, false)).toMatchObject({ class: "saturated", memPsi, memAvailPct: 35 });
   });
 
   test("no flapping: a chat whose CPU hovers at the threshold keeps its class until another one holds", () => {
@@ -405,6 +440,7 @@ describe("VmHealthMonitor", () => {
       heartbeatAgeSecs: 60,
       shellUnavailable: false,
       io: { someAvg60: 2, someAvg300: 1.5, fullAvg60: 1, fullAvg300: 0.5 },
+      memPsi: null,
       memAvailPct: 60,
       load1PerCpu: 0.5,
       cpus: 8,
@@ -444,17 +480,20 @@ describe("hub.vmHealth config", () => {
       quietCpuPct: 1,
       saturatedIoSomeAvg300: 80,
       saturatedMemAvailPct: 10,
+      saturatedMemFullAvg300: 50,
       silentMins: 5,
       orphanChildMins: 15,
       reminderMins: 60,
       confirmHeartbeats: 2,
     });
     expect(resolveVmHealthThresholds(load("  vmHealth:\n    ghostMins: 240\n    saturatedMemAvailPct: 12"))).toEqual({ ...T, ghostMins: 240, saturatedMemAvailPct: 12 });
+    expect(resolveVmHealthThresholds(load("  vmHealth:\n    saturatedMemFullAvg300: 30"))).toEqual({ ...T, saturatedMemFullAvg300: 30 });
   });
 
   test("rejects unknown keys and non-positive values", () => {
     expect(() => load("  vmHealth:\n    ghostMinutes: 240")).toThrow('Unknown config "hub.vmHealth.ghostMinutes"');
     expect(() => load("  vmHealth:\n    ghostMins: 0")).toThrow('"hub.vmHealth.ghostMins" must be a positive number');
+    expect(() => load("  vmHealth:\n    saturatedMemFullAvg300: 0")).toThrow('"hub.vmHealth.saturatedMemFullAvg300" must be a positive number');
     expect(() => load("  vmHealth: 5")).toThrow('"hub.vmHealth" must be an object');
   });
 });

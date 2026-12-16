@@ -169,6 +169,7 @@ boat:
   injectFiles: []
   autoKillRunaway:
     saturatedIoSomeAvg300: 75
+    saturatedMemFullAvg300: 40
     confirmScans: 4
 wakePolicy: manual
 slots: []
@@ -181,7 +182,8 @@ projects:
       termGraceMs: 1000
 `);
     const loaded = loadConfig(file);
-    expect(loaded.boat.autoKillRunaway).toEqual({ saturatedIoSomeAvg300: 75, confirmScans: 4 });
+    expect(loaded.boat.autoKillRunaway).toEqual({ saturatedIoSomeAvg300: 75, saturatedMemFullAvg300: 40, confirmScans: 4 });
+    expect(resolveAutoKillRunawayConfig(loaded)).toEqual({ ...DEFAULT_AUTO_KILL_RUNAWAY, saturatedIoSomeAvg300: 75, saturatedMemFullAvg300: 40, confirmScans: 4 });
     expect(resolveAutoKillRunawayConfig(loaded, loaded.projects.app)).toEqual({
       ...DEFAULT_AUTO_KILL_RUNAWAY,
       noProgressSecs: 600,
@@ -222,7 +224,7 @@ projects:
 `;
     const dir = tempDir();
     const file = join(dir, "sentinel.yaml");
-    for (const field of ["confirmScans", "noProgressSecs", "cooldownSecs", "termGraceMs"]) {
+    for (const field of ["confirmScans", "noProgressSecs", "cooldownSecs", "termGraceMs", "saturatedMemFullAvg300"]) {
       for (const value of ["", " null"]) {
         writeFileSync(file, yamlFor(`    ${field}:${value}`));
         expect(() => loadConfig(file), `${field}${value || " blank"}`).toThrow(/autoKillRunaway/);
@@ -254,6 +256,8 @@ projects:
       true,
       { saturatedIoSomeAvg300: 101 },
       { saturatedMemAvailPct: 96 },
+      { saturatedMemFullAvg300: -1 },
+      { saturatedMemFullAvg300: 101 },
       { saturatedLoadPerCpu: -1 },
       { confirmScans: 0 },
       { confirmScans: 1.5 },
@@ -270,6 +274,7 @@ projects:
     expect(normalizeAutoKillRunawayConfig({
       saturatedIoSomeAvg300: 101,
       saturatedMemAvailPct: 96,
+      saturatedMemFullAvg300: 101,
       saturatedLoadPerCpu: -1,
       confirmScans: 0,
       noProgressSecs: 59,
@@ -279,6 +284,7 @@ projects:
     expect(normalizeAutoKillRunawayConfig({
       saturatedIoSomeAvg300: 0,
       saturatedMemAvailPct: 95,
+      saturatedMemFullAvg300: 0,
       saturatedLoadPerCpu: 4,
       confirmScans: 1,
       noProgressSecs: 60,
@@ -287,6 +293,7 @@ projects:
     })).toEqual({
       saturatedIoSomeAvg300: 0,
       saturatedMemAvailPct: 95,
+      saturatedMemFullAvg300: 0,
       saturatedLoadPerCpu: 4,
       confirmScans: 1,
       noProgressSecs: 60,
@@ -321,6 +328,24 @@ describe("runaway kill evaluator", () => {
     expect(cool.action).toBeNull();
     expect(cool.nextState.saturatedScans).toBe(0);
     expect(evaluateRunawayKill(false, createRunawayKillState(), input([chat])).action).toBeNull();
+  });
+
+  test("memory PSI full avg300 saturates the VM while IO, free memory and load look fine; 0 disables it", () => {
+    const calm = { ioSomeAvg300: 5, memAvailPct: 35, load1PerCpu: 0.5 };
+    const thrashing = { ...calm, memFullAvg300: 91.3 };
+    const chat = runawayChat();
+    const first = evaluateRunawayKill(cfg, createRunawayKillState(), input([chat], { vm: thrashing }));
+    expect(first.nextState.saturatedScans).toBe(1);
+    const second = evaluateRunawayKill(cfg, first.nextState, input([chat], { nowMs: NOW + 60_000, vm: thrashing }));
+    expect(second.action?.reason).toBe("VM saturated (memory full avg300 91.3 >= 50); chat made no progress for 20m");
+    expect(second.action?.vm).toEqual(thrashing);
+
+    for (const vm of [{ ...calm, memFullAvg300: 49.9 }, { ...calm, memFullAvg300: null }, calm]) {
+      expect(evaluateRunawayKill(cfg, createRunawayKillState(), input([chat], { vm })).nextState.saturatedScans).toBe(0);
+    }
+    const disabled = { ...cfg, saturatedMemFullAvg300: 0 };
+    expect(evaluateRunawayKill(disabled, createRunawayKillState(), input([chat], { vm: thrashing })).nextState.saturatedScans).toBe(0);
+    expect(DEFAULT_AUTO_KILL_RUNAWAY.saturatedMemFullAvg300).toBe(50);
   });
 
   test("only a known provider CLI can be the mapped agent for a kill decision", () => {
@@ -484,6 +509,7 @@ describe("runaway kill evaluator", () => {
     const normalizedInput = {
       saturatedIoSomeAvg300: 101,
       saturatedMemAvailPct: 96,
+      saturatedMemFullAvg300: 40,
       saturatedLoadPerCpu: 2.5,
       confirmScans: 0,
       noProgressSecs: 59,
@@ -571,12 +597,20 @@ describe("runaway kill evaluator", () => {
       agentCmdline: "node /opt/t3/bin/t3 serve",
     });
     const sharedWorktree = runawayChat({ sharedNonArchivedWorktree: true });
-    for (const chat of [runawayChat(), providerRuntime, t3Server, sharedWorktree]) {
+    const memThrashing = { ioSomeAvg300: 5, memAvailPct: 35, memFullAvg300: 91.3, load1PerCpu: 0.5 };
+    for (const [chat, vm] of [
+      [runawayChat(), undefined],
+      [providerRuntime, undefined],
+      [t3Server, undefined],
+      [sharedWorktree, undefined],
+      [runawayChat(), memThrashing],
+      [runawayChat(), { ...memThrashing, memFullAvg300: 12 }],
+    ] as Array<[RunawayChatInput, Record<string, number> | undefined]>) {
       let tsState = createRunawayKillState();
       let jsState = fns.createRunawayKillState();
       for (const at of [NOW, NOW + 60_000]) {
-        const ts = evaluateRunawayKill(cfg, tsState, input([chat], { nowMs: at }));
-        const js = fns.evaluateRunawayKill(cfg, jsState, input([chat], { nowMs: at }));
+        const ts = evaluateRunawayKill(cfg, tsState, input([chat], { nowMs: at, ...(vm ? { vm } : {}) }));
+        const js = fns.evaluateRunawayKill(cfg, jsState, input([chat], { nowMs: at, ...(vm ? { vm } : {}) }));
         expect(js.action).toEqual(ts.action);
         expect(js.nextState.saturatedScans).toBe(ts.nextState.saturatedScans);
         expect([...js.nextState.lastKilledByThread.entries()]).toEqual([...ts.nextState.lastKilledByThread.entries()]);
@@ -970,6 +1004,6 @@ describe("Hub runaway-killed event", () => {
     expect(kill.killedCount).toBe(0);
     expect(kill.sigkillCount).toBe(0);
     expect(kill.topCommands).toHaveLength(3);
-    expect(kill.vm).toEqual({ ioSomeAvg300: 90, memAvailPct: null, load1PerCpu: 4 });
+    expect(kill.vm).toEqual({ ioSomeAvg300: 90, memAvailPct: null, memFullAvg300: null, load1PerCpu: 4 });
   });
 });

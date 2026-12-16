@@ -205,6 +205,8 @@ describe("watchdog /proc parsing", () => {
     const io = "some avg10=99.10 avg60=98.90 avg300=98.70 total=123\nfull avg10=85.00 avg60=83.20 avg300=82.00 total=99\n";
     expect(fns.parsePressure(io)).toEqual({ someAvg60: 98.9, someAvg300: 98.7, fullAvg60: 83.2, fullAvg300: 82 });
     expect(fns.parsePressure("")).toBeNull();
+    const memory = "some avg10=98.00 avg60=97.50 avg300=95.10 total=88\nfull avg10=96.00 avg60=94.25 avg300=91.30 total=77\n";
+    expect(fns.parsePressure(memory)).toEqual({ someAvg60: 97.5, someAvg300: 95.1, fullAvg60: 94.25, fullAvg300: 91.3 });
   });
 });
 
@@ -546,6 +548,13 @@ describe.skipIf(process.platform !== "linux")("watchdog reads the real /proc (Li
     const vm = await fns.readVmFacts();
     expect(vm.cpus).toBe(2);
     expect(typeof vm.memAvailPct).toBe("number");
+    // Memory PSI comes from /proc/pressure/memory with the same parser as IO; null without PSI
+    const { existsSync } = await import("node:fs");
+    if (existsSync("/proc/pressure/memory")) {
+      expect(vm.memPsi).toMatchObject({ someAvg300: expect.any(Number), fullAvg60: expect.any(Number), fullAvg300: expect.any(Number) });
+    } else {
+      expect(vm.memPsi).toBeNull();
+    }
   });
 });
 

@@ -35,6 +35,11 @@ export interface AutoUpsizeConfig {
   sustainSecs?: number;
   /** Immediately trigger when `/proc/vmstat` `oom_kill` increases (default true). */
   onOomKill?: boolean;
+  /**
+   * Trigger when `/proc/pressure/memory` `full avg60` stays at or above this % for `sustainSecs`, even
+   * while MemAvailable looks healthy (swap full, or the agent slice throttled at MemoryHigh). Default 50; 0 disables.
+   */
+  minMemPressureFullPct?: number;
   /** Automatically send a continuation message to interrupted active top-level threads after resume (default true). */
   autoContinue?: boolean;
 }
@@ -46,6 +51,7 @@ export interface ResolvedAutoUpsizeConfig {
   highLoadPerCpu: number;
   sustainSecs: number;
   onOomKill: boolean;
+  minMemPressureFullPct: number;
   autoContinue: boolean;
 }
 
@@ -69,6 +75,7 @@ export function resolveAutoUpsizeConfig(config: SentinelConfig, project?: Projec
     highLoadPerCpu: raw.highLoadPerCpu ?? Math.max(3.0, minLoadPerCpu),
     sustainSecs: raw.sustainSecs ?? 180,
     onOomKill: raw.onOomKill ?? true,
+    minMemPressureFullPct: raw.minMemPressureFullPct ?? 50,
     autoContinue: raw.autoContinue ?? true,
   };
 }
@@ -105,6 +112,8 @@ export interface VmHealthThresholds {
   saturatedIoSomeAvg300: number;
   /** The VM counts as saturated at or below this % of memory available (default 10). */
   saturatedMemAvailPct: number;
+  /** The VM counts as saturated at or above this memory stall pressure, `/proc/pressure/memory` `full avg300` (default 50). */
+  saturatedMemFullAvg300: number;
   /** Minutes without a heartbeat before a running VM is logged as `silent` (default 5). */
   silentMins: number;
   /** Minutes a background task's child chat has been terminal before it is logged as an orphan child task (default 15). */
@@ -122,6 +131,7 @@ export const DEFAULT_VM_HEALTH_THRESHOLDS: VmHealthThresholds = {
   quietCpuPct: 1,
   saturatedIoSomeAvg300: 80,
   saturatedMemAvailPct: 10,
+  saturatedMemFullAvg300: 50,
   silentMins: 5,
   orphanChildMins: 15,
   reminderMins: 60,
@@ -2202,6 +2212,7 @@ export function validateAutoKillRunawayConfig(raw: unknown, name: string): void 
   const allowed = new Set<keyof AutoKillRunawayConfig>([
     "saturatedIoSomeAvg300",
     "saturatedMemAvailPct",
+    "saturatedMemFullAvg300",
     "saturatedLoadPerCpu",
     "confirmScans",
     "noProgressSecs",
@@ -2228,6 +2239,10 @@ export function validateAutoKillRunawayConfig(raw: unknown, name: string): void 
   const saturatedMemAvailPct = numberField("saturatedMemAvailPct");
   if (saturatedMemAvailPct !== undefined && (saturatedMemAvailPct < 0 || saturatedMemAvailPct > 95)) {
     throw new Error(`Config "${name}.saturatedMemAvailPct" must be from 0 to 95 (0 disables)`);
+  }
+  const saturatedMemFullAvg300 = numberField("saturatedMemFullAvg300");
+  if (saturatedMemFullAvg300 !== undefined && (saturatedMemFullAvg300 < 0 || saturatedMemFullAvg300 > 100)) {
+    throw new Error(`Config "${name}.saturatedMemFullAvg300" must be from 0 to 100 (0 disables)`);
   }
   const saturatedLoadPerCpu = numberField("saturatedLoadPerCpu");
   if (saturatedLoadPerCpu !== undefined && saturatedLoadPerCpu < 0) {
@@ -2257,13 +2272,24 @@ function validateAutoUpsizeConfig(raw: unknown, name: string): void {
     throw new Error(`Config "${name}" must be an object or false`);
   }
   const cfg = raw as Record<string, unknown>;
-  const allowed = new Set(["to", "minAvailableMemPct", "minLoadPerCpu", "highLoadPerCpu", "sustainSecs", "onOomKill", "autoContinue"]);
+  const allowed = new Set([
+    "to",
+    "minAvailableMemPct",
+    "minLoadPerCpu",
+    "highLoadPerCpu",
+    "sustainSecs",
+    "onOomKill",
+    "minMemPressureFullPct",
+    "autoContinue",
+  ]);
   for (const key of Object.keys(cfg)) {
     if (!allowed.has(key)) throw new Error(`Config "${name}.${key}" is not a known autoUpsize setting`);
   }
   requireString(cfg.to, `${name}.to`);
 
-  const numberField = (key: "minAvailableMemPct" | "minLoadPerCpu" | "highLoadPerCpu" | "sustainSecs"): number | undefined => {
+  const numberField = (
+    key: "minAvailableMemPct" | "minLoadPerCpu" | "highLoadPerCpu" | "sustainSecs" | "minMemPressureFullPct",
+  ): number | undefined => {
     const val = cfg[key];
     if (val === undefined || val === null) return undefined;
     if (typeof val !== "number" || !Number.isFinite(val)) {
@@ -2286,6 +2312,10 @@ function validateAutoUpsizeConfig(raw: unknown, name: string): void {
   const sustainSecs = numberField("sustainSecs");
   if (sustainSecs !== undefined && sustainSecs < 5) {
     throw new Error(`Config "${name}.sustainSecs" must be at least 5`);
+  }
+  const minMemPressureFullPct = numberField("minMemPressureFullPct");
+  if (minMemPressureFullPct !== undefined && (minMemPressureFullPct < 0 || minMemPressureFullPct > 100)) {
+    throw new Error(`Config "${name}.minMemPressureFullPct" must be from 0 to 100 (0 disables)`);
   }
   for (const key of ["onOomKill", "autoContinue"] as const) {
     if (cfg[key] !== undefined && typeof cfg[key] !== "boolean") {
