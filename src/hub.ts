@@ -1393,6 +1393,15 @@ export class HubServer {
     inFlight: Set<string>;
     done: Promise<void>;
   } | null = null;
+  /** Provider update RPCs inside this window coalesce into one background golden-snapshot round. */
+  providerUpdateBakeDebounceMs = 5_000;
+  private readonly pendingProviderUpdateBake = new Set<string>();
+  private providerUpdateBakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private providerUpdateBakeActive: Promise<void> | null = null;
+  private providerUpdateBakeController: AbortController | null = null;
+  /** `server.updateProvider` RPCs still waiting on their VM; the bake debounce only arms once they all settle. */
+  private inFlightProviderUpdates = 0;
+  private stopped = false;
   /** `config.t3.version` at startup, before any self-update overrides it in memory. */
   private readonly initialConfigT3Version: string;
   /** Settings updates and overlay replays run one at a time, in arrival order. */
@@ -1798,7 +1807,12 @@ export class HubServer {
   }
 
   stop(): void {
-    this.cancelSelfUpdateProjectBakes();
+    this.stopped = true;
+    this.cancelBackgroundProjectBakes();
+    if (this.providerUpdateBakeTimer) clearTimeout(this.providerUpdateBakeTimer);
+    this.providerUpdateBakeTimer = null;
+    this.pendingProviderUpdateBake.clear();
+    this.providerUpdateBakeController?.abort();
     if (this.selfUpdateClientCycleTimer) clearTimeout(this.selfUpdateClientCycleTimer);
     this.selfUpdateClientCycleTimer = null;
     if (this.parkedSweepTimer) clearInterval(this.parkedSweepTimer);
@@ -8760,11 +8774,105 @@ export class HubServer {
       .catch(() => {});
   }
 
+  /** Resolves once the current provider-update golden-snapshot round (if any) has settled. */
+  waitForProviderUpdateBakes(): Promise<void> {
+    return this.providerUpdateBakeActive ?? Promise.resolve();
+  }
+
+  private scheduleProviderUpdateBake(providerName?: string): void {
+    if (this.stopped || !hasCapability(this.boat, "snapshots")) return;
+    if (providerName) this.pendingProviderUpdateBake.add(providerName);
+    if (this.pendingProviderUpdateBake.size === 0) return;
+    if (this.providerUpdateBakeTimer) clearTimeout(this.providerUpdateBakeTimer);
+    this.providerUpdateBakeTimer = null;
+    // Still-running updates re-arm the debounce when they settle, so overlapping updates share one round
+    if (this.inFlightProviderUpdates > 0) return;
+    this.providerUpdateBakeTimer = setTimeout(() => {
+      this.providerUpdateBakeTimer = null;
+      if (this.inFlightProviderUpdates === 0) this.startProviderUpdateBakeWorker();
+    }, this.providerUpdateBakeDebounceMs);
+    (this.providerUpdateBakeTimer as { unref?: () => void }).unref?.();
+  }
+
+  private startProviderUpdateBakeWorker(): void {
+    if (this.providerUpdateBakeActive || this.stopped) return;
+    this.providerUpdateBakeActive = (async () => {
+      try {
+        while (this.pendingProviderUpdateBake.size > 0 && !this.stopped) {
+          const providers = [...this.pendingProviderUpdateBake];
+          this.pendingProviderUpdateBake.clear();
+          try {
+            await this.runProviderUpdateBakeRound(providers);
+          } catch (err) {
+            console.warn(`[hub] provider update snapshot round failed: ${redactForLog(err)}`);
+          }
+        }
+      } finally {
+        this.providerUpdateBakeActive = null;
+        if (this.pendingProviderUpdateBake.size > 0) this.scheduleProviderUpdateBake();
+      }
+    })();
+  }
+
+  /**
+   * Rebakes base-t3 with every outdated provider CLI updated, then rebakes the baked project snapshots
+   * on that base. Project rebakes share the self-update background wave, so whichever base+projects
+   * wave starts last cancels the older one and an older base's project bake never lands after a newer one.
+   */
+  private async runProviderUpdateBakeRound(providers: string[]): Promise<void> {
+    console.log(`[hub] provider update(s) applied on running VMs; refreshing base-t3 for ${providers.join(", ")}`);
+    // Projects an older wave still owed a rebake stay owed after it is cancelled
+    const carried = new Set<string>();
+    const takeOverProjectWave = () => {
+      for (const name of this.selfUpdateBg?.inFlight ?? []) carried.add(name);
+      this.cancelBackgroundProjectBakes();
+    };
+    takeOverProjectWave();
+    const controller = new AbortController();
+    this.providerUpdateBakeController = controller;
+    try {
+      // "all": with `boat.baseFrom` the base rebuilds from the template, so name-only updates would drop earlier ones
+      await this.lifecycle.bake("base", { updateProviders: "all", signal: controller.signal });
+    } catch (err) {
+      if (!(err instanceof BakeCancelledError || controller.signal.aborted)) {
+        console.warn(`[hub] base snapshot provider-update bake failed: ${redactForLog(err)}`);
+      }
+      return;
+    } finally {
+      if (this.providerUpdateBakeController === controller) this.providerUpdateBakeController = null;
+    }
+    if (this.stopped) return;
+
+    takeOverProjectWave();
+    const targets = this.selfUpdateProjectTargets().filter((name) => {
+      if (carried.has(name) || this.state.getBake(name)) return true;
+      console.log(`[hub] skipping provider-update rebake for "${name}": project has no snapshot yet`);
+      return false;
+    });
+    if (targets.length === 0) {
+      console.log(`[hub] provider update snapshot round finished (${providers.join(", ")}; no project snapshots to rebake)`);
+      return;
+    }
+    console.log(`[hub] base-t3 refreshed after provider update(s); rebaking ${targets.length} project snapshot(s) in background`);
+    this.startSelfUpdateProjectBakes(this.config.t3.version, this.config.t3.channel, targets);
+    await this.waitForSelfUpdateProjectBakes();
+  }
+
   /**
    * `server.updateProvider` is environment-wide in the Hub: the newest running VM answers the client,
    * while every other open VM receives the same provider update for its own runtime.
    */
   private async handleUpdateProvider(ws: ServerWebSocket<HubWsData>, reqId: string | number, payload: unknown): Promise<void> {
+    this.inFlightProviderUpdates += 1;
+    try {
+      await this.updateProviderOnVms(ws, reqId, payload);
+    } finally {
+      this.inFlightProviderUpdates -= 1;
+      if (this.inFlightProviderUpdates === 0) this.scheduleProviderUpdateBake();
+    }
+  }
+
+  private async updateProviderOnVms(ws: ServerWebSocket<HubWsData>, reqId: string | number, payload: unknown): Promise<void> {
     const input = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
     const bridges = this.openRunningBridges();
     if (bridges.length === 0) {
@@ -8788,12 +8896,20 @@ export class HubServer {
       return;
     }
     let value = res.value;
-    if (value && typeof value === "object" && Array.isArray((value as { providers?: unknown }).providers)) {
-      const merged = this.mergeVmProviders(primary.bridge.sandbox.sandboxId, (value as { providers: unknown[] }).providers);
-      value = { ...value, providers: providersWithCurrentUsageAccess(merged, this.state.getHub()?.serverConfig?.settings) };
+    const rows = value && typeof value === "object" ? (value as { providers?: unknown }).providers : undefined;
+    if (Array.isArray(rows)) {
+      const merged = this.mergeVmProviders(primary.bridge.sandbox.sandboxId, rows);
+      value = { ...(value as object), providers: providersWithCurrentUsageAccess(merged, this.state.getHub()?.serverConfig?.settings) };
       this.applyProviderStatuses(merged);
     }
     sendRpcExitSuccess(ws, reqId, value);
+    // T3 also answers Success for failed or no-op updates; only a real CLI change is worth a golden snapshot
+    const instanceId = typeof input.instanceId === "string" ? input.instanceId.trim() : "";
+    const provider = typeof input.provider === "string" ? input.provider.trim() : "";
+    const row = (Array.isArray(rows) ? rows : []).find((r): r is { instanceId?: unknown; driver?: unknown; updateState?: { status?: unknown } } =>
+      Boolean(r) && typeof r === "object" && (instanceId ? r.instanceId === instanceId : r.instanceId === provider || r.driver === provider),
+    );
+    if (row?.updateState?.status === "succeeded") this.scheduleProviderUpdateBake(instanceId || provider);
   }
 
   /** MCP catalog refreshes are best-effort, bounded, and single-flight. */
@@ -9837,7 +9953,7 @@ export class HubServer {
     }
 
     // Abort any older version's background project rebakes before spinning up the new base VM
-    this.cancelSelfUpdateProjectBakes();
+    this.cancelBackgroundProjectBakes();
 
     console.log(`[hub] T3 UI requested server update -> ${targetVersion} (${channel}); baking base snapshot`);
     setStage("downloading");
@@ -9872,7 +9988,7 @@ export class HubServer {
   }
 
   /** Cancels any in-flight background project rebakes (e.g. a newer self-update arrived or Hub is stopping). */
-  private cancelSelfUpdateProjectBakes(): void {
+  private cancelBackgroundProjectBakes(): void {
     if (!this.selfUpdateBg) return;
     this.selfUpdateBg.controller.abort();
     this.selfUpdateBg = null;
@@ -9886,7 +10002,7 @@ export class HubServer {
   ): void {
     if (targets.length === 0) return;
     if (this.selfUpdateBg && this.selfUpdateBg.version !== version) {
-      this.cancelSelfUpdateProjectBakes();
+      this.cancelBackgroundProjectBakes();
     }
     const bg =
       this.selfUpdateBg ??

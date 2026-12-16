@@ -221,13 +221,24 @@ describe("provision-base.sh BAKE_FAST=1", () => {
 });
 
 describe("provision-base.sh BAKE_CLEAN serverConfig capture", () => {
-  function bakeHome(mode: "ok" | "rpc-failure", port: number): string {
+  function bakeHome(mode: "ok" | "rpc-failure", port: number, brokenUpdate?: { instanceId: string; row: Record<string, unknown> }): string {
     const home = fakeHome({ updateOk: true });
     const token = "bake-smoke-token-secret";
     writeFileSync(
       join(home, "mock-t3-server.mjs"),
-      `let bearer = "";
+      `import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+let bearer = "";
 const mode = ${JSON.stringify(mode)};
+const brokenUpdate = ${JSON.stringify(brokenUpdate ?? null)};
+let providerRows = [
+  { instanceId: "codex", driver: "codex", enabled: true, installed: true, versionAdvisory: { status: "behind_latest", canUpdate: true } },
+  { instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, installed: true, versionAdvisory: { status: "behind_latest", canUpdate: true } },
+  { instanceId: "opencode", driver: "opencode", enabled: true, installed: true, versionAdvisory: { status: "current", canUpdate: true } },
+  { instanceId: "antigravity", driver: "antigravity", enabled: true, installed: true, versionAdvisory: { status: "behind_latest", canUpdate: false } },
+  { instanceId: "not-installed", driver: "not-installed", enabled: true, installed: false, versionAdvisory: { status: "behind_latest", canUpdate: true } },
+];
+const recordRpc = (frame) => appendFileSync(process.env.HOME + "/provider-rpc-log.jsonl", JSON.stringify({ tag: frame.tag, payload: frame.payload }) + "\\n");
+const rpcSuccess = (ws, frame, value) => ws.send(JSON.stringify({ _tag: "Exit", requestId: frame.id, exit: { _tag: "Success", value } }));
 const descriptor = {
   environmentId: "bake-env",
   label: "Bake",
@@ -257,12 +268,31 @@ Bun.serve({
           ws.send(JSON.stringify({ _tag: "Pong" }));
           continue;
         }
-        if (frame._tag !== "Request" || frame.tag !== "server.getConfig") continue;
+        if (frame._tag !== "Request") continue;
+        if (frame.tag === "server.refreshProviders" || frame.tag === "server.updateProvider") recordRpc(frame);
+        if (frame.tag === "server.refreshProviders") {
+          const cacheDir = process.env.HOME + "/.t3/caches";
+          mkdirSync(cacheDir, { recursive: true });
+          for (const p of providerRows) writeFileSync(cacheDir + "/" + p.instanceId + ".json", JSON.stringify(p));
+          rpcSuccess(ws, frame, { providers: providerRows });
+          continue;
+        }
+        if (frame.tag === "server.updateProvider") {
+          if (brokenUpdate && frame.payload?.instanceId === brokenUpdate.instanceId) {
+            providerRows = providerRows.map((p) => p.instanceId === brokenUpdate.instanceId ? { ...p, ...brokenUpdate.row } : p);
+          }
+          const exit = frame.payload?.instanceId === "antigravity"
+            ? { _tag: "Failure", cause: [{ _tag: "Die", defect: "mock provider registry failure" }] }
+            : { _tag: "Success", value: { providers: providerRows.map((p) => p.instanceId === frame.payload?.instanceId ? { updateState: { status: "succeeded", message: "updated" }, ...p } : p) } };
+          ws.send(JSON.stringify({ _tag: "Exit", requestId: frame.id, exit }));
+          continue;
+        }
+        if (frame.tag !== "server.getConfig") continue;
         const value = {
           environment: descriptor,
           auth: { bakeOnly: true },
           cwd: "/home/user",
-          providers: [{ instanceId: "antigravity", driver: "antigravity", enabled: true, installed: true }],
+          providers: providerRows,
           settings: {
             providerInstances: { antigravity: { driver: "antigravity", enabled: true } },
             projectSettingsOverrides: { bakeProject: { defaultAutoPull: true } },
@@ -300,7 +330,7 @@ Bun.serve({
     return home;
   }
 
-  function runBake(home: string, port: number) {
+  function runBake(home: string, port: number, extraEnv: Record<string, string> = {}) {
     const scriptCopy = join(home, "provision-base-test.sh");
     writeFileSync(scriptCopy, SCRIPT.replaceAll("3773", String(port)));
     return Bun.spawnSync(["bash", scriptCopy], {
@@ -313,8 +343,15 @@ Bun.serve({
         BAKE_CLEAN: "1",
         T3_VERSION: "0.1.16",
         T3_CHANNEL: "stable",
+        ...extraEnv,
       },
     });
+  }
+
+  function providerRpcLog(home: string): Array<{ tag: string; payload?: Record<string, unknown> }> {
+    const file = join(home, "provider-rpc-log.jsonl");
+    if (!existsSync(file)) return [];
+    return readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
   }
 
   function freePort(): number {
@@ -344,7 +381,59 @@ Bun.serve({
     expect(settings.projectAgentBrowserAccessOverrides).toBeUndefined();
     expect(lastLine).not.toContain("bake-smoke-token-secret");
     expect(existsSync(join(home, ".t3-sentinel", "bake-server-config.json"))).toBe(false);
+    expect(providerRpcLog(home)).toEqual([]);
   }, 20_000);
+
+  test("T3_UPDATE_PROVIDERS=all updates only outdated installed providers that support one-click updates", () => {
+    const port = freePort();
+    const home = bakeHome("ok", port);
+    const proc = runBake(home, port, { T3_UPDATE_PROVIDERS: "all" });
+    expect(proc.exitCode).toBe(0);
+    expect(proc.stderr.toString()).toContain("checking provider CLI updates (all)");
+    expect(proc.stderr.toString()).toContain("provider antigravity is behind latest but does not support one-click updates; skipping");
+    const rpc = providerRpcLog(home);
+    expect(rpc.filter((row) => row.tag === "server.updateProvider").map((row) => row.payload)).toEqual([
+      { provider: "codex", instanceId: "codex" },
+      { provider: "claudeAgent", instanceId: "claudeAgent" },
+    ]);
+    const refreshes = rpc.filter((row) => row.tag === "server.refreshProviders").map((row) => row.payload);
+    expect(refreshes.filter((payload) => !payload?.instanceId)).toHaveLength(3);
+    expect(refreshes.filter((payload) => payload?.instanceId)).toEqual([{ instanceId: "codex" }, { instanceId: "claudeAgent" }]);
+    expect(proc.stderr.toString()).toContain("re-probing providers after CLI updates");
+    expect(proc.stderr.toString()).toContain("provider status caches verified: codex, claudeAgent");
+  }, 20_000);
+
+  test("an explicit T3_UPDATE_PROVIDERS list updates matching installed providers and tolerates one failure", () => {
+    const port = freePort();
+    const home = bakeHome("ok", port);
+    const proc = runBake(home, port, { T3_UPDATE_PROVIDERS: "opencode,antigravity,not-installed" });
+    expect(proc.exitCode).toBe(0);
+    expect(proc.stderr.toString()).toContain("checking provider CLI updates (opencode,antigravity,not-installed)");
+    expect(proc.stderr.toString()).toContain("provider update requested for not-installed, but no installed provider matches it");
+    expect(proc.stderr.toString()).toContain("warning: provider update failed for antigravity (antigravity)");
+    const rpc = providerRpcLog(home);
+    expect(rpc.filter((row) => row.tag === "server.updateProvider").map((row) => row.payload)).toEqual([
+      { provider: "opencode", instanceId: "opencode" },
+      { provider: "antigravity", instanceId: "antigravity" },
+    ]);
+    expect(proc.stderr.toString()).toContain("provider status caches verified: opencode, antigravity");
+  }, 20_000);
+
+  for (const [name, row] of [
+    ["installed: false", { installed: false }],
+    ['status: "error"', { status: "error", message: "codex: command not found" }],
+    ['updateState.status: "failed"', { updateState: { status: "failed", message: "npm ERR! registry" } }],
+  ] as const) {
+    test(`fails the base bake instead of snapshotting a provider whose update left it ${name}`, () => {
+      const port = freePort();
+      const home = bakeHome("ok", port, { instanceId: "codex", row });
+      const proc = runBake(home, port, { T3_UPDATE_PROVIDERS: "codex" });
+      expect(proc.exitCode).not.toBe(0);
+      expect(proc.stderr.toString()).toContain("[bake] provider CLI update broke codex (codex)");
+      expect(proc.stderr.toString()).toContain("refusing to snapshot");
+      expect(existsSync(join(home, ".t3-sentinel", "bake-server-config.json"))).toBe(false);
+    }, 20_000);
+  }
 
   test("degrades gracefully when server.getConfig fails", () => {
     const port = freePort();

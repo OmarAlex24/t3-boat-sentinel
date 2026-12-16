@@ -176,9 +176,37 @@ export function buildClaudeSettingsJson(input: ClaudeSettingsInput): string | nu
   return JSON.stringify({ env, skipDangerousModePermissionPrompt: true }, null, 2);
 }
 
+export type BakeOptions = {
+  t3Version?: string;
+  t3Channel?: "stable" | "nightly";
+  /**
+   * Project bakes from a freshly verified `base` snapshot: pass `BAKE_FAST=1` when the exact
+   * target version is pinned and the Hub already has the project's template, skipping the
+   * redundant `t3 serve` boot and provider re-probe. Falls back to full verify if T3 differs.
+   */
+  fastProjectBake?: boolean;
+  /** Called as each step starts; a throwing listener never fails the bake. */
+  onProgress?: (step: BakeStep) => void;
+  /**
+   * Cancels the bake before its snapshot is saved: the running step is abandoned (and its `boat` process
+   * killed), the bake rejects with `BakeCancelledError` and the temp VM is deleted at once. Once the
+   * "save" step has started the signal is ignored, so a half-written snapshot is never left behind.
+   */
+  signal?: AbortSignal;
+  /**
+   * Base bakes refresh provider CLIs before the snapshot. `"all"` updates every outdated installed
+   * provider, a list names instances/drivers to update, and `false` leaves the baked CLIs untouched.
+   */
+  updateProviders?: string[] | "all" | false;
+};
+
+type BakeResult = { snapshot: string; t3Version: string; descriptor?: Record<string, unknown>; authSession?: Record<string, unknown> };
+
 export class LifecycleManager {
   /** Single-flight per-slot locks for state transitions. */
   private locks = new Map<string, Promise<unknown>>();
+  /** Base snapshots are golden inputs to every project bake, so concurrent base refreshes serialize here. */
+  private baseBakeQueue: Promise<unknown> = Promise.resolve();
   /** Synchronously reserved slot names so concurrent spawns never race on pickFreeSlot(). */
   private reservedSlots = new Set<string>();
   /** Temporary VM ids owned by active bakes or in-flight Hub spawns so reaperTick() never kills a booting VM. */
@@ -959,25 +987,25 @@ export class LifecycleManager {
    */
   async bake(
     target: string,
-    opts?: {
-      t3Version?: string;
-      t3Channel?: "stable" | "nightly";
-      /**
-       * Project bakes from a freshly verified `base` snapshot: pass `BAKE_FAST=1` when the exact
-       * target version is pinned and the Hub already has the project's template, skipping the
-       * redundant `t3 serve` boot and provider re-probe. Falls back to full verify if T3 differs.
-       */
-      fastProjectBake?: boolean;
-      /** Called as each step starts; a throwing listener never fails the bake. */
-      onProgress?: (step: BakeStep) => void;
-      /**
-       * Cancels the bake before its snapshot is saved: the running step is abandoned (and its `boat` process
-       * killed), the bake rejects with `BakeCancelledError` and the temp VM is deleted at once. Once the
-       * "save" step has started the signal is ignored, so a half-written snapshot is never left behind.
-       */
-      signal?: AbortSignal;
-    },
-  ): Promise<{ snapshot: string; t3Version: string; descriptor?: Record<string, unknown>; authSession?: Record<string, unknown> }> {
+    opts?: BakeOptions,
+  ): Promise<BakeResult> {
+    const isBase = target === "base" || target === this.config.boat.baseSnapshot;
+    if (!isBase) return this.bakeTarget(target, opts);
+    const run = this.baseBakeQueue.then(() => {
+      throwIfBakeCancelled(opts?.signal);
+      return this.bakeTarget(target, opts);
+    });
+    this.baseBakeQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async bakeTarget(
+    target: string,
+    opts?: BakeOptions,
+  ): Promise<BakeResult> {
     if (!hasCapability(this.boat, "snapshots") || !this.boat.saveSnapshot || !this.boat.listSnapshots) {
       throw new Error(`Provider "${this.boat.name}" does not support named snapshots (bake is unavailable).`);
     }
@@ -1227,6 +1255,14 @@ export class LifecycleManager {
       if (useFastProjectBake) bakeEnv.push(`BAKE_FAST=1`);
       // base-t3 carries the Bun that project bakes and chats run `bun install --frozen-lockfile` with
       if (isBase) bakeEnv.push(`BAKE_PIN_BUN=1`);
+      const updateProviders = isBase ? (opts?.updateProviders ?? "all") : false;
+      const updateProviderSpec =
+        updateProviders === "all"
+          ? "all"
+          : Array.isArray(updateProviders)
+            ? [...new Set(updateProviders.map((name) => name.trim()).filter(Boolean))].join(",")
+            : "";
+      if (updateProviderSpec) bakeEnv.push(`T3_UPDATE_PROVIDERS=${shellQuote(updateProviderSpec)}`);
       if (isBase && this.config.t3.preinstallBrowser === true) bakeEnv.push(`T3_PREINSTALL_BROWSER=1`);
       if (isBase && this.config.klav?.mode === "proxy") {
         bakeEnv.push(`KLAV_PROXY_MODE=1`);
@@ -1249,8 +1285,9 @@ export class LifecycleManager {
         const name = isBase ? "T3_INSTALL_PROVIDERS" : "T3_VERIFY_PROVIDERS";
         bakeEnv.push(`${name}=${shellQuote(providers.join(","))}`);
       }
-      const hasProviderWork = acpAgents.length > 0 || providers.length > 0;
-      // Verification itself can take up to ~180s (Antigravity validation alone up to 90s)
+      const hasProviderWork = acpAgents.length > 0 || providers.length > 0 || updateProviderSpec.length > 0;
+      // Verification itself can take up to ~180s (Antigravity validation alone up to 90s); provider updates
+      // are bounded individually in provision-base.sh but several can run in one base bake.
       const bakeProvisionTimeout = hasProviderWork ? (isBase ? 1200 : 600) : 300;
       // Ensure zero ephemeral Klav keys ever leak into a golden snapshot, then run provision-base.sh
       // The snapshot carries the git identity (base: top-level `git`; project: its override wins)
