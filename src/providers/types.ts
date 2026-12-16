@@ -96,13 +96,21 @@ export interface SandboxProvider {
    */
   download?(id: string, remotePath: string, localPath: string, timeoutSecs?: number): Promise<void>;
 
-  /** Present when `capabilities.has("pause")`. */
-  pause?(id: string): Promise<void>;
+  /**
+   * Present when `capabilities.has("pause")`. `discardMemory`: the caller will discard the VM's
+   * memory anyway (a resize), so providers that keep it on pause may stop instead.
+   */
+  pause?(id: string, opts?: { signal?: AbortSignal; discardMemory?: boolean }): Promise<void>;
   /** Present when `capabilities.has("pause")`. */
   resume?(id: string, size: string): Promise<ResumeResult>;
+  /** Whether `resume(id, targetSize)` can apply `targetSize`; checked before an upsize pauses the VM. Absent: assumed yes. */
+  canResize?(id: string, targetSize: string): Promise<{ ok: true } | { ok: false; reason: string }>;
 
-  /** Present when `capabilities.has("snapshots")`. */
-  saveSnapshot?(id: string, name: string): Promise<void>;
+  /**
+   * Present when `capabilities.has("snapshots")`. `diskOnly`: the source VM may be stopped first so the
+   * snapshot carries no memory image (providers that lock a memory snapshot's size can then resize restores).
+   */
+  saveSnapshot?(id: string, name: string, opts?: { signal?: AbortSignal; diskOnly?: boolean }): Promise<void>;
   /** Present when `capabilities.has("snapshots")`. */
   listSnapshots?(): Promise<string[]>;
 }

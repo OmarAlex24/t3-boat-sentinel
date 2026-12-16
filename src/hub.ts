@@ -246,7 +246,7 @@ export type UpsizeResult =
     }
   | {
       ok: false;
-      skipped: "not-found" | "already-target-size" | "already-upsized" | "invalid-phase" | "unsupported-provider";
+      skipped: "not-found" | "already-target-size" | "already-upsized" | "invalid-phase" | "unsupported-provider" | "unsupported-resize";
       error?: string;
     };
 
@@ -1191,6 +1191,11 @@ export class HubServer {
   private readonly inFlightSleeps = new Map<string, Promise<void>>();
   private readonly inFlightUpsizes = new Map<string, Promise<UpsizeResult>>();
   /**
+   * Upsizes the provider refused (for good) or that failed (until `retryAtMs`), by sandbox: automatic
+   * upsizes to that size are not tried meanwhile, as each try pauses the VM. A forced (Control API) one still is.
+   */
+  private readonly failedUpsizes = new Map<string, { targetSize: string; reason: string; retryAtMs: number }>();
+  /**
    * Upsizes under way, by sandbox. `continueThreadIds`: the chats the Hub will continue once the VM is
    * up (served `preparing` meanwhile); one leaves when its continue was sent, refused or stopped.
    */
@@ -1213,6 +1218,8 @@ export class HubServer {
   wakeBridgeTimeoutMs = 20_000;
   /** Poll interval while a stopped VM is still `stopping` (Boat's `stop` returns before its snapshot ends). */
   stopSettlePollMs = 1_000;
+  /** After an upsize fails, how long automatic upsizes of that VM to the same size wait. */
+  failedUpsizeRetryMs = 30 * 60_000;
   /** How long a resize or wake waits for a `stopping`/`archiving` VM to reach `stopped` before giving up (the REST API's archive took up to 2m38s). */
   stopSettleTimeoutMs = 600_000;
   /** How long archive or delete waits for a VM's bridge before treating the VM as unreachable. */
@@ -7736,7 +7743,7 @@ export class HubServer {
 
   async sleepHubSandbox(
     sandboxId: string,
-    opts: { park?: HubParkRequest; reason?: string; restoreSleepState?: HubSleepState } = {},
+    opts: { park?: HubParkRequest; reason?: string; restoreSleepState?: HubSleepState; discardMemory?: boolean } = {},
   ): Promise<void> {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb) return;
@@ -7751,7 +7758,13 @@ export class HubServer {
     if (this.inFlightWakes.has(sandboxId)) return;
     const existing = this.inFlightSleeps.get(sandboxId);
     if (existing) return existing;
-    const promise = this.doSleepHubSandbox(sandboxId, opts.park ?? null, opts.reason, opts.restoreSleepState ?? null).finally(() => {
+    const promise = this.doSleepHubSandbox(
+      sandboxId,
+      opts.park ?? null,
+      opts.reason,
+      opts.restoreSleepState ?? null,
+      opts.discardMemory ?? false,
+    ).finally(() => {
       this.inFlightSleeps.delete(sandboxId);
       const after = this.state.getHubSandbox(sandboxId);
       if (after?.phase === "running") {
@@ -7769,6 +7782,7 @@ export class HubServer {
     park: HubParkRequest | null,
     reason?: string,
     restoreSleepState: HubSleepState | null = null,
+    discardMemory = false,
   ): Promise<void> {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb || sb.phase !== "running" || !this.boat.pause) return;
@@ -7856,7 +7870,8 @@ export class HubServer {
       }
     }
 
-    await this.boat.pause(sandboxId);
+    // `discardMemory`: an upsize discards the VM's memory anyway, so the provider may skip saving it
+    await (discardMemory ? this.boat.pause(sandboxId, { discardMemory: true }) : this.boat.pause(sandboxId));
     this.devinAuthCallbacks.clearSandbox(sandboxId);
     const now = new Date().toISOString();
     this.state.updateHubSandbox(sandboxId, (s) => {
@@ -7933,6 +7948,7 @@ export class HubServer {
     this.parkCacheMisses.delete(sandboxId);
     this.unparkedAt.delete(sandboxId);
     this.lastRelayRepairAt.delete(sandboxId);
+    this.failedUpsizes.delete(sandboxId);
 
     // Threads may have been bound while a teardown pull ran
     const current = this.state.getHubSandbox(sandboxId) ?? sb;
@@ -8059,6 +8075,16 @@ export class HubServer {
     }
     if (initial.size === targetSize) return { ok: false, skipped: "already-target-size" };
     if (!opts.force && initial.upsizedAt) return { ok: false, skipped: "already-upsized" };
+    const failed = this.upsizeHeldBack(sandboxId, targetSize);
+    if (!opts.force && failed) return { ok: false, skipped: "unsupported-resize", error: failed.reason };
+    // Asked before the pause: a resize the provider refuses must leave the VM running untouched
+    const resizable = await this.boat.canResize?.(sandboxId, targetSize);
+    if (resizable && !resizable.ok) {
+      const error = `Provider "${this.boat.name}" cannot resize sandbox ${sandboxId} to ${targetSize}: ${resizable.reason}`;
+      console.warn(`[hub] not upsizing ${sandboxId} (${initial.project}); it keeps running at ${initial.size}: ${error}`);
+      this.failedUpsizes.set(sandboxId, { targetSize, reason: error, retryAtMs: Number.POSITIVE_INFINITY });
+      return { ok: false, skipped: "unsupported-resize", error };
+    }
 
     // Capture before the stop rewrites live rows to their interrupted projection.
     const interruptedTopLevelThreadIds = this.interruptedTopLevelThreadIds(initial);
@@ -8071,8 +8097,11 @@ export class HubServer {
 
     try {
       const initialScaleReason = `Scaling VM from ${initial.size} to ${targetSize} (${opts.trigger})`;
-      if (initial.phase === "running") {
-        await this.sleepHubSandbox(sandboxId, { reason: initialScaleReason });
+      // `initial` is the live record: its phase changes once the pause lands
+      const pausedHere = initial.phase === "running";
+      if (pausedHere) {
+        // The resize discards the VM's memory anyway: no need to save it first
+        await this.sleepHubSandbox(sandboxId, { reason: initialScaleReason, discardMemory: true });
       }
       const slept = this.state.getHubSandbox(sandboxId);
       if (!slept) return { ok: false, skipped: "not-found" };
@@ -8106,10 +8135,12 @@ export class HubServer {
       });
 
       let woken: HubSandboxRecord;
+      let stopped = false;
       try {
         // Boat's `stop` returns while the VM is still stopping; resuming then fails with `sandbox_stopping`.
         // Waited for after the new size is recorded, so a wake arriving meanwhile resumes at the target size.
         await this.waitForSandboxStopped(sandboxId);
+        stopped = true;
         woken = await this.wakeHubSandbox(sandboxId);
       } catch (err) {
         // If Boat refuses the target size (e.g. shrink rejected or plan cap) or resume fails,
@@ -8122,57 +8153,36 @@ export class HubServer {
             s.upsizedBy = previousUpsizedBy;
           }
         });
+        this.failedUpsizes.set(sandboxId, {
+          targetSize,
+          reason: redactForLog(err),
+          retryAtMs: Date.now() + this.failedUpsizeRetryMs,
+        });
+        // This upsize paused a running VM: never leave it paused. Resume it at its previous size and
+        // continue its chats; the upsize itself still fails. A VM still stopping cannot resume yet.
+        if (pausedHere && stopped) {
+          await this.recoverFailedUpsize(sandboxId, err, {
+            previousSize,
+            targetSize,
+            trigger: opts.trigger,
+            upsizedAt,
+            threadIds: opts.autoContinue !== false ? interruptedTopLevelThreadIds : [],
+            continueThreadIds,
+          });
+        }
         throw err;
       }
-      const continuedThreadIds: string[] = [];
-      const continueErrors: Record<string, string> = {};
-      if (opts.autoContinue !== false && interruptedTopLevelThreadIds.length > 0) {
-        const bridge = await this.ensureBridgeOpen(woken, this.wakeBridgeTimeoutMs);
-        for (const threadId of interruptedTopLevelThreadIds) {
-          // Stopped by the person while the VM scaled (`cancelUpsizeContinue`)
-          if (!continueThreadIds.has(threadId)) continue;
-          const commandId = `cmd_upsize_continue_${sandboxId}_${threadId}_${upsizedAt}`;
-          const messageId = `msg_upsize_continue_${sandboxId}_${threadId}_${upsizedAt}`;
-          let sent = false;
-          const command = {
-            type: "message.dispatch",
-            commandId,
-            threadId,
-            messageId,
-            text:
-              `This chat's Boat VM was automatically scaled from ${previousSize} to ${targetSize} (${opts.trigger}). ` +
-              "The same sandbox disk, worktree, files, and chat history are intact. " +
-              "Please run `git status`, inspect what was in progress, and continue exactly where you left off.",
-            attachments: [],
-            deliveryIntent: "auto",
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "agent",
-            creationSource: "mcp",
-          };
-          this.upsizeContinuesInFlight.add(threadId);
-          try {
-            const exit = await bridge.callUnary("orchestration.dispatchCommand", command, 60_000);
-            if (exit._tag === "Success") {
-              continuedThreadIds.push(threadId);
-              sent = true;
-            } else {
-              const reason = formatRpcFailure(exit.cause);
-              continueErrors[threadId] = reason;
-              console.warn(`[hub] auto-continue dispatch failed for thread ${threadId} on ${sandboxId}: ${reason}`);
-            }
-          } catch (err) {
-            const reason = err instanceof Error ? err.message : String(err);
-            continueErrors[threadId] = reason;
-            console.warn(`[hub] auto-continue dispatch failed for thread ${threadId} on ${sandboxId}: ${reason}`);
-          } finally {
-            this.upsizeContinuesInFlight.delete(threadId);
-          }
-          continueThreadIds.delete(threadId);
-          // Refused: shown as the VM shows it (its run ended) right away. Sent: the VM's own row (its new
-          // run) follows, so the Hub sends none (it would briefly show the ended run)
-          if (!sent) this.broadcastServedRow(threadId);
-        }
-      }
+      this.failedUpsizes.delete(sandboxId);
+      const { continuedThreadIds, continueErrors } =
+        opts.autoContinue !== false && interruptedTopLevelThreadIds.length > 0
+          ? await this.continueChatsAfterUpsize(
+              woken,
+              interruptedTopLevelThreadIds,
+              continueThreadIds,
+              upsizedAt,
+              `This chat's Boat VM was automatically scaled from ${previousSize} to ${targetSize} (${opts.trigger}). `,
+            )
+          : { continuedThreadIds: [], continueErrors: {} };
 
       return {
         ok: true,
@@ -8191,6 +8201,113 @@ export class HubServer {
       // Not continued (the upsize failed or stopped early): the chats it showed preparing show their ended run again
       for (const threadId of continueThreadIds) this.broadcastServedRow(threadId);
     }
+  }
+
+  /** The refused or failed upsize of this VM to `targetSize` automatic upsizes still wait on; null if none. */
+  private upsizeHeldBack(sandboxId: string, targetSize: string): { reason: string } | null {
+    const failed = this.failedUpsizes.get(sandboxId);
+    return failed?.targetSize === targetSize && Date.now() < failed.retryAtMs ? failed : null;
+  }
+
+  /**
+   * A failed upsize's wake recorded a wake failure (and its cooldown) for a VM the Hub itself paused:
+   * drop it and wake the VM at the size it ran at, then continue the chats the pause interrupted.
+   */
+  private async recoverFailedUpsize(
+    sandboxId: string,
+    upsizeError: unknown,
+    ctx: {
+      previousSize: string;
+      targetSize: string;
+      trigger: string;
+      upsizedAt: string;
+      threadIds: string[];
+      continueThreadIds: Set<string>;
+    },
+  ): Promise<void> {
+    console.warn(
+      `[hub] upsize of ${sandboxId} to ${ctx.targetSize} failed; resuming it at ${ctx.previousSize}: ${redactForLog(upsizeError)}`,
+    );
+    this.state.updateHubSandbox(sandboxId, (s) => {
+      if (s.phase === "sleeping") s.wakeFailure = null;
+    });
+    let woken: HubSandboxRecord;
+    try {
+      woken = await this.wakeHubSandbox(sandboxId);
+    } catch (err) {
+      console.warn(`[hub] resuming ${sandboxId} at ${ctx.previousSize} after the failed upsize failed too: ${redactForLog(err)}`);
+      return;
+    }
+    if (ctx.threadIds.length === 0) return;
+    await this.continueChatsAfterUpsize(
+      woken,
+      ctx.threadIds,
+      ctx.continueThreadIds,
+      ctx.upsizedAt,
+      `This chat's Boat VM could not be scaled from ${ctx.previousSize} to ${ctx.targetSize} (${ctx.trigger}); ` +
+        `it was resumed at ${ctx.previousSize}. `,
+    ).catch((err) => {
+      console.warn(`[hub] auto-continue after the failed upsize of ${sandboxId} failed: ${redactForLog(err)}`);
+    });
+  }
+
+  /** Sends each chat the upsize interrupted (and still in `continueThreadIds`) a message to continue. */
+  private async continueChatsAfterUpsize(
+    woken: HubSandboxRecord,
+    threadIds: string[],
+    continueThreadIds: Set<string>,
+    upsizedAt: string,
+    lead: string,
+  ): Promise<{ continuedThreadIds: string[]; continueErrors: Record<string, string> }> {
+    const sandboxId = woken.sandboxId;
+    const continuedThreadIds: string[] = [];
+    const continueErrors: Record<string, string> = {};
+    const bridge = await this.ensureBridgeOpen(woken, this.wakeBridgeTimeoutMs);
+    for (const threadId of threadIds) {
+      // Stopped by the person while the VM scaled (`cancelUpsizeContinue`)
+      if (!continueThreadIds.has(threadId)) continue;
+      const commandId = `cmd_upsize_continue_${sandboxId}_${threadId}_${upsizedAt}`;
+      const messageId = `msg_upsize_continue_${sandboxId}_${threadId}_${upsizedAt}`;
+      let sent = false;
+      const command = {
+        type: "message.dispatch",
+        commandId,
+        threadId,
+        messageId,
+        text:
+          lead +
+          "The same sandbox disk, worktree, files, and chat history are intact. " +
+          "Please run `git status`, inspect what was in progress, and continue exactly where you left off.",
+        attachments: [],
+        deliveryIntent: "auto",
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "mcp",
+      };
+      this.upsizeContinuesInFlight.add(threadId);
+      try {
+        const exit = await bridge.callUnary("orchestration.dispatchCommand", command, 60_000);
+        if (exit._tag === "Success") {
+          continuedThreadIds.push(threadId);
+          sent = true;
+        } else {
+          const reason = formatRpcFailure(exit.cause);
+          continueErrors[threadId] = reason;
+          console.warn(`[hub] auto-continue dispatch failed for thread ${threadId} on ${sandboxId}: ${reason}`);
+        }
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        continueErrors[threadId] = reason;
+        console.warn(`[hub] auto-continue dispatch failed for thread ${threadId} on ${sandboxId}: ${reason}`);
+      } finally {
+        this.upsizeContinuesInFlight.delete(threadId);
+      }
+      continueThreadIds.delete(threadId);
+      // Refused: shown as the VM shows it (its run ended) right away. Sent: the VM's own row (its new
+      // run) follows, so the Hub sends none (it would briefly show the ended run)
+      if (!sent) this.broadcastServedRow(threadId);
+    }
+    return { continuedThreadIds, continueErrors };
   }
 
   /** Synchronous answer metadata for `/internal/watchdog`; the event itself is then handled async. */
@@ -8267,6 +8384,8 @@ export class HubServer {
         const upsize = resolveAutoUpsizeConfig(this.config, project);
         if (!upsize) break;
         if (sb.size === upsize.to || sb.upsizedAt) break;
+        // Refused or failed before: each try would pause the VM again
+        if (this.upsizeHeldBack(sb.sandboxId, upsize.to)) break;
         const reason = typeof payload.detail?.reason === "string" ? payload.detail.reason : "unknown";
         const trigger = `watchdog overloaded:${reason}`;
         console.log(

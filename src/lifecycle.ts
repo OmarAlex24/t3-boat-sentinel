@@ -1276,7 +1276,8 @@ export class LifecycleManager {
       await execOk("sync", 120);
       if (hasCapability(this.boat, "pause") && this.boat.pause) {
         beginStep("stop");
-        await abortable(this.boat.pause(tempId), signal);
+        // The snapshot is disk-only (below): no memory image to save, so stop rather than suspend
+        await abortable(this.boat.pause(tempId, { discardMemory: true }), signal);
         // `boat stop` transitions through `archiving` before reaching `stopped`; wait until snapshotable. Through
         // the REST API that covers the whole disk archive: 2m38s for t3code's deps, over 3 min on another try.
         await this.waitUntilStopped(tempId, 600_000, signal);
@@ -1286,7 +1287,8 @@ export class LifecycleManager {
       console.log(`[bake] saving immutable snapshot "${snapshotName}"...`);
       saving = true;
       beginStep("save");
-      await this.boat.saveSnapshot(tempId, snapshotName);
+      // Disk-only, so VMs restored from it can still be resized (InstaBox locks a memory snapshot's size)
+      await this.boat.saveSnapshot(tempId, snapshotName, { diskOnly: true });
       endStep("done");
 
       const t3Version = parsed.t3Version ?? "unknown";
