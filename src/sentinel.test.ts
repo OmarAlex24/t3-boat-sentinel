@@ -16313,6 +16313,7 @@ describe("repo sync to remote (fresh chat VMs)", () => {
     const originHead = git(origin, "rev-parse", "main");
     // What env-t3-boat-sentinel held on 2026-12-03: a lockfile and half the deps, no .git
     const workdir = join(root, "vm", "my-app");
+    const { bootCmd } = buildAutoProjectConfig({ repo: "example/project", workdir }).project;
     mkdirSync(join(workdir, "node_modules", "typescript", "bin"), { recursive: true });
     writeFileSync(join(workdir, "bun.lock"), "lock-rewritten-by-install\n");
     const vmHome = join(root, "vm-home");
@@ -16336,7 +16337,7 @@ describe("repo sync to remote (fresh chat VMs)", () => {
       environmentId: "env",
       label: "Boat",
       projectName: "my-app",
-      project: { snapshot: "env-my-app", repo: origin, workdir },
+      project: { snapshot: "env-my-app", repo: origin, workdir, bootCmd },
       watchdogSecret: "w",
       llmToken: null,
       mintToken: false,
@@ -16349,6 +16350,7 @@ describe("repo sync to remote (fresh chat VMs)", () => {
     expect(res.repoSync).toEqual({ status: "skipped", reason: "not-a-repository" });
     expect(res.gitCheckout).toEqual({ status: "unverified", reason: "recovery-clone-unverified" });
     expect(reportedCheckout).toEqual(res.gitCheckout);
+    expect(boat.execScripts).not.toContain(bootCmd!);
     expect(git(workdir, "rev-parse", "--show-toplevel")).toBe(workdir);
     expect(git(workdir, "rev-parse", "HEAD")).toBe(originHead);
     expect(git(workdir, "remote", "get-url", "origin")).toBe(origin);

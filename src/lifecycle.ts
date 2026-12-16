@@ -67,7 +67,7 @@ import {
   type SyncDiff,
   type SyncedFilesManifest,
 } from "./sync-dirs.ts";
-import type { SlotRecord, StateStore } from "./state.ts";
+import { projectBakeCommand, type SlotRecord, type StateStore } from "./state.ts";
 import { T3ReleaseResolver, compareT3Versions, normalizeT3Version, sameT3Version } from "./t3-release.ts";
 import { ensureT3Project, launchT3Thread, type LaunchThreadOptions } from "./t3rpc.ts";
 import { templateVcsRefs } from "./vcs-refs.ts";
@@ -444,7 +444,7 @@ export class LifecycleManager {
         coldBakeBoot = true;
         effectiveProject = {
           ...project,
-          bootCmd: project.bootCmd ? `${project.bakeCmd}\n${project.bootCmd}` : project.bakeCmd,
+          bootCmd: projectBakeCommand(project, project.bakeCmd, true),
         };
       }
 
@@ -1222,7 +1222,7 @@ export class LifecycleManager {
         let bakeFailed = false;
         try {
           console.log(`[bake] running bakeCmd for ${target}...`);
-          await execOk(project.bakeCmd, BAKE_CMD_TIMEOUT_SECS);
+          await execOk(projectBakeCommand(project, project.bakeCmd), BAKE_CMD_TIMEOUT_SECS);
         } catch (err) {
           bakeFailed = true;
           bakeFailure = gitSetupError(err, bakeGitProfile);
@@ -1807,7 +1807,8 @@ export class LifecycleManager {
 
     await waitForBeforeBoot();
 
-    if (project?.bootCmd && !(repoSync?.status === "synced" && isRedundantAutoGitFetchBootCmd(project.bootCmd, project.workdir))) {
+    const fetched = repoSync?.status === "synced" || gitCheckout?.reason === "recovery-clone-unverified";
+    if (project?.bootCmd && !(fetched && isRedundantAutoGitFetchBootCmd(project.bootCmd, project.workdir))) {
       const coldBakeBoot = opts.coldBakeBoot === true;
       const bootTimeoutSecs = coldBakeBoot ? BAKE_CMD_TIMEOUT_SECS : BOOT_CMD_TIMEOUT_SECS;
       await this.boat.execOk(sandboxId, project.bootCmd, bootTimeoutSecs).catch(err => {

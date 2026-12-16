@@ -246,6 +246,7 @@ import {
 import { PROJECT_CLONE_DETAIL_MAX, bakeProgress, type BakeStep } from "./bake-progress.ts";
 import {
   buildAutoProjectConfig,
+  projectBakeCommand,
   countsTowardHubLimit,
   type HubExpiredThreadRecord,
   type HubHeldTurnsRecord,
@@ -7532,7 +7533,7 @@ export class HubServer {
           fallbackCloning = true;
           effectiveProject = {
             ...effectiveProject,
-            bootCmd: project.bootCmd ? `${project.bakeCmd}\n${project.bootCmd}` : project.bakeCmd,
+            bootCmd: projectBakeCommand(project, project.bakeCmd, true),
           };
         } else {
           throw new Error(`Golden snapshot "${project.snapshot}" does not exist yet. Run \`sentinel bake ${projectKey}\` first.`);
@@ -7542,7 +7543,7 @@ export class HubServer {
       fallbackCloning = true;
       effectiveProject = {
         ...effectiveProject,
-        bootCmd: project.bootCmd ? `${project.bakeCmd}\n${project.bootCmd}` : project.bakeCmd,
+        bootCmd: projectBakeCommand(project, project.bakeCmd, true),
       };
     }
 
