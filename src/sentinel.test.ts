@@ -15316,7 +15316,9 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       for (const tag of noVmTags) {
         if (t3Contracts?.isStream(tag)) continue;
         const frame = await a.call(tag, {});
-        expect(frame!.exit!.cause[0]._tag).toBe("Die");
+        // Peer links answer with their own typed errors (no VM holds the link, or none is running to make one)
+        expect(frame!.exit!.cause[0]._tag).toBe(tag.startsWith("peerLinks.") ? "Fail" : "Die");
+        if (t3Contracts && tag.startsWith("peerLinks.")) expect(t3Contracts.decodeExit(tag, frame!.exit)).toEqual({ ok: true });
       }
       // An interrupted stream ends with an Interrupt cause
       client.request("int-1", "subscribeServerConfig", {});

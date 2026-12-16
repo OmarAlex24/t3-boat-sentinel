@@ -62,6 +62,15 @@ import {
 import { HubMcpOAuthHandler } from "./hub-mcp-oauth.ts";
 import { HubMcpGateway } from "./hub-mcp-gateway.ts";
 import { HubProjectsWorkspace, applyProjectOverrideToShell, effectiveProjectConfig } from "./hub-projects.ts";
+import { HubHandoffManager } from "./hub-handoff.ts";
+import {
+  HubPeerLinks,
+  PEER_HANDOFF_UPLOAD_MAX_BYTES,
+  declaredBodyTooLarge,
+  isPeerScopedPath,
+  privatePeerRoute,
+  readBoundedBody,
+} from "./hub-peer-links.ts";
 import { isChildThreadRow, isLiveThreadRow, parkBlocker, vmCloseBlocker } from "./hub-park-guard.ts";
 import { VmHealthMonitor, parseRunawayKilledDetail, type VmHealthSandbox } from "./hub-vm-health.ts";
 import { DEFAULT_AUTO_KILL_RUNAWAY } from "./watchdog-runaway.ts";
@@ -435,7 +444,6 @@ const THREAD_ROUTED_METHODS = new Set([
   "orchestration.getWorktreeThreadIds",
   "orchestration.getWorkflowScript",
   "orchestration.getNativeChildWork",
-  "threads.moveWorkspace",
 ]);
 
 const WORKSPACE_ROUTED_PREFIXES = ["vcs.", "git.", "projects.", "review.", "workspace."];
@@ -1459,6 +1467,8 @@ export class HubServer {
   private readonly boat: SandboxProvider;
   private readonly findSharedProjectTemplate?: SharedProjectTemplateLookup;
   private readonly projectsWorkspace: HubProjectsWorkspace;
+  private readonly peerLinks: HubPeerLinks;
+  private readonly handoffs: HubHandoffManager;
   private readonly terminals: HubTerminalManager;
   private readonly mcpGateway: HubMcpGateway;
   private readonly mcp: HubMcpHandler;
@@ -1572,6 +1582,69 @@ export class HubServer {
       resolveSandboxForThread: (threadId) => this.resolveSandboxForThread(threadId),
       ensureBridgeOpen: (sandbox) => this.ensureBridgeOpen(sandbox),
       bridgeForSandbox: (sandboxId) => this.bridges.get(sandboxId),
+      sendExit: (socket, requestId, exit) => sendRpcFrame(socket, { _tag: "Exit", requestId, exit }),
+      sendExitSuccess: (socket, requestId, value) => sendRpcExitSuccess(socket, requestId, value),
+      sendExitFail: (socket, requestId, error) => sendRpcExitFail(socket, requestId, error),
+    });
+    this.peerLinks = new HubPeerLinks({
+      state,
+      getSandbox: (sandboxId) => this.state.getHubSandbox(sandboxId),
+      threadToSandbox: (threadId) => this.threadToSandbox.get(threadId),
+      openBridges: () => this.openPeerBridges(),
+      wakeSandbox: wakeSandboxForRpc,
+      ensureBridgeOpen: (sandbox) => this.ensureBridgeOpen(sandbox),
+      isDestroying: (sandboxId) => this.destroyingSandboxes.has(sandboxId),
+      sandboxLabel: (sandboxId) => {
+        const sb = this.state.getHubSandbox(sandboxId);
+        const title = sb?.threadIds.map((tid) => this.threadShells.get(tid)?.title).find((t) => typeof t === "string" && t);
+        return typeof title === "string" ? title : (sb?.project ?? sandboxId);
+      },
+      lastActiveSandbox: (clientId) => this.lastActiveSandboxByClient.get(clientId),
+      clientPermissions: (clientId) => this.clientPermissions(clientId),
+      forwardToThreadVm: (socket, requestId, tag, payload, headers, threadId) =>
+        this.forwardToThreadVm(socket as ServerWebSocket<HubWsData>, requestId, tag, payload, headers, threadId),
+      sendExit: (socket, requestId, exit) => sendRpcFrame(socket, { _tag: "Exit", requestId, exit }),
+      sendExitSuccess: (socket, requestId, value) => sendRpcExitSuccess(socket, requestId, value),
+      sendExitFail: (socket, requestId, error) => sendRpcExitFail(socket, requestId, error),
+    });
+    this.handoffs = new HubHandoffManager({
+      state,
+      peerLinks: this.peerLinks,
+      threadToSandbox: (threadId) => this.threadToSandbox.get(threadId),
+      getThreadShell: (threadId) => this.threadShells.get(threadId),
+      getSandbox: (sandboxId) => this.state.getHubSandbox(sandboxId),
+      isPendingThread: (threadId) => this.pendingThreads.has(threadId),
+      expiredThreadDetail: (threadId) => {
+        const expired = this.expiredThread(threadId);
+        return expired ? expiredNoticeFor(expired, this.parkedTtlMs) : undefined;
+      },
+      isDestroying: (sandboxId) => this.destroyingSandboxes.has(sandboxId),
+      inFlightSleep: (sandboxId) => this.inFlightSleeps.has(sandboxId),
+      openBridge: (sandboxId) => this.openPeerBridges().find((b) => b.sandbox.sandboxId === sandboxId)?.bridge,
+      wakeSandbox: wakeSandboxForRpc,
+      ensureBridgeOpen: (sandbox) => this.ensureBridgeOpen(sandbox),
+      clientPermissions: (clientId) => this.clientPermissions(clientId),
+      project: (hubProjectId) => {
+        const key = this.projectKeyFromHubId(hubProjectId);
+        const project = key ? this.state.getAllProjects(this.config)[key] : undefined;
+        if (!key || !project || this.state.getHub()?.removedProjects?.[key]) return null;
+        const effective = effectiveProjectConfig(project, this.state.getHub()?.projectOverrides?.[key]);
+        return { title: effective.title ?? key, workdir: effective.workdir, ...(effective.repo ? { repo: effective.repo } : {}) };
+      },
+      execOnSandbox: (sandboxId, script, timeoutSecs) => this.boat.exec(sandboxId, script, timeoutSecs),
+      setProjectAlias: (sandboxId, vmProjectId, hubProjectId) => {
+        const alias = (sb: HubSandboxRecord) => {
+          sb.projectIdAliases = { ...(sb.projectIdAliases ?? {}), [vmProjectId]: hubProjectId };
+        };
+        this.state.updateHubSandbox(sandboxId, alias);
+        const bridged = this.bridges.get(sandboxId)?.sandbox;
+        if (bridged && bridged !== this.state.getHubSandbox(sandboxId)) alias(bridged);
+      },
+      rewriteToVm: (value, sandbox) => rewriteSandboxProjectIds(value, sandbox, "to-vm"),
+      rewriteToHub: (value, sandbox) => rewriteSandboxProjectIds(value, sandbox, "to-hub"),
+      parkedRpcDetail: PARKED_RPC_DETAIL,
+      sleepingRpcDetail: SLEEPING_RPC_DETAIL,
+      threadGoneRpcDetail: THREAD_VM_GONE_DETAIL,
       sendExit: (socket, requestId, exit) => sendRpcFrame(socket, { _tag: "Exit", requestId, exit }),
       sendExitSuccess: (socket, requestId, value) => sendRpcExitSuccess(socket, requestId, value),
       sendExitFail: (socket, requestId, error) => sendRpcExitFail(socket, requestId, error),
@@ -2559,7 +2632,10 @@ export class HubServer {
       peerLinkPairingCodes: true,
     };
     delete caps.accessTokenRenewal;
-    // Strip capabilities harvested from VM templates that the Hub HTTP layer does not serve directly
+    // Strip capabilities harvested from VM templates that the Hub HTTP layer does not serve directly.
+    // The link ones are read from a link's destination: another environment would call the Hub's
+    // `/api/links/thread/*` and `/api/peer-link/client-pairing`, which only a chat VM serves (the RPCs
+    // `peerLinks.subscribeThread`/`pairClient`/`pairLink` are this Hub as a link's source).
     delete caps.linkThreadStream;
     delete caps.linkClientPairing;
     delete caps.linkPairingForLink;
@@ -3135,6 +3211,10 @@ export class HubServer {
 
     // 7. Attachment upload route (staged locally if pre-spawn, else proxied to owning VM)
     if (req.method === "POST" && path.startsWith(ATTACHMENT_UPLOAD_ROUTE_PREFIX)) {
+      // A handoff's signed Git bundle is the largest upload (50 MiB); nothing larger is buffered or relayed
+      const route = privatePeerRoute(req.method, path);
+      if (!route.ok) return withCors(new Response("Not Found", { status: route.status }));
+      if (declaredBodyTooLarge(req, route.maxBodyBytes)) return withCors(new Response("Payload Too Large", { status: 413 }));
       const uploadToken = path.slice(ATTACHMENT_UPLOAD_ROUTE_PREFIX.length);
       const stagedId = this.stagedUploadTokens.get(uploadToken);
       if (stagedId) return withCors(await this.receiveStagedUpload(req, uploadToken, stagedId));
@@ -3245,6 +3325,12 @@ export class HubServer {
         return withCors(Response.json({ error: "thread_starting" }, { status: 503 }));
       }
     }
+    if (isPeerScopedPath(path)) {
+      // The peer routes the Hub serves are answered above; linked-thread reads and client pairing are
+      // capabilities it does not advertise, and never go to an arbitrary chat VM
+      const route = privatePeerRoute(req.method, path);
+      return withCors(Response.json({ error: "not_found" }, { status: route.ok ? 404 : route.status }));
+    }
     const fallback = this.anyRunningSandbox();
     if (fallback) {
       return this.proxyHttpToSandbox(fallback, req, url, false);
@@ -3271,6 +3357,7 @@ export class HubServer {
     this.mcpGateway.handleClientClose(ws);
     this.terminals.handleClientClose(ws);
     this.abortAllSearchScans(ws);
+    this.peerLinks.handleClientClose(ws);
     ws.data.upstreamRequests.clear();
     ws.data.localStreams.clear();
   }
@@ -3363,6 +3450,7 @@ export class HubServer {
       this.removeWorktreeSetupSub(ws, reqKey);
       this.closeFanoutStream(ws, reqKey);
       this.closeDiscoveredServersStream(ws, reqKey);
+      this.peerLinks.handleInterrupt(ws, reqKey);
       const searchScanAborted = this.abortSearchScan(ws, reqKey);
       const ref = ws.data.upstreamRequests.get(reqKey);
       if (ref) {
@@ -3392,6 +3480,14 @@ export class HubServer {
     if (this.terminals.handleRequest(ws, reqId, tag, payload)) return;
     if (this.mcpGateway.handlesTag(tag)) {
       await this.mcpGateway.handleRequest(ws, reqId, tag, payload);
+      return;
+    }
+    if (this.peerLinks.handlesTag(tag)) {
+      await this.peerLinks.handleRequest(ws, reqId, tag, payload, headers);
+      return;
+    }
+    if (this.handoffs.handlesTag(tag)) {
+      await this.handoffs.handleRequest(ws, reqId, tag, payload, headers);
       return;
     }
 
@@ -3489,7 +3585,7 @@ export class HubServer {
       return;
     }
     if (tag === "worktreeSetup.cancel") {
-      sendRpcExitSuccess(ws, reqId, { cancelled: false });
+      this.cancelWorktreeSetup(ws, reqId, payload, headers);
       return;
     }
     if (tag === "subscribeProjectClones") {
@@ -3824,11 +3920,6 @@ export class HubServer {
         });
         return;
       }
-    }
-    if (tag === "peerLinks.list" || tag === "peerLinks.names") {
-      // No VM: no linked environments to list
-      sendRpcExitSuccess(ws, reqId, { links: [] });
-      return;
     }
     sendRpcExitFailure(ws, reqId, `No active Boat sandbox to handle ${tag}; start a thread first.`);
   }
@@ -4723,6 +4814,38 @@ export class HubServer {
     return sequence;
   }
 
+  /**
+   * `worktreeSetup.cancel`: a chat whose VM is still being placed or booted stops here, kept as a
+   * failed chat ("Worktree setup cancelled.", as T3 shows it); a VM it gets is destroyed once it exists,
+   * and nothing shared (a wake, a project bake) is aborted. Once the chat is on its VM, that VM decides.
+   */
+  private cancelWorktreeSetup(ws: ServerWebSocket<HubWsData>, reqId: string | number, payload: unknown, headers: unknown): void {
+    const threadId = extractThreadId(payload);
+    const pending = threadId ? this.pendingThreads.get(threadId) : undefined;
+    if (threadId && pending) {
+      if (pending.record.phase !== "booting" || pending.cancelled) {
+        sendRpcExitSuccess(ws, reqId, { cancelled: false });
+        return;
+      }
+      const message = "Worktree setup cancelled.";
+      pending.cancelled = true;
+      if (pending.record.driver === "mcp") this.mcp.cancelPendingLaunchFromHub(threadId, "worktreeSetup.cancel");
+      this.markWorktreeSetupFailed(threadId, message, "cancelled");
+      // A VM still being created is left to the launch, which destroys it once it exists
+      const sandboxId = this.inFlightSpawns.has(threadId) ? undefined : this.threadToSandbox.get(threadId);
+      this.failPendingLaunch(pending, message, sandboxId ? (this.state.getHubSandbox(sandboxId) ?? null) : null);
+      sendRpcExitSuccess(ws, reqId, { cancelled: true });
+      return;
+    }
+    const sandboxId = threadId ? this.threadToSandbox.get(threadId) : undefined;
+    const bridge = sandboxId ? this.openPeerBridges().find((b) => b.sandbox.sandboxId === sandboxId)?.bridge : undefined;
+    if (bridge) {
+      bridge.forwardToClient(ws, reqId, "worktreeSetup.cancel", payload, headers);
+      return;
+    }
+    sendRpcExitSuccess(ws, reqId, { cancelled: false });
+  }
+
   private async discardCancelledLaunch(sb: HubSandboxRecord, threadId: string): Promise<void> {
     console.log(`[hub] destroying ${sb.sandboxId}: chat ${threadId} was closed while its VM booted`);
     await this.destroyHubSandbox(sb.sandboxId, "chat-closed-while-booting").catch((err) => {
@@ -4761,13 +4884,13 @@ export class HubServer {
     }
   }
 
-  private markWorktreeSetupFailed(threadId: string, message: string): void {
+  private markWorktreeSetupFailed(threadId: string, message: string, phase: "failed" | "cancelled" = "failed"): void {
     const snap = this.worktreeSetupSnapshots.get(threadId);
-    if (!snap || snap.phase === "failed") return;
+    if (!snap || snap.phase === "failed" || snap.phase === "cancelled") return;
     const now = new Date().toISOString();
     this.publishWorktreeSetup(threadId, {
       ...snap,
-      phase: "failed",
+      phase,
       endedAt: now,
       error: message.slice(0, 1000),
       stages: snap.stages.map((stage) =>
@@ -6994,7 +7117,8 @@ export class HubServer {
       bridge.forwardToClient(ws, reqId, tag, forwardedPayload, headers);
     } catch (err) {
       // Waking or reaching the VM failed: transient, so untyped, and still never another VM
-      sendRpcExitFailure(ws, reqId, err instanceof Error ? err.message : String(err));
+      if (tag === "peerLinks.answerRequest") sendRpcExitFail(ws, reqId, { _tag: "PeerLinkRequestError", reason: "load_failed" });
+      else sendRpcExitFailure(ws, reqId, err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -7116,7 +7240,8 @@ export class HubServer {
     if (contentLength !== null && Number(contentLength) !== entry.sizeBytes) {
       return new Response("Content-Length must match the upload size.", { status: 400 });
     }
-    const bytes = new Uint8Array(await req.arrayBuffer());
+    const bytes = await readBoundedBody(req, Math.min(entry.sizeBytes, PEER_HANDOFF_UPLOAD_MAX_BYTES));
+    if (!bytes) return new Response("Payload Too Large", { status: 413 });
     if (bytes.byteLength !== entry.sizeBytes) {
       return new Response(`Body was ${bytes.byteLength} bytes, expected ${entry.sizeBytes}.`, { status: 400 });
     }
@@ -8494,7 +8619,12 @@ export class HubServer {
 
     // Threads may have been bound while a teardown pull ran
     const current = this.state.getHubSandbox(sandboxId) ?? sb;
-    const threadIds = [...current.threadIds];
+    // A chat kept as a failed placeholder (its setup cancelled while this VM booted) stays in the sidebar
+    const keptFailed = (tid: string) => this.pendingThreads.get(tid)?.record.phase === "failed";
+    for (const tid of current.threadIds) {
+      if (keptFailed(tid) && this.threadToSandbox.get(tid) === sandboxId) this.threadToSandbox.delete(tid);
+    }
+    const threadIds = current.threadIds.filter((tid) => !keptFailed(tid));
     const worktreePaths = [...current.worktreePaths];
     const klavAgent = current.klavAgentName ?? null;
 
@@ -9812,6 +9942,23 @@ export class HubServer {
   }
 
   /** Open running bridges, with the newest/target T3 first: it is the authoritative settings writer. */
+  /** Running VMs whose bridge is open now, by sandbox id; never one sleeping, going to sleep or being destroyed. */
+  private openPeerBridges(): Array<{ sandbox: HubSandboxRecord; bridge: HubVmBridge }> {
+    const open: Array<{ sandbox: HubSandboxRecord; bridge: HubVmBridge }> = [];
+    for (const sandbox of this.state.listHubSandboxes()) {
+      if (sandbox.phase !== "running" || this.destroyingSandboxes.has(sandbox.sandboxId) || this.inFlightSleeps.has(sandbox.sandboxId)) continue;
+      const bridge = this.bridges.get(sandbox.sandboxId);
+      if (bridge?.isOpen()) open.push({ sandbox, bridge });
+    }
+    return open.sort((a, b) => a.sandbox.sandboxId.localeCompare(b.sandbox.sandboxId));
+  }
+
+  /** What this device may do: the access a scoped (MCP/peer) credential was granted, else full access. */
+  private clientPermissions(clientId: string): readonly string[] {
+    const record = this.state.getHub()?.clients.find((c) => c.id === clientId);
+    return record?.access ? mcpClientScopes(record.access) : DEFAULT_T3_PERMISSIONS;
+  }
+
   private openRunningBridges(): HubVmBridge[] {
     const target = normalizeT3Version(this.config.t3.version);
     return this.state
