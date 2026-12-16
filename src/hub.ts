@@ -52,12 +52,14 @@ import {
   DEFAULT_DISPATCH_TIMEOUT_MS,
   HubMcpHandler,
   formatRpcFailure,
+  type HubAsleepRecordResult,
   type HubDelegatedFrom,
   type HubExternalPendingLaunchCompletion,
   type HubExternalPendingLaunchInput,
   type HubExternalPendingLaunchUpdate,
   type HubParkRequest,
   type HubSandboxPhase,
+  type HubSleepingClosePolicy,
 } from "./hub-mcp.ts";
 import { HubMcpOAuthHandler } from "./hub-mcp-oauth.ts";
 import { HubMcpGateway } from "./hub-mcp-gateway.ts";
@@ -1735,6 +1737,9 @@ export class HubServer {
         destroySandbox: (sandboxId, reason) => this.destroyHubSandbox(sandboxId, reason),
         sleepSandbox: (sandboxId, reason) => this.sleepHubSandbox(sandboxId, reason ? { reason } : {}),
         parkSandbox: (sandboxId, request) => this.parkHubSandbox(sandboxId, request),
+        recordSleepingThreadCommand: (threadId, command) =>
+          this.recordThreadCommandWhileAsleep(String(command.type ?? ""), command, threadId),
+        sleepingClosePolicy: (sandboxId) => this.sleepingClosePolicy(sandboxId),
         getUpsizeProgress: (sandboxId) => this.upsizeProgress.get(sandboxId),
         getExpiredUsage: () => this.expiredUsage(),
         getUsageStatus: (sb) => this.usageStatus(sb),
@@ -5701,24 +5706,50 @@ export class HubServer {
     payload: Record<string, unknown>,
     threadId: string,
   ): Promise<boolean> {
+    const recorded = await this.recordThreadCommandWhileAsleep(cmdType, payload, threadId, (sequence) =>
+      sendRpcExitSuccess(ws, reqId, { sequence }),
+    );
+    if (recorded.status !== "recorded") return false;
+    if (recorded.repeated) return true;
+    // Answered already: a failing park or delete is logged, never sent as the command's failure
+    await this.closeSleepingSandboxIfDone(recorded.sandboxId, `${cmdType} of ${threadId} while asleep`).catch((err) => {
+      console.warn(`[hub] could not apply the close policy to ${recorded.sandboxId}: ${redactForLog(err)}`);
+    });
+    return true;
+  }
+
+  /**
+   * The part of `recordCommandWhileAsleep` the T3 app and MCP `t3_thread_organize` share: records the
+   * command for a chat whose VM is asleep, or says why not (not asleep, or T3 might refuse it; nothing
+   * changed). `answer` gets the command's sequence once the Hub's row changed, before the chat's open
+   * views are pushed. The close policy is left to the caller.
+   */
+  private async recordThreadCommandWhileAsleep(
+    cmdType: string,
+    payload: Record<string, unknown>,
+    threadId: string,
+    answer: (sequence: number) => void = () => {},
+  ): Promise<HubAsleepRecordResult> {
     const asleep = () => this.parkedSandboxForThread(threadId) ?? this.idleSleepingSandboxForThread(threadId);
     let sb = asleep();
-    if (!sb) return false;
+    if (!sb) return { status: "not-asleep" };
     const inFlightSleep = this.inFlightSleeps.get(sb.sandboxId);
     if (inFlightSleep) {
       // Still going to sleep: its last rows and cached history land first
       await inFlightSleep.catch(() => {});
       sb = asleep();
-      if (!sb || this.inFlightSleeps.has(sb.sandboxId)) return false;
+      if (!sb || this.inFlightSleeps.has(sb.sandboxId)) return { status: "not-asleep" };
     }
     if (cmdType === "thread.archive" && archivedWhileAsleep(sb, threadId)) {
       // The same archive sent again (a resent request): already recorded, never worth a wake
-      sendRpcExitSuccess(ws, reqId, { sequence: this.state.ensureHub().sequence });
-      return true;
+      const sequence = this.state.ensureHub().sequence;
+      answer(sequence);
+      return { status: "recorded", sandboxId: sb.sandboxId, sequence, repeated: true };
     }
-    if (this.heldTurns.has(threadId)) return false;
+    if (this.heldTurns.has(threadId)) return { status: "refused", sandboxId: sb.sandboxId, reason: "a message to the chat waits for its VM" };
     const row = this.threadShells.get(threadId);
-    if (asleepRecordRefusal(row, payload, { threadGroupsEnabled: this.threadGroupsEnabled() }) !== null) return false;
+    const refusal = asleepRecordRefusal(row, payload, { threadGroupsEnabled: this.threadGroupsEnabled() });
+    if (refusal !== null) return { status: "refused", sandboxId: sb.sandboxId, reason: refusal };
 
     const now = new Date().toISOString();
     // A settle carries the time the user settled, not the time its VM wakes
@@ -5744,7 +5775,7 @@ export class HubServer {
     }
     const sequence = this.state.nextHubSequence();
     this.broadcastShellItem({ kind: "thread.updated", sequence, location: applied.location, thread: this.servedShellRow(threadId, applied.row) });
-    sendRpcExitSuccess(ws, reqId, { sequence });
+    answer(sequence);
     const count = updated?.queuedCommands?.length ?? entries.length;
     const verb = cmdType === "thread.archive" ? "archived" : cmdType === "thread.group.set" ? ((payload.group ?? null) === null ? "ungrouped" : "grouped") : "settled";
     console.log(`[hub] chat ${threadId} ${verb} while ${sb.sandboxId} sleeps: recorded without waking (${count} command${count === 1 ? "" : "s"} queued)`);
@@ -5752,11 +5783,7 @@ export class HubServer {
       const view = this.sleepingThreadView(threadId, sb.sandboxId);
       if (view) this.pushLocalThreadSnapshot(threadId, view, !this.readProjectionCache(threadId));
     }
-    // Answered already: a failing park or delete is logged, never sent as the command's failure
-    await this.closeSleepingSandboxIfDone(sb.sandboxId, `${cmdType} of ${threadId} while asleep`).catch((err) => {
-      console.warn(`[hub] could not apply the close policy to ${sb.sandboxId}: ${redactForLog(err)}`);
-    });
-    return true;
+    return { status: "recorded", sandboxId: sb.sandboxId, sequence, repeated: false };
   }
 
   /** The chat's cached history (served while its VM sleeps) shows the recorded command too. */
@@ -5781,15 +5808,13 @@ export class HubServer {
    * (an unarchive in between wakes it and keeps it), and its queued commands go with it.
    */
   private async closeSleepingSandboxIfDone(sandboxId: string, trigger: string): Promise<void> {
-    const sb = this.state.getHubSandbox(sandboxId);
-    if (!sb || sb.phase !== "sleeping" || this.inFlightWakes.has(sandboxId) || this.destroyingSandboxes.has(sandboxId)) return;
-    const rows = sb.threadIds.map((tid) => this.threadShells.get(tid)).filter((row): row is Record<string, unknown> => !!row);
-    if (vmCloseBlocker(rows, { settledIsClosed: this.config.boat.deleteWhen === "archived-or-settled" })) return;
-    if (this.parksSettledChats() && this.openTopLevelThreads(sb).length > 0) {
-      if (!sb.parkedAt) await this.parkHubSandbox(sandboxId, { trigger });
+    const policy = this.sleepingClosePolicy(sandboxId);
+    if (policy.action === "unavailable" || policy.action === "keep") return;
+    if (policy.action === "park") {
+      if (!this.state.getHubSandbox(sandboxId)?.parkedAt) await this.parkHubSandbox(sandboxId, { trigger });
       return;
     }
-    if (this.config.boat.archiveAction === "stop") {
+    if (policy.action === "stop") {
       console.log(`[hub] every chat on ${sandboxId} is closed while it sleeps; it stays stopped (archiveAction: stop)`);
       return;
     }
@@ -5809,14 +5834,26 @@ export class HubServer {
   /** The grace is over: deleted only if it still sleeps and every chat on it is still done. */
   private async deleteClosedSleepingSandbox(sandboxId: string): Promise<void> {
     const sb = this.state.getHubSandbox(sandboxId);
-    if (!sb || sb.phase !== "sleeping" || this.inFlightWakes.has(sandboxId) || this.destroyingSandboxes.has(sandboxId)) return;
-    const rows = sb.threadIds.map((tid) => this.threadShells.get(tid)).filter((row): row is Record<string, unknown> => !!row);
-    if (vmCloseBlocker(rows, { settledIsClosed: this.config.boat.deleteWhen === "archived-or-settled" })) return;
-    if (this.parksSettledChats() && this.openTopLevelThreads(sb).length > 0) return;
-    if (this.config.boat.archiveAction === "stop") return;
+    if (!sb || this.sleepingClosePolicy(sandboxId).action !== "delete") return;
     const dropped = sb.queuedCommands?.length ?? 0;
     console.log(`[hub] deleting closed sleeping sandbox ${sandboxId} (${sb.project}) without waking it; ${dropped} queued command(s) dropped`);
     await this.destroyHubSandbox(sandboxId, "chat-closed-while-asleep");
+  }
+
+  /**
+   * What the close policy does now with a sleeping VM whose chat was closed, as the watchdog's
+   * `all-archived` would: nothing while it is not asleep (waking, being deleted) or a chat on it is
+   * still open or running; else park it when its open chats are settled and kept (`settleAction:
+   * park`), keep it stopped (`archiveAction: stop`), or delete it.
+   */
+  private sleepingClosePolicy(sandboxId: string): HubSleepingClosePolicy {
+    const sb = this.state.getHubSandbox(sandboxId);
+    if (!sb || sb.phase !== "sleeping" || this.inFlightWakes.has(sandboxId) || this.destroyingSandboxes.has(sandboxId)) return { action: "unavailable" };
+    const rows = sb.threadIds.map((tid) => this.threadShells.get(tid)).filter((row): row is Record<string, unknown> => !!row);
+    const blocker = vmCloseBlocker(rows, { settledIsClosed: this.config.boat.deleteWhen === "archived-or-settled" });
+    if (blocker) return { action: "keep", blocker };
+    if (this.parksSettledChats() && this.openTopLevelThreads(sb).length > 0) return { action: "park" };
+    return { action: this.config.boat.archiveAction === "stop" ? "stop" : "delete" };
   }
 
   private clearAsleepDelete(sandboxId: string): void {
@@ -8612,6 +8649,7 @@ export class HubServer {
     this.replayedSettings.delete(sandboxId);
     this.wakeStatus.delete(sandboxId);
     this.clearPauseRetry(sandboxId);
+    this.clearAsleepDelete(sandboxId);
     this.parkCacheMisses.delete(sandboxId);
     this.unparkedAt.delete(sandboxId);
     this.lastRelayRepairAt.delete(sandboxId);
