@@ -49,6 +49,8 @@ shm_dir="${T3_SENTINEL_SHM_DIR:-/dev/shm}"
 tmpfs_auth_root="$shm_dir/.t3-sentinel-auth"
 userdata_dir="$HOME/.t3/userdata"
 units="$HOME/.config/systemd/user"
+# InstaBox's temp dir on the persistent data disk (its /tmp is a 2 GiB tmpfs); tests isolate it.
+data_tmp_dir="${T3_SENTINEL_DATA_TMP_DIR:-/data/tmp}"
 # t3code.service appends stdout to userdata/logs/boot-service.log; systemd fails (209/STDOUT) if the dir is missing
 mkdir -p "$sentinel_dir" "$units" "$userdata_dir/logs"
 chmod 700 "$sentinel_dir"
@@ -174,6 +176,7 @@ sup_running() {
 
 # write_supervisor <name> <log file> <command...>: a restart loop that exports BASH_ENV
 # (or explicitly unsets it) and sources the klav env (like the systemd drop-in) before each start.
+# Without a TMPDIR of its own, the child gets the data-disk temp dir when the host has one (InstaBox).
 # Restart = kill the child; the loop starts a fresh one. write_supervisor_changed tells the caller
 # when the generated script changed, so a running supervisor can be restarted too: the parent shell
 # is where BASH_ENV enters the child's environment.
@@ -189,6 +192,7 @@ write_supervisor() {
     printf 'childfile=%q\n' "$(sup_childfile "$name")"
     printf 'log=%q\n' "$log"
     printf 'lock=%q\n' "$sentinel_dir/$name-supervisor.lock"
+    printf 'data_tmp=%q\n' "$data_tmp_dir"
     printf 'cmd=(%s)\n' "$(printf '%q ' "$@")"
     if [ -n "${T3_BASH_ENV:-}" ]; then
       printf 'export BASH_ENV=%q\n' "$T3_BASH_ENV"
@@ -206,6 +210,7 @@ while true; do
   (
     if [ -f "$HOME/.klav-forward/env.systemd" ]; then set -a; . "$HOME/.klav-forward/env.systemd"; set +a; fi
     if [ -f "$HOME/.t3-sentinel/preview.env" ]; then set -a; . "$HOME/.t3-sentinel/preview.env"; set +a; fi
+    if [ -z "${TMPDIR:-}" ] && [ -d "$data_tmp" ] && [ -w "$data_tmp" ]; then export TMPDIR="$data_tmp"; fi
     exec 9>&- "${cmd[@]}"
   ) >>"$log" 2>&1 </dev/null &
   child=$!
@@ -1397,6 +1402,34 @@ EnvironmentFile=-%h/.t3-sentinel/preview.env"
       printf '\n# t3-sentinel-preview-env\n[ -f "$HOME/.t3-sentinel/preview.env" ] && { set -a; . "$HOME/.t3-sentinel/preview.env"; set +a; }\n' >> "$rc_file"
     fi
   done
+fi
+
+# TMPDIR on the data disk for T3 and every agent it starts. InstaBox's /tmp is a 2 GiB tmpfs, so what
+# builds, package managers and test runners leave there takes RAM; its /etc/profile.d sets
+# TMPDIR=/data/tmp for login shells only, never for t3code.service. Hosts without the directory get
+# no drop-in, and a TMPDIR the unit or another drop-in sets is kept. (Supervisor loops decide at start.)
+tmpdir_dropin="$units/t3code.service.d/tmpdir.conf"
+t3_tmpdir_set_elsewhere() {
+  local unit_file
+  for unit_file in "$units/t3code.service" "$units"/t3code.service.d/*.conf; do
+    [ -f "$unit_file" ] && [ "$unit_file" != "$tmpdir_dropin" ] || continue
+    grep -Eq '^[[:space:]]*Environment=(.*[[:space:]"])?TMPDIR=' "$unit_file" && return 0
+  done
+  return 1
+}
+if [ "$supervisor_mode" != "1" ]; then
+  if [ -d "$data_tmp_dir" ] && [ -w "$data_tmp_dir" ] && ! t3_tmpdir_set_elsewhere; then
+    new_tmpdir_dropin="[Service]
+Environment=TMPDIR=${data_tmp_dir}"
+    if [ ! -f "$tmpdir_dropin" ] || [ "$(cat "$tmpdir_dropin" 2>/dev/null || true)" != "$new_tmpdir_dropin" ]; then
+      mkdir -p "$units/t3code.service.d"
+      printf '%s\n' "$new_tmpdir_dropin" > "$tmpdir_dropin"
+      restart_t3=1
+    fi
+  elif [ -f "$tmpdir_dropin" ]; then
+    rm -f "$tmpdir_dropin"
+    restart_t3=1
+  fi
 fi
 
 # Devin's ACP sign-in opens its browser URL with xdg-open, looked up on PATH when it runs. T3's PATH

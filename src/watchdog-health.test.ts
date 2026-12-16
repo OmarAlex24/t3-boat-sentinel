@@ -84,6 +84,14 @@ const fns = loadWatchdogDeclarations<{
   createPathCanonicalizer: (homeDir: string, extraRetiredPrefixes?: string[], cache?: Map<string, string>) => PathCanonicalizer;
   retiredHomePrefixesFromMountinfo: (text: string) => string[];
   normalizeRetiredHomePath: (path: string, homeDir: string, extraRetiredPrefixes?: string[]) => string;
+  chatWorkdirOf: (row: Record<string, unknown>, projectWorkdir?: string | null) => string;
+  readAgentCandidateCmdlines: (
+    liveRows: Array<Record<string, unknown>>,
+    procs: Proc[],
+    protectedSystemPids: Set<number>,
+    pathCanonicalizer?: PathCanonicalizer | null,
+    projectWorkdir?: string | null,
+  ) => Promise<Map<number, string | null>>;
 }>(
   [
     "HOME",
@@ -124,6 +132,8 @@ const fns = loadWatchdogDeclarations<{
     "unescapeMountinfoField",
     "retiredHomePrefixesFromMountinfo",
     "createPathCanonicalizer",
+    "chatWorkdirOf",
+    "readAgentCandidateCmdlines",
     "parseProcStat",
     "parsePressure",
     "REDACTIONS",
@@ -205,6 +215,8 @@ describe("watchdog /proc parsing", () => {
     const io = "some avg10=99.10 avg60=98.90 avg300=98.70 total=123\nfull avg10=85.00 avg60=83.20 avg300=82.00 total=99\n";
     expect(fns.parsePressure(io)).toEqual({ someAvg60: 98.9, someAvg300: 98.7, fullAvg60: 83.2, fullAvg300: 82 });
     expect(fns.parsePressure("")).toBeNull();
+    const memory = "some avg10=98.00 avg60=97.50 avg300=95.10 total=88\nfull avg10=96.00 avg60=94.25 avg300=91.30 total=77\n";
+    expect(fns.parsePressure(memory)).toEqual({ someAvg60: 97.5, someAvg300: 95.1, fullAvg60: 94.25, fullAvg300: 91.3 });
   });
 });
 
@@ -546,22 +558,34 @@ describe.skipIf(process.platform !== "linux")("watchdog reads the real /proc (Li
     const vm = await fns.readVmFacts();
     expect(vm.cpus).toBe(2);
     expect(typeof vm.memAvailPct).toBe("number");
+    // Memory PSI comes from /proc/pressure/memory with the same parser as IO; null without PSI
+    const { existsSync } = await import("node:fs");
+    if (existsSync("/proc/pressure/memory")) {
+      expect(vm.memPsi).toMatchObject({ someAvg300: expect.any(Number), fullAvg60: expect.any(Number), fullAvg300: expect.any(Number) });
+    } else {
+      expect(vm.memPsi).toBeNull();
+    }
   });
 });
 
 
 describe("project workdir fallback and /proc-verified orphan commands", () => {
-  test("a row without worktreePath is never mapped through the project root", () => {
+  test("a row without worktreePath stays no-worktree without a project workdir", () => {
     const fallback = "/home/user/project";
     const agent = proc(1, "claude", { cwd: fallback, start: 10, cpu: 10 });
     const cmd = proc(agent.pid, "bun", { cwd: fallback, start: 80, cpu: 4, state: "D" });
-    const noPath = row("no-path", { worktreePath: null });
-
-    for (const options of [undefined, { projectWorkdir: fallback }]) {
-      const built = fns.buildChatsHealth([noPath], [noPath], [agent, cmd], null, 100, NOW, options);
-      expect(built.chats[0]!.commands).toEqual({ unknown: "no-worktree" });
-      expect(built.commandProcesses.size).toBe(0);
+    for (const worktreePath of [null, undefined, ""]) {
+      const noPath = row("no-path", { worktreePath });
+      for (const options of [undefined, { projectWorkdir: null }, { projectWorkdir: "" }]) {
+        const built = fns.buildChatsHealth([noPath], [noPath], [agent, cmd], null, 100, NOW, options);
+        expect(built.chats[0]!.commands).toEqual({ unknown: "no-worktree" });
+        expect(built.chats[0]!.sharedNonArchivedWorktree).toBe(false);
+        expect(built.commandProcesses.size).toBe(0);
+      }
     }
+    expect(fns.chatWorkdirOf({ worktreePath: null }, null)).toBe("");
+    expect(fns.chatWorkdirOf({ worktreePath: null }, fallback)).toBe(fallback);
+    expect(fns.chatWorkdirOf({ worktreePath: "/wt" }, fallback)).toBe("/wt");
   });
 
   test("the T3 server is identified by cmdline and project-root sibling sessions are never a kill tree", async () => {
@@ -582,10 +606,11 @@ describe("project workdir fallback and /proc-verified orphan commands", () => {
     const systemPids = fns.pidsWithAncestors(serverPids, new Map(procs.map((p) => [p.pid, p])));
     const options = { projectWorkdir: project, protectedSystemPids: systemPids, cmdlineByPid };
 
-    // A null worktreePath has no process mapping at all, even though the project root is configured.
+    // A null worktreePath is a root checkout: at the project root two provider sessions are ambiguous, so
+    // there is no process mapping and no kill tree. T3 is never a candidate.
     const nullPath = row("null-path", { worktreePath: null });
     const unmapped = fns.buildChatsHealth([nullPath], [nullPath], procs, null, 100, NOW, options);
-    expect(unmapped.chats[0]!.commands).toEqual({ unknown: "no-worktree" });
+    expect(unmapped.chats[0]!.commands).toEqual({ unknown: "several-agents" });
     expect(unmapped.commandProcesses.size).toBe(0);
 
     // Explicitly at the project root, two provider sessions make the agent ambiguous. T3 is not a
@@ -605,6 +630,123 @@ describe("project workdir fallback and /proc-verified orphan commands", () => {
     };
     const one = fns.buildChatsHealth([explicit], [explicit], oneProvider, null, 100, NOW, oneOptions);
     expect(mapped(one.chats[0]!.commands)).toMatchObject({ agentPid: claude.pid, agentComm: "claude", count: 0 });
+  });
+
+  test("root-checkout chat (InstaBox): one live chat maps the provider CLI at the project workdir, never T3 or a shell", async () => {
+    const project = "/home/user/horizon-stack";
+    const t3 = proc(1, "node-MainThread", { cwd: "/home/user", start: 5 });
+    const claude = proc(t3.pid, "claude", { cwd: project, start: 100, cpu: 50 });
+    const helper = proc(claude.pid, "sh", { cwd: project, start: 100 });
+    const build = proc(claude.pid, "bash", { cwd: project, start: 400, cpu: 3 });
+    const tsc = proc(build.pid, "node", { cwd: `${project}/packages/app`, start: 401, cpu: 120, state: "D", rssMb: 900 });
+    const terminal = proc(t3.pid, "zsh", { cwd: project, start: 50 });
+    const procs = [t3, claude, helper, build, tsc, terminal];
+    const cmdlineByPid = new Map<number, string | null>([
+      [t3.pid, "node /data/home/.t3/runtime/t3 serve"],
+      [claude.pid, "claude --print"],
+      [terminal.pid, "zsh"],
+    ]);
+    const serverPids = await fns.identifyT3ServerPids(procs, { readCmdline: async (pid) => cmdlineByPid.get(pid) ?? null });
+    const options = {
+      projectWorkdir: project,
+      protectedSystemPids: fns.pidsWithAncestors(serverPids, new Map(procs.map((p) => [p.pid, p]))),
+      cmdlineByPid,
+    };
+    const chatRow = row("root-chat", { worktreePath: null });
+    const built = fns.buildChatsHealth([chatRow], [chatRow], procs, prevSample([[build, 1], [tsc, 30]]), 1000, NOW, options);
+    const chat = built.chats[0]!;
+    expect(mapped(chat.commands)).toMatchObject({ agentPid: claude.pid, agentComm: "claude", count: 2, dCount: 1, cpuSecs: 31 });
+    expect(chat.sharedNonArchivedWorktree).toBe(false);
+    expect(built.commandProcesses.get("root-chat")!.map((p) => p.pid).sort()).toEqual([build.pid, tsc.pid].sort());
+
+    // The VM health log sees the commands instead of `cmds=unknown(no-worktree)`
+    const health = classifyVmHealth({
+      facts: { shellUnavailable: false, windowSecs: 60, vm: { cpus: 4, load1PerCpu: 1, memAvailPct: 35, io: null }, chats: [{ ...chat, updatedAgeSecs: 200 * 60 } as never], top: [] },
+      receivedAtMs: NOW,
+      lastHeartbeatAtMs: NOW,
+      checkSilent: false,
+      sandbox: { size: "large", canUpsize: false },
+      thresholds: DEFAULT_VM_HEALTH_THRESHOLDS,
+      nowMs: NOW,
+    });
+    expect(health.chats[0]!.class).toBe("long-command");
+
+    // And the runaway killer gets a provider-CLI agent and its command tree, never T3, the shell or the agent
+    const { DEFAULT_AUTO_KILL_RUNAWAY, createRunawayKillState, evaluateRunawayKill } = await import("./watchdog-runaway.ts");
+    const runawayChat = {
+      threadId: "root-chat",
+      row: { ...chatRow, updatedAt: minsAgo(30) },
+      updatedAgeSecs: 30 * 60,
+      itemCount: chat.itemCount,
+      blockedOnThreadWait: false,
+      tasks: [],
+      commands: chat.commands as { agentPid: number; agentComm: string; count: number; dCount: number; cpuSecs: number },
+      agentCmdline: cmdlineByPid.get(claude.pid) ?? null,
+      sharedNonArchivedWorktree: chat.sharedNonArchivedWorktree,
+      processes: built.commandProcesses.get("root-chat")!,
+    };
+    const cfg = { ...DEFAULT_AUTO_KILL_RUNAWAY, confirmScans: 1 };
+    const vm = { ioSomeAvg300: 5, memAvailPct: 35, memFullAvg300: 91.3, load1PerCpu: 1 };
+    const kill = evaluateRunawayKill(cfg, createRunawayKillState(), { nowMs: NOW, canUpsize: false, selfPid: 9999, protectedPids: [t3.pid], vm, chats: [runawayChat] });
+    expect(kill.action?.agentPid).toBe(claude.pid);
+    expect(kill.action?.pids.map((p) => p.pid)).toEqual([tsc.pid, build.pid]);
+  });
+
+  test("root-checkout chats: several live ones at the project workdir are shared-worktree; explicit worktrees still map", () => {
+    const project = "/home/user/horizon-stack";
+    const wt = `${WT}/t3-explicit`;
+    const rootAgent = proc(1, "claude", { cwd: project, start: 10 });
+    const wtAgent = proc(1, "codex", { cwd: wt, start: 20 });
+    const procs = [rootAgent, proc(rootAgent.pid, "bun", { cwd: project, start: 200 }), wtAgent];
+    const options = { projectWorkdir: project };
+
+    const a = row("root-a", { worktreePath: null });
+    const b = row("root-b", { worktreePath: null });
+    const explicit = row("explicit", { worktreePath: wt });
+    const built = fns.buildChatsHealth([a, b, explicit], [a, b, explicit], procs, null, 1000, NOW, options);
+    expect(built.chats.map((c) => [c.threadId, "unknown" in c.commands ? c.commands.unknown : (c.commands as { agentPid: number }).agentPid])).toEqual([
+      ["root-a", "shared-worktree"],
+      ["root-b", "shared-worktree"],
+      ["explicit", wtAgent.pid],
+    ]);
+    expect(built.commandProcesses.has("root-a")).toBe(false);
+    expect(built.commandProcesses.has("root-b")).toBe(false);
+
+    // A root checkout and a chat whose explicit worktree is the project root share that path too
+    const atRoot = row("at-root", { worktreePath: project });
+    const sharedRoot = fns.buildChatsHealth([a, atRoot], [a, atRoot], procs, null, 1000, NOW, options);
+    expect(sharedRoot.chats.map((c) => c.commands)).toEqual([{ unknown: "shared-worktree" }, { unknown: "shared-worktree" }]);
+
+    // One live root checkout with a non-archived (idle) root-checkout sibling maps, but vetoes runaway kills
+    // like any shared worktree; archived or deleted siblings do not
+    const idle = row("idle", { worktreePath: null, status: "completed", activityRunStatus: null });
+    const archived = row("archived", { worktreePath: null, archivedAt: minsAgo(5) });
+    const withIdle = fns.buildChatsHealth([a], [a, idle], procs, null, 1000, NOW, options).chats[0]!;
+    expect(mapped(withIdle.commands)).toMatchObject({ agentPid: rootAgent.pid });
+    expect(withIdle.sharedNonArchivedWorktree).toBe(true);
+    expect(fns.buildChatsHealth([a], [a, archived], procs, null, 1000, NOW, options).chats[0]!.sharedNonArchivedWorktree).toBe(false);
+  });
+
+  test("agent cmdlines are prefetched at the project workdir for a single root-checkout chat only", async () => {
+    // This test process is the candidate: its real /proc cmdline is read
+    const me = proc(1, "bun", { cwd: process.cwd(), start: 1, pid: process.pid });
+    const root = row("root", { worktreePath: null });
+    const read = (rows: Array<Record<string, unknown>>, projectWorkdir: string | null, protectedPids = new Set<number>()) =>
+      fns.readAgentCandidateCmdlines(rows, [me], protectedPids, null, projectWorkdir);
+
+    const single = await read([root], process.cwd());
+    expect([...single.keys()]).toEqual([process.pid]);
+    expect(single.get(process.pid)).toContain("bun");
+    expect((await read([root, row("root-2", { worktreePath: null })], process.cwd())).size).toBe(0);
+    expect((await read([root], null)).size).toBe(0);
+    expect((await read([root], process.cwd(), new Set([process.pid]))).size).toBe(0);
+    // Explicit worktrees are unchanged, and a path two live chats share is not read either
+    const explicit = row("explicit", { worktreePath: process.cwd() });
+    expect((await read([explicit], null)).size).toBe(1);
+    expect((await read([explicit, row("explicit-2", { worktreePath: process.cwd() })], null)).size).toBe(0);
+    // collectHealth gives both the prefetch and buildChatsHealth the configured project workdir
+    expect(WATCHDOG_SCRIPT).toContain("readAgentCandidateCmdlines(shell.liveRows, procs, systemPids, pathCanonicalizer, config.projectWorkdir || null)");
+    expect(WATCHDOG_SCRIPT).toContain("projectWorkdir: config.projectWorkdir || null,");
   });
 
   test("symlinked worktree paths match canonical /proc cwd values", async () => {
@@ -856,5 +998,152 @@ describe("project workdir fallback and /proc-verified orphan commands", () => {
     const transition = loadTransition();
     const step = transition(new Set(["chat-x"]), new Set(["chat-x"]), new Set(), 0);
     expect(step.notification).toBeNull();
+  });
+});
+
+describe("agent slice MemoryHigh lift", () => {
+  type Deps = {
+    dir: string | null;
+    readText: (path: string) => Promise<string>;
+    run: (cmd: string, args: string[]) => Promise<void>;
+    log: (...args: unknown[]) => void;
+    logThrottled: (key: string, ...args: unknown[]) => void;
+  };
+  type State = { checkedAt: number; inFlight: boolean; lifts: number };
+  const wd = loadWatchdogDeclarations<{
+    agentsSliceCgroupDir: (selfCgroup: string | null, uid: number | undefined) => string | null;
+    agentsMemoryHighAction: (high: string | null, max: string | null) => string;
+    createAgentsMemoryHighState: () => State;
+    liftAgentsMemoryHigh: (state: State, nowMs: number, deps: Deps) => Promise<string>;
+  }>(["T3_AGENTS_SLICE", "AGENTS_MEMORY_HIGH_CHECK_MS", "agentsSliceCgroupDir", "agentsMemoryHighAction", "createAgentsMemoryHighState", "liftAgentsMemoryHigh"]);
+  const SLICE = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice/app-t3code-agents.slice";
+
+  /** A fake slice: values as the kernel prints them (newline-terminated); `set-property` writes memory.high. */
+  function fakeSlice(files: Record<string, string | null>, opts: { runError?: string } = {}) {
+    const runs: Array<[string, string[]]> = [];
+    const logs: string[] = [];
+    const throttled: string[] = [];
+    const reads: string[] = [];
+    const deps: Deps = {
+      dir: SLICE,
+      readText: async (path) => {
+        reads.push(path);
+        const value = files[path.slice(SLICE.length + 1)];
+        if (value === null || value === undefined) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+        return value;
+      },
+      run: async (cmd, args) => {
+        runs.push([cmd, args]);
+        if (opts.runError) throw new Error(opts.runError);
+        files["memory.high"] = "max\n";
+      },
+      log: (...args) => logs.push(args.join(" ")),
+      logThrottled: (key, ...args) => throttled.push(`${key}: ${args.join(" ")}`),
+    };
+    return { deps, runs, logs, throttled, reads, files };
+  }
+
+  test("finds the agent slice from the watchdog's own cgroup, an agent scope's, or the uid", () => {
+    expect(wd.agentsSliceCgroupDir("0::/user.slice/user-1000.slice/user@1000.service/app.slice/t3-sentinel-watchdog.service\n", 1000)).toBe(SLICE);
+    expect(
+      wd.agentsSliceCgroupDir(
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice/app-t3code-agents.slice/app-t3code-agents-506bd1a4b19b.slice/t3code-claude-c24631fc.scope\n",
+        1000,
+      ),
+    ).toBe(SLICE);
+    // cgroup v1 lines, the root cgroup or a container: the uid's user manager
+    expect(wd.agentsSliceCgroupDir("12:memory:/\n0::/\n", 1000)).toBe(SLICE);
+    expect(wd.agentsSliceCgroupDir("", 1001)).toBe(SLICE.replaceAll("1000", "1001"));
+    expect(wd.agentsSliceCgroupDir(null, undefined)).toBeNull();
+  });
+
+  test("lifts memory.high only when it is finite under a finite memory.max", () => {
+    expect(wd.agentsMemoryHighAction("4174606336\n", "6261907456\n")).toBe("lift");
+    expect(wd.agentsMemoryHighAction("max\n", "6261907456\n")).toBe("clear");
+    // Without T3's MemoryMax wall nothing protects t3 serve and sshd: never lift then
+    expect(wd.agentsMemoryHighAction("4174606336\n", "max\n")).toBe("no-memory-max");
+    expect(wd.agentsMemoryHighAction("4174606336\n", "0\n")).toBe("no-memory-max");
+    expect(wd.agentsMemoryHighAction("4174606336\n", "lots\n")).toBe("no-memory-max");
+    expect(wd.agentsMemoryHighAction("high\n", "6261907456\n")).toBe("unknown");
+    expect(wd.agentsMemoryHighAction(null, "6261907456\n")).toBe("missing");
+    expect(wd.agentsMemoryHighAction("4174606336\n", null)).toBe("missing");
+  });
+
+  test("lifts MemoryHigh at runtime without touching MemoryMax, logs once, and re-lifts when T3 applies it again", async () => {
+    const slice = fakeSlice({ "memory.high": "4174606336\n", "memory.max": "6261907456\n" });
+    const state = wd.createAgentsMemoryHighState();
+    const t0 = 1_000_000;
+
+    expect(await wd.liftAgentsMemoryHigh(state, t0, slice.deps)).toBe("lifted");
+    expect(slice.runs).toEqual([["systemctl", ["--user", "set-property", "--runtime", "app-t3code-agents.slice", "MemoryHigh=infinity"]]]);
+    expect(slice.logs).toEqual(["lifted app-t3code-agents.slice MemoryHigh=4174606336 (MemoryMax=6261907456 kept)"]);
+    expect(slice.files["memory.max"]).toBe("6261907456\n");
+
+    // Rate-limited: no cgroup read at all within the minute
+    const readsBefore = slice.reads.length;
+    expect(await wd.liftAgentsMemoryHigh(state, t0 + 59_999, slice.deps)).toBe("skipped");
+    expect(slice.reads.length).toBe(readsBefore);
+
+    // Once cleared, each minute costs two reads and runs nothing
+    expect(await wd.liftAgentsMemoryHigh(state, t0 + 60_000, slice.deps)).toBe("clear");
+    expect(slice.runs).toHaveLength(1);
+
+    // T3 applies it again (a restart or a live memory change): lifted again, logged throttled
+    slice.files["memory.high"] = "9663676416\n";
+    expect(await wd.liftAgentsMemoryHigh(state, t0 + 120_000, slice.deps)).toBe("lifted");
+    expect(slice.runs).toHaveLength(2);
+    expect(slice.logs).toHaveLength(1);
+    expect(slice.throttled).toEqual([
+      "agents-memory-high-again: lifted app-t3code-agents.slice MemoryHigh=9663676416 (MemoryMax=6261907456 kept); T3 had applied it again",
+    ]);
+  });
+
+  test("hosts without systemd, the slice or MemoryMax do nothing and log nothing; a failed lift is retried a minute later", async () => {
+    for (const files of [{ "memory.high": null, "memory.max": null }, { "memory.high": "4174606336\n", "memory.max": "max\n" }]) {
+      const slice = fakeSlice(files);
+      const state = wd.createAgentsMemoryHighState();
+      expect(["missing", "no-memory-max"]).toContain(await wd.liftAgentsMemoryHigh(state, 1, slice.deps));
+      expect(slice.runs).toEqual([]);
+      expect([...slice.logs, ...slice.throttled]).toEqual([]);
+    }
+    const noDir = fakeSlice({});
+    expect(await wd.liftAgentsMemoryHigh(wd.createAgentsMemoryHighState(), 1, { ...noDir.deps, dir: null })).toBe("missing");
+    expect(noDir.reads).toEqual([]);
+
+    const failing = fakeSlice({ "memory.high": "4174606336\n", "memory.max": "6261907456\n" }, { runError: "Failed to connect to bus" });
+    const state = wd.createAgentsMemoryHighState();
+    expect(await wd.liftAgentsMemoryHigh(state, 1_000, failing.deps)).toBe("failed");
+    expect(failing.throttled).toEqual(["agents-memory-high: could not lift app-t3code-agents.slice MemoryHigh: Failed to connect to bus"]);
+    expect(state.inFlight).toBe(false);
+    expect(await wd.liftAgentsMemoryHigh(state, 61_000, failing.deps)).toBe("failed");
+    expect(failing.runs).toHaveLength(2);
+  });
+
+  test("a check still in flight is never started twice", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const slice = fakeSlice({ "memory.high": "4174606336\n", "memory.max": "6261907456\n" });
+    const slowRead = slice.deps.readText;
+    slice.deps.readText = async (path) => {
+      await gate;
+      return slowRead(path);
+    };
+    const state = wd.createAgentsMemoryHighState();
+    const first = wd.liftAgentsMemoryHigh(state, 1_000, slice.deps);
+    state.checkedAt = 0; // even past the rate limit
+    expect(await wd.liftAgentsMemoryHigh(state, 120_000, slice.deps)).toBe("skipped");
+    release();
+    expect(await first).toBe("lifted");
+    expect(slice.runs).toHaveLength(1);
+  });
+
+  test("tick starts the check first, never awaits it, and no set-property call names MemoryMax", () => {
+    const tickStart = WATCHDOG_SCRIPT.indexOf("async function tick()");
+    const lift = WATCHDOG_SCRIPT.indexOf("maybeLiftAgentsMemoryHigh(now);", tickStart);
+    expect(lift).toBeGreaterThan(WATCHDOG_SCRIPT.indexOf("lastTickAt = now;", tickStart));
+    expect(lift).toBeLessThan(WATCHDOG_SCRIPT.indexOf("await checkOverload(now);", tickStart));
+    expect(WATCHDOG_SCRIPT).not.toContain("await maybeLiftAgentsMemoryHigh");
+    expect(WATCHDOG_SCRIPT).not.toMatch(/set-property[^\n]*MemoryMax/);
+    expect(WATCHDOG_SCRIPT).toContain('agentsSliceCgroupDir(selfCgroup, process.getuid?.())');
   });
 });

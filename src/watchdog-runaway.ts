@@ -10,6 +10,8 @@ export interface AutoKillRunawayConfig {
   saturatedIoSomeAvg300?: number;
   /** MemAvailable percentage at or below which the VM is saturated (default 10; 0 disables). */
   saturatedMemAvailPct?: number;
+  /** `/proc/pressure/memory` `full avg300` at or above which the VM is saturated (default 50; 0 disables). */
+  saturatedMemFullAvg300?: number;
   /** load1 per CPU at or above which the VM is saturated (default 3.0; 0 disables). */
   saturatedLoadPerCpu?: number;
   /** Consecutive saturated health scans before a kill may be selected (default 3). */
@@ -25,6 +27,7 @@ export interface AutoKillRunawayConfig {
 export interface ResolvedAutoKillRunawayConfig {
   saturatedIoSomeAvg300: number;
   saturatedMemAvailPct: number;
+  saturatedMemFullAvg300: number;
   saturatedLoadPerCpu: number;
   confirmScans: number;
   noProgressSecs: number;
@@ -35,6 +38,7 @@ export interface ResolvedAutoKillRunawayConfig {
 export const DEFAULT_AUTO_KILL_RUNAWAY: ResolvedAutoKillRunawayConfig = {
   saturatedIoSomeAvg300: 80,
   saturatedMemAvailPct: 10,
+  saturatedMemFullAvg300: 50,
   saturatedLoadPerCpu: 3.0,
   confirmScans: 3,
   noProgressSecs: 900,
@@ -64,6 +68,7 @@ export const DEFAULT_RETIRED_HOME_PREFIX = "/var/lib/ascii-lazy/retired/home";
 const AUTO_KILL_RUNAWAY_KEYS = [
   "saturatedIoSomeAvg300",
   "saturatedMemAvailPct",
+  "saturatedMemFullAvg300",
   "saturatedLoadPerCpu",
   "confirmScans",
   "noProgressSecs",
@@ -77,6 +82,8 @@ function validAutoKillRunawayValue(key: keyof ResolvedAutoKillRunawayConfig, val
       return value >= 0 && value <= 100;
     case "saturatedMemAvailPct":
       return value >= 0 && value <= 95;
+    case "saturatedMemFullAvg300":
+      return value >= 0 && value <= 100;
     case "saturatedLoadPerCpu":
       return value >= 0;
     case "confirmScans":
@@ -413,6 +420,8 @@ export interface RunawayChatInput {
 export interface RunawayVmInput {
   ioSomeAvg300: number | null;
   memAvailPct: number | null;
+  /** `/proc/pressure/memory` `full avg300`; null (or absent) without PSI. */
+  memFullAvg300?: number | null;
   load1PerCpu: number | null;
 }
 
@@ -531,6 +540,10 @@ export function evaluateRunawayKill(
   }
   if (cfg.saturatedMemAvailPct > 0 && input.vm.memAvailPct !== null && input.vm.memAvailPct <= cfg.saturatedMemAvailPct) {
     saturation.push(`memory available ${input.vm.memAvailPct}% <= ${cfg.saturatedMemAvailPct}%`);
+  }
+  const memFullAvg300 = input.vm.memFullAvg300 ?? null;
+  if (cfg.saturatedMemFullAvg300 > 0 && memFullAvg300 !== null && memFullAvg300 >= cfg.saturatedMemFullAvg300) {
+    saturation.push(`memory full avg300 ${memFullAvg300} >= ${cfg.saturatedMemFullAvg300}`);
   }
   if (cfg.saturatedLoadPerCpu > 0 && input.vm.load1PerCpu !== null && input.vm.load1PerCpu >= cfg.saturatedLoadPerCpu) {
     saturation.push(`load ${input.vm.load1PerCpu}/cpu >= ${cfg.saturatedLoadPerCpu}`);

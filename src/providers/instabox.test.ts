@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -423,6 +423,108 @@ describe("InstaBoxProvider", () => {
     );
   });
 
+  test("Boat size names map to Boat's real specs; explicit specs are unchanged", async () => {
+    const { fake, provider } = setup();
+    const expected: Array<[string, { vcpus: number; memMiB: number }]> = [
+      ["default", { vcpus: 4, memMiB: 8192 }],
+      ["medium", { vcpus: 4, memMiB: 8192 }],
+      ["large", { vcpus: 8, memMiB: 16384 }],
+      ["xlarge", { vcpus: 16, memMiB: 32768 }],
+      ["xxlarge", { vcpus: 32, memMiB: 65536 }],
+      ["xxxlarge", { vcpus: 32, memMiB: 65536 }],
+      ["2cpu-4gb", { vcpus: 2, memMiB: 4096 }],
+      ["4cpu-8gb", { vcpus: 4, memMiB: 8192 }],
+      ["8cpu-16gb", { vcpus: 8, memMiB: 16384 }],
+      ["16cpu-32gb", { vcpus: 16, memMiB: 32768 }],
+      ["32cpu-64gb", { vcpus: 32, memMiB: 65536 }],
+    ];
+    for (const [size] of expected) await provider.create({ name: `size-${size}`, size });
+    const creates = fake.calls.filter((c) => c.method === "POST" && c.path === "/machines");
+    expect(creates.map((c) => [c.body?.metadata && (c.body.metadata as Record<string, string>)["t3-sentinel-size"], { vcpus: c.body?.vcpus, memMiB: c.body?.memMiB }])).toEqual(
+      expected,
+    );
+  });
+
+  test("create resizes a size-locked restore to the requested size before first use; routine wakes keep it", async () => {
+    const { fake, provider } = setup();
+    fake.snapshots.push({ id: "sn_base", name: "base-t3", status: "ready", sizeLocked: true, defaultSpec: { vcpus: 4, memMiB: 8192 } });
+    const id = await provider.create({ name: "horizon", size: "large", fromSnapshot: "base-t3" });
+    const machine = fake.machines.get(id)!;
+    const lifecycle = () =>
+      fake.calls
+        .filter((c) => c.method === "POST" && /^\/machines\/[^/]+\/(start|stop|suspend|resume)$/.test(c.path) && c.path.startsWith(`/machines/${id}/`))
+        .map((c) => [c.path.split("/").pop(), c.body]);
+
+    const create = fake.calls.find((c) => c.method === "POST" && c.path === "/machines")!;
+    expect(create.body).not.toHaveProperty("vcpus");
+    expect(lifecycle()).toEqual([
+      ["stop", {}],
+      ["start", { vcpus: 8, memMiB: 16384 }],
+    ]);
+    expect(machine).toMatchObject({ state: "running", spec: { vcpus: 8, memMiB: 16384 } });
+    expect(machine.metadata).toMatchObject({ "t3-sentinel-size": "large", "t3-sentinel-size-locked": "1" });
+    // /home/user is aligned on the resized machine, after its start
+    const startIndex = fake.calls.findIndex((c) => c.path === `/machines/${id}/start`);
+    const homeIndex = fake.calls.findIndex((c) => c.path === `/machines/${id}/exec` && String(c.body?.cmd).includes("/home/user"));
+    expect(homeIndex).toBeGreaterThan(startIndex);
+    expect(fake.calls.some((c) => c.method === "DELETE")).toBe(false);
+
+    // Routine wakes at the recorded size keep the resized spec: memory resumed, a cold start sends no spec
+    await provider.pause(id);
+    await expect(provider.resume(id, "large")).resolves.toBe("resumed");
+    await provider.pause(id, { discardMemory: true });
+    await expect(provider.resume(id, "large")).resolves.toBe("resumed");
+    expect(lifecycle().slice(2)).toEqual([
+      ["suspend", {}],
+      ["resume", {}],
+      ["stop", {}],
+      ["start", {}],
+    ]);
+    expect(machine).toMatchObject({ state: "running", spec: { vcpus: 8, memMiB: 16384 } });
+
+    // An auto-upsize still resizes it
+    await expect(provider.canResize(id, "xlarge")).resolves.toEqual({ ok: true });
+    await provider.pause(id, { discardMemory: true });
+    await expect(provider.resume(id, "xlarge")).resolves.toBe("resumed");
+    expect(lifecycle().at(-1)).toEqual(["start", { vcpus: 16, memMiB: 32768 }]);
+  });
+
+  test("a project bake at a larger size snapshots that spec, so its restores take the fast path", async () => {
+    const { fake, provider } = setup();
+    fake.snapshots.push({ id: "sn_base", name: "base-t3", status: "ready", sizeLocked: true, defaultSpec: { vcpus: 4, memMiB: 8192 } });
+    // The bake VM: restored from base-t3 at "large", resized, then snapshotted disk-only
+    const bakeId = await provider.create({ name: "bake-horizon-stack", size: "large", fromSnapshot: "base-t3" });
+    await provider.saveSnapshot(bakeId, "env-horizon-stack", { diskOnly: true });
+    const baked = fake.snapshots.find((s) => s.name.startsWith("env-horizon-stack--"))!;
+    expect(baked).toMatchObject({ status: "ready", sizeLocked: true, defaultSpec: { vcpus: 8, memMiB: 16384 } });
+
+    const callsBefore = fake.calls.length;
+    const id = await provider.create({ name: "chat-horizon", size: "large", fromSnapshot: "env-horizon-stack" });
+    const later = fake.calls.slice(callsBefore);
+    expect(later.some((c) => c.method === "POST" && /\/(start|stop|suspend|resume)$/.test(c.path))).toBe(false);
+    expect(fake.machines.get(id)).toMatchObject({ state: "running", spec: { vcpus: 8, memMiB: 16384 } });
+    expect(later.some((c) => c.path === `/machines/${id}/exec` && String(c.body?.cmd).includes("/home/user"))).toBe(true);
+  });
+
+  test("a plan-refused size during create keeps the restore at the snapshot's spec instead of failing the chat", async () => {
+    const { fake, provider } = setup();
+    fake.snapshots.push({ id: "sn_base", name: "base-t3", status: "ready", sizeLocked: true, defaultSpec: { vcpus: 4, memMiB: 8192 } });
+    fake.rejectStartSpec = true;
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const id = await provider.create({ name: "free-plan", size: "large", fromSnapshot: "base-t3" });
+      const starts = fake.calls.filter((c) => c.method === "POST" && c.path === `/machines/${id}/start`);
+      expect(starts.map((c) => c.body)).toEqual([{ vcpus: 8, memMiB: 16384 }, {}]);
+      expect(fake.machines.get(id)).toMatchObject({ state: "running", spec: { vcpus: 4, memMiB: 8192 } });
+      expect(fake.calls.some((c) => c.method === "DELETE")).toBe(false);
+      expect(fake.calls.some((c) => c.path === `/machines/${id}/exec` && String(c.body?.cmd).includes("/home/user"))).toBe(true);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]![0])).toMatch(/size "large" \(8 vCPU \/ 16384 MiB\) was refused; keeping the snapshot's 4 vCPU \/ 8192 MiB[\s\S]*free plan/);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   test("failed operations surface their InstaBox error code and message", async () => {
     const { fake, provider } = setup();
     fake.failNextOperation = { code: "no_capacity", message: "no host capacity" };
@@ -824,22 +926,22 @@ describe("InstaBoxProvider", () => {
   test("a size-locked restore upsizes: pause discards memory, then start sends the new spec", async () => {
     const { fake, provider } = setup();
     fake.snapshots.push({ id: "sn_locked", name: "locked", status: "ready", sizeLocked: true, defaultSpec: { vcpus: 4, memMiB: 8192 } });
-    const id = await provider.create({ name: "locked-upsize", size: "large", fromSnapshot: "locked" });
+    const id = await provider.create({ name: "locked-upsize", size: "default", fromSnapshot: "locked" });
     const machine = fake.machines.get(id)!;
     expect(machine.spec).toEqual({ vcpus: 4, memMiB: 8192 });
-    expect(machine.metadata).toMatchObject({ "t3-sentinel-size": "large", "t3-sentinel-size-locked": "1" });
+    expect(machine.metadata).toMatchObject({ "t3-sentinel-size": "default", "t3-sentinel-size-locked": "1" });
 
-    await expect(provider.canResize(id, "xlarge")).resolves.toEqual({ ok: true });
+    await expect(provider.canResize(id, "large")).resolves.toEqual({ ok: true });
     await provider.pause(id, { discardMemory: true });
     expect(machine.state).toBe("stopped");
-    await expect(provider.resume(id, "xlarge")).resolves.toBe("resumed");
+    await expect(provider.resume(id, "large")).resolves.toBe("resumed");
     const starts = fake.calls.filter((c) => c.method === "POST" && c.path === `/machines/${id}/start`);
     expect(starts.map((c) => c.body)).toEqual([{ vcpus: 8, memMiB: 16384 }]);
     expect(machine).toMatchObject({ state: "running", spec: { vcpus: 8, memMiB: 16384 } });
 
     // Routine sleeps and wakes at the new size keep the memory image and the spec
     await provider.pause(id);
-    await expect(provider.resume(id, "xlarge")).resolves.toBe("resumed");
+    await expect(provider.resume(id, "large")).resolves.toBe("resumed");
     expect(fake.calls.filter((c) => c.method === "POST" && c.path === `/machines/${id}/resume`)).toHaveLength(1);
     expect(fake.calls.filter((c) => c.method === "POST" && c.path === `/machines/${id}/stop`)).toHaveLength(1);
     expect(machine.spec).toEqual({ vcpus: 8, memMiB: 16384 });
@@ -853,9 +955,9 @@ describe("InstaBoxProvider", () => {
     fake.snapshots.push({ id: "sn_locked", name: "locked", status: "ready", sizeLocked: true, defaultSpec: { vcpus: 4, memMiB: 8192 } });
     await expect(provider.resume("m_locked_upsize", "xlarge")).resolves.toBe("resumed");
     expect(fake.calls.find((c) => c.method === "POST" && c.path === "/machines/m_locked_upsize/stop")!.body).toEqual({ discardMemory: true });
-    expect(fake.calls.find((c) => c.method === "POST" && c.path === "/machines/m_locked_upsize/start")!.body).toEqual({ vcpus: 8, memMiB: 16384 });
+    expect(fake.calls.find((c) => c.method === "POST" && c.path === "/machines/m_locked_upsize/start")!.body).toEqual({ vcpus: 16, memMiB: 32768 });
     expect(fake.calls.some((c) => c.method === "POST" && c.path === "/machines/m_locked_upsize/resume")).toBe(false);
-    expect(machine).toMatchObject({ state: "running", spec: { vcpus: 8, memMiB: 16384 } });
+    expect(machine).toMatchObject({ state: "running", spec: { vcpus: 16, memMiB: 32768 } });
   });
 
   test("a routine wake of a suspended size-locked restore preserves memory whatever its spec", async () => {
@@ -865,8 +967,8 @@ describe("InstaBoxProvider", () => {
     const inherited = fake.seedMachine("m_locked", "suspended", { vcpus: 2, memMiB: 4096 });
     inherited.snapshot = { id: "sn_small" };
     inherited.metadata = { "t3-sentinel-size": "default", "t3-sentinel-size-locked": "1" };
-    // Upsized to 8 vCPU earlier, slept normally, now woken at its recorded size
-    const upsized = fake.seedMachine("m_upsized", "suspended", { vcpus: 8, memMiB: 16384 });
+    // Upsized to 16 vCPU earlier, slept normally, now woken at its recorded size ("large" is 8 vCPU)
+    const upsized = fake.seedMachine("m_upsized", "suspended", { vcpus: 16, memMiB: 32768 });
     upsized.snapshot = { id: "sn_small" };
     upsized.metadata = { "t3-sentinel-size": "large", "t3-sentinel-size-locked": "1" };
 
@@ -878,7 +980,7 @@ describe("InstaBoxProvider", () => {
       expect(machine.state).toBe("running");
     }
     expect(inherited.spec).toEqual({ vcpus: 2, memMiB: 4096 });
-    expect(upsized.spec).toEqual({ vcpus: 8, memMiB: 16384 });
+    expect(upsized.spec).toEqual({ vcpus: 16, memMiB: 32768 });
   });
 
   test("a routine cold start keeps a size-locked restore's inherited spec; one resized since gets its size back", async () => {
@@ -890,26 +992,26 @@ describe("InstaBoxProvider", () => {
     const seedLocked = (id: string, snapshotId: string, spec: { vcpus: number; memMiB: number }) => {
       const machine = fake.seedMachine(id, "stopped", spec);
       machine.snapshot = { id: snapshotId };
-      machine.metadata = { "t3-sentinel-size": "large", "t3-sentinel-size-locked": "1" };
+      machine.metadata = { "t3-sentinel-size": "default", "t3-sentinel-size-locked": "1" };
       return machine;
     };
     const startBody = (id: string) => fake.calls.find((c) => c.method === "POST" && c.path === `/machines/${id}/start`)!.body;
 
-    // Never resized: still at the snapshot's 8 vCPU, started at "large" (4 vCPU) as it was created
+    // Never resized: still at the snapshot's 8 vCPU, started at "default" (4 vCPU) as it was created
     const inherited = seedLocked("m_inherited", "sn_big", { vcpus: 8, memMiB: 16384 });
-    await expect(provider.resume("m_inherited", "large")).resolves.toBe("resumed");
+    await expect(provider.resume("m_inherited", "default")).resolves.toBe("resumed");
     expect(startBody("m_inherited")).toEqual({});
     expect(inherited.spec).toEqual({ vcpus: 8, memMiB: 16384 });
 
-    // Upsized to 8 vCPU since its 4 vCPU restore, then sized back to "large"
+    // Upsized to 8 vCPU since its 4 vCPU restore, then sized back to "default"
     const resized = seedLocked("m_resized", "sn_std", { vcpus: 8, memMiB: 16384 });
-    await expect(provider.resume("m_resized", "large")).resolves.toBe("resumed");
+    await expect(provider.resume("m_resized", "default")).resolves.toBe("resumed");
     expect(startBody("m_resized")).toEqual({ vcpus: 4, memMiB: 8192 });
     expect(resized.spec).toEqual({ vcpus: 4, memMiB: 8192 });
 
     // Its source snapshot is gone: the spec it runs is kept
     const orphan = seedLocked("m_orphan", "sn_deleted", { vcpus: 8, memMiB: 16384 });
-    await expect(provider.resume("m_orphan", "large")).resolves.toBe("resumed");
+    await expect(provider.resume("m_orphan", "default")).resolves.toBe("resumed");
     expect(startBody("m_orphan")).toEqual({});
     expect(orphan.spec).toEqual({ vcpus: 8, memMiB: 16384 });
   });
@@ -923,7 +1025,7 @@ describe("InstaBoxProvider", () => {
     fake.rejectStartSpec = true;
     await expect(provider.resume("m_locked_plan", "xlarge")).rejects.toThrow(/spec_not_allowed[\s\S]*free plan supports only 4 vCPU/);
     const starts = fake.calls.filter((c) => c.method === "POST" && c.path === "/machines/m_locked_plan/start");
-    expect(starts.map((c) => c.body)).toEqual([{ vcpus: 8, memMiB: 16384 }, {}]);
+    expect(starts.map((c) => c.body)).toEqual([{ vcpus: 16, memMiB: 32768 }, {}]);
     expect(machine).toMatchObject({ state: "running", spec: { vcpus: 4, memMiB: 8192 } });
   });
 

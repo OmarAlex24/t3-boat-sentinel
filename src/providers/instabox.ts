@@ -31,14 +31,13 @@ export const INSTABOX_SIZE_MAP: Record<string, InstaBoxSizeSpec> = {
   "8cpu-16gb": { vcpus: 8, memMiB: 16384 },
   "16cpu-32gb": { vcpus: 16, memMiB: 32768 },
   "32cpu-64gb": { vcpus: 32, memMiB: 65536 },
-  // Sentinel's legacy Boat size names. `medium` rounds up to `large`: there is no
-  // intermediate documented InstaBox-sized Sentinel tier and over-provisioning is safer
-  // than failing a configuration that works on Boat today.
+  // Sentinel's Boat size names at Boat's real specs: `default` (and `medium`) is 4 vCPU / 8 GiB,
+  // `large` 8 / 16 and `xlarge` 16 / 32. The two largest names cap at InstaBox's largest spec.
   default: { vcpus: 4, memMiB: 8192 },
   medium: { vcpus: 4, memMiB: 8192 },
-  large: { vcpus: 4, memMiB: 8192 },
-  xlarge: { vcpus: 8, memMiB: 16384 },
-  xxlarge: { vcpus: 16, memMiB: 32768 },
+  large: { vcpus: 8, memMiB: 16384 },
+  xlarge: { vcpus: 16, memMiB: 32768 },
+  xxlarge: { vcpus: 32, memMiB: 65536 },
   xxxlarge: { vcpus: 32, memMiB: 65536 },
 };
 
@@ -541,7 +540,7 @@ export class InstaBoxProvider implements SandboxProvider {
     else body.templateId = this.templateId;
 
     // A size-locked snapshot is restored at its source machine's spec: size fields on the create are
-    // rejected, so omit them there. The machine can still be resized once stopped.
+    // rejected, so omit them there. A restore at another spec is resized below, before first use.
     if (!snapshot?.sizeLocked) {
       body.vcpus = spec.vcpus;
       body.memMiB = spec.memMiB;
@@ -567,7 +566,10 @@ export class InstaBoxProvider implements SandboxProvider {
       machineId = done.machineId ?? machineId;
       const id = machineId;
       if (!id) throw new Error(`instabox create operation ${operation.id} succeeded without a machineId`);
-      await this.waitForMachineReady(id, this.machineReadyTimeoutMs, "become ready");
+      const restored = await this.waitForMachineReady(id, this.machineReadyTimeoutMs, "become ready");
+      if (snapshot?.sizeLocked === true && (restored.spec?.vcpus !== spec.vcpus || restored.spec?.memMiB !== spec.memMiB)) {
+        await this.resizeSizeLockedRestore(id, opts.size, spec, restored.spec);
+      }
       await this.prepareHomeUser(id);
       return id;
     } catch (err) {
@@ -765,6 +767,30 @@ export class InstaBoxProvider implements SandboxProvider {
       throw withSpecNotAllowedHint(err);
     }
     await this.waitForMachineReady(id, this.machineReadyTimeoutMs, `start ${id}`, signal);
+  }
+
+  /**
+   * A size-locked restore comes up at its snapshot's spec whatever size was asked for. Before first use,
+   * stop it once and start it at the requested spec, so chats and project bakes get their configured
+   * size. A spec the plan refuses keeps the restore at the snapshot's spec (`startStoppedMachine` boots
+   * it there): the chat still starts, as it did before restores were resized.
+   */
+  private async resizeSizeLockedRestore(
+    id: string,
+    size: string,
+    spec: InstaBoxSizeSpec,
+    current: InstaBoxMachine["spec"],
+  ): Promise<void> {
+    await this.pause(id, { discardMemory: true });
+    try {
+      await this.startStoppedMachine(id, { vcpus: spec.vcpus, memMiB: spec.memMiB });
+    } catch (err) {
+      if (!isSpecNotAllowedError(err)) throw err;
+      console.warn(
+        `[instabox] ${id}: size "${size}" (${spec.vcpus} vCPU / ${spec.memMiB} MiB) was refused; ` +
+          `keeping the snapshot's ${current?.vcpus ?? "?"} vCPU / ${current?.memMiB ?? "?"} MiB.${specNotAllowedHint()}`,
+      );
+    }
   }
 
   async resume(id: string, size: string, opts?: { signal?: AbortSignal }): Promise<ResumeResult> {

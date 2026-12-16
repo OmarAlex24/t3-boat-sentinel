@@ -55,6 +55,7 @@ hub:
   #   quietCpuPct: 1               # commands under this % of one core over the window use "no CPU"
   #   saturatedIoSomeAvg300: 80    # /proc/pressure/io some avg300 at or above: saturated
   #   saturatedMemAvailPct: 10     # MemAvailable at or below this %: saturated
+  #   saturatedMemFullAvg300: 50   # /proc/pressure/memory full avg300 at or above: saturated (thrashing)
   #   silentMins: 5                # running VM with no heartbeat this long: silent
   #   orphanChildMins: 15          # background task whose child chat ended this long ago: orphanChildTask
   #   reminderMins: 60             # one reminder line per non-OK chat or VM per this many minutes
@@ -104,8 +105,9 @@ hub:
 #
 # Or run Hub chats on InstaBox (instabox.sh) machines. Supports snapshots and memory-preserving
 # suspend/resume; private preview ports are token-gated by InstaBox and proxied by Sentinel.
-# InstaBox sizes are explicit vCPU/memory specs. Snapshot restores that are size-locked ignore the
-# configured size automatically (InstaBox requires the source machine size there).
+# InstaBox sizes are explicit vCPU/memory specs; Boat's size names keep Boat's specs (default 4 vCPU /
+# 8 GiB, large 8 / 16, xlarge 16 / 32). A size-locked snapshot restore comes up at its source machine's
+# spec, and Sentinel restarts it once at the configured size before first use.
 # provider:
 #   type: instabox
 #   apiKey: ${INSTABOX_API_KEY}  # optional; falls back to the INSTABOX_API_KEY environment variable
@@ -255,10 +257,11 @@ boat:
   parkedTtlHours: 48
   # Optional global default: automatically resize an overloaded Hub chat VM in place (same disk,
   # worktree, files and chat history). The in-VM watchdog reports sustained memory+CPU pressure,
-  # sustained high CPU/I/O load, or an OOM kill; sentinel stops the VM, resumes the same sandbox
-  # on `to`, and can send a continuation message to interrupted running chats. At most one
-  # automatic upsize per wake. Automatic upsizes are tried at their original size again on the
-  # next wake after a sleep; manual Control API resizes persist across sleep and wake.
+  # sustained memory stalls (PSI), sustained high CPU/I/O load, or an OOM kill; sentinel stops the
+  # VM, resumes the same sandbox on `to`, and can send a continuation message to interrupted
+  # running chats. At most one automatic upsize per wake. Automatic upsizes are tried at their
+  # original size again on the next wake after a sleep; manual Control API resizes persist across
+  # sleep and wake.
   # autoUpsize:
   #   to: xlarge              # target Boat machine size (required)
   #   minAvailableMemPct: 15  # trigger below this % of MemAvailable/MemTotal (default 15)
@@ -266,6 +269,7 @@ boat:
   #   highLoadPerCpu: 3.0     # or 1-minute load >= this multiple of vCPUs regardless of RAM (default 3.0; 0 disables)
   #   sustainSecs: 180        # sustained pressure required before triggering (default 180, minimum 5)
   #   onOomKill: true         # trigger immediately when /proc/vmstat oom_kill increases (default true)
+  #   minMemPressureFullPct: 50 # or /proc/pressure/memory full avg60 >= this %, even with RAM "available" (default 50; 0 disables)
   #   autoContinue: true      # message interrupted running top-level chats after resume (default true)
   # Runaway command auto-kill on a saturated VM that cannot upsize. Enabled with these defaults
   # when omitted; set false globally or per project to disable. The watchdog only acts after
@@ -274,6 +278,7 @@ boat:
   # autoKillRunaway:
   #   saturatedIoSomeAvg300: 80  # /proc/pressure/io some avg300 at/above = saturated (0 disables)
   #   saturatedMemAvailPct: 10   # MemAvailable percent at/below = saturated (0 disables)
+  #   saturatedMemFullAvg300: 50 # /proc/pressure/memory full avg300 at/above = saturated (0 disables)
   #   saturatedLoadPerCpu: 3.0   # load1 per CPU at/above = saturated (0 disables)
   #   confirmScans: 3            # consecutive saturated 60s health scans required
   #   noProgressSecs: 900        # minimum seconds without chat progress

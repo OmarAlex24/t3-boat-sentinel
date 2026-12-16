@@ -8,6 +8,7 @@ import { createSentinelServer, type SentinelServerHandle } from "./index.ts";
 import { InstaBoxProvider } from "./providers/instabox.ts";
 import { StateStore, type HubSandboxRecord } from "./state.ts";
 import type { SandboxProvider } from "./providers/types.ts";
+import { loadWatchdogDeclarations } from "./testing/watchdog-script.ts";
 import { evaluateWatchdogOverload } from "./watchdog-overload.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -124,6 +125,7 @@ describe("autoUpsize config", () => {
       highLoadPerCpu: 3,
       sustainSecs: 30,
       onOomKill: false,
+      minMemPressureFullPct: 50,
       autoContinue: false,
     });
 
@@ -135,6 +137,7 @@ describe("autoUpsize config", () => {
       highLoadPerCpu: 3,
       sustainSecs: 45,
       onOomKill: true,
+      minMemPressureFullPct: 50,
       autoContinue: true,
     });
     expect(
@@ -143,6 +146,9 @@ describe("autoUpsize config", () => {
     expect(
       resolveAutoUpsizeConfig(cfg, { ...cfg.projects["my-app"], autoUpsize: { to: "xxlarge", highLoadPerCpu: 0 } }),
     ).toMatchObject({ minLoadPerCpu: 2, highLoadPerCpu: 0 });
+    expect(
+      resolveAutoUpsizeConfig(cfg, { ...cfg.projects["my-app"], autoUpsize: { to: "xxlarge", minMemPressureFullPct: 0 } }),
+    ).toMatchObject({ minMemPressureFullPct: 0 });
     expect(resolveAutoUpsizeConfig(cfg, { ...cfg.projects["my-app"], autoUpsize: false })).toBeNull();
 
     cfg.boat.autoUpsize = undefined;
@@ -153,6 +159,7 @@ describe("autoUpsize config", () => {
       highLoadPerCpu: 3,
       sustainSecs: 45,
       onOomKill: true,
+      minMemPressureFullPct: 50,
       autoContinue: true,
     });
   });
@@ -160,11 +167,17 @@ describe("autoUpsize config", () => {
   test("loadConfig accepts global and per-project autoUpsize and rejects invalid values", () => {
     const good = loadYaml(
       `  autoUpsize:\n    to: xlarge\n    minAvailableMemPct: 20\n    minLoadPerCpu: 1.25\n    highLoadPerCpu: 2.5\n    sustainSecs: 10\n    onOomKill: false\n    autoContinue: false`,
-      `    autoUpsize:\n      to: xxlarge\n      highLoadPerCpu: 0\n      sustainSecs: 15`,
+      `    autoUpsize:\n      to: xxlarge\n      highLoadPerCpu: 0\n      sustainSecs: 15\n      minMemPressureFullPct: 0`,
     );
     expect(good.boat.autoUpsize).toMatchObject({ to: "xlarge", minAvailableMemPct: 20, highLoadPerCpu: 2.5, sustainSecs: 10 });
     expect(good.projects["my-app"].autoUpsize).toMatchObject({ to: "xxlarge", highLoadPerCpu: 0, sustainSecs: 15 });
-    expect(resolveAutoUpsizeConfig(good, good.projects["my-app"])).toMatchObject({ to: "xxlarge", highLoadPerCpu: 0, sustainSecs: 15 });
+    expect(resolveAutoUpsizeConfig(good, good.projects["my-app"])).toMatchObject({
+      to: "xxlarge",
+      highLoadPerCpu: 0,
+      sustainSecs: 15,
+      minMemPressureFullPct: 0,
+    });
+    expect(resolveAutoUpsizeConfig(good)).toMatchObject({ minMemPressureFullPct: 50 });
 
     const invalidGlobalValues = [
       `  autoUpsize:\n    to: ""`,
@@ -173,6 +186,9 @@ describe("autoUpsize config", () => {
       `  autoUpsize:\n    to: xlarge\n    minLoadPerCpu: 0`,
       `  autoUpsize:\n    to: xlarge\n    highLoadPerCpu: -1`,
       `  autoUpsize:\n    to: xlarge\n    sustainSecs: 4`,
+      `  autoUpsize:\n    to: xlarge\n    minMemPressureFullPct: -1`,
+      `  autoUpsize:\n    to: xlarge\n    minMemPressureFullPct: 101`,
+      `  autoUpsize:\n    to: xlarge\n    minMemPressureFullPct: "50"`,
     ];
     for (const extra of invalidGlobalValues) {
       expect(() => loadYaml(extra)).toThrow(/autoUpsize/);
@@ -275,6 +291,79 @@ describe("watchdog overload evaluator", () => {
     const disabled = evaluateWatchdogOverload({ ...cfg, highLoadPerCpu: 0 }, highLoadInput({ load1: 40 }));
     expect(disabled.pressure).toBe(false);
     expect(disabled.trigger).toBeNull();
+  });
+
+  test("sustained memory PSI full triggers while MemAvailable still looks healthy, unless disabled", () => {
+    // The 2026-12-16 freeze: swap full and the agent slice throttled at MemoryHigh, 35 % of RAM "available"
+    const thrashing = (patch: Record<string, unknown> = {}) =>
+      input({ memAvailableKb: 0.35 * 16 * 1024 * 1024, load1: 2, memFullAvg60: 92.4, memFullAvg300: 88.1, ...patch });
+    const first = evaluateWatchdogOverload(cfg, thrashing({ overloadedSince: null }));
+    expect(first.pressure).toBe(true);
+    expect(first.overloadedSince).toBe(100_000);
+    expect(first.trigger).toBeNull();
+
+    const due = evaluateWatchdogOverload(cfg, thrashing({ now: 110_000, overloadedSince: first.overloadedSince }));
+    expect(due.trigger?.reason).toBe("sustained-memory-pressure");
+    expect(due.trigger?.detail).toMatchObject({
+      reason: "sustained-memory-pressure",
+      sustainedSecs: 10,
+      memAvailPct: 35,
+      memFullAvg60: 92.4,
+      memFullAvg300: 88.1,
+      load1: 2,
+      cpus: 4,
+    });
+
+    // Default threshold 50; below it, absent PSI, or 0 disables the rule
+    expect(evaluateWatchdogOverload(cfg, thrashing({ memFullAvg60: 49.9 })).pressure).toBe(false);
+    expect(evaluateWatchdogOverload(cfg, thrashing({ memFullAvg60: 50 })).pressure).toBe(true);
+    expect(evaluateWatchdogOverload(cfg, thrashing({ memFullAvg60: null, memFullAvg300: null })).pressure).toBe(false);
+    expect(evaluateWatchdogOverload(cfg, thrashing({ memFullAvg60: undefined })).pressure).toBe(false);
+    expect(evaluateWatchdogOverload({ ...cfg, minMemPressureFullPct: 0 }, thrashing({ memFullAvg60: 99 })).pressure).toBe(false);
+    expect(evaluateWatchdogOverload({ ...cfg, minMemPressureFullPct: 90 }, thrashing({ memFullAvg60: 89 })).pressure).toBe(false);
+
+    // Low memory with load keeps its own reason; memory pressure outranks plain high load
+    const lowMem = evaluateWatchdogOverload(cfg, input({ now: 110_000, overloadedSince: 100_000, memFullAvg60: 95 }));
+    expect(lowMem.trigger?.reason).toBe("sustained-pressure");
+    const loaded = evaluateWatchdogOverload(cfg, thrashing({ now: 110_000, overloadedSince: 100_000, load1: 16 }));
+    expect(loaded.trigger?.reason).toBe("sustained-memory-pressure");
+  });
+
+  test("scripts/watchdog.mjs evaluateOverload agrees with evaluateWatchdogOverload", () => {
+    const { evaluateOverload } = loadWatchdogDeclarations<{ evaluateOverload: typeof evaluateWatchdogOverload }>([
+      "DEFAULT_MIN_AVAILABLE_MEM_PCT",
+      "DEFAULT_MIN_LOAD_PER_CPU",
+      "DEFAULT_HIGH_LOAD_PER_CPU",
+      "DEFAULT_SUSTAIN_SECS",
+      "DEFAULT_MIN_MEM_PRESSURE_FULL_PCT",
+      "evaluateOverload",
+    ]);
+    const configs = [cfg, {}, { ...cfg, minMemPressureFullPct: 0 }, { ...cfg, highLoadPerCpu: 0 }, { ...cfg, onOomKill: false }];
+    const inputs = [
+      input({ baselineOomKill: null }),
+      input({ oomKill: 9 }),
+      input({ overloadedSince: null }),
+      input({ now: 110_000, overloadedSince: 100_000 }),
+      input({ load1: 0.2, shellFailingSince: 90_000, overloadedSince: 95_000, now: 105_000 }),
+      input({ memAvailableKb: 12 * 1024 * 1024, load1: 24, cpus: 8, now: 110_000, overloadedSince: 100_000 }),
+      input({ memAvailableKb: 6 * 1024 * 1024, load1: 2, memFullAvg60: 92.4, memFullAvg300: 88.1, now: 110_000, overloadedSince: 100_000 }),
+      input({ memAvailableKb: 6 * 1024 * 1024, load1: 2, memFullAvg60: 12, memFullAvg300: 3 }),
+      input({ memTotalKb: null, memAvailableKb: null, memFullAvg60: null }),
+    ];
+    for (const config of configs) {
+      for (const sample of inputs) {
+        expect(evaluateOverload(config, sample)).toEqual(evaluateWatchdogOverload(config, sample));
+      }
+    }
+  });
+
+  test("checkOverload feeds /proc/pressure/memory full avg60/avg300 into the evaluator", () => {
+    const script = readFileSync(join(import.meta.dir, "..", "scripts", "watchdog.mjs"), "utf8");
+    expect(script).toContain('parsePressure(readFileSync("/proc/pressure/memory", "utf8"))');
+    const check = script.slice(script.indexOf("async function checkOverload("), script.indexOf("function waitsOnPerson("));
+    expect(check).toContain("const memPsi = readMemoryPressure();");
+    expect(check).toContain("memFullAvg60: memPsi?.fullAvg60 ?? null,");
+    expect(check).toContain("memFullAvg300: memPsi?.fullAvg300 ?? null,");
   });
 
   test("scripts/watchdog.mjs stays self-contained and checks overload before the shell-failure return", () => {
@@ -907,12 +996,14 @@ describe("watchdog autoUpsize propagation", () => {
       highLoadPerCpu: 3,
       sustainSecs: 5,
       onOomKill: true,
+      minMemPressureFullPct: 50,
       autoContinue: true,
     });
     // The runaway safety net is default-enabled and is injected whenever a wake re-provisions boot secrets.
     expect(bootSecrets().at(-1)?.autoKillRunaway).toEqual({
       saturatedIoSomeAvg300: 80,
       saturatedMemAvailPct: 10,
+      saturatedMemFullAvg300: 50,
       saturatedLoadPerCpu: 3,
       confirmScans: 3,
       noProgressSecs: 900,
@@ -1215,6 +1306,7 @@ describe("an upsize never leaves the VM paused", () => {
  * InstaBox's API for one VM restored from a size-locked base snapshot (4 vCPU / 8 GiB), answering as
  * the live API does: the lock only fixed the create spec, so a stopped machine starts at any spec.
  */
+/** A VM restored before `create()` resized size-locked restores: still at base-t3's 4 vCPU, recorded as `large`. */
 function sizeLockedInstaBox(opts: { rejectStartSpec?: boolean } = {}) {
   const machine = {
     id: "m_locked",
@@ -1280,9 +1372,9 @@ describe("upsizing an InstaBox VM restored from a size-locked snapshot", () => {
     expect(result).toMatchObject({ ok: true, previousSize: "large", targetSize: "xlarge" });
     expect(instabox.posts).toEqual([
       { action: "stop", body: {} },
-      { action: "start", body: { vcpus: 8, memMiB: 16384 } },
+      { action: "start", body: { vcpus: 16, memMiB: 32768 } },
     ]);
-    expect(instabox.machine).toMatchObject({ state: "running", spec: { vcpus: 8, memMiB: 16384 } });
+    expect(instabox.machine).toMatchObject({ state: "running", spec: { vcpus: 16, memMiB: 32768 } });
     expect(boat.resumed).toEqual([{ id: "sb-1", size: "xlarge" }]);
     expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ size: "xlarge", upsizedFrom: "large", phase: "running" });
   });
@@ -1295,7 +1387,7 @@ describe("upsizing an InstaBox VM restored from a size-locked snapshot", () => {
     await expect(handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" })).rejects.toThrow(/spec_not_allowed/);
     expect(instabox.posts).toEqual([
       { action: "stop", body: {} },
-      { action: "start", body: { vcpus: 8, memMiB: 16384 } },
+      { action: "start", body: { vcpus: 16, memMiB: 32768 } },
       { action: "start", body: {} },
     ]);
     expect(instabox.machine).toMatchObject({ state: "running", spec: { vcpus: 4, memMiB: 8192 } });

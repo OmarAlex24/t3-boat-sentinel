@@ -38,6 +38,7 @@ const DEFAULT_MIN_AVAILABLE_MEM_PCT = 15;
 const DEFAULT_MIN_LOAD_PER_CPU = 2.0;
 const DEFAULT_HIGH_LOAD_PER_CPU = 3.0;
 const DEFAULT_SUSTAIN_SECS = 180;
+const DEFAULT_MIN_MEM_PRESSURE_FULL_PCT = 50;
 // Health facts in the heartbeat (observational only: nothing here decides idle, sleep or archive)
 const CLK_TCK = 100;
 const PAGE_KB = 4;
@@ -54,14 +55,19 @@ const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "interrup
 const ORPHAN_CHILD_GRACE_SECS = 120;
 const ORPHAN_COMMAND_GRACE_SECS = 300;
 const ORPHAN_COMMAND_CONFIRM_SCANS = 2;
-const DEFAULT_AUTO_KILL_RUNAWAY = { saturatedIoSomeAvg300: 80, saturatedMemAvailPct: 10, saturatedLoadPerCpu: 3.0, confirmScans: 3, noProgressSecs: 900, termGraceMs: 5000, cooldownSecs: 300 };
+const DEFAULT_AUTO_KILL_RUNAWAY = { saturatedIoSomeAvg300: 80, saturatedMemAvailPct: 10, saturatedMemFullAvg300: 50, saturatedLoadPerCpu: 3.0, confirmScans: 3, noProgressSecs: 900, termGraceMs: 5000, cooldownSecs: 300 };
 const PROTECTED_RUNAWAY_COMMS = new Set(["t3", "klav-forward", "Xorg", "tailscaled", "systemd", "sshd", "dbus-daemon"]);
 const PROVIDER_AGENT_CLIS = new Set(["claude", "claude-code", "devin", "codex", "cursor", "cursor-agent", "grok", "opencode", "antigravity", "gemini", "kiro", "pi", "fx", "muse"]);
 const DEFAULT_RETIRED_HOME_PREFIX = "/var/lib/ascii-lazy/retired/home";
-const AUTO_KILL_RUNAWAY_KEYS = ["saturatedIoSomeAvg300", "saturatedMemAvailPct", "saturatedLoadPerCpu", "confirmScans", "noProgressSecs", "termGraceMs", "cooldownSecs"];
+const AUTO_KILL_RUNAWAY_KEYS = ["saturatedIoSomeAvg300", "saturatedMemAvailPct", "saturatedMemFullAvg300", "saturatedLoadPerCpu", "confirmScans", "noProgressSecs", "termGraceMs", "cooldownSecs"];
 const NON_PROVIDER_AGENT_COMMS = new Set(["t3", "t3-server", "t3-code", "bash", "zsh", "sh", "systemd", "sshd", "dbus-daemon", "klav-forward", "supervisord"]);
 const AGENT_RUNTIME_TOKENS = new Set(["node", "node-mainthread", "mainthread", "bun", "bun-mainthread", "deno", "python", "python3"]);
 const RUNTIME_FLAGS_WITH_VALUE = new Set(["--require", "-r", "--import", "--loader", "--experimental-loader", "--inspect-port", "--cpu-prof-name", "--diagnostic-dir"]);
+// T3 gives its agent slice MemoryHigh = max(RAM - 6 GiB, RAM / 2) under MemoryMax = max(RAM - 4 GiB, RAM * 0.75)
+// whenever there is swap. Once swap is full the slice sits just above memory.high and below memory.max: the
+// kernel throttles every agent in it (the agent CLI itself too) for hours and never OOM-kills anything.
+const T3_AGENTS_SLICE = "app-t3code-agents.slice";
+const AGENTS_MEMORY_HIGH_CHECK_MS = 60_000;
 
 function validAutoKillRunawayValue(key, value) {
   switch (key) {
@@ -69,6 +75,8 @@ function validAutoKillRunawayValue(key, value) {
       return value >= 0 && value <= 100;
     case "saturatedMemAvailPct":
       return value >= 0 && value <= 95;
+    case "saturatedMemFullAvg300":
+      return value >= 0 && value <= 100;
     case "saturatedLoadPerCpu":
       return value >= 0;
     case "confirmScans":
@@ -238,6 +246,16 @@ let eventCursor = null;
 let orphanCommandScanState = null;
 let runawayKillState = null;
 let runawayKillInFlight = false;
+const agentsMemoryHigh = createAgentsMemoryHighState();
+const AGENTS_SLICE_DIR = (() => {
+  let selfCgroup = "";
+  try {
+    selfCgroup = readFileSync("/proc/self/cgroup", "utf8");
+  } catch {
+    // no cgroup v2 info; fall back to the uid
+  }
+  return agentsSliceCgroupDir(selfCgroup, process.getuid?.());
+})();
 
 const CPU_COUNT = availableParallelism();
 let cpuPrev = readCpu();
@@ -291,6 +309,76 @@ function readLoadAvg() {
   }
 }
 
+// `/proc/pressure/memory`, null without PSI. Same parser as `/proc/pressure/io` in the health facts.
+function readMemoryPressure() {
+  try {
+    return parsePressure(readFileSync("/proc/pressure/memory", "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+// The agent slice's cgroup directory in the user manager's tree, from this process's own cgroup
+// (`0::/user.slice/user-1000.slice/user@1000.service/app.slice/t3-sentinel-watchdog.service`), else from the uid.
+function agentsSliceCgroupDir(selfCgroup, uid) {
+  const line = String(selfCgroup ?? "").split("\n").find((l) => l.startsWith("0::/"));
+  const manager = line ? /^0::((?:\/[^/]+)*?\/user@\d+\.service)(?:\/|$)/.exec(line)?.[1] : undefined;
+  const root = manager ?? (Number.isInteger(uid) && uid >= 0 ? `/user.slice/user-${uid}.slice/user@${uid}.service` : null);
+  return root ? `/sys/fs/cgroup${root}/app.slice/app-t3code.slice/${T3_AGENTS_SLICE}` : null;
+}
+
+// What to do with the agent slice's memory.high. It is lifted only under a finite memory.max: that wall
+// (never touched) is what keeps `t3 serve` and sshd alive, OOM-killing inside the slice instead.
+function agentsMemoryHighAction(high, max) {
+  if (high === null || max === null) return "missing";
+  const h = high.trim();
+  const m = max.trim();
+  if (h === "max") return "clear";
+  if (!/^\d+$/.test(m) || Number(m) <= 0) return "no-memory-max";
+  if (!/^\d+$/.test(h)) return "unknown";
+  return "lift";
+}
+
+function createAgentsMemoryHighState() {
+  return { checkedAt: 0, inFlight: false, lifts: 0 };
+}
+
+// Lifts the agent slice's MemoryHigh (runtime only, MemoryMax kept). Checked on start and at most once per
+// AGENTS_MEMORY_HIGH_CHECK_MS: two small cgroup reads, so T3 applying it again (a restart, a memory change)
+// is undone within a minute. Hosts without systemd or the slice do nothing and log nothing.
+async function liftAgentsMemoryHigh(state, nowMs, deps) {
+  if (state.inFlight || (state.checkedAt > 0 && nowMs - state.checkedAt < AGENTS_MEMORY_HIGH_CHECK_MS)) return "skipped";
+  state.checkedAt = nowMs;
+  if (!deps.dir) return "missing";
+  state.inFlight = true;
+  try {
+    const read = async (name) => {
+      try {
+        return await deps.readText(`${deps.dir}/${name}`);
+      } catch {
+        return null;
+      }
+    };
+    const high = await read("memory.high");
+    const max = await read("memory.max");
+    const action = agentsMemoryHighAction(high, max);
+    if (action !== "lift") return action;
+    try {
+      await deps.run("systemctl", ["--user", "set-property", "--runtime", T3_AGENTS_SLICE, "MemoryHigh=infinity"]);
+    } catch (err) {
+      deps.logThrottled("agents-memory-high", `could not lift ${T3_AGENTS_SLICE} MemoryHigh:`, err?.message ?? String(err));
+      return "failed";
+    }
+    state.lifts++;
+    const line = `lifted ${T3_AGENTS_SLICE} MemoryHigh=${high.trim()} (MemoryMax=${max.trim()} kept)`;
+    if (state.lifts === 1) deps.log(line);
+    else deps.logThrottled("agents-memory-high-again", `${line}; T3 had applied it again`);
+    return "lifted";
+  } finally {
+    state.inFlight = false;
+  }
+}
+
 function readOomKill() {
   try {
     const match = /^oom_kill\s+(\d+)$/m.exec(readFileSync("/proc/vmstat", "utf8"));
@@ -307,6 +395,9 @@ function evaluateOverload(auto, input) {
   const highLoadPerCpu = auto.highLoadPerCpu ?? Math.max(DEFAULT_HIGH_LOAD_PER_CPU, minLoadPerCpu);
   const sustainSecs = auto.sustainSecs ?? DEFAULT_SUSTAIN_SECS;
   const onOomKill = auto.onOomKill !== false;
+  const minMemPressureFullPct = auto.minMemPressureFullPct ?? DEFAULT_MIN_MEM_PRESSURE_FULL_PCT;
+  const memFullAvg60 = input.memFullAvg60 ?? null;
+  const memFullAvg300 = input.memFullAvg300 ?? null;
 
   const memAvailPct =
     input.memTotalKb !== null && input.memTotalKb > 0 && input.memAvailableKb !== null
@@ -346,7 +437,10 @@ function evaluateOverload(auto, input) {
   const highLoad =
     highLoadPerCpu > 0 && input.cpus > 0 && input.load1 !== null && input.load1 >= highLoadPerCpu * input.cpus;
   const lowMemPressure = lowMemory && (saturatedLoad || input.shellFailingSince !== null);
-  const pressure = lowMemPressure || highLoad;
+  // Memory stalls (swap full, or a cgroup throttled at memory.high) keep MemAvailable high while every
+  // task waits on reclaim: PSI `full` sees that thrashing where the free-memory rule cannot.
+  const memThrashing = minMemPressureFullPct > 0 && memFullAvg60 !== null && memFullAvg60 >= minMemPressureFullPct;
+  const pressure = lowMemPressure || memThrashing || highLoad;
   if (!pressure) return { baselineOomKill: baseline, overloadedSince: null, memAvailPct, memAvailMb, pressure, trigger: null };
 
   const nextOverloadedSince = input.overloadedSince ?? input.now;
@@ -360,7 +454,9 @@ function evaluateOverload(auto, input) {
       ? "shell-unresponsive-low-mem"
       : lowMemPressure
         ? "sustained-pressure"
-        : "sustained-high-load";
+        : memThrashing
+          ? "sustained-memory-pressure"
+          : "sustained-high-load";
   return {
     baselineOomKill: baseline,
     overloadedSince: nextOverloadedSince,
@@ -374,6 +470,8 @@ function evaluateOverload(auto, input) {
         sustainedSecs: Math.floor(sustainedMs / 1000),
         memAvailPct,
         memAvailMb,
+        memFullAvg60,
+        memFullAvg300,
         load1: input.load1,
         cpus: input.cpus,
       },
@@ -381,10 +479,24 @@ function evaluateOverload(auto, input) {
   };
 }
 
+function maybeLiftAgentsMemoryHigh(now) {
+  void liftAgentsMemoryHigh(agentsMemoryHigh, now, {
+    dir: AGENTS_SLICE_DIR,
+    readText: (path) => readFile(path, "utf8"),
+    run: (cmd, args) =>
+      new Promise((resolve, reject) => {
+        execFile(cmd, args, { timeout: 15_000 }, (err, _stdout, stderr) => (err ? reject(new Error(String(stderr || err.message).trim())) : resolve()));
+      }),
+    log,
+    logThrottled,
+  }).catch((err) => logThrottled("agents-memory-high", "agents slice MemoryHigh check failed:", err?.message ?? String(err)));
+}
+
 async function checkOverload(now) {
   const auto = config.autoUpsize;
   if (!auto || upsizeNotified) return;
   const mem = readMemInfo();
+  const memPsi = readMemoryPressure();
   const evaluation = evaluateOverload(auto, {
     now,
     cpus: CPU_COUNT,
@@ -393,6 +505,8 @@ async function checkOverload(now) {
     load1: readLoadAvg(),
     oomKill: readOomKill(),
     baselineOomKill,
+    memFullAvg60: memPsi?.fullAvg60 ?? null,
+    memFullAvg300: memPsi?.fullAvg300 ?? null,
     shellFailingSince,
     overloadedSince,
   });
@@ -694,6 +808,10 @@ function evaluateRunawayKill(cfg, state, input) {
   if (cfg.saturatedMemAvailPct > 0 && input.vm.memAvailPct !== null && input.vm.memAvailPct <= cfg.saturatedMemAvailPct) {
     saturation.push(`memory available ${input.vm.memAvailPct}% <= ${cfg.saturatedMemAvailPct}%`);
   }
+  const memFullAvg300 = input.vm.memFullAvg300 ?? null;
+  if (cfg.saturatedMemFullAvg300 > 0 && memFullAvg300 !== null && memFullAvg300 >= cfg.saturatedMemFullAvg300) {
+    saturation.push(`memory full avg300 ${memFullAvg300} >= ${cfg.saturatedMemFullAvg300}`);
+  }
   if (cfg.saturatedLoadPerCpu > 0 && input.vm.load1PerCpu !== null && input.vm.load1PerCpu >= cfg.saturatedLoadPerCpu) {
     saturation.push(`load ${input.vm.load1PerCpu}/cpu >= ${cfg.saturatedLoadPerCpu}`);
   }
@@ -875,14 +993,26 @@ function createPathCanonicalizer(homeDir, extraRetiredPrefixes = [], cache = new
   };
 }
 
-// Cmdlines are read only for the few processes that can be a topmost agent of an explicit chat path;
-// they are never reported in the heartbeat, only used to distinguish provider CLIs from the T3 server.
-async function readAgentCandidateCmdlines(liveRows, procs, protectedSystemPids, pathCanonicalizer = null) {
+// Where a chat's agent runs: its row's `worktreePath`, or for a root-checkout chat (no worktree, as on
+// InstaBox) the project workdir. "" when neither is known.
+function chatWorkdirOf(row, projectWorkdir = null) {
+  if (typeof row.worktreePath === "string" && row.worktreePath) return row.worktreePath;
+  return typeof projectWorkdir === "string" && projectWorkdir ? projectWorkdir : "";
+}
+
+// Cmdlines are read only for the few processes that can be a topmost agent of a chat path one live chat
+// has to itself; they are never reported in the heartbeat, only used to distinguish provider CLIs from
+// the T3 server. A path shared by several live chats maps no agent (`shared-worktree`), so it reads none.
+async function readAgentCandidateCmdlines(liveRows, procs, protectedSystemPids, pathCanonicalizer = null, projectWorkdir = null) {
   const paths = pathCanonicalizer ?? createPathCanonicalizer(HOME);
-  const rowPaths = new Set();
+  const chatsByPath = new Map();
   for (const row of liveRows) {
-    if (typeof row.worktreePath === "string" && row.worktreePath) rowPaths.add(paths.canonical(row.worktreePath));
+    const path = chatWorkdirOf(row, projectWorkdir);
+    if (!path) continue;
+    const key = paths.canonical(path);
+    chatsByPath.set(key, (chatsByPath.get(key) ?? 0) + 1);
   }
+  const rowPaths = new Set([...chatsByPath].filter(([, count]) => count === 1).map(([key]) => key));
   const out = new Map();
   if (rowPaths.size === 0) return out;
   const candidates = [];
@@ -1022,6 +1152,7 @@ function maybeKillRunaway(shell, chats, commandProcesses, vm, procs, nowMs, syst
       vm: {
         ioSomeAvg300: vm.io?.someAvg300 ?? null,
         memAvailPct: vm.memAvailPct ?? null,
+        memFullAvg300: vm.memPsi?.fullAvg300 ?? null,
         load1PerCpu: vm.load1PerCpu ?? null,
       },
       chats: chatInputs,
@@ -1125,12 +1256,14 @@ function isoAgeSecs(value, nowMs) {
 
 /**
  * Per live chat: its row's facts, its background tasks and the commands its agent runs. The agent is
- * the topmost process whose cwd is the row's explicit `worktreePath`; a row without one is never
- * mapped onto the project root (that fallback made the T3 server look like an agent). Paths compare
+ * the topmost process whose cwd is the chat's path: the row's `worktreePath`, or for a root-checkout
+ * chat (no worktree, as on InstaBox) the project workdir. A path several live chats share is
+ * `shared-worktree`; without a project workdir a root-checkout chat stays `no-worktree`. Paths compare
  * in raw and canonical form. Processes that are ancestors of another live path's processes, the T3
- * server or the watchdog/system ancestors are never an agent. At the project root only a known
- * provider CLI can be mapped. The agent's descendants that started COMMAND_AFTER_SECS or more after
- * it are heartbeat commands; orphan verification separately receives the unfiltered descendant count.
+ * server (`protectedSystemPids`, found by cmdline) or the watchdog/system ancestors are never an agent.
+ * At the project root, also the server's natural cwd, only a known provider CLI can be mapped. The
+ * agent's descendants that started COMMAND_AFTER_SECS or more after it are heartbeat commands; orphan
+ * verification separately receives the unfiltered descendant count.
  */
 function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, options) {
   options = options ?? {};
@@ -1139,7 +1272,7 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, opt
   const projectWorkdir = typeof options.projectWorkdir === "string" && options.projectWorkdir ? options.projectWorkdir : null;
   const pathCanonicalizer =
     options.pathCanonicalizer ?? createPathCanonicalizer(options.homeDir ?? HOME, options.extraRetiredPrefixes ?? [], options.pathCache ?? new Map());
-  const worktreePathOf = (row) => (typeof row.worktreePath === "string" && row.worktreePath ? row.worktreePath : "");
+  const chatPathOf = (row) => chatWorkdirOf(row, projectWorkdir);
   const byPid = new Map(procs.map((p) => [p.pid, p]));
   const hasUnmappedRetiredMountProc = procs.some(
     (p) =>
@@ -1157,7 +1290,7 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, opt
   }
   const rowsByPath = new Map();
   for (const r of liveRows) {
-    const path = worktreePathOf(r);
+    const path = chatPathOf(r);
     if (!path) continue;
     const key = pathCanonicalizer.canonical(path);
     rowsByPath.set(key, (rowsByPath.get(key) ?? 0) + 1);
@@ -1165,7 +1298,7 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, opt
   const nonArchivedRowsByPath = new Map();
   for (const row of threads) {
     if (row.archivedAt != null || row.deletedAt != null) continue;
-    const path = worktreePathOf(row);
+    const path = chatPathOf(row);
     if (!path) continue;
     const key = pathCanonicalizer.canonical(path);
     nonArchivedRowsByPath.set(key, (nonArchivedRowsByPath.get(key) ?? 0) + 1);
@@ -1214,7 +1347,7 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, opt
     hasUnmappedRetiredMountProc,
   });
   const commandsOf = (row) => {
-    const path = worktreePathOf(row);
+    const path = chatPathOf(row);
     if (!path) return { health: { unknown: "no-worktree" }, ...emptyProcFacts() };
     const key = pathCanonicalizer.canonical(path);
     const anyUnderPath = anyProcUnderPath(path);
@@ -1304,7 +1437,7 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, opt
       anyProcUnderPath: commandInfo.anyProcUnderPath,
       otherProcUnderPath: commandInfo.otherProcUnderPath,
       hasUnmappedRetiredMountProc: commandInfo.hasUnmappedRetiredMountProc,
-      sharedNonArchivedWorktree: Boolean(worktreePathOf(r)) && (nonArchivedRowsByPath.get(pathCanonicalizer.canonical(worktreePathOf(r))) ?? 0) > 1,
+      sharedNonArchivedWorktree: Boolean(chatPathOf(r)) && (nonArchivedRowsByPath.get(pathCanonicalizer.canonical(chatPathOf(r))) ?? 0) > 1,
     };
   });
   return { chats, chatsOmitted: Math.max(0, liveRows.length - chats.length), commandProcesses };
@@ -1360,11 +1493,18 @@ async function readVmFacts() {
   } catch {
     // no PSI on this kernel
   }
+  let memPsi = null;
+  try {
+    memPsi = parsePressure(await readFile("/proc/pressure/memory", "utf8"));
+  } catch {
+    // no PSI on this kernel
+  }
   return {
     cpus: CPU_COUNT,
     load1PerCpu: load1 === null || CPU_COUNT <= 0 ? null : Math.round((load1 / CPU_COUNT) * 100) / 100,
     memAvailPct: mem && mem.totalKb > 0 ? Math.round((mem.availableKb / mem.totalKb) * 1000) / 10 : null,
     io,
+    memPsi,
   };
 }
 
@@ -1394,7 +1534,7 @@ async function collectHealth(shell, nowMs) {
   await pathCanonicalizer.prime([config.projectWorkdir || null, ...rowWorktreePaths, ...procs.map((p) => p.cwd)]);
   const t3ServerPids = await identifyT3ServerPids(procs);
   const systemPids = pidsWithAncestors(new Set([...t3ServerPids, process.pid]), byPid);
-  const agentCmdlines = await readAgentCandidateCmdlines(shell.liveRows, procs, systemPids, pathCanonicalizer);
+  const agentCmdlines = await readAgentCandidateCmdlines(shell.liveRows, procs, systemPids, pathCanonicalizer, config.projectWorkdir || null);
   const { chats, chatsOmitted, commandProcesses } = buildChatsHealth(shell.liveRows, shell.threads, procs, prev, uptimeSecs, nowMs, {
     projectWorkdir: config.projectWorkdir || null,
     protectedSystemPids: systemPids,
@@ -1590,6 +1730,9 @@ async function tick() {
     runawayKillState = createRunawayKillState();
   }
   lastTickAt = now;
+
+  // Never awaited: it must not hold the tick, and it is rate-limited to one check per minute.
+  maybeLiftAgentsMemoryHigh(now);
 
   // Check before touching T3's SQLite: memory/CPU pressure can make even local DB reads stall.
   await checkOverload(now);
