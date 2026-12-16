@@ -10869,6 +10869,9 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
 
     test("one upload carries every file; no exec script ever holds a secret", async () => {
       const { cfg, handle, boat } = await startFullHub("bundle-one");
+      // A provider that can grow disks (InstaBox): the spawn hands the watchdog its disk auto-grow thresholds
+      const provider = (handle.hub as unknown as { boat: { capabilities: Set<string> } }).boat;
+      provider.capabilities.add("resize-disk");
       const client = await connectHubClient(handle, cfg);
       await launchThreadOnHub(client, "thread-bundle-one");
 
@@ -10883,6 +10886,9 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
         // …and never inside a command
         for (const script of boat.execScripts) expect(script).not.toContain(secret);
       }
+      expect(archive).toContain('"autoGrowDisk": {');
+      expect(archive).toContain('"path": "/data"');
+      expect(archive).toContain('"maxGiB": 100');
     });
 
     test("every file lands at its path with its mode; the .env after the repo sync; no staging is left", async () => {
@@ -10919,6 +10925,8 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
 
       const bootSecrets = JSON.parse(readFileSync(at(".t3-sentinel/boot-secrets.json"), "utf8"));
       expect(bootSecrets).toMatchObject({ sandboxId: "sb-1", watchdogSecret: record.watchdogSecret });
+      // This provider cannot grow disks: the watchdog gets no disk auto-grow thresholds
+      expect(bootSecrets).not.toHaveProperty("autoGrowDisk");
       expect(mode(at(".t3-sentinel/boot-secrets.json"))).toBe(0o600);
 
       const claude = JSON.parse(readFileSync(at(".claude/settings.json"), "utf8"));

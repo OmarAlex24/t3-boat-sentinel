@@ -30,6 +30,7 @@ export {
   type ExposedEndpoint,
   type LegacyBoatClient,
   type ProviderCapability,
+  type ResizeDiskResult,
   ResumeRejectedError,
   type ResumeResult,
   type SandboxInfo,

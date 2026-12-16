@@ -96,6 +96,92 @@ export function resolveAutoKillRunawayConfig(config: SentinelConfig, project?: P
 }
 
 /**
+ * Automatic online growth of a Hub chat VM's persistent disk (`/data`). The in-VM watchdog reports
+ * a nearly-full disk (`disk-pressure`); the Hub grows it by `stepGiB` (up to `maxGiB`) through the
+ * provider's `resizeDisk`, online where the provider can, and tells running chats it did.
+ */
+export interface AutoGrowDiskConfig {
+  /** Default true on providers that can grow disks (`resize-disk`, InstaBox); false disables it. */
+  enabled?: boolean;
+  /** Mount point the watchdog watches (default `/data`). */
+  path?: string;
+  /** Grow once the disk's used % (as `df` shows it to non-root users) reaches this (default 85, 50-99). */
+  thresholdPct?: number;
+  /** Or once free space falls to this many GiB (default 2; 0 disables this trigger). */
+  minFreeGiB?: number;
+  /** GiB added per growth (default 20, whole number 5-256). */
+  stepGiB?: number;
+  /** Never grow past this many GiB (default 100, whole number 20-1024). */
+  maxGiB?: number;
+  /** Seconds the pressure must last before growing (default 15); >= 95 % used or <= 1 GiB free grows at once. */
+  sustainSecs?: number;
+  /** Seconds between two reports of one VM (default 120, minimum 10), unless the disk grew and filled again. */
+  cooldownSecs?: number;
+  /** Tell the chats running on the VM that its disk grew (default true). */
+  notifyChat?: boolean;
+  /** When the provider can only grow a stopped disk: stop, grow, start and continue the chats (default true). */
+  allowStopFallback?: boolean;
+}
+
+export interface ResolvedAutoGrowDiskConfig {
+  path: string;
+  thresholdPct: number;
+  minFreeGiB: number;
+  stepGiB: number;
+  maxGiB: number;
+  sustainSecs: number;
+  cooldownSecs: number;
+  notifyChat: boolean;
+  allowStopFallback: boolean;
+}
+
+export const DEFAULT_AUTO_GROW_DISK: ResolvedAutoGrowDiskConfig = {
+  path: "/data",
+  thresholdPct: 85,
+  minFreeGiB: 2,
+  stepGiB: 20,
+  maxGiB: 100,
+  sustainSecs: 15,
+  cooldownSecs: 120,
+  notifyChat: true,
+  allowStopFallback: true,
+};
+
+/**
+ * The effective disk auto-grow config of one project, or null when disabled. Enabled with defaults
+ * on providers with the `resize-disk` capability (InstaBox) even when omitted, and never on others
+ * (Boat, Celesto). `false` (or `enabled: false`) disables it globally or for the project. A project
+ * object overrides the global fields it sets; a project object also re-enables a global `false`.
+ */
+export function resolveAutoGrowDiskConfig(
+  config: SentinelConfig,
+  project?: ProjectConfig,
+  provider?: { capabilities: ReadonlySet<string> } | null,
+): ResolvedAutoGrowDiskConfig | null {
+  if (!provider?.capabilities.has("resize-disk")) return null;
+  const global = config.boat.autoGrowDisk;
+  const local = project?.autoGrowDisk;
+  if (local === false) return null;
+  const localObject = typeof local === "object" && local !== null ? local : undefined;
+  if (global === false && !localObject) return null;
+  const globalObject = typeof global === "object" && global !== null ? global : undefined;
+  const raw: AutoGrowDiskConfig = { ...(globalObject ?? {}), ...(localObject ?? {}) };
+  if (raw.enabled === false) return null;
+  const d = DEFAULT_AUTO_GROW_DISK;
+  return {
+    path: raw.path?.trim() || d.path,
+    thresholdPct: raw.thresholdPct ?? d.thresholdPct,
+    minFreeGiB: raw.minFreeGiB ?? d.minFreeGiB,
+    stepGiB: raw.stepGiB ?? d.stepGiB,
+    maxGiB: raw.maxGiB ?? d.maxGiB,
+    sustainSecs: raw.sustainSecs ?? d.sustainSecs,
+    cooldownSecs: raw.cooldownSecs ?? d.cooldownSecs,
+    notifyChat: raw.notifyChat ?? d.notifyChat,
+    allowStopFallback: raw.allowStopFallback ?? d.allowStopFallback,
+  };
+}
+
+/**
  * Thresholds of the Hub's VM health log (`hub.vmHealth`). Observational only: they pick the class
  * logged for each live chat and VM (src/hub-vm-health.ts) and never park, sleep or stop anything.
  */
@@ -375,6 +461,8 @@ export interface ProjectConfig {
   autoUpsize?: AutoUpsizeConfig | false;
   /** Per-repo runaway-command auto-kill override; `false` disables the default-enabled safety net. */
   autoKillRunaway?: AutoKillRunawayConfig | false;
+  /** Per-repo disk auto-grow override (fields override `boat.autoGrowDisk`); `false` disables it for this repo. */
+  autoGrowDisk?: AutoGrowDiskConfig | false;
   bakeHourUtc?: number;
   /**
    * Hub chats (default true): a new chat VM moves `workdir` to the remote's default branch before
@@ -651,6 +739,11 @@ export interface BoatConfig {
   autoUpsize?: AutoUpsizeConfig | false;
   /** Global runaway-command auto-kill settings; enabled with defaults when omitted, false disables it unless a project overrides it. */
   autoKillRunaway?: AutoKillRunawayConfig | false;
+  /**
+   * Global disk auto-grow settings; enabled with defaults when omitted on providers that can grow disks
+   * (InstaBox), false disables it unless a project overrides it. Ignored on providers that cannot.
+   */
+  autoGrowDisk?: AutoGrowDiskConfig | false;
 }
 
 export type VmHealthConfig = Partial<VmHealthThresholds>;
@@ -1089,6 +1182,7 @@ const BOAT_CONFIG_KEYS = [
   "syncDirs",
   "autoUpsize",
   "autoKillRunaway",
+  "autoGrowDisk",
 ] as const;
 
 function configObject(rawValue: unknown, pathPrefix: string): Record<string, unknown> {
@@ -1258,6 +1352,7 @@ function parseBoatConfig(rawValue: unknown, pathPrefix: string, base?: BoatConfi
 
   if (raw.autoUpsize !== undefined) validateAutoUpsizeConfig(raw.autoUpsize, `${pathPrefix}.autoUpsize`);
   if (raw.autoKillRunaway !== undefined) validateAutoKillRunawayConfig(raw.autoKillRunaway, `${pathPrefix}.autoKillRunaway`);
+  if (raw.autoGrowDisk !== undefined) validateAutoGrowDiskConfig(raw.autoGrowDisk, `${pathPrefix}.autoGrowDisk`);
   const autoUpsize =
     raw.autoUpsize !== undefined
       ? raw.autoUpsize === false
@@ -1270,6 +1365,12 @@ function parseBoatConfig(rawValue: unknown, pathPrefix: string, base?: BoatConfi
         ? false
         : ({ ...(raw.autoKillRunaway as Record<string, unknown>) } as AutoKillRunawayConfig)
       : base?.autoKillRunaway;
+  const autoGrowDisk =
+    raw.autoGrowDisk !== undefined
+      ? raw.autoGrowDisk === false
+        ? false
+        : ({ ...(raw.autoGrowDisk as Record<string, unknown>) } as AutoGrowDiskConfig)
+      : base?.autoGrowDisk;
 
   const sleepAfterSecs = numericField(raw.sleepAfterSecs, `${pathPrefix}.sleepAfterSecs`, base?.sleepAfterSecs ?? 600, { min: 1 });
   const archiveGraceSecs = numericField(raw.archiveGraceSecs, `${pathPrefix}.archiveGraceSecs`, base?.archiveGraceSecs ?? 20, { min: 0 });
@@ -1305,6 +1406,7 @@ function parseBoatConfig(rawValue: unknown, pathPrefix: string, base?: BoatConfi
     syncDirs: raw.syncDirs !== undefined ? parseSyncDirs(raw.syncDirs, `${pathPrefix}.syncDirs`) : [...(base?.syncDirs ?? [])],
     ...(autoUpsize !== undefined ? { autoUpsize } : {}),
     ...(autoKillRunaway !== undefined ? { autoKillRunaway } : {}),
+    ...(autoGrowDisk !== undefined ? { autoGrowDisk } : {}),
   };
 }
 
@@ -2111,6 +2213,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     }
     validateAutoUpsizeConfig(proj.autoUpsize, `projects.${key}.autoUpsize`);
     validateAutoKillRunawayConfig(proj.autoKillRunaway, `projects.${key}.autoKillRunaway`);
+    validateAutoGrowDiskConfig(proj.autoGrowDisk, `projects.${key}.autoGrowDisk`);
     const projectGit = parseGitIdentityConfig(proj.git, `projects.${key}.git`);
     if (projectGit) proj.git = projectGit;
     else delete proj.git;
@@ -2264,6 +2367,61 @@ export function validateAutoKillRunawayConfig(raw: unknown, name: string): void 
   if (cooldownSecs !== undefined && cooldownSecs < 30) {
     throw new Error(`Config "${name}.cooldownSecs" must be at least 30`);
   }
+}
+
+export function validateAutoGrowDiskConfig(raw: unknown, name: string): void {
+  if (raw === undefined || raw === false) return;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Config "${name}" must be an object or false`);
+  }
+  const cfg = raw as Record<string, unknown>;
+  const allowed = new Set<keyof AutoGrowDiskConfig>([
+    "enabled",
+    "path",
+    "thresholdPct",
+    "minFreeGiB",
+    "stepGiB",
+    "maxGiB",
+    "sustainSecs",
+    "cooldownSecs",
+    "notifyChat",
+    "allowStopFallback",
+  ]);
+  for (const key of Object.keys(cfg)) {
+    if (!allowed.has(key as keyof AutoGrowDiskConfig)) throw new Error(`Config "${name}.${key}" is not a known autoGrowDisk setting`);
+  }
+  for (const key of ["enabled", "notifyChat", "allowStopFallback"] as const) {
+    if (cfg[key] !== undefined && typeof cfg[key] !== "boolean") throw new Error(`Config "${name}.${key}" must be true or false`);
+  }
+  if (cfg.path !== undefined) {
+    if (typeof cfg.path !== "string" || !/^\/[^\s]*$/.test(cfg.path.trim()) || cfg.path.trim() !== cfg.path) {
+      throw new Error(`Config "${name}.path" must be an absolute path without spaces (e.g. /data)`);
+    }
+  }
+  const numberField = (key: keyof AutoGrowDiskConfig): number | undefined => {
+    const val = cfg[key];
+    if (val === undefined) return undefined;
+    if (typeof val !== "number" || !Number.isFinite(val)) throw new Error(`Config "${name}.${key}" must be a finite number`);
+    return val;
+  };
+  const thresholdPct = numberField("thresholdPct");
+  if (thresholdPct !== undefined && (thresholdPct < 50 || thresholdPct > 99)) {
+    throw new Error(`Config "${name}.thresholdPct" must be from 50 to 99`);
+  }
+  const minFreeGiB = numberField("minFreeGiB");
+  if (minFreeGiB !== undefined && minFreeGiB < 0) throw new Error(`Config "${name}.minFreeGiB" must be 0 or greater (0 disables)`);
+  const stepGiB = numberField("stepGiB");
+  if (stepGiB !== undefined && (!Number.isInteger(stepGiB) || stepGiB < 5 || stepGiB > 256)) {
+    throw new Error(`Config "${name}.stepGiB" must be a whole number from 5 to 256`);
+  }
+  const maxGiB = numberField("maxGiB");
+  if (maxGiB !== undefined && (!Number.isInteger(maxGiB) || maxGiB < 20 || maxGiB > 1024)) {
+    throw new Error(`Config "${name}.maxGiB" must be a whole number from 20 to 1024`);
+  }
+  const sustainSecs = numberField("sustainSecs");
+  if (sustainSecs !== undefined && sustainSecs < 0) throw new Error(`Config "${name}.sustainSecs" must be 0 or greater`);
+  const cooldownSecs = numberField("cooldownSecs");
+  if (cooldownSecs !== undefined && cooldownSecs < 10) throw new Error(`Config "${name}.cooldownSecs" must be at least 10`);
 }
 
 function validateAutoUpsizeConfig(raw: unknown, name: string): void {

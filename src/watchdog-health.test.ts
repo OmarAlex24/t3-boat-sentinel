@@ -542,13 +542,37 @@ describe.skipIf(process.platform !== "linux")("watchdog reads the real /proc (Li
       readProcs: () => Promise<{ uptimeSecs: number; procs: Proc[] }>;
       readCommandLine: (pid: number, comm: string) => Promise<string>;
       readVmFacts: () => Promise<Record<string, unknown>>;
-    }>(["CLK_TCK", "PAGE_KB", "parseProcStat", "parsePressure", "REDACTIONS", "redactCommand", "readProcs", "readCommandLine", "readMemInfo", "readLoadAvg", "readVmFacts"], {
-      readFile,
-      readdir,
-      readlink,
-      readFileSync: (await import("node:fs")).readFileSync,
-      CPU_COUNT: 2,
-    });
+    }>(
+      [
+        "CLK_TCK",
+        "PAGE_KB",
+        "GIB",
+        "DEFAULT_DISK_PATH",
+        "roundTo",
+        "parseProcStat",
+        "parsePressure",
+        "REDACTIONS",
+        "redactCommand",
+        "readProcs",
+        "readCommandLine",
+        "readMemInfo",
+        "readLoadAvg",
+        "diskStatsFromStatfs",
+        "readDiskStats",
+        "readHeartbeatDisk",
+        "readVmFacts",
+      ],
+      {
+        readFile,
+        readdir,
+        readlink,
+        readFileSync: (await import("node:fs")).readFileSync,
+        statfsSync: (await import("node:fs")).statfsSync,
+        HOME: process.cwd(),
+        autoGrowDiskConfig: null,
+        CPU_COUNT: 2,
+      },
+    );
     const { uptimeSecs, procs } = await fns.readProcs();
     expect(uptimeSecs).toBeGreaterThan(0);
     const me = procs.find((p) => p.pid === process.pid)!;
@@ -565,6 +589,14 @@ describe.skipIf(process.platform !== "linux")("watchdog reads the real /proc (Li
     } else {
       expect(vm.memPsi).toBeNull();
     }
+    // The disk: `/data` where it exists (InstaBox), else the home's, from statfs as `df` shows it
+    const disk = vm.disk as { path: string; totalGiB: number; usedGiB: number; availGiB: number; usedPct: number };
+    expect(disk.path).toBe(existsSync("/data") ? "/data" : process.cwd());
+    for (const key of ["totalGiB", "usedGiB", "availGiB", "usedPct"] as const) expect(typeof disk[key]).toBe("number");
+    expect(disk.totalGiB).toBeGreaterThan(0);
+    expect(disk.availGiB).toBeLessThanOrEqual(disk.totalGiB);
+    expect(disk.usedPct).toBeGreaterThanOrEqual(0);
+    expect(disk.usedPct).toBeLessThanOrEqual(100);
   });
 });
 

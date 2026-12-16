@@ -614,6 +614,39 @@ export class ControlPlane {
         return Response.json(result);
       }
 
+      const growDiskMatch = /^\/api\/hub\/sandboxes\/([^/]+)\/grow-disk$/.exec(path);
+      if (req.method === "POST" && growDiskMatch) {
+        if (!hub) return Response.json({ ok: false, error: "Hub is not enabled in sentinel.yaml" }, { status: 400 });
+        const sandboxId = decodeURIComponent(growDiskMatch[1]);
+        let body: { diskGiB?: unknown } = {};
+        const text = await req.text();
+        if (text.trim()) {
+          try {
+            body = JSON.parse(text) as { diskGiB?: unknown };
+          } catch {
+            return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
+          }
+        }
+        if (
+          body.diskGiB !== undefined &&
+          (typeof body.diskGiB !== "number" || !Number.isInteger(body.diskGiB) || body.diskGiB < 1 || body.diskGiB > 1024)
+        ) {
+          return Response.json({ ok: false, error: '"diskGiB" must be a whole number from 1 to 1024' }, { status: 400 });
+        }
+        if (!state.getHubSandbox(sandboxId)) {
+          return Response.json({ ok: false, error: `Hub sandbox "${sandboxId}" not found` }, { status: 404 });
+        }
+        const result = await hub.growHubSandboxDisk(sandboxId, {
+          trigger: "control-api",
+          force: true,
+          ...(body.diskGiB !== undefined ? { targetDiskGiB: body.diskGiB as number } : {}),
+        });
+        if (!result.ok && result.skipped === "not-found") {
+          return Response.json({ ...result, error: result.error ?? `Hub sandbox "${sandboxId}" not found` }, { status: 404 });
+        }
+        return Response.json(result, { status: !result.ok && result.skipped === "unsupported-provider" ? 400 : 200 });
+      }
+
       if (req.method === "POST" && path === "/api/projects") {
         const body = (await req.json()) as {
           repo: string;

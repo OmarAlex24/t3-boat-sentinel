@@ -187,7 +187,7 @@ export interface HubMcpBridge {
   destroySandbox: (sandboxId: string, reason: string) => Promise<void>;
   sleepSandbox: (sandboxId: string, reason?: string) => Promise<void>;
   /** In-flight in-place resize metadata, while `t3_thread_wait` must keep waiting instead of reporting `interrupted`. */
-  getUpsizeProgress?: (sandboxId: string) => { fromSize: string; toSize: string; trigger: string } | undefined;
+  getUpsizeProgress?: (sandboxId: string) => { fromSize: string; toSize: string; trigger: string; kind?: "size" | "disk" } | undefined;
   getExpiredUsage?: () => { total: number; missing: number; partial: number };
   getUsageStatus?: (sb: HubSandboxRecord) => Record<string, unknown>;
   /** Observational VM health of a running VM (classes, pressure, redacted commands), or null. */
@@ -2182,7 +2182,9 @@ export class HubMcpHandler {
   private sandboxMcpView(sb: HubSandboxRecord): Record<string, unknown> {
     const upsizing = this.bridge.getUpsizeProgress?.(sb.sandboxId);
     const step = upsizing
-      ? `Upsizing ${upsizing.fromSize} -> ${upsizing.toSize} (${upsizing.trigger})`
+      ? upsizing.kind === "disk"
+        ? `Expanding disk /data from ${upsizing.fromSize} to ${upsizing.toSize} (${upsizing.trigger})`
+        : `Upsizing ${upsizing.fromSize} -> ${upsizing.toSize} (${upsizing.trigger})`
       : sb.phase === "running"
         ? "Running"
         : sb.phase === "sleeping"

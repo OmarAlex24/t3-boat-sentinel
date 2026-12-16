@@ -1,4 +1,4 @@
-export type ProviderCapability = "pause" | "snapshots" | "private-preview";
+export type ProviderCapability = "pause" | "snapshots" | "private-preview" | "resize-disk";
 
 export interface SandboxInfo {
   id: string;
@@ -43,6 +43,18 @@ export interface ExposedEndpoint {
   /** Optional ISO-8601 expiry timestamp if the provider issues short-lived preview URLs/cookies. */
   expiresAt?: string;
 }
+
+/**
+ * Outcome of growing a sandbox's persistent disk (`SandboxProvider.resizeDisk`). Never thrown for
+ * provider refusals: callers branch on it instead.
+ * - `ok`: the disk is at least `diskGiB` (`previousDiskGiB` null when the provider did not report it).
+ * - `needsStop`: the provider can only apply the growth while the machine is stopped.
+ * - `permanent`: refused for good (plan or quota limit, invalid size); retrying will not help.
+ */
+export type ResizeDiskResult =
+  | { ok: true; previousDiskGiB: number | null; diskGiB: number }
+  | { ok: false; needsStop: true; reason: string }
+  | { ok: false; needsStop?: false; permanent: boolean; reason: string };
 
 export interface CommandOptions {
   signal?: AbortSignal;
@@ -105,6 +117,12 @@ export interface SandboxProvider {
   resume?(id: string, size: string): Promise<ResumeResult>;
   /** Whether `resume(id, targetSize)` can apply `targetSize`; checked before an upsize pauses the VM. Absent: assumed yes. */
   canResize?(id: string, targetSize: string): Promise<{ ok: true } | { ok: false; reason: string }>;
+
+  /**
+   * Present when `capabilities.has("resize-disk")`: grows the persistent disk to `targetDiskGiB`
+   * (never shrinks it; a disk already that large is a no-op), online when the provider can.
+   */
+  resizeDisk?(id: string, targetDiskGiB: number, opts?: { signal?: AbortSignal }): Promise<ResizeDiskResult>;
 
   /**
    * Present when `capabilities.has("snapshots")`. `diskOnly`: the source VM may be stopped first so the
