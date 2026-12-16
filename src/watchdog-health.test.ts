@@ -84,6 +84,14 @@ const fns = loadWatchdogDeclarations<{
   createPathCanonicalizer: (homeDir: string, extraRetiredPrefixes?: string[], cache?: Map<string, string>) => PathCanonicalizer;
   retiredHomePrefixesFromMountinfo: (text: string) => string[];
   normalizeRetiredHomePath: (path: string, homeDir: string, extraRetiredPrefixes?: string[]) => string;
+  chatWorkdirOf: (row: Record<string, unknown>, projectWorkdir?: string | null) => string;
+  readAgentCandidateCmdlines: (
+    liveRows: Array<Record<string, unknown>>,
+    procs: Proc[],
+    protectedSystemPids: Set<number>,
+    pathCanonicalizer?: PathCanonicalizer | null,
+    projectWorkdir?: string | null,
+  ) => Promise<Map<number, string | null>>;
 }>(
   [
     "HOME",
@@ -124,6 +132,8 @@ const fns = loadWatchdogDeclarations<{
     "unescapeMountinfoField",
     "retiredHomePrefixesFromMountinfo",
     "createPathCanonicalizer",
+    "chatWorkdirOf",
+    "readAgentCandidateCmdlines",
     "parseProcStat",
     "parsePressure",
     "REDACTIONS",
@@ -560,17 +570,22 @@ describe.skipIf(process.platform !== "linux")("watchdog reads the real /proc (Li
 
 
 describe("project workdir fallback and /proc-verified orphan commands", () => {
-  test("a row without worktreePath is never mapped through the project root", () => {
+  test("a row without worktreePath stays no-worktree without a project workdir", () => {
     const fallback = "/home/user/project";
     const agent = proc(1, "claude", { cwd: fallback, start: 10, cpu: 10 });
     const cmd = proc(agent.pid, "bun", { cwd: fallback, start: 80, cpu: 4, state: "D" });
-    const noPath = row("no-path", { worktreePath: null });
-
-    for (const options of [undefined, { projectWorkdir: fallback }]) {
-      const built = fns.buildChatsHealth([noPath], [noPath], [agent, cmd], null, 100, NOW, options);
-      expect(built.chats[0]!.commands).toEqual({ unknown: "no-worktree" });
-      expect(built.commandProcesses.size).toBe(0);
+    for (const worktreePath of [null, undefined, ""]) {
+      const noPath = row("no-path", { worktreePath });
+      for (const options of [undefined, { projectWorkdir: null }, { projectWorkdir: "" }]) {
+        const built = fns.buildChatsHealth([noPath], [noPath], [agent, cmd], null, 100, NOW, options);
+        expect(built.chats[0]!.commands).toEqual({ unknown: "no-worktree" });
+        expect(built.chats[0]!.sharedNonArchivedWorktree).toBe(false);
+        expect(built.commandProcesses.size).toBe(0);
+      }
     }
+    expect(fns.chatWorkdirOf({ worktreePath: null }, null)).toBe("");
+    expect(fns.chatWorkdirOf({ worktreePath: null }, fallback)).toBe(fallback);
+    expect(fns.chatWorkdirOf({ worktreePath: "/wt" }, fallback)).toBe("/wt");
   });
 
   test("the T3 server is identified by cmdline and project-root sibling sessions are never a kill tree", async () => {
@@ -591,10 +606,11 @@ describe("project workdir fallback and /proc-verified orphan commands", () => {
     const systemPids = fns.pidsWithAncestors(serverPids, new Map(procs.map((p) => [p.pid, p])));
     const options = { projectWorkdir: project, protectedSystemPids: systemPids, cmdlineByPid };
 
-    // A null worktreePath has no process mapping at all, even though the project root is configured.
+    // A null worktreePath is a root checkout: at the project root two provider sessions are ambiguous, so
+    // there is no process mapping and no kill tree. T3 is never a candidate.
     const nullPath = row("null-path", { worktreePath: null });
     const unmapped = fns.buildChatsHealth([nullPath], [nullPath], procs, null, 100, NOW, options);
-    expect(unmapped.chats[0]!.commands).toEqual({ unknown: "no-worktree" });
+    expect(unmapped.chats[0]!.commands).toEqual({ unknown: "several-agents" });
     expect(unmapped.commandProcesses.size).toBe(0);
 
     // Explicitly at the project root, two provider sessions make the agent ambiguous. T3 is not a
@@ -614,6 +630,123 @@ describe("project workdir fallback and /proc-verified orphan commands", () => {
     };
     const one = fns.buildChatsHealth([explicit], [explicit], oneProvider, null, 100, NOW, oneOptions);
     expect(mapped(one.chats[0]!.commands)).toMatchObject({ agentPid: claude.pid, agentComm: "claude", count: 0 });
+  });
+
+  test("root-checkout chat (InstaBox): one live chat maps the provider CLI at the project workdir, never T3 or a shell", async () => {
+    const project = "/home/user/horizon-stack";
+    const t3 = proc(1, "node-MainThread", { cwd: "/home/user", start: 5 });
+    const claude = proc(t3.pid, "claude", { cwd: project, start: 100, cpu: 50 });
+    const helper = proc(claude.pid, "sh", { cwd: project, start: 100 });
+    const build = proc(claude.pid, "bash", { cwd: project, start: 400, cpu: 3 });
+    const tsc = proc(build.pid, "node", { cwd: `${project}/packages/app`, start: 401, cpu: 120, state: "D", rssMb: 900 });
+    const terminal = proc(t3.pid, "zsh", { cwd: project, start: 50 });
+    const procs = [t3, claude, helper, build, tsc, terminal];
+    const cmdlineByPid = new Map<number, string | null>([
+      [t3.pid, "node /data/home/.t3/runtime/t3 serve"],
+      [claude.pid, "claude --print"],
+      [terminal.pid, "zsh"],
+    ]);
+    const serverPids = await fns.identifyT3ServerPids(procs, { readCmdline: async (pid) => cmdlineByPid.get(pid) ?? null });
+    const options = {
+      projectWorkdir: project,
+      protectedSystemPids: fns.pidsWithAncestors(serverPids, new Map(procs.map((p) => [p.pid, p]))),
+      cmdlineByPid,
+    };
+    const chatRow = row("root-chat", { worktreePath: null });
+    const built = fns.buildChatsHealth([chatRow], [chatRow], procs, prevSample([[build, 1], [tsc, 30]]), 1000, NOW, options);
+    const chat = built.chats[0]!;
+    expect(mapped(chat.commands)).toMatchObject({ agentPid: claude.pid, agentComm: "claude", count: 2, dCount: 1, cpuSecs: 31 });
+    expect(chat.sharedNonArchivedWorktree).toBe(false);
+    expect(built.commandProcesses.get("root-chat")!.map((p) => p.pid).sort()).toEqual([build.pid, tsc.pid].sort());
+
+    // The VM health log sees the commands instead of `cmds=unknown(no-worktree)`
+    const health = classifyVmHealth({
+      facts: { shellUnavailable: false, windowSecs: 60, vm: { cpus: 4, load1PerCpu: 1, memAvailPct: 35, io: null }, chats: [{ ...chat, updatedAgeSecs: 200 * 60 } as never], top: [] },
+      receivedAtMs: NOW,
+      lastHeartbeatAtMs: NOW,
+      checkSilent: false,
+      sandbox: { size: "large", canUpsize: false },
+      thresholds: DEFAULT_VM_HEALTH_THRESHOLDS,
+      nowMs: NOW,
+    });
+    expect(health.chats[0]!.class).toBe("long-command");
+
+    // And the runaway killer gets a provider-CLI agent and its command tree, never T3, the shell or the agent
+    const { DEFAULT_AUTO_KILL_RUNAWAY, createRunawayKillState, evaluateRunawayKill } = await import("./watchdog-runaway.ts");
+    const runawayChat = {
+      threadId: "root-chat",
+      row: { ...chatRow, updatedAt: minsAgo(30) },
+      updatedAgeSecs: 30 * 60,
+      itemCount: chat.itemCount,
+      blockedOnThreadWait: false,
+      tasks: [],
+      commands: chat.commands as { agentPid: number; agentComm: string; count: number; dCount: number; cpuSecs: number },
+      agentCmdline: cmdlineByPid.get(claude.pid) ?? null,
+      sharedNonArchivedWorktree: chat.sharedNonArchivedWorktree,
+      processes: built.commandProcesses.get("root-chat")!,
+    };
+    const cfg = { ...DEFAULT_AUTO_KILL_RUNAWAY, confirmScans: 1 };
+    const vm = { ioSomeAvg300: 5, memAvailPct: 35, memFullAvg300: 91.3, load1PerCpu: 1 };
+    const kill = evaluateRunawayKill(cfg, createRunawayKillState(), { nowMs: NOW, canUpsize: false, selfPid: 9999, protectedPids: [t3.pid], vm, chats: [runawayChat] });
+    expect(kill.action?.agentPid).toBe(claude.pid);
+    expect(kill.action?.pids.map((p) => p.pid)).toEqual([tsc.pid, build.pid]);
+  });
+
+  test("root-checkout chats: several live ones at the project workdir are shared-worktree; explicit worktrees still map", () => {
+    const project = "/home/user/horizon-stack";
+    const wt = `${WT}/t3-explicit`;
+    const rootAgent = proc(1, "claude", { cwd: project, start: 10 });
+    const wtAgent = proc(1, "codex", { cwd: wt, start: 20 });
+    const procs = [rootAgent, proc(rootAgent.pid, "bun", { cwd: project, start: 200 }), wtAgent];
+    const options = { projectWorkdir: project };
+
+    const a = row("root-a", { worktreePath: null });
+    const b = row("root-b", { worktreePath: null });
+    const explicit = row("explicit", { worktreePath: wt });
+    const built = fns.buildChatsHealth([a, b, explicit], [a, b, explicit], procs, null, 1000, NOW, options);
+    expect(built.chats.map((c) => [c.threadId, "unknown" in c.commands ? c.commands.unknown : (c.commands as { agentPid: number }).agentPid])).toEqual([
+      ["root-a", "shared-worktree"],
+      ["root-b", "shared-worktree"],
+      ["explicit", wtAgent.pid],
+    ]);
+    expect(built.commandProcesses.has("root-a")).toBe(false);
+    expect(built.commandProcesses.has("root-b")).toBe(false);
+
+    // A root checkout and a chat whose explicit worktree is the project root share that path too
+    const atRoot = row("at-root", { worktreePath: project });
+    const sharedRoot = fns.buildChatsHealth([a, atRoot], [a, atRoot], procs, null, 1000, NOW, options);
+    expect(sharedRoot.chats.map((c) => c.commands)).toEqual([{ unknown: "shared-worktree" }, { unknown: "shared-worktree" }]);
+
+    // One live root checkout with a non-archived (idle) root-checkout sibling maps, but vetoes runaway kills
+    // like any shared worktree; archived or deleted siblings do not
+    const idle = row("idle", { worktreePath: null, status: "completed", activityRunStatus: null });
+    const archived = row("archived", { worktreePath: null, archivedAt: minsAgo(5) });
+    const withIdle = fns.buildChatsHealth([a], [a, idle], procs, null, 1000, NOW, options).chats[0]!;
+    expect(mapped(withIdle.commands)).toMatchObject({ agentPid: rootAgent.pid });
+    expect(withIdle.sharedNonArchivedWorktree).toBe(true);
+    expect(fns.buildChatsHealth([a], [a, archived], procs, null, 1000, NOW, options).chats[0]!.sharedNonArchivedWorktree).toBe(false);
+  });
+
+  test("agent cmdlines are prefetched at the project workdir for a single root-checkout chat only", async () => {
+    // This test process is the candidate: its real /proc cmdline is read
+    const me = proc(1, "bun", { cwd: process.cwd(), start: 1, pid: process.pid });
+    const root = row("root", { worktreePath: null });
+    const read = (rows: Array<Record<string, unknown>>, projectWorkdir: string | null, protectedPids = new Set<number>()) =>
+      fns.readAgentCandidateCmdlines(rows, [me], protectedPids, null, projectWorkdir);
+
+    const single = await read([root], process.cwd());
+    expect([...single.keys()]).toEqual([process.pid]);
+    expect(single.get(process.pid)).toContain("bun");
+    expect((await read([root, row("root-2", { worktreePath: null })], process.cwd())).size).toBe(0);
+    expect((await read([root], null)).size).toBe(0);
+    expect((await read([root], process.cwd(), new Set([process.pid]))).size).toBe(0);
+    // Explicit worktrees are unchanged, and a path two live chats share is not read either
+    const explicit = row("explicit", { worktreePath: process.cwd() });
+    expect((await read([explicit], null)).size).toBe(1);
+    expect((await read([explicit, row("explicit-2", { worktreePath: process.cwd() })], null)).size).toBe(0);
+    // collectHealth gives both the prefetch and buildChatsHealth the configured project workdir
+    expect(WATCHDOG_SCRIPT).toContain("readAgentCandidateCmdlines(shell.liveRows, procs, systemPids, pathCanonicalizer, config.projectWorkdir || null)");
+    expect(WATCHDOG_SCRIPT).toContain("projectWorkdir: config.projectWorkdir || null,");
   });
 
   test("symlinked worktree paths match canonical /proc cwd values", async () => {

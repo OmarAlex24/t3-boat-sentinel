@@ -993,14 +993,26 @@ function createPathCanonicalizer(homeDir, extraRetiredPrefixes = [], cache = new
   };
 }
 
-// Cmdlines are read only for the few processes that can be a topmost agent of an explicit chat path;
-// they are never reported in the heartbeat, only used to distinguish provider CLIs from the T3 server.
-async function readAgentCandidateCmdlines(liveRows, procs, protectedSystemPids, pathCanonicalizer = null) {
+// Where a chat's agent runs: its row's `worktreePath`, or for a root-checkout chat (no worktree, as on
+// InstaBox) the project workdir. "" when neither is known.
+function chatWorkdirOf(row, projectWorkdir = null) {
+  if (typeof row.worktreePath === "string" && row.worktreePath) return row.worktreePath;
+  return typeof projectWorkdir === "string" && projectWorkdir ? projectWorkdir : "";
+}
+
+// Cmdlines are read only for the few processes that can be a topmost agent of a chat path one live chat
+// has to itself; they are never reported in the heartbeat, only used to distinguish provider CLIs from
+// the T3 server. A path shared by several live chats maps no agent (`shared-worktree`), so it reads none.
+async function readAgentCandidateCmdlines(liveRows, procs, protectedSystemPids, pathCanonicalizer = null, projectWorkdir = null) {
   const paths = pathCanonicalizer ?? createPathCanonicalizer(HOME);
-  const rowPaths = new Set();
+  const chatsByPath = new Map();
   for (const row of liveRows) {
-    if (typeof row.worktreePath === "string" && row.worktreePath) rowPaths.add(paths.canonical(row.worktreePath));
+    const path = chatWorkdirOf(row, projectWorkdir);
+    if (!path) continue;
+    const key = paths.canonical(path);
+    chatsByPath.set(key, (chatsByPath.get(key) ?? 0) + 1);
   }
+  const rowPaths = new Set([...chatsByPath].filter(([, count]) => count === 1).map(([key]) => key));
   const out = new Map();
   if (rowPaths.size === 0) return out;
   const candidates = [];
@@ -1244,12 +1256,14 @@ function isoAgeSecs(value, nowMs) {
 
 /**
  * Per live chat: its row's facts, its background tasks and the commands its agent runs. The agent is
- * the topmost process whose cwd is the row's explicit `worktreePath`; a row without one is never
- * mapped onto the project root (that fallback made the T3 server look like an agent). Paths compare
+ * the topmost process whose cwd is the chat's path: the row's `worktreePath`, or for a root-checkout
+ * chat (no worktree, as on InstaBox) the project workdir. A path several live chats share is
+ * `shared-worktree`; without a project workdir a root-checkout chat stays `no-worktree`. Paths compare
  * in raw and canonical form. Processes that are ancestors of another live path's processes, the T3
- * server or the watchdog/system ancestors are never an agent. At the project root only a known
- * provider CLI can be mapped. The agent's descendants that started COMMAND_AFTER_SECS or more after
- * it are heartbeat commands; orphan verification separately receives the unfiltered descendant count.
+ * server (`protectedSystemPids`, found by cmdline) or the watchdog/system ancestors are never an agent.
+ * At the project root, also the server's natural cwd, only a known provider CLI can be mapped. The
+ * agent's descendants that started COMMAND_AFTER_SECS or more after it are heartbeat commands; orphan
+ * verification separately receives the unfiltered descendant count.
  */
 function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, options) {
   options = options ?? {};
@@ -1258,7 +1272,7 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, opt
   const projectWorkdir = typeof options.projectWorkdir === "string" && options.projectWorkdir ? options.projectWorkdir : null;
   const pathCanonicalizer =
     options.pathCanonicalizer ?? createPathCanonicalizer(options.homeDir ?? HOME, options.extraRetiredPrefixes ?? [], options.pathCache ?? new Map());
-  const worktreePathOf = (row) => (typeof row.worktreePath === "string" && row.worktreePath ? row.worktreePath : "");
+  const chatPathOf = (row) => chatWorkdirOf(row, projectWorkdir);
   const byPid = new Map(procs.map((p) => [p.pid, p]));
   const hasUnmappedRetiredMountProc = procs.some(
     (p) =>
@@ -1276,7 +1290,7 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, opt
   }
   const rowsByPath = new Map();
   for (const r of liveRows) {
-    const path = worktreePathOf(r);
+    const path = chatPathOf(r);
     if (!path) continue;
     const key = pathCanonicalizer.canonical(path);
     rowsByPath.set(key, (rowsByPath.get(key) ?? 0) + 1);
@@ -1284,7 +1298,7 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, opt
   const nonArchivedRowsByPath = new Map();
   for (const row of threads) {
     if (row.archivedAt != null || row.deletedAt != null) continue;
-    const path = worktreePathOf(row);
+    const path = chatPathOf(row);
     if (!path) continue;
     const key = pathCanonicalizer.canonical(path);
     nonArchivedRowsByPath.set(key, (nonArchivedRowsByPath.get(key) ?? 0) + 1);
@@ -1333,7 +1347,7 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, opt
     hasUnmappedRetiredMountProc,
   });
   const commandsOf = (row) => {
-    const path = worktreePathOf(row);
+    const path = chatPathOf(row);
     if (!path) return { health: { unknown: "no-worktree" }, ...emptyProcFacts() };
     const key = pathCanonicalizer.canonical(path);
     const anyUnderPath = anyProcUnderPath(path);
@@ -1423,7 +1437,7 @@ function buildChatsHealth(liveRows, threads, procs, prev, uptimeSecs, nowMs, opt
       anyProcUnderPath: commandInfo.anyProcUnderPath,
       otherProcUnderPath: commandInfo.otherProcUnderPath,
       hasUnmappedRetiredMountProc: commandInfo.hasUnmappedRetiredMountProc,
-      sharedNonArchivedWorktree: Boolean(worktreePathOf(r)) && (nonArchivedRowsByPath.get(pathCanonicalizer.canonical(worktreePathOf(r))) ?? 0) > 1,
+      sharedNonArchivedWorktree: Boolean(chatPathOf(r)) && (nonArchivedRowsByPath.get(pathCanonicalizer.canonical(chatPathOf(r))) ?? 0) > 1,
     };
   });
   return { chats, chatsOmitted: Math.max(0, liveRows.length - chats.length), commandProcesses };
@@ -1520,7 +1534,7 @@ async function collectHealth(shell, nowMs) {
   await pathCanonicalizer.prime([config.projectWorkdir || null, ...rowWorktreePaths, ...procs.map((p) => p.cwd)]);
   const t3ServerPids = await identifyT3ServerPids(procs);
   const systemPids = pidsWithAncestors(new Set([...t3ServerPids, process.pid]), byPid);
-  const agentCmdlines = await readAgentCandidateCmdlines(shell.liveRows, procs, systemPids, pathCanonicalizer);
+  const agentCmdlines = await readAgentCandidateCmdlines(shell.liveRows, procs, systemPids, pathCanonicalizer, config.projectWorkdir || null);
   const { chats, chatsOmitted, commandProcesses } = buildChatsHealth(shell.liveRows, shell.threads, procs, prev, uptimeSecs, nowMs, {
     projectWorkdir: config.projectWorkdir || null,
     protectedSystemPids: systemPids,
