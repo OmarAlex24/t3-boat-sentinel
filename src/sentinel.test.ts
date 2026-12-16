@@ -1831,6 +1831,10 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       updateProviderProviders?: unknown[];
       /** Fail `server.updateProvider`, like an upstream package registry error. */
       failUpdateProvider?: boolean;
+      /** Add the requested provider's row with this `updateState.status` to the `server.updateProvider` answer. */
+      updateProviderState?: "succeeded" | "failed" | "unchanged";
+      /** Delay the `server.updateProvider` answer per requested provider, like a slow CLI install. */
+      updateProviderDelayMs?: Record<string, number>;
       /** Fail `orchestration.launchThread` with this message. */
       rejectLaunch?: string;
       /** With `rejectLaunch`: report the thread on the shell stream just after the failure. */
@@ -2093,7 +2097,14 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
             return;
           }
           if (frame.tag === "server.updateProvider") {
-            ws.sendText(
+            const requested = String(frame.payload?.provider ?? "unknown");
+            const updatedRows = opts.updateProviderState
+              ? [
+                  ...(opts.updateProviderProviders ?? []),
+                  { instanceId: requested, driver: requested, enabled: true, installed: true, updateState: { status: opts.updateProviderState } },
+                ]
+              : (opts.updateProviderProviders ?? []);
+            const answer = () => ws.sendText(
               JSON.stringify({
                 _tag: "Exit",
                 requestId: frame.id,
@@ -2111,9 +2122,12 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
                         },
                       ],
                     }
-                  : { _tag: "Success", value: { providers: opts.updateProviderProviders ?? [] } },
+                  : { _tag: "Success", value: { providers: updatedRows } },
               }),
             );
+            const delayMs = opts.updateProviderDelayMs?.[requested] ?? 0;
+            if (delayMs > 0) setTimeout(answer, delayMs);
+            else answer();
             return;
           }
           if (frame.tag === "server.refreshProviders" && opts.refreshProviders) {
@@ -6855,8 +6869,13 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       }
     };
 
-    test("four successful provider updates coalesce into one base bake and rebake only baked project snapshots", async () => {
-      const vm = startFakeVmT3Server("vm-upprov-coalesce", { updateProviderProviders: updatedProviders });
+    test("overlapping slow provider updates wait for every RPC and coalesce into one base bake with all providers", async () => {
+      const providers = ["codex", "claudeAgent", "opencode", "antigravity"];
+      const vm = startFakeVmT3Server("vm-upprov-coalesce", {
+        updateProviderProviders: updatedProviders,
+        updateProviderState: "succeeded",
+        updateProviderDelayMs: { codex: 0, claudeAgent: 120, opencode: 240, antigravity: 360 },
+      });
       cleanups.push(() => vm.server.stop(true));
       const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-upprov-coalesce-", {
         patchConfig: (baseCfg) => ({
@@ -6867,49 +6886,95 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
           },
         }),
       });
+      // Far shorter than the gaps between answers: only the in-flight counter keeps them in one round
       handle.hub!.providerUpdateBakeDebounceMs = 25;
       const bakeCalls = stubBakes(handle);
       handle.state.setBake("my-app", { snapshot: "env-my-app", t3Version: "t3 v0.1.0", bakedAt: new Date().toISOString() });
       const client = await connectHubClient(handle, cfg);
       await launchThreadOnHub(client, "thread-upprov-coalesce");
 
-      const providers = ["codex", "claudeAgent", "opencode", "antigravity"];
       for (const provider of providers) client.request(`update-${provider}`, "server.updateProvider", { provider });
-      for (const provider of providers) {
+      for (const provider of providers.slice(0, -1)) {
         const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === `update-${provider}`);
         expect((exit.exit as { _tag: string })._tag).toBe("Success");
       }
+      await Bun.sleep(60);
+      expect(bakeCalls).toEqual([]);
+      const last = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "update-antigravity");
+      expect((last.exit as { _tag: string })._tag).toBe("Success");
 
-      await until(() => bakeCalls.some((call) => call.target === "base"));
-      await handle.hub!.waitForProviderUpdateBakes();
       await until(() => bakeCalls.some((call) => call.target === "my-app"));
-      expect(bakeCalls.filter((call) => call.target === "base")).toEqual([
-        { target: "base", updateProviders: providers },
-      ]);
+      await handle.hub!.waitForProviderUpdateBakes();
+      expect(bakeCalls.filter((call) => call.target === "base")).toEqual([{ target: "base", updateProviders: "all" }]);
       expect(bakeCalls.filter((call) => call.target === "my-app")).toEqual([{ target: "my-app", fast: true }]);
       expect(bakeCalls.some((call) => call.target === "unbaked")).toBe(false);
       await Bun.sleep(60);
       expect(bakeCalls.filter((call) => call.target === "base")).toHaveLength(1);
     });
 
-    test("a failed provider update does not schedule a snapshot bake", async () => {
-      const vm = startFakeVmT3Server("vm-upprov-fails", { failUpdateProvider: true });
-      cleanups.push(() => vm.server.stop(true));
-      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-upprov-fails-");
-      handle.hub!.providerUpdateBakeDebounceMs = 10;
-      const bakeCalls = stubBakes(handle);
-      const client = await connectHubClient(handle, cfg);
-      await launchThreadOnHub(client, "thread-upprov-fails");
+    for (const outcome of ["rpc-failure", "failed", "unchanged"] as const) {
+      test(`a provider update answered ${outcome === "rpc-failure" ? "with an RPC failure" : `updateState ${outcome}`} does not schedule a snapshot bake`, async () => {
+        const vm = startFakeVmT3Server(`vm-upprov-${outcome}`, outcome === "rpc-failure" ? { failUpdateProvider: true } : { updateProviderState: outcome });
+        cleanups.push(() => vm.server.stop(true));
+        const { cfg, handle } = await startHubWithVm(vm, `t3-sentinel-hub-upprov-${outcome}-`);
+        handle.hub!.providerUpdateBakeDebounceMs = 10;
+        const bakeCalls = stubBakes(handle);
+        const client = await connectHubClient(handle, cfg);
+        await launchThreadOnHub(client, `thread-upprov-${outcome}`);
 
-      client.request("update-fails", "server.updateProvider", { provider: "codex" });
-      const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "update-fails");
-      expect((exit.exit as { _tag: string })._tag).toBe("Failure");
-      await Bun.sleep(50);
-      expect(bakeCalls).toEqual([]);
+        client.request("update-noop", "server.updateProvider", { provider: "codex" });
+        const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "update-noop");
+        expect((exit.exit as { _tag: string })._tag).toBe(outcome === "rpc-failure" ? "Failure" : "Success");
+        await Bun.sleep(60);
+        expect(bakeCalls).toEqual([]);
+      });
+    }
+
+    test("a provider-update round cancels an older self-update project wave and rebakes its projects on the new base", async () => {
+      const vm = startFakeVmT3Server("vm-upprov-wave", { updateProviderState: "succeeded" });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-upprov-wave-");
+      handle.hub!.providerUpdateBakeDebounceMs = 10;
+      const calls: Array<{ target: string; t3Version?: string; outcome: "baked" | "cancelled"; olderWaveAborted?: boolean }> = [];
+      let olderSignal: AbortSignal | undefined;
+      handle.lifecycle.bake = async (target, opts) => {
+        // The older wave's project bake hangs until its signal fires; later bakes finish at once
+        const older = target === "my-app" && opts?.t3Version === "0.0.9";
+        if (older) {
+          olderSignal = opts?.signal;
+          await new Promise<void>((resolve) => {
+            if (opts?.signal?.aborted) resolve();
+            opts?.signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          calls.push({ target, t3Version: opts?.t3Version, outcome: "cancelled" });
+          throw new BakeCancelledError();
+        }
+        calls.push({ target, t3Version: opts?.t3Version, outcome: "baked", olderWaveAborted: olderSignal?.aborted });
+        return { snapshot: target === "base" ? "base-t3" : `env-${target}`, t3Version: "t3 v0.1.0" };
+      };
+      const hub = handle.hub as unknown as {
+        startSelfUpdateProjectBakes(version: string, channel: "stable" | "nightly", targets: string[]): void;
+      };
+      hub.startSelfUpdateProjectBakes("0.0.9", "stable", ["my-app"]);
+      const olderWave = handle.hub!.waitForSelfUpdateProjectBakes();
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-upprov-wave");
+
+      client.request("update-wave", "server.updateProvider", { provider: "codex" });
+      await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "update-wave");
+      await until(() => calls.some((call) => call.target === "my-app" && call.outcome === "baked"));
+      await handle.hub!.waitForProviderUpdateBakes();
+      await olderWave;
+      // The older wave is cancelled before the new base bake starts, and "my-app" (never baked yet) is carried over
+      expect(calls.filter((call) => call.outcome === "baked")).toEqual([
+        { target: "base", t3Version: undefined, outcome: "baked", olderWaveAborted: true },
+        { target: "my-app", t3Version: cfg.t3.version, outcome: "baked", olderWaveAborted: true },
+      ]);
+      expect(calls.filter((call) => call.outcome === "cancelled")).toEqual([{ target: "my-app", t3Version: "0.0.9", outcome: "cancelled" }]);
     });
 
     test("providers without snapshots keep the live update but skip the snapshot bake", async () => {
-      const vm = startFakeVmT3Server("vm-upprov-no-snapshots", { updateProviderProviders: updatedProviders });
+      const vm = startFakeVmT3Server("vm-upprov-no-snapshots", { updateProviderProviders: updatedProviders , updateProviderState: "succeeded" });
       cleanups.push(() => vm.server.stop(true));
       const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-upprov-no-snapshots-");
       handle.hub!.providerUpdateBakeDebounceMs = 10;
@@ -6926,7 +6991,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     });
 
     test("hub stop clears a pending provider-update bake debounce", async () => {
-      const vm = startFakeVmT3Server("vm-upprov-stop", { updateProviderProviders: updatedProviders });
+      const vm = startFakeVmT3Server("vm-upprov-stop", { updateProviderProviders: updatedProviders , updateProviderState: "succeeded" });
       cleanups.push(() => vm.server.stop(true));
       const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-upprov-stop-");
       handle.hub!.providerUpdateBakeDebounceMs = 40;

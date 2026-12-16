@@ -175,6 +175,30 @@ export function buildClaudeSettingsJson(input: ClaudeSettingsInput): string | nu
   return JSON.stringify({ env, skipDangerousModePermissionPrompt: true }, null, 2);
 }
 
+export type BakeOptions = {
+  t3Version?: string;
+  t3Channel?: "stable" | "nightly";
+  /**
+   * Project bakes from a freshly verified `base` snapshot: pass `BAKE_FAST=1` when the exact
+   * target version is pinned and the Hub already has the project's template, skipping the
+   * redundant `t3 serve` boot and provider re-probe. Falls back to full verify if T3 differs.
+   */
+  fastProjectBake?: boolean;
+  /** Called as each step starts; a throwing listener never fails the bake. */
+  onProgress?: (step: BakeStep) => void;
+  /**
+   * Cancels the bake before its snapshot is saved: the running step is abandoned (and its `boat` process
+   * killed), the bake rejects with `BakeCancelledError` and the temp VM is deleted at once. Once the
+   * "save" step has started the signal is ignored, so a half-written snapshot is never left behind.
+   */
+  signal?: AbortSignal;
+  /**
+   * Base bakes refresh provider CLIs before the snapshot. `"all"` updates every outdated installed
+   * provider, a list names instances/drivers to update, and `false` leaves the baked CLIs untouched.
+   */
+  updateProviders?: string[] | "all" | false;
+};
+
 type BakeResult = { snapshot: string; t3Version: string; descriptor?: Record<string, unknown>; authSession?: Record<string, unknown> };
 
 export class LifecycleManager {
@@ -946,29 +970,7 @@ export class LifecycleManager {
    */
   async bake(
     target: string,
-    opts?: {
-      t3Version?: string;
-      t3Channel?: "stable" | "nightly";
-      /**
-       * Project bakes from a freshly verified `base` snapshot: pass `BAKE_FAST=1` when the exact
-       * target version is pinned and the Hub already has the project's template, skipping the
-       * redundant `t3 serve` boot and provider re-probe. Falls back to full verify if T3 differs.
-       */
-      fastProjectBake?: boolean;
-      /** Called as each step starts; a throwing listener never fails the bake. */
-      onProgress?: (step: BakeStep) => void;
-      /**
-       * Cancels the bake before its snapshot is saved: the running step is abandoned (and its `boat` process
-       * killed), the bake rejects with `BakeCancelledError` and the temp VM is deleted at once. Once the
-       * "save" step has started the signal is ignored, so a half-written snapshot is never left behind.
-       */
-      signal?: AbortSignal;
-      /**
-       * Base bakes refresh provider CLIs before the snapshot. `"all"` updates every outdated installed
-       * provider, a list names instances/drivers to update, and `false` leaves the baked CLIs untouched.
-       */
-      updateProviders?: string[] | "all" | false;
-    },
+    opts?: BakeOptions,
   ): Promise<BakeResult> {
     const isBase = target === "base" || target === this.config.boat.baseSnapshot;
     if (!isBase) return this.bakeTarget(target, opts);
@@ -985,14 +987,7 @@ export class LifecycleManager {
 
   private async bakeTarget(
     target: string,
-    opts?: {
-      t3Version?: string;
-      t3Channel?: "stable" | "nightly";
-      fastProjectBake?: boolean;
-      onProgress?: (step: BakeStep) => void;
-      signal?: AbortSignal;
-      updateProviders?: string[] | "all" | false;
-    },
+    opts?: BakeOptions,
   ): Promise<BakeResult> {
     if (!hasCapability(this.boat, "snapshots") || !this.boat.saveSnapshot || !this.boat.listSnapshots) {
       throw new Error(`Provider "${this.boat.name}" does not support named snapshots (bake is unavailable).`);

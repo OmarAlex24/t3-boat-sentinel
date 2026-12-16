@@ -540,6 +540,9 @@ run_provider_setup() {
         return cfg && Array.isArray(cfg.providers) ? cfg.providers : [];
       };
       const updateSpec = (process.env.UPDATE_LIST || "").trim();
+      // Providers a CLI update touched: they must come back installed and healthy before the snapshot.
+      const updatedTargets = [];
+      const brokenUpdates = [];
       if (updateSpec) {
         console.error("[bake] checking provider CLI updates (" + updateSpec + ")...");
         try {
@@ -585,10 +588,12 @@ run_provider_setup() {
                 ? res.providers.find((row) => row && row.instanceId === p.instanceId)
                 : null;
               const state = after && after.updateState && typeof after.updateState === "object" ? after.updateState : null;
+              if (state && state.status === "failed") brokenUpdates.push(label + ": update failed" + (state.message ? " (" + state.message + ")" : ""));
               console.error("[bake] provider CLI update finished for " + label + (state && state.message ? ": " + state.message : ""));
             } catch (err) {
               console.error("[bake] warning: provider update failed for " + label + ": " + (err && err.message ? err.message : err));
             }
+            updatedTargets.push(p);
           }
           if (updated) {
             console.error("[bake] re-probing providers after CLI updates...");
@@ -597,6 +602,15 @@ run_provider_setup() {
               (err) => { note("server.refreshProviders after provider updates")(err); return null; },
             );
             configProviders = afterRefresh && Array.isArray(afterRefresh.providers) ? afterRefresh.providers : null;
+            for (const p of updatedTargets) {
+              const after = configProviders ? configProviders.find((row) => row && row.instanceId === p.instanceId) : null;
+              if (!after) continue;
+              const label = p.instanceId + " (" + p.driver + ")";
+              if (after.installed !== true) brokenUpdates.push(label + ": no longer installed");
+              else if (after.status === "error" && p.status !== "error") {
+                brokenUpdates.push(label + ": status error" + (after.message ? " (" + after.message + ")" : ""));
+              }
+            }
           }
         } catch (err) {
           console.error("[bake] warning: provider update discovery failed: " + (err && err.message ? err.message : err));
@@ -605,7 +619,11 @@ run_provider_setup() {
 
       // Instances whose status cache must say installed. ACP Registry agents map to the
       // providerInstances entry (driver acpRegistry, config.agentId) that references them.
-      const expected = new Set(verifyProvs);
+      if (brokenUpdates.length > 0) {
+        console.error("[bake] provider CLI update broke " + brokenUpdates.join("; ") + "; refusing to snapshot");
+        process.exit(1);
+      }
+      const expected = new Set([...verifyProvs, ...updatedTargets.map((p) => p.instanceId)]);
       let settings = {};
       try { settings = JSON.parse(fs.readFileSync(process.env.SETTINGS_PATH, "utf8")); } catch {}
       const instances = (settings && settings.providerInstances) || {};

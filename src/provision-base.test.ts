@@ -221,15 +221,16 @@ describe("provision-base.sh BAKE_FAST=1", () => {
 });
 
 describe("provision-base.sh BAKE_CLEAN serverConfig capture", () => {
-  function bakeHome(mode: "ok" | "rpc-failure", port: number): string {
+  function bakeHome(mode: "ok" | "rpc-failure", port: number, brokenUpdate?: { instanceId: string; row: Record<string, unknown> }): string {
     const home = fakeHome({ updateOk: true });
     const token = "bake-smoke-token-secret";
     writeFileSync(
       join(home, "mock-t3-server.mjs"),
-      `import { appendFileSync } from "node:fs";
+      `import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 let bearer = "";
 const mode = ${JSON.stringify(mode)};
-const providerRows = [
+const brokenUpdate = ${JSON.stringify(brokenUpdate ?? null)};
+let providerRows = [
   { instanceId: "codex", driver: "codex", enabled: true, installed: true, versionAdvisory: { status: "behind_latest", canUpdate: true } },
   { instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, installed: true, versionAdvisory: { status: "behind_latest", canUpdate: true } },
   { instanceId: "opencode", driver: "opencode", enabled: true, installed: true, versionAdvisory: { status: "current", canUpdate: true } },
@@ -270,13 +271,19 @@ Bun.serve({
         if (frame._tag !== "Request") continue;
         if (frame.tag === "server.refreshProviders" || frame.tag === "server.updateProvider") recordRpc(frame);
         if (frame.tag === "server.refreshProviders") {
+          const cacheDir = process.env.HOME + "/.t3/caches";
+          mkdirSync(cacheDir, { recursive: true });
+          for (const p of providerRows) writeFileSync(cacheDir + "/" + p.instanceId + ".json", JSON.stringify(p));
           rpcSuccess(ws, frame, { providers: providerRows });
           continue;
         }
         if (frame.tag === "server.updateProvider") {
+          if (brokenUpdate && frame.payload?.instanceId === brokenUpdate.instanceId) {
+            providerRows = providerRows.map((p) => p.instanceId === brokenUpdate.instanceId ? { ...p, ...brokenUpdate.row } : p);
+          }
           const exit = frame.payload?.instanceId === "antigravity"
             ? { _tag: "Failure", cause: [{ _tag: "Die", defect: "mock provider registry failure" }] }
-            : { _tag: "Success", value: { providers: providerRows.map((p) => p.instanceId === frame.payload?.instanceId ? { ...p, updateState: { status: "succeeded", message: "updated" } } : p) } };
+            : { _tag: "Success", value: { providers: providerRows.map((p) => p.instanceId === frame.payload?.instanceId ? { updateState: { status: "succeeded", message: "updated" }, ...p } : p) } };
           ws.send(JSON.stringify({ _tag: "Exit", requestId: frame.id, exit }));
           continue;
         }
@@ -389,8 +396,11 @@ Bun.serve({
       { provider: "codex", instanceId: "codex" },
       { provider: "claudeAgent", instanceId: "claudeAgent" },
     ]);
-    expect(rpc.filter((row) => row.tag === "server.refreshProviders")).toHaveLength(2);
+    const refreshes = rpc.filter((row) => row.tag === "server.refreshProviders").map((row) => row.payload);
+    expect(refreshes.filter((payload) => !payload?.instanceId)).toHaveLength(3);
+    expect(refreshes.filter((payload) => payload?.instanceId)).toEqual([{ instanceId: "codex" }, { instanceId: "claudeAgent" }]);
     expect(proc.stderr.toString()).toContain("re-probing providers after CLI updates");
+    expect(proc.stderr.toString()).toContain("provider status caches verified: codex, claudeAgent");
   }, 20_000);
 
   test("an explicit T3_UPDATE_PROVIDERS list updates matching installed providers and tolerates one failure", () => {
@@ -406,8 +416,24 @@ Bun.serve({
       { provider: "opencode", instanceId: "opencode" },
       { provider: "antigravity", instanceId: "antigravity" },
     ]);
-    expect(rpc.filter((row) => row.tag === "server.refreshProviders")).toHaveLength(2);
+    expect(proc.stderr.toString()).toContain("provider status caches verified: opencode, antigravity");
   }, 20_000);
+
+  for (const [name, row] of [
+    ["installed: false", { installed: false }],
+    ['status: "error"', { status: "error", message: "codex: command not found" }],
+    ['updateState.status: "failed"', { updateState: { status: "failed", message: "npm ERR! registry" } }],
+  ] as const) {
+    test(`fails the base bake instead of snapshotting a provider whose update left it ${name}`, () => {
+      const port = freePort();
+      const home = bakeHome("ok", port, { instanceId: "codex", row });
+      const proc = runBake(home, port, { T3_UPDATE_PROVIDERS: "codex" });
+      expect(proc.exitCode).not.toBe(0);
+      expect(proc.stderr.toString()).toContain("[bake] provider CLI update broke codex (codex)");
+      expect(proc.stderr.toString()).toContain("refusing to snapshot");
+      expect(existsSync(join(home, ".t3-sentinel", "bake-server-config.json"))).toBe(false);
+    }, 20_000);
+  }
 
   test("degrades gracefully when server.getConfig fails", () => {
     const port = freePort();
