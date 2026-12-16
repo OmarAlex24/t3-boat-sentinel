@@ -21,6 +21,7 @@ import {
   resolveProviderPortVisibility,
   type GitIdentityConfig,
   type ProjectConfig,
+  type ResolvedAutoGrowDiskConfig,
   type ResolvedAutoKillRunawayConfig,
   type ResolvedAutoUpsizeConfig,
   type SentinelConfig,
@@ -87,7 +88,16 @@ const BOOT_CMD_TIMEOUT_SECS = 180;
 export interface WatchdogEventPayload {
   slot: string;
   sandboxId: string;
-  event: "all-archived" | "idle" | "heartbeat" | "agent-done" | "needs-input" | "overloaded" | "runaway-killed" | "provider-auth-url";
+  event:
+    | "all-archived"
+    | "idle"
+    | "heartbeat"
+    | "agent-done"
+    | "needs-input"
+    | "overloaded"
+    | "runaway-killed"
+    | "provider-auth-url"
+    | "disk-pressure";
   detail?: Record<string, unknown>;
 }
 
@@ -1564,6 +1574,8 @@ export class LifecycleManager {
     autoUpsize?: ResolvedAutoUpsizeConfig | null;
     /** Resolved runaway auto-kill thresholds for the in-VM watchdog, or false when explicitly disabled. */
     autoKillRunaway?: ResolvedAutoKillRunawayConfig | false | null;
+    /** Resolved disk auto-grow thresholds for the in-VM watchdog; omitted when disabled (or the provider cannot grow disks). */
+    autoGrowDisk?: ResolvedAutoGrowDiskConfig | null;
     /**
      * Fresh VMs only: stage stored provider sign-ins (`t3.persistProviderSessions`) so T3 starts
      * signed in. Never set on wake, where the VM's own copy may be newer.
@@ -1644,6 +1656,7 @@ export class LifecycleManager {
         projectWorkdir: project?.workdir ?? null,
         ...(opts.autoUpsize ? { autoUpsize: opts.autoUpsize } : {}),
         ...(opts.autoKillRunaway !== undefined && opts.autoKillRunaway !== null ? { autoKillRunaway: opts.autoKillRunaway } : {}),
+        ...(opts.autoGrowDisk ? { autoGrowDisk: opts.autoGrowDisk } : {}),
       },
       null,
       2,

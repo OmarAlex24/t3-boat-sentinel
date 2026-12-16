@@ -16,7 +16,7 @@
 // 4. NEVER modifies or overwrites any saved snapshot!
 
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statfsSync, writeFileSync } from "node:fs";
 import { readdir, readFile, readlink, realpath } from "node:fs/promises";
 import { availableParallelism, homedir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -39,6 +39,17 @@ const DEFAULT_MIN_LOAD_PER_CPU = 2.0;
 const DEFAULT_HIGH_LOAD_PER_CPU = 3.0;
 const DEFAULT_SUSTAIN_SECS = 180;
 const DEFAULT_MIN_MEM_PRESSURE_FULL_PCT = 50;
+// Disk auto-grow (mirror of src/watchdog-disk.ts; keep both in step)
+const GIB = 1024 ** 3;
+const DEFAULT_DISK_PATH = "/data";
+const DEFAULT_DISK_THRESHOLD_PCT = 85;
+const DEFAULT_DISK_MIN_FREE_GIB = 2;
+const DEFAULT_DISK_MAX_GIB = 100;
+const DEFAULT_DISK_SUSTAIN_SECS = 15;
+const DEFAULT_DISK_COOLDOWN_SECS = 120;
+const DISK_CRITICAL_PCT = 95;
+const DISK_CRITICAL_FREE_GIB = 1;
+const DISK_NOTIFY_RETRY_MS = 15_000;
 // Health facts in the heartbeat (observational only: nothing here decides idle, sleep or archive)
 const CLK_TCK = 100;
 const PAGE_KB = 4;
@@ -206,6 +217,8 @@ const PERSON_EVENTS = [
 const config = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
 // Enabled with defaults even when an older boot payload omitted it; only explicit false disables it.
 const autoKillRunawayConfig = config.autoKillRunaway === false ? null : normalizeAutoKillRunawayConfig(config.autoKillRunaway);
+// Present only when the Hub resolved disk auto-grow for this VM (a provider that can grow disks)
+const autoGrowDiskConfig = config.autoGrowDisk && typeof config.autoGrowDisk === "object" && !Array.isArray(config.autoGrowDisk) ? config.autoGrowDisk : null;
 const log = (...args) => console.log(new Date().toISOString(), "[watchdog]", ...args);
 // Lines that would otherwise repeat every tick while sentinel or T3 is down: at most one per key per window
 const THROTTLE_MS = 5 * 60_000;
@@ -239,6 +252,12 @@ let idleUnheldSince = null;
 let overloadedSince = null;
 let upsizeNotified = false;
 let lastUpsizeNotifyAttemptAt = 0;
+let diskPressureSince = null;
+let lastDiskGrowAt = null;
+let lastDiskGrowTotalGiB = null;
+let diskGrowDisabled = false;
+let lastDiskNotifyAttemptAt = 0;
+let diskNotifyInFlight = false;
 let prevEffectiveLiveIds = new Set();
 let procSample = null;
 let healthCollection = null;
@@ -477,6 +496,123 @@ function evaluateOverload(auto, input) {
       },
     },
   };
+}
+
+const roundTo = (value, digits) => Math.round(value * 10 ** digits) / 10 ** digits;
+
+// Mirror of diskStatsFromStatfs in src/watchdog-disk.ts (keep both in step): `df -B1` as a non-root user sees it.
+function diskStatsFromStatfs(path, s) {
+  const totalBytes = s.blocks * s.bsize;
+  const availBytes = s.bavail * s.bsize;
+  const usedBytes = (s.blocks - s.bfree) * s.bsize;
+  const usableBytes = usedBytes + availBytes;
+  return {
+    path,
+    totalGiB: roundTo(totalBytes / GIB, 2),
+    usedGiB: roundTo(usedBytes / GIB, 2),
+    availGiB: roundTo(availBytes / GIB, 2),
+    usedPct: usableBytes > 0 ? roundTo((usedBytes / usableBytes) * 100, 1) : null,
+  };
+}
+
+// Mirror of evaluateWatchdogDisk in src/watchdog-disk.ts (keep both in step).
+function evaluateWatchdogDisk(config, input) {
+  const thresholdPct = config.thresholdPct ?? DEFAULT_DISK_THRESHOLD_PCT;
+  const minFreeGiB = config.minFreeGiB ?? DEFAULT_DISK_MIN_FREE_GIB;
+  const maxGiB = config.maxGiB ?? DEFAULT_DISK_MAX_GIB;
+  const sustainSecs = config.sustainSecs ?? DEFAULT_DISK_SUSTAIN_SECS;
+  const cooldownSecs = config.cooldownSecs ?? DEFAULT_DISK_COOLDOWN_SECS;
+  const disk = input.disk;
+  if (!disk) return { pressureSince: null, pressure: false, held: null, trigger: null };
+
+  const highPct = disk.usedPct !== null && disk.usedPct >= thresholdPct;
+  const lowFree = minFreeGiB > 0 && disk.availGiB <= minFreeGiB;
+  const pressure = highPct || lowFree;
+  if (!pressure) return { pressureSince: null, pressure, held: null, trigger: null };
+
+  const pressureSince = input.pressureSince ?? input.now;
+  if (input.growDisabled) return { pressureSince, pressure, held: "disabled", trigger: null };
+  const totalGiB = Math.round(disk.totalGiB);
+  if (totalGiB >= maxGiB) return { pressureSince, pressure, held: "at-max", trigger: null };
+  // A growth already reported is under way (or just done): wait, unless the disk grew since and filled again
+  const grewSinceReport = input.lastGrowTotalGiB !== null && totalGiB > Math.round(input.lastGrowTotalGiB);
+  if (input.lastGrowAt !== null && input.now - input.lastGrowAt < cooldownSecs * 1000 && !grewSinceReport) {
+    return { pressureSince, pressure, held: "cooldown", trigger: null };
+  }
+  const critical = (disk.usedPct !== null && disk.usedPct >= DISK_CRITICAL_PCT) || disk.availGiB <= DISK_CRITICAL_FREE_GIB;
+  const sustainedMs = input.now - pressureSince;
+  if (!critical && sustainedMs < sustainSecs * 1000) return { pressureSince, pressure, held: "sustain", trigger: null };
+
+  const reason = critical ? "critical" : highPct ? "threshold-pct" : "min-free-gib";
+  return {
+    pressureSince,
+    pressure,
+    held: null,
+    trigger: {
+      reason,
+      detail: {
+        reason,
+        path: config.path ?? disk.path ?? DEFAULT_DISK_PATH,
+        usedPct: disk.usedPct,
+        availGiB: disk.availGiB,
+        totalGiB: disk.totalGiB,
+        sustainedSecs: Math.floor(sustainedMs / 1000),
+      },
+    },
+  };
+}
+
+// `statfs` needs no subprocess and still answers on a full disk (ENOSPC) or a saturated VM
+function readDiskStats(path) {
+  try {
+    return diskStatsFromStatfs(path, statfsSync(path));
+  } catch {
+    return null;
+  }
+}
+
+// The disk the heartbeat shows: the watched path (InstaBox `/data`), else the home's (Boat, Celesto)
+function readHeartbeatDisk() {
+  return readDiskStats(autoGrowDiskConfig?.path || DEFAULT_DISK_PATH) ?? readDiskStats(HOME);
+}
+
+// Reports a nearly-full disk to sentinel, which grows it (`autoGrowDisk`). Checked before T3's SQLite:
+// a full disk is exactly what stalls it.
+async function checkDisk(now) {
+  const auto = autoGrowDiskConfig;
+  if (!auto || diskNotifyInFlight) return;
+  const evaluation = evaluateWatchdogDisk(auto, {
+    now,
+    disk: readDiskStats(auto.path || DEFAULT_DISK_PATH),
+    pressureSince: diskPressureSince,
+    lastGrowAt: lastDiskGrowAt,
+    lastGrowTotalGiB: lastDiskGrowTotalGiB,
+    growDisabled: diskGrowDisabled,
+  });
+  diskPressureSince = evaluation.pressureSince;
+  if (!evaluation.trigger) return;
+  if (lastDiskNotifyAttemptAt > 0 && now - lastDiskNotifyAttemptAt < DISK_NOTIFY_RETRY_MS) return;
+  lastDiskNotifyAttemptAt = now;
+  diskNotifyInFlight = true;
+  try {
+    const detail = evaluation.trigger.detail;
+    const answer = {};
+    const ok = await notifySentinel("disk-pressure", detail, answer);
+    if (!ok) {
+      logThrottled("disk-pressure-failed", `disk pressure callback failed (${evaluation.trigger.reason}); retrying`);
+      return;
+    }
+    if (answer.body && typeof answer.body === "object" && answer.body.stopDiskGrow === true) {
+      diskGrowDisabled = true;
+      log(`disk ${detail.path} at ${detail.usedPct}% (${detail.availGiB} GiB free of ${detail.totalGiB}); sentinel will not grow it further`);
+      return;
+    }
+    lastDiskGrowAt = now;
+    lastDiskGrowTotalGiB = detail.totalGiB;
+    log(`disk ${detail.path} at ${detail.usedPct}% (${detail.availGiB} GiB free of ${detail.totalGiB}) reported to sentinel (${evaluation.trigger.reason})`);
+  } finally {
+    diskNotifyInFlight = false;
+  }
 }
 
 function maybeLiftAgentsMemoryHigh(now) {
@@ -1499,12 +1635,14 @@ async function readVmFacts() {
   } catch {
     // no PSI on this kernel
   }
+  const disk = readHeartbeatDisk();
   return {
     cpus: CPU_COUNT,
     load1PerCpu: load1 === null || CPU_COUNT <= 0 ? null : Math.round((load1 / CPU_COUNT) * 100) / 100,
     memAvailPct: mem && mem.totalKb > 0 ? Math.round((mem.availableKb / mem.totalKb) * 1000) / 10 : null,
     io,
     memPsi,
+    ...(disk ? { disk } : {}),
   };
 }
 
@@ -1725,6 +1863,7 @@ async function tick() {
     lastActivityAt = now;
     lastUsedAt = now;
     overloadedSince = null;
+    diskPressureSince = null;
     procSample = null;
     orphanCommandScanState = createOrphanCommandScanState();
     runawayKillState = createRunawayKillState();
@@ -1736,6 +1875,8 @@ async function tick() {
 
   // Check before touching T3's SQLite: memory/CPU pressure can make even local DB reads stall.
   await checkOverload(now);
+  // A full disk (ENOSPC) stalls SQLite too: report it before reading the DB
+  await checkDisk(now);
 
   sampleCpu();
   const { personActed, sawCreatedEvent } = readDbActivity();
@@ -1834,7 +1975,10 @@ async function tick() {
   }
 }
 
-log(`started for slot=${config.slot} sandbox=${config.sandboxId} sleep=${config.sleepAfterSecs}s archiveGrace=${config.archiveGraceSecs}s deleteWhen=${config.deleteWhen}`);
+log(
+  `started for slot=${config.slot} sandbox=${config.sandboxId} sleep=${config.sleepAfterSecs}s archiveGrace=${config.archiveGraceSecs}s deleteWhen=${config.deleteWhen}` +
+    (autoGrowDiskConfig ? ` autoGrowDisk=${autoGrowDiskConfig.path || DEFAULT_DISK_PATH}@${autoGrowDiskConfig.thresholdPct ?? DEFAULT_DISK_THRESHOLD_PCT}%` : ""),
+);
 setInterval(() => {
   void tick();
 }, TICK_MS);
