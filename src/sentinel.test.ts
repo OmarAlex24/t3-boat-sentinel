@@ -28,7 +28,7 @@ import {
 } from "./klav.ts";
 import { HubWakeCooldownError, redactForLog, wakeBackoffMs } from "./hub-wake.ts";
 import { BakeCancelledError, LifecycleManager, gitIdentityScript, isRedundantAutoGitFetchBootCmd } from "./lifecycle.ts";
-import { formatRpcFailure } from "./hub-mcp.ts";
+import { formatRpcFailure, type HubMcpCaller } from "./hub-mcp.ts";
 import { buildPlaceholderThread, failPlaceholderThread, placeholderInputFrom } from "./hub-placeholder.ts";
 import { chatThreadIdOf, threadGoneError } from "./hub.ts";
 import { defaultBranchOfRefs, fallbackVcsRefs, templateVcsRefs } from "./vcs-refs.ts";
@@ -46,7 +46,7 @@ import { handleMcpRequest } from "./mcp.ts";
 import { CelestoProvider, SandboxSdkProvider, createSandboxProvider, defaultPreviewAllowedHosts, type ExternalSdkProviderLike } from "./providers/index.ts";
 import { asSandboxProvider, type CreateSandboxOptions, type ProviderCapability, type SandboxProvider } from "./providers/types.ts";
 import { PROVIDER_SESSION_TMPFS_ROOT, ProviderSessionStore, providerSessionTmpfsAuthId } from "./provider-sessions.ts";
-import { ProviderSetupRouter, ProviderStatusBook } from "./hub-providers.ts";
+import { ProviderSetupRouter, ProviderStatusBook, mergeProviderCatalogMetadata } from "./hub-providers.ts";
 import { StateStore, buildAutoProjectConfig, normalizeProjectWorkdir } from "./state.ts";
 import { BAKE_STEPS, bakeProgress, formatElapsed, type BakeStep } from "./bake-progress.ts";
 import { T3ReleaseResolver } from "./t3-release.ts";
@@ -145,6 +145,8 @@ class MockBoat implements BoatClient {
   saveGate: Promise<void> | null = null;
   /** Optional ServerConfig a bake's provisioning output reports. */
   bakeServerConfig: Record<string, unknown> | null = null;
+  /** T3 version a bake's provisioning output reports (default 0.1.0). */
+  bakeT3Version: string | null = null;
 
   async saveSnapshot(id: string, name: string): Promise<void> {
     if (this.saveGate) await this.saveGate;
@@ -177,15 +179,16 @@ class MockBoat implements BoatClient {
     }
     if (script.includes("BAKE_CLEAN=1")) {
       if (this.onBeforeBakeStop) await this.onBeforeBakeStop(id);
+      const bakeT3Version = this.bakeT3Version ?? "0.1.0";
       return {
         exitCode: 0,
         stdout: JSON.stringify({
-          t3Version: "t3 v0.1.0",
+          t3Version: `t3 v${bakeT3Version}`,
           descriptor: {
             environmentId: "temp-id",
             label: "temp",
             platform: { os: "linux", arch: "x64" },
-            serverVersion: "0.1.0",
+            serverVersion: bakeT3Version,
             orchestrationProtocolVersion: 2,
             capabilities: { repositoryIdentity: true, accessTokenRenewal: true },
           },
@@ -7077,6 +7080,22 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       models: [],
     };
     const agSignedOut = { ...agUnchecked, auth: { status: "unauthenticated" }, message: "Sign in with Google to use Antigravity." };
+    const claudeCatalogProvider = (models: unknown[], patch: Record<string, unknown> = {}) => ({
+      instanceId: "claudeAgent",
+      driver: "claudeAgent",
+      displayName: "Claude",
+      enabled: true,
+      installed: true,
+      status: "ready",
+      auth: { status: "authenticated" },
+      models,
+      supportedRuntimeModes: ["full-access"],
+      ...patch,
+    });
+    const modelSlugs = (provider: unknown) =>
+      Array.isArray((provider as { models?: unknown[] } | undefined)?.models)
+        ? ((provider as { models: Array<{ slug?: unknown }> }).models.map((m) => m.slug))
+        : [];
     type AgStub = { auth?: { status?: string }; models?: unknown[] };
     const hubAg = (handle: SentinelServerHandle) =>
       providerById(handle.state.getHub()?.serverConfig?.providers, "antigravity") as (ProviderStub & AgStub) | undefined;
@@ -7195,6 +7214,263 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
             (v) => (providerById(v.payload?.providers, "antigravity") as AgStub | undefined)?.auth?.status === "unauthenticated",
           ),
       );
+    });
+
+    test("an older VM's harvest and status reports preserve a newer model catalog but still propagate auth changes", async () => {
+      const newerVersion = "0.1.17-nightly.20261214.6214";
+      const olderVersion = "0.1.16";
+      const newerModels = [{ slug: "claude-fable-5-2", name: "Fable 5.2", isCustom: false, capabilities: null }];
+      const olderModels = [{ slug: "claude-fable-5-1", name: "Fable 5.1", isCustom: false, capabilities: null }];
+      const { vmB, handle } = await twoChatVms(
+        "t3-sentinel-catalog-versioned-",
+        {
+          configSnapshot: {
+            environment: { serverVersion: newerVersion },
+            providers: [claudeCatalogProvider(newerModels)],
+            settings: {},
+          },
+        },
+        {
+          configSnapshot: {
+            cwd: "/home/user/older-live",
+            environment: { serverVersion: olderVersion },
+            providers: [claudeCatalogProvider(olderModels)],
+            settings: {},
+          },
+        },
+      );
+      await until(() => handle.state.getHubSandbox("sb-2")?.t3Version === olderVersion);
+
+      const cached = () => providerById(handle.state.getHub()?.serverConfig?.providers, "claudeAgent") as Record<string, unknown> | undefined;
+      expect(modelSlugs(cached())).toEqual(["claude-fable-5-2"]);
+      expect((handle.state.getHub()?.serverConfig?.environment as Record<string, unknown>)?.serverVersion).toBe(newerVersion);
+      expect(handle.state.getHub()?.serverConfig?.cwd).toBe("/home/user/older-live");
+
+      // Even if the cached config itself still carries an older version stamp, the live newer VM's
+      // earlier report is enough to protect the newer catalog it already contributed.
+      handle.state.updateHub((h) => {
+        if (!h.serverConfig) return;
+        const environment =
+          h.serverConfig.environment && typeof h.serverConfig.environment === "object" && !Array.isArray(h.serverConfig.environment)
+            ? (h.serverConfig.environment as Record<string, unknown>)
+            : {};
+        h.serverConfig = { ...h.serverConfig, environment: { ...environment, serverVersion: olderVersion } };
+      });
+      vmB.pushConfigItems([
+        {
+          version: 1,
+          type: "providerStatuses",
+          payload: {
+            providers: [
+              claudeCatalogProvider(olderModels, {
+                status: "warning",
+                message: "Sign in with Claude again.",
+                auth: { status: "unauthenticated" },
+                usageLimits: { remaining: 0 },
+              }),
+            ],
+          },
+        },
+      ]);
+      await until(() => (cached()?.auth as { status?: string } | undefined)?.status === "unauthenticated");
+      expect(modelSlugs(cached())).toEqual(["claude-fable-5-2"]);
+      expect(cached()).toMatchObject({ status: "warning", message: "Sign in with Claude again.", usageLimits: { remaining: 0 } });
+    });
+
+    test("custom models survive an older VM report after the newer VM is gone", async () => {
+      const newerVersion = "0.1.17-nightly.20261214.6214";
+      const olderVersion = "0.1.16";
+      const newerStock = { slug: "claude-fable-5-2", name: "Fable 5.2", isCustom: false, capabilities: null };
+      const olderStock = { slug: "claude-fable-5-1", name: "Fable 5.1", isCustom: false, capabilities: null };
+      const customModel = { slug: "company-claude", name: "Company Claude", isCustom: true, capabilities: null };
+      const olderReport = (patch: Record<string, unknown> = {}) => claudeCatalogProvider([olderStock, customModel], patch);
+      const { vmB, handle } = await twoChatVms(
+        "t3-sentinel-custom-catalog-",
+        {
+          configSnapshot: {
+            environment: { serverVersion: newerVersion },
+            providers: [claudeCatalogProvider([newerStock])],
+            settings: {},
+          },
+        },
+        {
+          configSnapshot: {
+            environment: { serverVersion: olderVersion },
+            providers: [olderReport()],
+            settings: {},
+          },
+        },
+      );
+      await until(() => handle.state.getHubSandbox("sb-2")?.t3Version === olderVersion);
+      const cached = () => providerById(handle.state.getHub()?.serverConfig?.providers, "claudeAgent") as Record<string, unknown> | undefined;
+      expect(modelSlugs(cached())).toEqual(["claude-fable-5-2", "company-claude"]);
+
+      await handle.hub!.destroyHubSandbox("sb-1", "test");
+      vmB.pushConfigItems([
+        {
+          version: 1,
+          type: "providerStatuses",
+          payload: {
+            providers: [olderReport({ status: "warning", auth: { status: "unauthenticated" }, message: "Sign in again." })],
+          },
+        },
+      ]);
+      await until(() => (cached()?.auth as { status?: string } | undefined)?.status === "unauthenticated");
+      expect(modelSlugs(cached())).toEqual(["claude-fable-5-2", "company-claude"]);
+    });
+
+    test("an older VM report does not resurrect a removed instance, and a partial refresh keeps its exact shape", async () => {
+      const newerVersion = "0.1.17-nightly.20261214.6214";
+      const olderVersion = "0.1.16";
+      const models = [{ slug: "claude-fable-5-2", name: "Fable 5.2", isCustom: false, capabilities: null }];
+      const claudeWork = claudeCatalogProvider(models, { instanceId: "claude-work" });
+      const { vmB, handle, client } = await twoChatVms(
+        "t3-sentinel-removed-instance-",
+        {
+          configSnapshot: {
+            environment: { serverVersion: newerVersion },
+            providers: [claudeCatalogProvider(models), claudeWork],
+            settings: {},
+          },
+          refreshProviders: [claudeWork],
+        },
+        {
+          configSnapshot: {
+            environment: { serverVersion: olderVersion },
+            providers: [claudeCatalogProvider(models), claudeWork],
+            settings: {},
+          },
+        },
+      );
+      await until(() => handle.state.getHubSandbox("sb-2")?.t3Version === olderVersion);
+      await until(() => providerById(handle.state.getHub()?.serverConfig?.providers, "claude-work") !== undefined);
+
+      vmB.pushConfigItems([
+        { version: 1, type: "providerStatuses", payload: { providers: [claudeCatalogProvider(models)] } },
+      ]);
+      await until(() => providerById(handle.state.getHub()?.serverConfig?.providers, "claude-work") === undefined);
+
+      client.request("refresh-one", "server.refreshProviders", { instanceId: "claude-work" });
+      const refresh = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refresh-one");
+      expect((refresh.exit as { _tag: string })._tag).toBe("Success");
+      const value = (refresh.exit as { value?: { providers?: unknown[] } }).value;
+      expect(value?.providers?.map((p) => (p as { instanceId?: unknown }).instanceId)).toEqual(["claude-work"]);
+    });
+
+    test("server.refreshProviders prefers the running VM with the newest T3 version", async () => {
+      const newerVersion = "0.1.17-nightly.20261214.6214";
+      const olderVersion = "0.1.16";
+      const refreshed = [claudeCatalogProvider([{ slug: "claude-fable-5-2", name: "Fable 5.2", isCustom: false, capabilities: null }])];
+      const { vmA, vmB, handle, client } = await twoChatVms(
+        "t3-sentinel-refresh-newest-",
+        {
+          configSnapshot: { environment: { serverVersion: olderVersion }, providers: refreshed, settings: {} },
+          refreshProviders: refreshed,
+        },
+        {
+          configSnapshot: { environment: { serverVersion: newerVersion }, providers: refreshed, settings: {} },
+          refreshProviders: refreshed,
+        },
+      );
+      await until(() => handle.state.getHubSandbox("sb-1")?.t3Version === olderVersion && handle.state.getHubSandbox("sb-2")?.t3Version === newerVersion);
+
+      client.request("refresh", "server.refreshProviders", {});
+      const refresh = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refresh");
+      expect((refresh.exit as { _tag: string })._tag).toBe("Success");
+      expect(vmA.seenMethods.filter((m) => m.tag === "server.refreshProviders")).toEqual([]);
+      expect(vmB.seenMethods.filter((m) => m.tag === "server.refreshProviders")).toHaveLength(1);
+      expect(vmB.seenMethods.find((m) => m.tag === "server.refreshProviders")?.payload).toEqual({});
+    });
+
+    test("MCP orchestrator_capabilities refresh re-probes a running VM and stays cache-only with 0 VMs", async () => {
+      const staleModels = [{ slug: "claude-fable-5-1", name: "Fable 5.1", isCustom: false, capabilities: null }];
+      const freshModels = [{ slug: "claude-fable-5-2", name: "Fable 5.2", isCustom: false, capabilities: null }];
+      const vm = startFakeVmT3Server("vm-capabilities-refresh", {
+        configSnapshot: { providers: [claudeCatalogProvider(staleModels)], settings: {} },
+        refreshProviders: [claudeCatalogProvider(freshModels)],
+      });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-capabilities-refresh-");
+      type CapabilitiesResult = {
+        isError?: boolean;
+        structuredContent: { providers?: Array<{ providerInstanceId?: string; models?: Array<{ id?: string }> }> };
+      };
+      type ExecuteTool = (name: string, args: Record<string, unknown>, caller: HubMcpCaller) => Promise<CapabilitiesResult>;
+      const mcp = (handle.hub as unknown as { mcp: { executeTool: ExecuteTool } }).mcp;
+      const caller: HubMcpCaller = {
+        clientId: "capabilities-test",
+        label: "Capabilities test",
+        peerLink: false,
+        access: "full-access",
+        readOnly: false,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      };
+      const capabilities = () => mcp.executeTool("orchestrator_capabilities", { refresh: true }, caller);
+
+      const zeroVm = await capabilities();
+      expect(zeroVm.isError).toBeFalsy();
+      expect(Array.isArray(zeroVm.structuredContent.providers)).toBe(true);
+      expect(handle.state.listHubSandboxes()).toEqual([]);
+      expect(vm.seenMethods.filter((m) => m.tag === "server.refreshProviders")).toEqual([]);
+
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-capabilities-refresh");
+      await until(() => modelSlugs(providerById(handle.state.getHub()?.serverConfig?.providers, "claudeAgent")).includes("claude-fable-5-1"));
+
+      const refreshed = await capabilities();
+      expect(refreshed.isError).toBeFalsy();
+      expect(vm.seenMethods.filter((m) => m.tag === "server.refreshProviders")).toHaveLength(1);
+      expect(vm.seenMethods.find((m) => m.tag === "server.refreshProviders")?.payload).toEqual({ refreshModels: true });
+      const claude = refreshed.structuredContent.providers?.find((p) => p.providerInstanceId === "claudeAgent");
+      expect(claude?.models?.some((m) => m.id === "claude-fable-5-2")).toBe(true);
+      expect(claude?.models?.some((m) => m.id === "claude-fable-5-1")).toBe(false);
+      expect(modelSlugs(providerById(handle.state.getHub()?.serverConfig?.providers, "claudeAgent"))).toEqual(["claude-fable-5-2"]);
+
+      const concurrent = await Promise.all([capabilities(), capabilities()]);
+      expect(concurrent.every((r) => !r.isError)).toBe(true);
+      expect(vm.seenMethods.filter((m) => m.tag === "server.refreshProviders")).toHaveLength(2);
+    });
+
+    test("MCP orchestrator_capabilities refresh picks the newest VM even when it is busy and an older VM is idle", async () => {
+      const newerVersion = "0.1.17-nightly.20261214.6214";
+      const olderVersion = "0.1.16";
+      const refreshed = [claudeCatalogProvider([{ slug: "claude-fable-5-2", name: "Fable 5.2", isCustom: false, capabilities: null }])];
+      const { vmA, vmB, handle, client } = await twoChatVms(
+        "t3-sentinel-refresh-busy-newest-",
+        {
+          configSnapshot: { environment: { serverVersion: olderVersion }, providers: refreshed, settings: {} },
+          refreshProviders: refreshed,
+        },
+        {
+          configSnapshot: { environment: { serverVersion: newerVersion }, providers: refreshed, settings: {} },
+          refreshProviders: refreshed,
+        },
+      );
+      await until(() => handle.state.getHubSandbox("sb-1")?.t3Version === olderVersion && handle.state.getHubSandbox("sb-2")?.t3Version === newerVersion);
+      await setRow(client, vmA, "thread-a", { status: "idle" });
+      await setRow(client, vmB, "thread-b", {
+        status: "running",
+        providerInstanceId: "claudeAgent",
+        modelSelection: { instanceId: "claudeAgent", model: "claude-fable-5-2" },
+      });
+
+      type ExecuteTool = (name: string, args: Record<string, unknown>, caller: HubMcpCaller) => Promise<{ isError?: boolean }>;
+      const mcp = (handle.hub as unknown as { mcp: { executeTool: ExecuteTool } }).mcp;
+      const caller: HubMcpCaller = {
+        clientId: "capabilities-newest-test",
+        label: "Capabilities newest test",
+        peerLink: false,
+        access: "full-access",
+        readOnly: false,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      };
+      const result = await mcp.executeTool("orchestrator_capabilities", { refresh: true }, caller);
+      expect(result.isError).toBeFalsy();
+      expect(vmA.seenMethods.filter((m) => m.tag === "server.refreshProviders")).toEqual([]);
+      expect(vmB.seenMethods.filter((m) => m.tag === "server.refreshProviders")).toHaveLength(1);
+      expect(vmB.seenMethods.find((m) => m.tag === "server.refreshProviders")?.payload).toEqual({ refreshModels: true });
     });
 
     test("provider.auth.start avoids a VM whose chat runs a turn on that provider, and the rest of the flow sticks to the chosen VM", async () => {
@@ -7970,6 +8246,100 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       await handle.lifecycle.bake("my-app");
       expect(JSON.stringify(handle.state.getHub()?.serverConfig)).toBe(beforeProjectBake);
     }, 20_000);
+
+    test("a newer base rebake refreshes provider catalog metadata without replacing live auth, and an older rebake never downgrades it", async () => {
+      const oldVersion = "0.1.16";
+      const newVersion = "0.1.17-nightly.20261214.6214";
+      const oldModels = [{ slug: "claude-fable-5-1", name: "Fable 5.1", isCustom: false, capabilities: null }];
+      const newModels = [{ slug: "claude-fable-5-2", name: "Fable 5.2", isCustom: false, capabilities: null }];
+      const customModel = { slug: "company-claude", name: "Company Claude", isCustom: true, capabilities: null };
+      const liveClaude = {
+        instanceId: "claudeAgent",
+        driver: "claudeAgent",
+        displayName: "Claude",
+        enabled: true,
+        installed: true,
+        status: "ready",
+        auth: { status: "authenticated" },
+        usageLimits: { remaining: 42 },
+        models: [...oldModels, customModel],
+        supportedRuntimeModes: ["full-access"],
+      };
+      const vm = startFakeVmT3Server("vm-bake-catalog", {
+        configSnapshot: {
+          cwd: "/home/user/live-catalog",
+          keybindings: [],
+          environment: { serverVersion: oldVersion },
+          providers: [liveClaude],
+          settings: fullSettings(),
+        },
+      });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-bake-catalog-");
+      const client = await connectHubClient(handle, cfg);
+      client.request("cfg", "subscribeServerConfig", {});
+      await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "cfg");
+      await launchThreadOnHub(client, "thread-bake-catalog");
+      await until(() => handle.state.getHub()?.serverConfig?.cwd === "/home/user/live-catalog");
+
+      const bakedClaude = {
+        ...liveClaude,
+        displayName: "Claude Code",
+        enabled: false,
+        installed: false,
+        status: "error",
+        message: "throwaway bake probe",
+        auth: { status: "unauthenticated" },
+        usageLimits: undefined,
+        models: newModels,
+        supportedRuntimeModes: ["auto", "full-access"],
+      };
+      const bakedGpt = {
+        instanceId: "gpt-main",
+        driver: "codex",
+        displayName: "GPT",
+        enabled: true,
+        installed: true,
+        status: "ready",
+        auth: { status: "unauthenticated" },
+        models: [{ slug: "gpt-6.3-astra", name: "GPT 6.3 Astra", isCustom: false, capabilities: null }],
+      };
+      boat.bakeT3Version = newVersion;
+      boat.bakeServerConfig = {
+        cwd: "/home/user/rebaked-catalog",
+        keybindings: [],
+        providers: [bakedClaude, bakedGpt],
+        settings: fullSettings(),
+      };
+      await handle.lifecycle.bake("base");
+
+      const claudeAfterNewerBake = providerById(handle.state.getHub()?.serverConfig?.providers, "claudeAgent") as Record<string, unknown> | undefined;
+      expect(claudeAfterNewerBake?.models).toEqual([...newModels, customModel]);
+      expect(claudeAfterNewerBake?.displayName).toBe("Claude Code");
+      expect(claudeAfterNewerBake?.supportedRuntimeModes).toEqual(["auto", "full-access"]);
+      expect(claudeAfterNewerBake).toMatchObject({
+        enabled: true,
+        installed: true,
+        status: "ready",
+        auth: { status: "authenticated" },
+        usageLimits: { remaining: 42 },
+      });
+      expect(providerById(handle.state.getHub()?.serverConfig?.providers, "gpt-main")).toMatchObject({ instanceId: "gpt-main" });
+      expect((handle.state.getHub()?.serverConfig?.environment as Record<string, unknown>)?.serverVersion).toBe(newVersion);
+
+      boat.bakeT3Version = oldVersion;
+      boat.bakeServerConfig = {
+        cwd: "/home/user/older-rebaked-catalog",
+        keybindings: [],
+        providers: [{ ...bakedClaude, displayName: "Old Claude", models: oldModels }],
+        settings: fullSettings(),
+      };
+      await handle.lifecycle.bake("base");
+      const claudeAfterOlderBake = providerById(handle.state.getHub()?.serverConfig?.providers, "claudeAgent") as Record<string, unknown> | undefined;
+      expect(claudeAfterOlderBake?.models).toEqual([...newModels, customModel]);
+      expect(claudeAfterOlderBake?.displayName).toBe("Claude Code");
+      expect((handle.state.getHub()?.serverConfig?.environment as Record<string, unknown>)?.serverVersion).toBe(newVersion);
+    }, 25_000);
 
     test("incomplete bake settings do not break updateSettings or drop pre-bake overlay edits", async () => {
       const vm = startFakeVmT3Server("vm-bake-partial-settings");
@@ -14912,6 +15282,59 @@ describe("provider status merge and setup routing (hub-providers)", () => {
   const confirmed = ag({ status: "ready", auth: { status: "authenticated" }, models });
   const unchecked = ag({ status: "warning", auth: { status: "unknown" }, models: [] });
   const live = () => true;
+
+  test("catalog metadata merges preserve custom models and only seeding may append missing instances", () => {
+    const custom = { slug: "company-claude", name: "Company Claude", isCustom: true, capabilities: null };
+    const live = [
+      {
+        instanceId: "claudeAgent",
+        enabled: true,
+        installed: true,
+        status: "ready",
+        auth: { status: "authenticated" },
+        models: [{ slug: "old-stock", name: "Old", isCustom: false }, custom],
+      },
+    ];
+    const catalog = [
+      { instanceId: "claudeAgent", displayName: "Claude", models: [{ slug: "new-stock", name: "New", isCustom: false }] },
+      { instanceId: "gpt-main", models: [{ slug: "gpt-new", name: "GPT New", isCustom: false }] },
+    ];
+
+    const merged = mergeProviderCatalogMetadata(live, catalog) as Array<Record<string, unknown>>;
+    expect(merged).toHaveLength(1);
+    expect((merged[0].models as Array<{ slug?: string }>).map((m) => m.slug)).toEqual(["new-stock", "company-claude"]);
+    expect(merged[0]).toMatchObject({ status: "ready", auth: { status: "authenticated" } });
+
+    const seeded = mergeProviderCatalogMetadata(live, catalog, { appendMissing: true });
+    expect(seeded.map((p) => (p as { instanceId?: unknown }).instanceId)).toEqual(["claudeAgent", "gpt-main"]);
+  });
+
+  test("an older confirmed voucher preserves a newer reporter's non-empty catalog metadata", () => {
+    const olderModels = [{ slug: "old-stock", name: "Old", isCustom: false, capabilities: null }];
+    const newerModels = [{ slug: "new-stock", name: "New", isCustom: false, capabilities: null }];
+    const olderVoucher = ag({
+      status: "ready",
+      auth: { status: "authenticated" },
+      models: olderModels,
+      supportedRuntimeModes: ["full-access"],
+    });
+    const newerUnchecked = ag({
+      status: "warning",
+      auth: { status: "unknown" },
+      models: newerModels,
+      supportedRuntimeModes: ["auto", "full-access"],
+    });
+    const book = new ProviderStatusBook();
+    book.record("vm-old", [olderVoucher], "0.1.16");
+
+    const merged = book.merge("vm-new", [newerUnchecked], live, "0.1.17-nightly.20261214.6214") as Array<Record<string, unknown>>;
+    expect(merged[0]).toMatchObject({
+      status: "ready",
+      auth: { status: "authenticated" },
+      models: newerModels,
+      supportedRuntimeModes: ["auto", "full-access"],
+    });
+  });
 
   test("only a less informed entry is replaced, and only by another live VM's confirmed entry", () => {
     const book = new ProviderStatusBook();
