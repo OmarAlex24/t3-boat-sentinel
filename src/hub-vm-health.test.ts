@@ -229,7 +229,7 @@ describe("parseHeartbeatHealth", () => {
     expect(parseHeartbeatHealth({ health: { v: 2, vm: vm() } })).toBeNull();
     expect(parseHeartbeatHealth({ health: { v: 1 } })).toBeNull();
     const odd = parseHeartbeatHealth({ health: { v: 1, vm: { cpus: "8" }, chats: [5, { threadId: 7 }, chat("ok")] } })!;
-    expect(odd.vm).toEqual({ cpus: null, load1PerCpu: null, memAvailPct: null, io: null, memPsi: null });
+    expect(odd.vm).toEqual({ cpus: null, load1PerCpu: null, memAvailPct: null, io: null, memPsi: null, disk: null });
     expect(odd.chats!.map((c) => c.threadId)).toEqual(["ok"]);
   });
 
@@ -304,6 +304,37 @@ describe("VmHealthMonitor", () => {
         " | heartbeatAge=0m io=1.5/0.5 mem=35% memPsi=98.2/91.3 load=0.5/cpu cpus=8 size=large canUpsize=true",
     );
     expect(m.status(sb(), NOW + 60_000, false)).toMatchObject({ class: "saturated", memPsi, memAvailPct: 35 });
+  });
+
+  test("logs the watched disk as disk=used% (used/total GiB) only when the watchdog sends it, and shows it in status", () => {
+    const { m, lines } = monitor();
+    const disk = { path: "/data", totalGiB: 19.52, usedGiB: 16.43, availGiB: 3.09, usedPct: 84.2 };
+    m.ingest(sb({ diskGiB: 20, diskGrownFromGiB: null, diskGrownAt: null }), heartbeat([], { vm: vm({ disk }) }), NOW);
+    expect(lines[0]).toBe(
+      "[vm-health] vm sb-1 (my-app) new -> ok | heartbeatAge=0m io=1.5/0.5 mem=60% load=0.5/cpu cpus=8 disk=84% (16.4/19.5 GiB) size=large canUpsize=true",
+    );
+    expect(m.status(sb({ diskGiB: 40, diskGrownFromGiB: 20, diskGrownAt: "2026-11-30T17:40:00.000Z" }), NOW, false)).toMatchObject({
+      disk,
+      diskGiB: 40,
+      diskGrownFromGiB: 20,
+      diskGrownAt: "2026-11-30T17:40:00.000Z",
+    });
+    expect(m.latestDisk("sb-1")).toEqual(disk);
+
+    // An older watchdog sends no disk: nothing logged for it, null in status
+    const older = monitor();
+    older.m.ingest(sb({ sandboxId: "sb-2" }), heartbeat([]), NOW);
+    expect(older.lines[0]).not.toContain("disk=");
+    expect(older.m.status(sb({ sandboxId: "sb-2" }), NOW, false)).toMatchObject({ disk: null, diskGiB: null });
+    expect(older.m.latestDisk("sb-2")).toBeNull();
+  });
+
+  test("a disk without usable numbers parses as none; missing used GiB falls back to total - free", () => {
+    expect(facts([], { vm: vm({ disk: { path: "/data" } }) }).vm.disk).toBeNull();
+    expect(facts([], { vm: vm({ disk: "full" }) }).vm.disk).toBeNull();
+    const { m, lines } = monitor();
+    m.ingest(sb(), heartbeat([], { vm: vm({ disk: { path: "/data", totalGiB: 39.4, availGiB: 30.4, usedPct: 22.8 } }) }), NOW);
+    expect(lines[0]).toContain(" disk=23% (9/39.4 GiB) ");
   });
 
   test("no flapping: a chat whose CPU hovers at the threshold keeps its class until another one holds", () => {
@@ -446,6 +477,10 @@ describe("VmHealthMonitor", () => {
       cpus: 8,
       size: "large",
       canUpsize: true,
+      disk: null,
+      diskGiB: null,
+      diskGrownFromGiB: null,
+      diskGrownAt: null,
       chats: [
         {
           threadId: "q",

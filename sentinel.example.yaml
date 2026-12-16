@@ -284,6 +284,24 @@ boat:
   #   noProgressSecs: 900        # minimum seconds without chat progress
   #   termGraceMs: 5000          # SIGTERM to SIGKILL grace (500-60000)
   #   cooldownSecs: 300          # per-chat cooldown after a kill
+  # Automatic online growth of a chat VM's persistent disk (/data), on providers that can grow disks
+  # (InstaBox). Enabled with these defaults when omitted there; ignored on Boat and Celesto. The
+  # watchdog reads /data with statfs (as `df` shows it) and reports a nearly-full disk; sentinel grows
+  # it by stepGiB up to maxGiB with no restart and tells the chats running on the VM. When a host can
+  # only grow a stopped disk (`grow_needs_stop`), sentinel stops the VM, grows it, starts it again and
+  # continues its interrupted chats (allowStopFallback). Plan or quota refusals are not retried.
+  # Disks start small (InstaBox bills allocated GiB even while stopped) and only grow where needed.
+  # autoGrowDisk:
+  #   enabled: true          # false disables it (also `autoGrowDisk: false`)
+  #   path: /data            # mount point the watchdog watches
+  #   thresholdPct: 85       # grow at this used % (50-99)
+  #   minFreeGiB: 2          # or at this little free space (0 disables)
+  #   stepGiB: 20            # GiB added per growth (5-256)
+  #   maxGiB: 100            # never grow past this (20-1024)
+  #   sustainSecs: 15        # pressure held this long first; >= 95% used or <= 1 GiB free grows at once
+  #   cooldownSecs: 120      # between two reports of one VM (unless it grew and filled again)
+  #   notifyChat: true       # steer a short notice into the chats running on the VM
+  #   allowStopFallback: true
   # How often sentinel reconciles `boat list --all` to kill orphan sandboxes
   reaperIntervalSecs: 300
   # Optional safety cap in hours for sleeping sandboxes (0 = disabled)
@@ -425,6 +443,10 @@ projects:
     # use `autoKillRunaway: false` to disable the default-enabled safety net for this repo.
     # autoKillRunaway:
     #   noProgressSecs: 600
+    # Optional per-repo disk auto-grow override: fields override boat.autoGrowDisk for this repo;
+    # `autoGrowDisk: false` keeps this repo's VMs at their disk size.
+    # autoGrowDisk:
+    #   maxGiB: 200
     repo: https://github.com/your-org/my-app.git
     workdir: /home/user/my-app
     bakeCmd: |

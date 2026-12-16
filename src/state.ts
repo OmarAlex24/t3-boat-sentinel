@@ -108,6 +108,14 @@ export interface HubSandboxRecord {
   upsizedBy?: "auto" | "manual" | null;
   /** Runaway auto-kill config last injected into this VM (`false` when explicitly disabled). */
   autoKillRunaway?: ResolvedAutoKillRunawayConfig | false;
+  /** Persistent disk (`/data`) size in GiB as last grown or reported; null/absent when unknown. */
+  diskGiB?: number | null;
+  /** Disk size before the latest automatic (or manual) growth of this sandbox. */
+  diskGrownFromGiB?: number | null;
+  /** When the disk last grew. */
+  diskGrownAt?: string | null;
+  /** How many times the disk grew on this sandbox. */
+  diskGrowCount?: number;
   /**
    * Extra VM project ids created inside this sandbox after boot (for example a scratch thread promoted
    * to a project), mapped to their Hub project ids. The primary mapping remains `vmProjectId`/`hubProjectId`.
@@ -123,7 +131,29 @@ export interface HubSandboxRecord {
 /** Only fields shared by the dashboard and MCP. Never expose the whole stored record. */
 export function hubSandboxStatus(sb: HubSandboxRecord) {
   const { sandboxId, project, phase, threadIds, parkedAt, createdAt, lastHeartbeatAt } = sb;
-  return { sandboxId, project, phase, threadIds, parkedAt: parkedAt ?? null, createdAt, lastHeartbeatAt };
+  return {
+    sandboxId,
+    project,
+    phase,
+    threadIds,
+    parkedAt: parkedAt ?? null,
+    createdAt,
+    lastHeartbeatAt,
+    // Only once known: the persistent disk the Hub grew (or learned the size of)
+    ...(typeof sb.diskGiB === "number"
+      ? {
+          diskGiB: sb.diskGiB,
+          diskGrownFromGiB: sb.diskGrownFromGiB ?? null,
+          diskGrownAt: sb.diskGrownAt ?? null,
+          diskGrowCount: sb.diskGrowCount ?? 0,
+        }
+      : {}),
+  };
+}
+
+/** A stored disk size: a positive finite GiB value, else null. */
+function positiveGiB(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
 }
 
 /** True when the sandbox takes a place under `hub.maxSandboxes`: it exists and is not parked. */
@@ -478,6 +508,10 @@ export class StateStore {
           upsizedFrom: typeof sb.upsizedFrom === "string" ? sb.upsizedFrom : null,
           upsizedAt: typeof sb.upsizedAt === "string" ? sb.upsizedAt : null,
           upsizedBy: sb.upsizedBy === "auto" || sb.upsizedBy === "manual" ? sb.upsizedBy : null,
+          diskGiB: positiveGiB(sb.diskGiB),
+          diskGrownFromGiB: positiveGiB(sb.diskGrownFromGiB),
+          diskGrownAt: typeof sb.diskGrownAt === "string" && !Number.isNaN(Date.parse(sb.diskGrownAt)) ? sb.diskGrownAt : null,
+          diskGrowCount: Number.isSafeInteger(sb.diskGrowCount) && sb.diskGrowCount! > 0 ? sb.diskGrowCount : 0,
         };
       }
       const projectGitCheckoutAttempts: Record<string, number> = {};

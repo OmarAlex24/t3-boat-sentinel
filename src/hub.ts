@@ -23,6 +23,7 @@ import {
   isLiveSandboxState,
   ResumeRejectedError,
   type LegacyBoatClient,
+  type ResizeDiskResult,
   type ResumeResult,
   type SandboxProvider,
 } from "./providers/types.ts";
@@ -34,11 +35,13 @@ import {
   type AuthRateLimiter,
 } from "./security.ts";
 import {
+  DEFAULT_AUTO_GROW_DISK,
   DEFAULT_MAX_PARKED_SANDBOXES,
   DEFAULT_PARKED_TTL_HOURS,
   effectiveProjectKlav,
   effectiveSecretsMode,
   hasAnyLlmProxy,
+  resolveAutoGrowDiskConfig,
   resolveAutoKillRunawayConfig,
   resolveAutoUpsizeConfig,
   resolveKlavRouting,
@@ -46,6 +49,7 @@ import {
   resolveVmHealthThresholds,
   type ProjectConfig,
   type ProjectKlavConfig,
+  type ResolvedAutoGrowDiskConfig,
   type SentinelConfig,
 } from "./config.ts";
 import {
@@ -73,7 +77,7 @@ import {
   privatePeerRoute,
   readBoundedBody,
 } from "./hub-peer-links.ts";
-import { isChildThreadRow, isLiveThreadRow, parkBlocker, vmCloseBlocker } from "./hub-park-guard.ts";
+import { isChildThreadRow, isLiveThreadRow, parkBlocker, vmCloseBlocker, waitsOnPerson } from "./hub-park-guard.ts";
 import { VmHealthMonitor, parseRunawayKilledDetail, type VmHealthSandbox } from "./hub-vm-health.ts";
 import { DEFAULT_AUTO_KILL_RUNAWAY } from "./watchdog-runaway.ts";
 import {
@@ -275,6 +279,38 @@ export type UpsizeResult =
   | {
       ok: false;
       skipped: "not-found" | "already-target-size" | "already-upsized" | "invalid-phase" | "unsupported-provider" | "unsupported-resize";
+      error?: string;
+    };
+
+/** Result of one persistent-disk growth (`growHubSandboxDisk`). */
+export type DiskGrowResult =
+  | {
+      ok: true;
+      sandboxId: string;
+      previousDiskGiB: number;
+      diskGiB: number;
+      /** False when the provider reported the disk already at least the target size (nothing grew). */
+      grew: boolean;
+      diskGrownAt: string | null;
+      /** `online`: grown without a restart. `stop-start`: the provider needed the VM stopped (`grow_needs_stop`). */
+      mode: "online" | "stop-start";
+      /** Running chats told about it (online), or chats continued after the restart (stop-start). */
+      notifiedThreadIds: string[];
+      notifyErrors: Record<string, string>;
+    }
+  | {
+      ok: false;
+      skipped?:
+        | "not-found"
+        | "disabled"
+        | "unsupported-provider"
+        | "invalid-phase"
+        | "at-max-disk"
+        | "held-back"
+        | "busy"
+        | "needs-stop-disabled";
+      /** Set on a refusal: true when the provider refused it for good (plan or quota), so it is not retried. */
+      permanent?: boolean;
       error?: string;
     };
 
@@ -1248,8 +1284,22 @@ export class HubServer {
    */
   private readonly upsizeProgress = new Map<
     string,
-    { fromSize: string; toSize: string; trigger: string; continueThreadIds: Set<string> }
+    {
+      fromSize: string;
+      toSize: string;
+      trigger: string;
+      continueThreadIds: Set<string>;
+      /** `disk`: a disk growth the provider can only apply stopped (stop, grow, start), shown as such. */
+      kind?: "size" | "disk";
+    }
   >();
+  /** Disk growths under way, by sandbox: simultaneous `disk-pressure` reports join the same one. */
+  private readonly inFlightDiskGrows = new Map<string, Promise<DiskGrowResult>>();
+  /**
+   * Disk growths the provider refused for good (`retryAtMs` Infinity: plan or quota limit) or that
+   * failed (until `retryAtMs`), by sandbox: automatic growths wait meanwhile. A Control API one still runs.
+   */
+  private readonly failedDiskGrows = new Map<string, { reason: string; retryAtMs: number; permanent: boolean }>();
   /** Chats whose upsize continue is being sent: a Stop then goes to the VM (the continue may already run). */
   private readonly upsizeContinuesInFlight = new Set<string>();
   private readonly wakeListeners = new Set<HubWakeListener>();
@@ -1267,6 +1317,8 @@ export class HubServer {
   stopSettlePollMs = 1_000;
   /** After an upsize fails, how long automatic upsizes of that VM to the same size wait. */
   failedUpsizeRetryMs = 30 * 60_000;
+  /** After a disk growth fails (not refused for good), how long automatic growths of that VM wait. */
+  failedDiskGrowRetryMs = 15 * 60_000;
   /** How long a resize or wake waits for a `stopping`/`archiving` VM to reach `stopped` before giving up (the REST API's archive took up to 2m38s). */
   stopSettleTimeoutMs = 600_000;
   /** How long archive or delete waits for a VM's bridge before treating the VM as unreachable. */
@@ -1873,6 +1925,9 @@ export class HubServer {
       size: sb.size,
       canUpsize: !!upsize && sb.size !== upsize.to && !sb.upsizedAt,
       lastHeartbeatAt: sb.lastHeartbeatAt,
+      diskGiB: sb.diskGiB ?? null,
+      diskGrownFromGiB: sb.diskGrownFromGiB ?? null,
+      diskGrownAt: sb.diskGrownAt ?? null,
     };
   }
 
@@ -6380,6 +6435,13 @@ export class HubServer {
   /** `delivering`: the chat's held messages are on their way (its VM is waking, or up and taking them). */
   private sleepNotice(sandboxId: string, delivering = false): StatusNotice {
     const upsize = this.upsizeProgress.get(sandboxId);
+    if (upsize?.kind === "disk") {
+      return {
+        outcome: "updated",
+        summary: `Expanding this chat's sandbox disk (/data) from ${upsize.fromSize} to ${upsize.toSize}…`,
+        detail: `Trigger: ${upsize.trigger}. The VM restarts once; the same disk, worktree, and chat history resume automatically.`,
+      };
+    }
     if (upsize) {
       return {
         outcome: "updated",
@@ -7748,6 +7810,7 @@ export class HubServer {
           : `Starting T3 Code server & watchdog inside ${sandboxId}...`,
       );
       const autoKillRunaway = resolveAutoKillRunawayConfig(this.config, effectiveProject) ?? false;
+      const autoGrowDisk = resolveAutoGrowDiskConfig(this.config, effectiveProject, this.boat);
       const provisioned = await this.lifecycle.provisionStandaloneVm({
         sandboxId,
         watchdogSlotKey: `hub:${sandboxId}`,
@@ -7771,6 +7834,7 @@ export class HubServer {
         ...(fallbackCloning ? { coldBakeBoot: true } : {}),
         autoUpsize: this.autoUpsizeConfigForSize(projectKey, size),
         autoKillRunaway,
+        autoGrowDisk,
         installDevinAuthOpener: true,
         ...(klavTask ? { beforeBoot: klavTask } : {}),
       });
@@ -8152,6 +8216,7 @@ export class HubServer {
       const mcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
       const resolvedAutoUpsize = resolveAutoUpsizeConfig(this.config, project);
       const resolvedAutoKillRunaway = resolveAutoKillRunawayConfig(this.config, project) ?? false;
+      const resolvedAutoGrowDisk = resolveAutoGrowDiskConfig(this.config, project, this.boat);
       const previousAutoKillRunaway = sb.autoKillRunaway ?? DEFAULT_AUTO_KILL_RUNAWAY;
       const autoKillRunawayChanged = JSON.stringify(previousAutoKillRunaway) !== JSON.stringify(resolvedAutoKillRunaway);
       // Sleep wipes the VM's tmpfs credential targets. Whenever the host has stored sessions, wake
@@ -8162,6 +8227,7 @@ export class HubServer {
         llmToken ||
         mcpToken ||
         resolvedAutoUpsize ||
+        resolvedAutoGrowDisk ||
         autoKillRunawayChanged ||
         needsProviderSessionRestore
       );
@@ -8182,6 +8248,7 @@ export class HubServer {
           mintToken: false,
           autoUpsize: !current.upsizedAt && resolvedAutoUpsize && resolvedAutoUpsize.to !== current.size ? resolvedAutoUpsize : null,
           autoKillRunaway: resolvedAutoKillRunaway,
+          autoGrowDisk: resolvedAutoGrowDisk,
           installDevinAuthOpener: true,
           skipSyncDirs: true,
           injectProviderSessions: true,
@@ -8656,6 +8723,7 @@ export class HubServer {
     this.unparkedAt.delete(sandboxId);
     this.lastRelayRepairAt.delete(sandboxId);
     this.failedUpsizes.delete(sandboxId);
+    this.failedDiskGrows.delete(sandboxId);
 
     // Threads may have been bound while a teardown pull ran
     const current = this.state.getHubSandbox(sandboxId) ?? sb;
@@ -8787,6 +8855,10 @@ export class HubServer {
     }
     if (initial.size === targetSize) return { ok: false, skipped: "already-target-size" };
     if (!opts.force && initial.upsizedAt) return { ok: false, skipped: "already-upsized" };
+    // A disk growth is stopping and restarting this VM right now: it owns the VM until it is up again
+    if (this.upsizeProgress.get(sandboxId)?.kind === "disk") {
+      return { ok: false, skipped: "invalid-phase", error: `Sandbox ${sandboxId} is restarting to grow its disk` };
+    }
     const failed = this.upsizeHeldBack(sandboxId, targetSize);
     if (!opts.force && failed) return { ok: false, skipped: "unsupported-resize", error: failed.reason };
     // Asked before the pause: a resize the provider refuses must leave the VM running untouched
@@ -9022,8 +9094,361 @@ export class HubServer {
     return { continuedThreadIds, continueErrors };
   }
 
+  /** The effective disk auto-grow config of a project's VMs, or null (disabled, or a provider that cannot grow disks). */
+  private autoGrowDiskConfigFor(projectKey: string): ResolvedAutoGrowDiskConfig | null {
+    return resolveAutoGrowDiskConfig(this.config, this.state.getAllProjects(this.config)[projectKey], this.boat);
+  }
+
+  /** The failed or refused disk growth automatic growths of this VM still wait on; null if none. */
+  private diskGrowHeldBack(sandboxId: string): { reason: string; permanent: boolean } | null {
+    const failed = this.failedDiskGrows.get(sandboxId);
+    return failed && Date.now() < failed.retryAtMs ? failed : null;
+  }
+
+  /** The disk size the Hub knows: the larger of the stored size and a reported filesystem size (whole GiB). */
+  private knownDiskGiB(sb: HubSandboxRecord, reportedTotalGiB: number | null | undefined): number | null {
+    const reported =
+      typeof reportedTotalGiB === "number" && Number.isFinite(reportedTotalGiB) && reportedTotalGiB > 0 ? Math.round(reportedTotalGiB) : 0;
+    const known = Math.max(sb.diskGiB ?? 0, reported);
+    return known > 0 ? known : null;
+  }
+
+  /**
+   * Grows a Hub sandbox's persistent disk (`/data`) by `autoGrowDisk.stepGiB`, up to `maxGiB` (or to
+   * `targetDiskGiB` from the Control API): online when the provider can (the running chats are told,
+   * nothing restarts), else (`grow_needs_stop`) by stopping, growing and starting the VM, continuing
+   * the chats it interrupted. Single-flight per sandbox. Refusals are results; it never throws.
+   */
+  async growHubSandboxDisk(
+    sandboxId: string,
+    opts: { trigger: string; reportedTotalGiB?: number | null; targetDiskGiB?: number; force?: boolean },
+  ): Promise<DiskGrowResult> {
+    const existing = this.inFlightDiskGrows.get(sandboxId);
+    if (existing) return existing;
+    const promise = this.doGrowHubSandboxDisk(sandboxId, opts)
+      .catch((err): DiskGrowResult => {
+        const error = redactForLog(err);
+        console.warn(`[hub] growing the disk of ${sandboxId} failed: ${error}`);
+        this.failedDiskGrows.set(sandboxId, { reason: error, retryAtMs: Date.now() + this.failedDiskGrowRetryMs, permanent: false });
+        return { ok: false, permanent: false, error };
+      })
+      .finally(() => {
+        if (this.inFlightDiskGrows.get(sandboxId) === promise) this.inFlightDiskGrows.delete(sandboxId);
+      });
+    this.inFlightDiskGrows.set(sandboxId, promise);
+    return promise;
+  }
+
+  private async doGrowHubSandboxDisk(
+    sandboxId: string,
+    opts: { trigger: string; reportedTotalGiB?: number | null; targetDiskGiB?: number; force?: boolean },
+  ): Promise<DiskGrowResult> {
+    const sb = this.state.getHubSandbox(sandboxId);
+    if (!sb) return { ok: false, skipped: "not-found" };
+    if (!hasCapability(this.boat, "resize-disk") || typeof this.boat.resizeDisk !== "function") {
+      return { ok: false, skipped: "unsupported-provider", error: `Provider "${this.boat.name}" cannot grow sandbox disks` };
+    }
+    const resolved = this.autoGrowDiskConfigFor(sb.project);
+    if (!resolved && !opts.force) return { ok: false, skipped: "disabled" };
+    // A Control API growth of a VM whose project disabled auto-grow still has defaults for its step and cap
+    const cfg = resolved ?? DEFAULT_AUTO_GROW_DISK;
+    if (sb.phase !== "running" && sb.phase !== "sleeping") {
+      return { ok: false, skipped: "invalid-phase", error: `Sandbox ${sandboxId} is ${sb.phase}` };
+    }
+    if (this.inFlightUpsizes.has(sandboxId) || this.upsizeProgress.has(sandboxId) || this.inFlightSleeps.has(sandboxId) || this.inFlightWakes.has(sandboxId)) {
+      return { ok: false, skipped: "busy", error: `Sandbox ${sandboxId} is resizing, sleeping or waking` };
+    }
+    const held = this.diskGrowHeldBack(sandboxId);
+    if (held && !opts.force) return { ok: false, skipped: "held-back", permanent: held.permanent, error: held.reason };
+
+    const reported = opts.reportedTotalGiB ?? this.vmHealth.latestDisk(sandboxId)?.totalGiB ?? null;
+    const currentGiB = this.knownDiskGiB(sb, reported);
+    let targetDiskGiB: number;
+    if (opts.targetDiskGiB !== undefined) {
+      targetDiskGiB = opts.targetDiskGiB;
+    } else {
+      if (currentGiB !== null && currentGiB >= cfg.maxGiB) {
+        return { ok: false, skipped: "at-max-disk", error: `Disk of ${sandboxId} is already ${currentGiB} GiB (maxGiB ${cfg.maxGiB})` };
+      }
+      targetDiskGiB = Math.min(cfg.maxGiB, Math.max((currentGiB ?? 0) + cfg.stepGiB, cfg.stepGiB));
+    }
+    if (currentGiB !== null && targetDiskGiB <= currentGiB && opts.targetDiskGiB === undefined) {
+      return { ok: false, skipped: "at-max-disk", error: `Disk of ${sandboxId} is already ${currentGiB} GiB` };
+    }
+
+    const res = await this.boat.resizeDisk(sandboxId, targetDiskGiB);
+    if (res.ok) {
+      const fromGiB = res.previousDiskGiB ?? currentGiB ?? res.diskGiB;
+      return this.recordDiskGrown(sandboxId, cfg, { fromGiB, diskGiB: res.diskGiB, trigger: opts.trigger, mode: "online" });
+    }
+    if (res.needsStop) {
+      if (sb.phase === "running") {
+        if (!cfg.allowStopFallback) {
+          console.warn(
+            `[hub] disk of ${sandboxId} (${sb.project}) can only grow while stopped and autoGrowDisk.allowStopFallback is false; ` +
+              `leaving it at ${currentGiB ?? "?"} GiB: ${res.reason}`,
+          );
+          this.failedDiskGrows.set(sandboxId, { reason: res.reason, retryAtMs: Date.now() + this.failedDiskGrowRetryMs, permanent: false });
+          return { ok: false, skipped: "needs-stop-disabled", error: res.reason };
+        }
+        return this.growHubSandboxDiskStopped(sandboxId, cfg, {
+          fromGiB: currentGiB ?? 0,
+          targetDiskGiB,
+          trigger: opts.trigger,
+        });
+      }
+      // Asleep and still refused stopped: nothing more to try now
+      this.failedDiskGrows.set(sandboxId, { reason: res.reason, retryAtMs: Date.now() + this.failedDiskGrowRetryMs, permanent: false });
+      return { ok: false, permanent: false, error: res.reason };
+    }
+    this.recordDiskGrowFailure(sandboxId, sb.project, targetDiskGiB, res.permanent, res.reason);
+    return { ok: false, permanent: res.permanent, error: res.reason };
+  }
+
+  private recordDiskGrowFailure(sandboxId: string, project: string, targetDiskGiB: number, permanent: boolean, reason: string): void {
+    if (permanent) {
+      console.warn(
+        `[hub] ${this.boat.name} refused to grow the disk of ${sandboxId} (${project}) to ${targetDiskGiB} GiB; ` +
+          `not trying again (plan or quota limit): ${reason}`,
+      );
+      this.failedDiskGrows.set(sandboxId, { reason, retryAtMs: Number.POSITIVE_INFINITY, permanent: true });
+    } else {
+      console.warn(
+        `[hub] growing the disk of ${sandboxId} (${project}) to ${targetDiskGiB} GiB failed; ` +
+          `retrying after ${Math.round(this.failedDiskGrowRetryMs / 60_000)}m: ${reason}`,
+      );
+      this.failedDiskGrows.set(sandboxId, { reason, retryAtMs: Date.now() + this.failedDiskGrowRetryMs, permanent: false });
+    }
+  }
+
+  /** Stores a grown (or already-large) disk and, for an online growth, tells the chats running on it. */
+  private async recordDiskGrown(
+    sandboxId: string,
+    cfg: ResolvedAutoGrowDiskConfig,
+    grown: { fromGiB: number; diskGiB: number; trigger: string; mode: "online" | "stop-start" },
+  ): Promise<DiskGrowResult> {
+    const grew = grown.diskGiB > grown.fromGiB;
+    const diskGrownAt = grew ? new Date().toISOString() : null;
+    const updated = this.state.updateHubSandbox(sandboxId, (s) => {
+      s.diskGiB = grown.diskGiB;
+      if (grew) {
+        s.diskGrownFromGiB = grown.fromGiB;
+        s.diskGrownAt = diskGrownAt;
+        s.diskGrowCount = (s.diskGrowCount ?? 0) + 1;
+      }
+    });
+    this.failedDiskGrows.delete(sandboxId);
+    const base = {
+      ok: true as const,
+      sandboxId,
+      previousDiskGiB: grown.fromGiB,
+      diskGiB: grown.diskGiB,
+      grew,
+      diskGrownAt,
+      mode: grown.mode,
+    };
+    if (!grew || !updated) {
+      console.log(`[hub] sandbox ${sandboxId} disk is already ${grown.diskGiB} GiB; nothing to grow (${grown.trigger})`);
+      return { ...base, notifiedThreadIds: [], notifyErrors: {} };
+    }
+    const how = grown.mode === "online" ? "online" : "with a restart";
+    console.log(`[hub] sandbox ${sandboxId} (${updated.project}) disk expanded ${how} ${grown.fromGiB} -> ${grown.diskGiB} GiB (${grown.trigger})`);
+    if (grown.mode !== "online" || !cfg.notifyChat) return { ...base, notifiedThreadIds: [], notifyErrors: {} };
+    const { notifiedThreadIds, notifyErrors } = await this.notifyChatsOfDiskGrowth(updated, grown.fromGiB, grown.diskGiB, grown.trigger, diskGrownAt!);
+    return { ...base, notifiedThreadIds, notifyErrors };
+  }
+
+  /**
+   * Top-level chats on this sandbox with a run in progress right now (`running`, its `activeRunId`
+   * set): the only ones a disk notice may be steered into. Never delegated or subagent chats, archived
+   * ones, or chats idle, finished, interrupted or waiting on the person (a steer could start a turn there).
+   */
+  private runningTopLevelThreadRuns(sb: HubSandboxRecord): Array<{ threadId: string; runId: string }> {
+    const threadIds = new Set(sb.threadIds);
+    for (const [threadId] of this.threadShells) {
+      if (this.threadToSandbox.get(threadId) === sb.sandboxId) threadIds.add(threadId);
+    }
+    const out: Array<{ threadId: string; runId: string }> = [];
+    for (const threadId of threadIds) {
+      const row = this.threadShells.get(threadId);
+      if (!row || this.threadToSandbox.get(threadId) !== sb.sandboxId) continue;
+      if (isChildThreadRow(row) || row.archivedAt != null || row.deletedAt != null) continue;
+      if (row.status !== "running" || typeof row.activeRunId !== "string" || !row.activeRunId || waitsOnPerson(row)) continue;
+      out.push({ threadId, runId: row.activeRunId });
+    }
+    return out;
+  }
+
+  /**
+   * True when the VM's own projection of the chat confirms `runId` can take a steer now: the run is
+   * `running` and (when the projection lists them) one of its provider turns is running, as T3 itself
+   * requires. Anything else (finished, waiting, unreadable) is not confirmed.
+   */
+  private async confirmSteerableRun(bridge: HubVmBridge, threadId: string, runId: string): Promise<boolean> {
+    const exit = await bridge.callUnary("orchestration.getThreadProjection", { threadId }, 8_000).catch(() => null);
+    if (!exit || exit._tag !== "Success" || !exit.value || typeof exit.value !== "object") return false;
+    const projection = exit.value as Record<string, unknown>;
+    const runs = Array.isArray(projection.runs) ? (projection.runs as Array<Record<string, unknown>>) : [];
+    const run = runs.find((r) => r.id === runId);
+    if (!run || run.status !== "running") return false;
+    if (!Array.isArray(projection.providerTurns) || typeof run.activeAttemptId !== "string") return true;
+    return (projection.providerTurns as Array<Record<string, unknown>>).some(
+      (t) => t.runAttemptId === run.activeAttemptId && t.status === "running",
+    );
+  }
+
+  /**
+   * Steers a short `[t3-sentinel]` notice into each running top-level chat on the VM (its confirmed
+   * live run). No `deliveryIntent` (T3 would pick a run itself, and start a new turn when none is
+   * active) and no `notification` (T3 accepts those only on its own queued messages, which start a
+   * turn): a run that ended meanwhile refuses the steer instead of waking the chat.
+   */
+  private async notifyChatsOfDiskGrowth(
+    sb: HubSandboxRecord,
+    fromGiB: number,
+    toGiB: number,
+    trigger: string,
+    diskGrownAt: string,
+  ): Promise<{ notifiedThreadIds: string[]; notifyErrors: Record<string, string> }> {
+    const notifiedThreadIds: string[] = [];
+    const notifyErrors: Record<string, string> = {};
+    const candidates = this.runningTopLevelThreadRuns(sb);
+    if (candidates.length === 0) return { notifiedThreadIds, notifyErrors };
+    // Only a VM still up: a bridge to one going to sleep would only keep reconnecting
+    const live = this.state.getHubSandbox(sb.sandboxId);
+    const up = live?.phase === "running" && !this.inFlightSleeps.has(sb.sandboxId) && !this.destroyingSandboxes.has(sb.sandboxId);
+    const bridge = up ? await this.ensureBridgeOpen(live, 5_000).catch(() => null) : null;
+    if (!bridge) {
+      for (const { threadId } of candidates) notifyErrors[threadId] = "the VM bridge is not connected";
+      return { notifiedThreadIds, notifyErrors };
+    }
+    for (const { threadId, runId } of candidates) {
+      if (!(await this.confirmSteerableRun(bridge, threadId, runId))) {
+        notifyErrors[threadId] = `run ${runId} is no longer running`;
+        continue;
+      }
+      const command = {
+        type: "message.dispatch",
+        commandId: `cmd_disk_grow_${sb.sandboxId}_${threadId}_${diskGrownAt}`,
+        messageId: `msg_disk_grow_${sb.sandboxId}_${threadId}_${diskGrownAt}`,
+        threadId,
+        text:
+          `[t3-sentinel] This chat's sandbox disk (/data) was automatically expanded online from ${fromGiB} GiB to ${toGiB} GiB ` +
+          `(${trigger}; no restart). Your running processes, worktree, and files were not interrupted — continue normally.`,
+        attachments: [],
+        dispatchMode: { type: "steer_active", targetRunId: runId },
+        createdBy: "agent",
+        creationSource: "mcp",
+      };
+      try {
+        const exit = await bridge.callUnary("orchestration.dispatchCommand", command, 15_000);
+        if (exit._tag === "Success") notifiedThreadIds.push(threadId);
+        else notifyErrors[threadId] = formatRpcFailure(exit.cause);
+      } catch (err) {
+        notifyErrors[threadId] = err instanceof Error ? err.message : String(err);
+      }
+      if (notifyErrors[threadId]) {
+        console.warn(`[hub] disk growth notice to chat ${threadId} on ${sb.sandboxId} not sent: ${notifyErrors[threadId]}`);
+      }
+    }
+    return { notifiedThreadIds, notifyErrors };
+  }
+
+  /**
+   * `grow_needs_stop`: the provider applies the growth only to a stopped VM. Stops it (memory is
+   * discarded, as for an upsize), grows the disk, starts it again and continues the chats the stop
+   * interrupted. Shown meanwhile like an upsize (`upsizeProgress` with `kind: "disk"`), so the chats
+   * read as preparing, never as interrupted. The VM is never left stopped: a growth that fails while
+   * stopped still restarts it at its current size.
+   */
+  private async growHubSandboxDiskStopped(
+    sandboxId: string,
+    cfg: ResolvedAutoGrowDiskConfig,
+    ctx: { fromGiB: number; targetDiskGiB: number; trigger: string },
+  ): Promise<DiskGrowResult> {
+    if (!hasCapability(this.boat, "pause") || !this.boat.pause || !this.boat.resume) {
+      return { ok: false, skipped: "unsupported-provider", error: `Provider "${this.boat.name}" cannot stop and start VMs` };
+    }
+    const initial = this.state.getHubSandbox(sandboxId);
+    if (!initial || initial.phase !== "running") {
+      return { ok: false, skipped: "invalid-phase", error: `Sandbox ${sandboxId} is ${initial?.phase ?? "gone"}` };
+    }
+    const fromLabel = `${ctx.fromGiB || "?"} GiB`;
+    const interrupted = this.interruptedTopLevelThreadIds(initial);
+    const continueThreadIds = new Set(interrupted);
+    this.upsizeProgress.set(sandboxId, {
+      fromSize: fromLabel,
+      toSize: `${ctx.targetDiskGiB} GiB`,
+      trigger: ctx.trigger,
+      continueThreadIds,
+      kind: "disk",
+    });
+    this.pushSleepingSandboxViews(sandboxId);
+    const startedAt = new Date().toISOString();
+    try {
+      const reason = `Expanding disk /data from ${fromLabel} to ${ctx.targetDiskGiB} GiB (${ctx.trigger})`;
+      console.log(`[hub] disk of ${sandboxId} (${initial.project}) needs a stop to grow; ${reason}`);
+      await this.sleepHubSandbox(sandboxId, { reason, discardMemory: true });
+      const slept = this.state.getHubSandbox(sandboxId);
+      if (!slept || slept.phase !== "sleeping") {
+        return { ok: false, skipped: "invalid-phase", error: `Sandbox ${sandboxId} is ${slept?.phase ?? "gone"}, not stopped` };
+      }
+      await this.waitForSandboxStopped(sandboxId);
+      const res = await this.boat.resizeDisk!(sandboxId, ctx.targetDiskGiB).catch(
+        (err): ResizeDiskResult => ({ ok: false, permanent: false, reason: redactForLog(err) }),
+      );
+      // Stored before the start, so a start that fails still keeps the size the disk now has
+      let result: DiskGrowResult;
+      let lead: string;
+      if (res.ok) {
+        const fromGiB = res.previousDiskGiB ?? ctx.fromGiB;
+        result = await this.recordDiskGrown(sandboxId, cfg, { fromGiB, diskGiB: res.diskGiB, trigger: ctx.trigger, mode: "stop-start" });
+        lead = `This chat's sandbox disk (/data) was automatically expanded from ${fromGiB} GiB to ${res.diskGiB} GiB (${ctx.trigger}). `;
+      } else {
+        const permanent = !res.needsStop && res.permanent;
+        this.recordDiskGrowFailure(sandboxId, initial.project, ctx.targetDiskGiB, permanent, res.reason);
+        result = { ok: false, permanent, error: res.reason };
+        lead =
+          `This chat's sandbox VM was restarted to expand its disk (/data) to ${ctx.targetDiskGiB} GiB (${ctx.trigger}), ` +
+          "but the disk could not grow; it keeps its current size. ";
+      }
+
+      // Never leave the VM stopped: start it whether or not the disk grew (one retry, as a failed upsize)
+      let woken: HubSandboxRecord;
+      try {
+        woken = await this.wakeHubSandbox(sandboxId);
+      } catch (err) {
+        console.warn(`[hub] starting ${sandboxId} after its disk growth failed; retrying once: ${redactForLog(err)}`);
+        this.state.updateHubSandbox(sandboxId, (s) => {
+          if (s.phase === "sleeping") s.wakeFailure = null;
+        });
+        woken = await this.wakeHubSandbox(sandboxId);
+      }
+
+      // Up again: make sure the guest's filesystem took the new size (an idempotent call checks it)
+      if (res.ok) await this.boat.resizeDisk!(sandboxId, res.diskGiB).catch(() => undefined);
+      const continued =
+        interrupted.length > 0
+          ? await this.continueChatsAfterUpsize(woken, interrupted, continueThreadIds, (result.ok && result.diskGrownAt) || startedAt, lead).catch(
+              (err) => {
+                console.warn(`[hub] auto-continue after the disk growth of ${sandboxId} failed: ${redactForLog(err)}`);
+                return { continuedThreadIds: [] as string[], continueErrors: {} as Record<string, string> };
+              },
+            )
+          : { continuedThreadIds: [], continueErrors: {} };
+      return result.ok
+        ? { ...result, notifiedThreadIds: continued.continuedThreadIds, notifyErrors: continued.continueErrors }
+        : result;
+    } finally {
+      this.upsizeProgress.delete(sandboxId);
+      this.pushSleepingSandboxViews(sandboxId);
+      for (const threadId of continueThreadIds) this.broadcastServedRow(threadId);
+    }
+  }
+
   /** Synchronous answer metadata for `/internal/watchdog`; the event itself is then handled async. */
-  watchdogEventAck(payload: WatchdogEventPayload): { hold?: boolean; holdUntilMs?: number } {
+  watchdogEventAck(payload: WatchdogEventPayload): { hold?: boolean; holdUntilMs?: number; stopDiskGrow?: boolean } {
+    if (payload.event === "disk-pressure") return this.diskPressureAck(payload);
     if (payload.event !== "idle") return {};
     const now = Date.now();
     const terminalHold =
@@ -9032,6 +9457,21 @@ export class HubServer {
       (value): value is number => value !== undefined,
     );
     return holds.length === 0 ? {} : { hold: true, holdUntilMs: Math.max(...holds) };
+  }
+
+  /**
+   * `stopDiskGrow`: the watchdog stops reporting disk pressure (until it restarts): disk auto-grow is
+   * off for the VM, its disk is at `maxGiB`, or the provider refused to grow it for good.
+   */
+  private diskPressureAck(payload: WatchdogEventPayload): { stopDiskGrow?: boolean } {
+    const sb = this.state.getHubSandbox(payload.sandboxId);
+    if (!sb) return {};
+    const cfg = this.autoGrowDiskConfigFor(sb.project);
+    if (!cfg) return { stopDiskGrow: true };
+    if (this.failedDiskGrows.get(sb.sandboxId)?.permanent) return { stopDiskGrow: true };
+    const reported = typeof payload.detail?.totalGiB === "number" ? payload.detail.totalGiB : null;
+    const known = this.knownDiskGiB(sb, reported);
+    return known !== null && known >= cfg.maxGiB ? { stopDiskGrow: true } : {};
   }
 
   async handleWatchdogEvent(payload: WatchdogEventPayload): Promise<void> {
@@ -9116,6 +9556,28 @@ export class HubServer {
           payload.detail ?? {},
         );
         await this.upsizeHubSandbox(sb.sandboxId, upsize.to, { trigger, autoContinue: upsize.autoContinue });
+        break;
+      }
+
+      case "disk-pressure": {
+        if (!this.autoGrowDiskConfigFor(sb.project)) break;
+        // Refused or failed before: the watchdog keeps reporting until then, quietly ignored
+        if (this.diskGrowHeldBack(sb.sandboxId) || this.inFlightDiskGrows.has(sb.sandboxId)) break;
+        const d = payload.detail ?? {};
+        const numOf = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+        const usedPct = numOf(d.usedPct);
+        const availGiB = numOf(d.availGiB);
+        const totalGiB = numOf(d.totalGiB);
+        const reason = typeof d.reason === "string" ? d.reason.slice(0, 40) : "unknown";
+        const path = typeof d.path === "string" ? d.path.slice(0, 128) : "/data";
+        const trigger =
+          `${path} ${usedPct === null ? "?" : `${Math.round(usedPct)}%`} full, ` +
+          `${availGiB === null ? "?" : Math.round(availGiB * 10) / 10} GiB free`;
+        console.log(
+          `[hub] sandbox ${sb.sandboxId} (${sb.project}) disk pressure (${reason}): ${trigger} of ` +
+            `${totalGiB === null ? "?" : Math.round(totalGiB * 10) / 10} GiB; growing it`,
+        );
+        await this.growHubSandboxDisk(sb.sandboxId, { trigger, reportedTotalGiB: totalGiB });
         break;
       }
 

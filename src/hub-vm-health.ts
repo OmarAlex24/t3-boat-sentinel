@@ -59,6 +59,14 @@ export interface HealthIo {
   fullAvg60: number | null;
   fullAvg300: number | null;
 }
+/** The VM's persistent disk as the watchdog's `statfs` reads it (`df` as a non-root user). */
+export interface HealthDisk {
+  path: string;
+  totalGiB: number | null;
+  usedGiB: number | null;
+  availGiB: number | null;
+  usedPct: number | null;
+}
 export interface VmHealthFacts {
   shellUnavailable: boolean;
   windowSecs: number | null;
@@ -69,6 +77,8 @@ export interface VmHealthFacts {
     io: HealthIo | null;
     /** `/proc/pressure/memory`; null from a watchdog without it or a kernel without PSI. */
     memPsi?: HealthIo | null;
+    /** The watched disk (`/data` on InstaBox); null from a watchdog without it. */
+    disk?: HealthDisk | null;
   };
   /** Null when the watchdog could not read T3's shell (or sent no chats). */
   chats: HealthChat[] | null;
@@ -150,6 +160,18 @@ function parseChat(raw: unknown): HealthChat | null {
   };
 }
 
+function parseDisk(raw: unknown): HealthDisk | null {
+  if (!isObj(raw)) return null;
+  const disk = {
+    path: str(raw.path, 256) ?? "?",
+    totalGiB: num(raw.totalGiB),
+    usedGiB: num(raw.usedGiB),
+    availGiB: num(raw.availGiB),
+    usedPct: num(raw.usedPct),
+  };
+  return disk.totalGiB === null && disk.usedPct === null ? null : disk;
+}
+
 /** The `health` facts of a heartbeat's detail, validated, or null when it has none (an old watchdog) or an unknown shape. */
 export function parseHeartbeatHealth(detail: unknown): VmHealthFacts | null {
   if (!isObj(detail)) return null;
@@ -166,6 +188,7 @@ export function parseHeartbeatHealth(detail: unknown): VmHealthFacts | null {
       memAvailPct: num(h.vm.memAvailPct),
       io: pressure(h.vm.io),
       memPsi: pressure(h.vm.memPsi),
+      disk: parseDisk(h.vm.disk),
     },
     chats: Array.isArray(h.chats) ? h.chats.slice(0, MAX_CHATS).map(parseChat).filter((c): c is HealthChat => c !== null) : null,
     top: parseTops(h.top),
@@ -371,6 +394,10 @@ export interface VmHealthSandbox {
   /** False at the auto-upsize target size, after an upsize, or without auto-upsize: no more room. */
   canUpsize: boolean;
   lastHeartbeatAt: string | null;
+  /** Persistent disk size the Hub knows (grown or reported), and its latest growth. */
+  diskGiB?: number | null;
+  diskGrownFromGiB?: number | null;
+  diskGrownAt?: string | null;
 }
 
 interface Tracked {
@@ -395,7 +422,15 @@ function vmFactsText(facts: VmHealthFacts): string {
   const io = vm.io ? `${fmtNum(vm.io.someAvg300)}/${fmtNum(vm.io.fullAvg300)}` : "-";
   const memPsi = vm.memPsi ? ` memPsi=${fmtNum(vm.memPsi.someAvg300)}/${fmtNum(vm.memPsi.fullAvg300)}` : "";
   const top = facts.shellUnavailable && facts.top.length > 0 ? ` top=${JSON.stringify(facts.top[0]!.cmd)}` : "";
-  return `io=${io} mem=${fmtNum(vm.memAvailPct, "%")}${memPsi} load=${fmtNum(vm.load1PerCpu)}/cpu cpus=${fmtNum(vm.cpus)}${top}`;
+  return `io=${io} mem=${fmtNum(vm.memAvailPct, "%")}${memPsi} load=${fmtNum(vm.load1PerCpu)}/cpu cpus=${fmtNum(vm.cpus)}${diskText(vm.disk)}${top}`;
+}
+
+/** ` disk=42% (8.1/19.5 GiB)`: used share, used and total GiB; empty without disk facts. */
+export function diskText(disk: HealthDisk | null | undefined): string {
+  if (!disk) return "";
+  const gib = (v: number | null) => (v === null ? "?" : String(Math.round(v * 10) / 10));
+  const used = disk.usedGiB ?? (disk.totalGiB !== null && disk.availGiB !== null ? disk.totalGiB - disk.availGiB : null);
+  return ` disk=${disk.usedPct === null ? "-" : `${Math.round(disk.usedPct)}%`} (${gib(used)}/${gib(disk.totalGiB)} GiB)`;
 }
 
 const sandboxText = (sb: VmHealthSandbox) => `size=${sb.size} canUpsize=${sb.canUpsize}`;
@@ -505,6 +540,11 @@ export class VmHealthMonitor {
     this.runawayKills.set(sandboxId, kill);
   }
 
+  /** The disk facts of the VM's latest heartbeat (memory only), or null. */
+  latestDisk(sandboxId: string): HealthDisk | null {
+    return this.latest.get(sandboxId)?.facts?.vm.disk ?? null;
+  }
+
   /** Drops what is kept for a VM (it stopped, was destroyed, or woke with fresh processes). */
   forget(sandboxId: string): void {
     this.latest.delete(sandboxId);
@@ -547,6 +587,10 @@ export class VmHealthMonitor {
       cpus: facts?.vm.cpus ?? null,
       size: sb.size,
       canUpsize: sb.canUpsize,
+      disk: facts?.vm.disk ?? null,
+      diskGiB: sb.diskGiB ?? null,
+      diskGrownFromGiB: sb.diskGrownFromGiB ?? null,
+      diskGrownAt: sb.diskGrownAt ?? null,
       chats: out.chats.map((c) => ({
         threadId: c.threadId,
         title: titleOf?.(c.threadId) ?? null,

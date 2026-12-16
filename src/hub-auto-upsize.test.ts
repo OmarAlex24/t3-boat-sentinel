@@ -7,7 +7,7 @@ import { loadConfig, resolveAutoUpsizeConfig, type ResolvedAutoKillRunawayConfig
 import { createSentinelServer, type SentinelServerHandle } from "./index.ts";
 import { InstaBoxProvider } from "./providers/instabox.ts";
 import { StateStore, type HubSandboxRecord } from "./state.ts";
-import type { SandboxProvider } from "./providers/types.ts";
+import type { ResizeDiskResult, SandboxProvider } from "./providers/types.ts";
 import { loadWatchdogDeclarations } from "./testing/watchdog-script.ts";
 import { evaluateWatchdogOverload } from "./watchdog-overload.ts";
 
@@ -491,6 +491,8 @@ function startFakeVm() {
   const commandTypes: string[] = [];
   const failDispatches = new Set<string>();
   const threads: Array<Record<string, unknown>> = [];
+  /** `orchestration.getThreadProjection` answers, by thread id (absent: the generic `{ ok: true }`). */
+  const projections = new Map<string, Record<string, unknown>>();
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -530,6 +532,10 @@ function startFakeVm() {
           ws.send(JSON.stringify({ _tag: "Chunk", requestId: id, values: [{ version: 1, sequence: 1, type: "ready", payload: {} }] }));
           return;
         }
+        if (frame.tag === "orchestration.getThreadProjection" && projections.has(String(frame.payload?.threadId))) {
+          ws.send(JSON.stringify({ _tag: "Exit", requestId: id, exit: { _tag: "Success", value: projections.get(String(frame.payload?.threadId)) } }));
+          return;
+        }
         if (frame.tag === "orchestration.dispatchCommand" && frame.payload?.type === "message.dispatch") {
           dispatches.push(frame.payload);
           if (ctl.dispatchGate) await ctl.dispatchGate;
@@ -549,7 +555,7 @@ function startFakeVm() {
     },
   });
   cleanups.push(() => server.stop(true));
-  return { server, url: `http://127.0.0.1:${server.port}`, dispatches, failDispatches, ctl, threads, commandTypes };
+  return { server, url: `http://127.0.0.1:${server.port}`, dispatches, failDispatches, ctl, threads, commandTypes, projections };
 }
 
 function threadRow(threadId: string, projectId: string, live: boolean, extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -1829,5 +1835,379 @@ describe("Hub VM health (observational)", () => {
     handle.hub!.sweepVmHealth();
     await handle.hub!.wakeHubSandbox("sb-1");
     expect((await status(handle)).health).toMatchObject({ class: "unknown", chats: [] });
+  });
+});
+
+describe("Hub automatic disk growth (autoGrowDisk)", () => {
+  type ResizeCall = { id: string; target: number; phase: string | undefined };
+  /**
+   * Gives the Hub's provider InstaBox's `resize-disk` capability and a scripted `resizeDisk`
+   * (by default it grows online from `diskGiB`). Returns the calls it got.
+   */
+  function enableDiskGrowth(
+    handle: SentinelServerHandle,
+    impl?: (call: ResizeCall, n: number) => Promise<ResizeDiskResult> | ResizeDiskResult,
+    diskGiB = { current: 20 },
+  ) {
+    const provider = (handle.hub as unknown as { boat: SandboxProvider }).boat;
+    (provider.capabilities as Set<string>).add("resize-disk");
+    const calls: ResizeCall[] = [];
+    provider.resizeDisk = async (id, target) => {
+      const call = { id, target, phase: handle.state.getHubSandbox(id)?.phase };
+      calls.push(call);
+      if (impl) return impl(call, calls.length);
+      const previousDiskGiB = diskGiB.current;
+      diskGiB.current = Math.max(diskGiB.current, target);
+      return { ok: true, previousDiskGiB, diskGiB: diskGiB.current };
+    };
+    return { calls, diskGiB };
+  }
+
+  const diskPressure = (detail: Record<string, unknown> = {}, sandboxId = "sb-1") => ({
+    slot: `hub:${sandboxId}`,
+    sandboxId,
+    event: "disk-pressure" as const,
+    detail: { reason: "threshold-pct", path: "/data", usedPct: 91.2, availGiB: 1.7, totalGiB: 19.5, sustainedSecs: 16, ...detail },
+  });
+
+  /** A running run the VM's projection confirms (status running, its provider turn running). */
+  const runningProjection = (runId: string) => ({
+    runs: [{ id: runId, status: "running", activeAttemptId: `${runId}-a1` }],
+    providerTurns: [{ id: `${runId}-t1`, runAttemptId: `${runId}-a1`, status: "running" }],
+  });
+
+  function seedDiskChats(handle: SentinelServerHandle, vm: ReturnType<typeof startFakeVm>) {
+    const projectId = handle.state.getHub()!.projectIds["my-app"];
+    seedThread(handle, "sb-1", threadRow("thread-live", projectId, true));
+    seedThread(handle, "sb-1", threadRow("thread-idle", projectId, false));
+    seedThread(handle, "sb-1", threadRow("thread-completed", projectId, false, { status: "completed", latestRunId: "run-done" }));
+    seedThread(handle, "sb-1", threadRow("thread-interrupted", projectId, false, { status: "interrupted" }));
+    seedThread(handle, "sb-1", threadRow("thread-waiting", projectId, true, {
+      status: "waiting",
+      pendingRuntimeRequest: { kind: "approval", blocking: true },
+    }));
+    seedThread(handle, "sb-1", threadRow("thread-archived", projectId, true, { archivedAt: new Date().toISOString() }));
+    seedThread(handle, "sb-1", threadRow("thread-child", projectId, true, {
+      lineage: { parentThreadId: "thread-live", relationshipToParent: "subagent", rootThreadId: "thread-live" },
+    }));
+    // The Hub's row still says running, but the VM's run already finished: never steered
+    seedThread(handle, "sb-1", threadRow("thread-just-done", projectId, true));
+    vm.projections.set("thread-live", runningProjection("run-thread-live"));
+    vm.projections.set("thread-child", runningProjection("run-thread-child"));
+    vm.projections.set("thread-archived", runningProjection("run-thread-archived"));
+    vm.projections.set("thread-waiting", runningProjection("run-thread-waiting"));
+    vm.projections.set("thread-just-done", { runs: [{ id: "run-thread-just-done", status: "completed" }], providerTurns: [] });
+  }
+
+  test("online growth: stored, logged, and a steer notice only into running top-level chats (never idle, finished, waiting or subagent ones)", async () => {
+    const { handle, boat, vm, cfg, dir } = await setupHub((c) => {
+      delete c.boat.autoUpsize;
+    });
+    const disk = enableDiskGrowth(handle);
+    seedDiskChats(handle, vm);
+    const logs: string[] = [];
+    const log = console.log;
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    };
+    try {
+      await handle.hub!.handleWatchdogEvent(diskPressure());
+    } finally {
+      console.log = log;
+    }
+
+    expect(disk.calls).toEqual([{ id: "sb-1", target: 40, phase: "running" }]);
+    expect(boat.stopped).toEqual([]);
+    const record = handle.state.getHubSandbox("sb-1")!;
+    expect(record).toMatchObject({ phase: "running", diskGiB: 40, diskGrownFromGiB: 20, diskGrowCount: 1 });
+    expect(typeof record.diskGrownAt).toBe("string");
+    expect(logs).toContain(`[hub] sandbox sb-1 (my-app) disk expanded online 20 -> 40 GiB (/data 91% full, 1.7 GiB free)`);
+
+    expect(vm.dispatches.map((d) => d.threadId)).toEqual(["thread-live"]);
+    const sent = vm.dispatches[0]!;
+    expect(sent).toEqual({
+      type: "message.dispatch",
+      commandId: `cmd_disk_grow_sb-1_thread-live_${record.diskGrownAt}`,
+      messageId: `msg_disk_grow_sb-1_thread-live_${record.diskGrownAt}`,
+      threadId: "thread-live",
+      text:
+        "[t3-sentinel] This chat's sandbox disk (/data) was automatically expanded online from 20 GiB to 40 GiB " +
+        "(/data 91% full, 1.7 GiB free; no restart). Your running processes, worktree, and files were not interrupted — continue normally.",
+      attachments: [],
+      dispatchMode: { type: "steer_active", targetRunId: "run-thread-live" },
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    // T3 re-picks the run (and starts a turn when none is active) under a deliveryIntent, and refuses a
+    // `notification` on anything but its own queued messages: the steer carries neither
+    expect(sent).not.toHaveProperty("deliveryIntent");
+    expect(sent).not.toHaveProperty("notification");
+
+    // A Hub restart keeps the disk size and its growth
+    const reloaded = new StateStore(dir, cfg);
+    expect(reloaded.getHubSandbox("sb-1")).toMatchObject({ diskGiB: 40, diskGrownFromGiB: 20, diskGrownAt: record.diskGrownAt, diskGrowCount: 1 });
+  });
+
+  test("the next report steps from the stored size (20 -> 40 -> 60), capped at maxGiB; at the cap the watchdog is told to stop", async () => {
+    const { handle } = await setupHub((c) => {
+      c.boat.autoGrowDisk = { maxGiB: 50 };
+    });
+    const disk = enableDiskGrowth(handle);
+    await handle.hub!.handleWatchdogEvent(diskPressure());
+    // The filesystem shows ext4's ~1.5 % less than the disk: the stored size wins over the rounded report
+    await handle.hub!.handleWatchdogEvent(diskPressure({ totalGiB: 39.4 }));
+    expect(disk.calls.map((c) => c.target)).toEqual([40, 50]);
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ diskGiB: 50, diskGrownFromGiB: 40, diskGrowCount: 2 });
+
+    expect(handle.hub!.watchdogEventAck(diskPressure({ totalGiB: 49.3 }))).toEqual({ stopDiskGrow: true });
+    await handle.hub!.handleWatchdogEvent(diskPressure({ totalGiB: 49.3 }));
+    expect(disk.calls).toHaveLength(2);
+    const direct = await handle.hub!.growHubSandboxDisk("sb-1", { trigger: "test" });
+    expect(direct).toMatchObject({ ok: false, skipped: "at-max-disk" });
+  });
+
+  test("notifyChat false grows the disk without telling any chat", async () => {
+    const { handle, vm } = await setupHub((c) => {
+      c.boat.autoGrowDisk = { notifyChat: false };
+    });
+    const disk = enableDiskGrowth(handle);
+    seedDiskChats(handle, vm);
+    await handle.hub!.handleWatchdogEvent(diskPressure());
+    expect(disk.calls).toHaveLength(1);
+    expect(handle.state.getHubSandbox("sb-1")?.diskGiB).toBe(40);
+    expect(vm.dispatches).toEqual([]);
+  });
+
+  test("simultaneous reports share one growth", async () => {
+    const { handle } = await setupHub();
+    const release = gate();
+    const disk = enableDiskGrowth(handle, async (call) => {
+      await release.promise;
+      return { ok: true, previousDiskGiB: 20, diskGiB: call.target };
+    });
+    const first = handle.hub!.growHubSandboxDisk("sb-1", { trigger: "a", reportedTotalGiB: 19.5 });
+    const second = handle.hub!.growHubSandboxDisk("sb-1", { trigger: "b", reportedTotalGiB: 19.5 });
+    await handle.hub!.handleWatchdogEvent(diskPressure());
+    release.open();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a).toBe(b);
+    expect(disk.calls).toHaveLength(1);
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ diskGiB: 40, diskGrowCount: 1 });
+  });
+
+  test("a plan or quota refusal is permanent: never tried again, and the watchdog is told to stop reporting", async () => {
+    const { handle } = await setupHub();
+    const disk = enableDiskGrowth(handle, () => ({ ok: false, permanent: true, reason: "instabox PATCH failed with 403 [plan_limit_exceeded]" }));
+    expect(handle.hub!.watchdogEventAck(diskPressure())).toEqual({});
+    await handle.hub!.handleWatchdogEvent(diskPressure());
+    expect(handle.hub!.watchdogEventAck(diskPressure())).toEqual({ stopDiskGrow: true });
+    await handle.hub!.handleWatchdogEvent(diskPressure());
+    expect(disk.calls).toHaveLength(1);
+    expect(handle.state.getHubSandbox("sb-1")?.diskGiB ?? null).toBeNull();
+    // An operator can still force one through the Control API path
+    const forced = await handle.hub!.growHubSandboxDisk("sb-1", { trigger: "control-api", force: true });
+    expect(forced).toMatchObject({ ok: false, permanent: true });
+    expect(disk.calls).toHaveLength(2);
+  });
+
+  test("a transient failure backs off (15 min by default) without stopping the watchdog, then retries", async () => {
+    const { handle } = await setupHub();
+    let fail = true;
+    const disk = enableDiskGrowth(handle, (call) =>
+      fail ? { ok: false, permanent: false, reason: "instabox PATCH failed with 503" } : { ok: true, previousDiskGiB: 20, diskGiB: call.target },
+    );
+    await handle.hub!.handleWatchdogEvent(diskPressure());
+    expect(handle.hub!.watchdogEventAck(diskPressure())).toEqual({});
+    await handle.hub!.handleWatchdogEvent(diskPressure());
+    expect(disk.calls).toHaveLength(1);
+    expect(handle.hub!.failedDiskGrowRetryMs).toBe(15 * 60_000);
+    // The backoff has passed
+    const failed = (handle.hub as unknown as { failedDiskGrows: Map<string, { retryAtMs: number }> }).failedDiskGrows;
+    failed.get("sb-1")!.retryAtMs = Date.now() - 1;
+    fail = false;
+    await handle.hub!.handleWatchdogEvent(diskPressure());
+    expect(disk.calls).toHaveLength(2);
+    expect(handle.state.getHubSandbox("sb-1")?.diskGiB).toBe(40);
+  });
+
+  test("grow_needs_stop: the VM stops (shown as expanding its disk, chats preparing), grows, starts and its interrupted chats continue", async () => {
+    const { handle, boat, vm } = await setupHub((c) => {
+      delete c.boat.autoUpsize;
+    });
+    const projectId = handle.state.getHub()!.projectIds["my-app"];
+    seedThread(handle, "sb-1", threadRow("thread-live", projectId, true, { latestRunId: "run-thread-live" }));
+    seedThread(handle, "sb-1", threadRow("thread-idle", projectId, false));
+    const stopped = gate();
+    let sleepReasonSeen: string | null | undefined;
+    let servedWhileStopped: Record<string, unknown> | undefined;
+    let mcpStep: unknown;
+    const disk = enableDiskGrowth(handle, async (call, n) => {
+      if (n === 1) return { ok: false, needsStop: true, reason: "instabox PATCH failed with 409 [grow_needs_stop]" };
+      if (n === 2) {
+        sleepReasonSeen = handle.state.getHubSandbox("sb-1")?.sleepReason;
+        servedWhileStopped = served(handle, "thread-live");
+        const mcp = (handle.hub as unknown as { mcp: { sandboxMcpView(sb: HubSandboxRecord): Record<string, unknown> } }).mcp;
+        mcpStep = mcp.sandboxMcpView(handle.state.getHubSandbox("sb-1")!).step;
+        stopped.open();
+        return { ok: true, previousDiskGiB: 20, diskGiB: call.target };
+      }
+      return { ok: true, previousDiskGiB: call.target, diskGiB: call.target };
+    });
+
+    const result = await handle.hub!.growHubSandboxDisk("sb-1", { trigger: "/data 96% full, 0.8 GiB free", reportedTotalGiB: 19.5 });
+    await stopped.promise;
+    expect(result).toMatchObject({ ok: true, previousDiskGiB: 20, diskGiB: 40, grew: true, mode: "stop-start", notifiedThreadIds: ["thread-live"] });
+    // Grown while stopped, then checked once more after the start (the guest filesystem)
+    expect(disk.calls.map((c) => [c.target, c.phase])).toEqual([
+      [40, "running"],
+      [40, "sleeping"],
+      [40, "running"],
+    ]);
+    expect(boat.stopped).toEqual(["sb-1"]);
+    expect(boat.resumed).toEqual([{ id: "sb-1", size: "large" }]);
+    expect(sleepReasonSeen).toBe("Expanding disk /data from 20 GiB to 40 GiB (/data 96% full, 0.8 GiB free)");
+    expect(servedWhileStopped).toMatchObject({ status: "preparing" });
+    expect(mcpStep).toBe("Expanding disk /data from 20 GiB to 40 GiB (/data 96% full, 0.8 GiB free)");
+
+    const record = handle.state.getHubSandbox("sb-1")!;
+    expect(record).toMatchObject({ phase: "running", diskGiB: 40, diskGrownFromGiB: 20, diskGrowCount: 1, size: "large" });
+    expect(vm.dispatches.map((d) => d.threadId)).toEqual(["thread-live"]);
+    const sent = vm.dispatches[0]!;
+    expect(sent.dispatchMode).toEqual({ type: "start_immediately" });
+    expect(String(sent.text)).toStartWith(
+      "This chat's sandbox disk (/data) was automatically expanded from 20 GiB to 40 GiB (/data 96% full, 0.8 GiB free). ",
+    );
+    expect(String(sent.text)).toContain("git status");
+    expect(sent.commandId).toBe(`cmd_upsize_continue_sb-1_thread-live_${record.diskGrownAt}`);
+  });
+
+  test("grow_needs_stop with allowStopFallback false leaves the VM running", async () => {
+    const { handle, boat } = await setupHub((c) => {
+      c.boat.autoGrowDisk = { allowStopFallback: false };
+    });
+    const disk = enableDiskGrowth(handle, () => ({ ok: false, needsStop: true, reason: "409 [grow_needs_stop]" }));
+    const result = await handle.hub!.growHubSandboxDisk("sb-1", { trigger: "test", reportedTotalGiB: 19.5 });
+    expect(result).toMatchObject({ ok: false, skipped: "needs-stop-disabled" });
+    expect(disk.calls).toHaveLength(1);
+    expect(boat.stopped).toEqual([]);
+    expect(handle.state.getHubSandbox("sb-1")?.phase).toBe("running");
+  });
+
+  test("a growth that fails while stopped still starts the VM and continues its chats; the failure is held back", async () => {
+    const { handle, boat, vm } = await setupHub((c) => {
+      delete c.boat.autoUpsize;
+    });
+    seedThread(handle, "sb-1", threadRow("thread-live", handle.state.getHub()!.projectIds["my-app"], true));
+    enableDiskGrowth(handle, (_call, n) =>
+      n === 1
+        ? { ok: false, needsStop: true, reason: "409 [grow_needs_stop]" }
+        : { ok: false, permanent: true, reason: "instabox PATCH failed with 403 [plan_limit_exceeded]" },
+    );
+    const result = await handle.hub!.growHubSandboxDisk("sb-1", { trigger: "test", reportedTotalGiB: 19.5 });
+    expect(result).toMatchObject({ ok: false, permanent: true });
+    expect(boat.resumed).toEqual([{ id: "sb-1", size: "large" }]);
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ phase: "running" });
+    expect(handle.state.getHubSandbox("sb-1")?.diskGiB ?? null).toBeNull();
+    expect(String(vm.dispatches[0]?.text)).toStartWith(
+      "This chat's sandbox VM was restarted to expand its disk (/data) to 40 GiB (test), but the disk could not grow; it keeps its current size. ",
+    );
+    expect(handle.hub!.watchdogEventAck(diskPressure())).toEqual({ stopDiskGrow: true });
+  });
+
+  test("an upsize waits out a disk growth's restart instead of racing it", async () => {
+    const { handle, boat } = await setupHub();
+    const release = gate();
+    enableDiskGrowth(handle, async (call, n) => {
+      if (n === 1) return { ok: false, needsStop: true, reason: "409 [grow_needs_stop]" };
+      if (n === 2) await release.promise;
+      return { ok: true, previousDiskGiB: 20, diskGiB: call.target };
+    });
+    const growth = handle.hub!.growHubSandboxDisk("sb-1", { trigger: "test", reportedTotalGiB: 19.5 });
+    await waitFor(() => handle.state.getHubSandbox("sb-1")?.phase === "sleeping");
+    const upsize = await handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
+    expect(upsize).toMatchObject({ ok: false, skipped: "invalid-phase" });
+    release.open();
+    expect(await growth).toMatchObject({ ok: true, mode: "stop-start" });
+    expect(boat.resumed).toEqual([{ id: "sb-1", size: "large" }]);
+  });
+
+  test("a provider that cannot grow disks (Boat): the watchdog is told to stop and nothing is resized", async () => {
+    const { handle } = await setupHub();
+    expect(handle.hub!.watchdogEventAck(diskPressure())).toEqual({ stopDiskGrow: true });
+    await handle.hub!.handleWatchdogEvent(diskPressure());
+    expect(await handle.hub!.growHubSandboxDisk("sb-1", { trigger: "test", force: true })).toMatchObject({
+      ok: false,
+      skipped: "unsupported-provider",
+    });
+    // Other events keep their own answers
+    expect(handle.hub!.watchdogEventAck({ slot: "hub:sb-1", sandboxId: "sb-1", event: "heartbeat" })).toEqual({});
+  });
+
+  test("per-project autoGrowDisk false: reports are ignored and the watchdog is told to stop", async () => {
+    const { handle } = await setupHub((c) => {
+      c.projects["my-app"].autoGrowDisk = false;
+    });
+    const disk = enableDiskGrowth(handle);
+    expect(handle.hub!.watchdogEventAck(diskPressure())).toEqual({ stopDiskGrow: true });
+    await handle.hub!.handleWatchdogEvent(diskPressure());
+    expect(disk.calls).toEqual([]);
+  });
+
+  test("a wake writes the resolved autoGrowDisk thresholds to the watchdog's boot secrets (only where disks can grow)", async () => {
+    const { handle, boat } = await setupHub();
+    handle.state.updateHubSandbox("sb-1", (s) => {
+      s.phase = "sleeping";
+    });
+    await handle.hub!.wakeHubSandbox("sb-1");
+    expect(bootSecrets(boat).at(-1)).not.toHaveProperty("autoGrowDisk");
+
+    enableDiskGrowth(handle);
+    handle.state.updateHubSandbox("sb-1", (s) => {
+      s.phase = "sleeping";
+    });
+    await handle.hub!.wakeHubSandbox("sb-1");
+    expect(bootSecrets(boat).at(-1)?.autoGrowDisk).toEqual({
+      path: "/data",
+      thresholdPct: 85,
+      minFreeGiB: 2,
+      stepGiB: 20,
+      maxGiB: 100,
+      sustainSecs: 15,
+      cooldownSecs: 120,
+      notifyChat: true,
+      allowStopFallback: true,
+    });
+  });
+
+  test("POST /api/hub/sandboxes/:id/grow-disk validates, 404s, grows, and status shows the disk", async () => {
+    const { handle, cfg } = await setupHub();
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const headers = { host: cfg.controlHost, authorization: `Bearer ${cfg.controlSecret}`, "content-type": "application/json" };
+    const post = (sandboxId: string, body?: string) =>
+      fetch(`${base}/api/hub/sandboxes/${encodeURIComponent(sandboxId)}/grow-disk`, { method: "POST", headers, body });
+
+    const unsupported = await post("sb-1");
+    expect(unsupported.status).toBe(400);
+    expect(await unsupported.json()).toMatchObject({ ok: false, skipped: "unsupported-provider" });
+
+    const disk = enableDiskGrowth(handle);
+    expect((await post("sb-1", "{bad")).status).toBe(400);
+    expect((await post("sb-1", JSON.stringify({ diskGiB: 30.5 }))).status).toBe(400);
+    expect((await post("sb-1", JSON.stringify({ diskGiB: 2048 }))).status).toBe(400);
+    expect((await post("missing-sb", "{}")).status).toBe(404);
+    const unauthorized = await fetch(`${base}/api/hub/sandboxes/sb-1/grow-disk`, { method: "POST", headers: { host: cfg.controlHost } });
+    expect(unauthorized.status).toBe(401);
+
+    const stepped = await post("sb-1");
+    expect(stepped.status).toBe(200);
+    expect(await stepped.json()).toMatchObject({ ok: true, previousDiskGiB: 20, diskGiB: 20, grew: false });
+    const explicit = await post("sb-1", JSON.stringify({ diskGiB: 64 }));
+    expect(await explicit.json()).toMatchObject({ ok: true, previousDiskGiB: 20, diskGiB: 64, grew: true, mode: "online" });
+    expect(disk.calls.map((c) => c.target)).toEqual([20, 64]);
+
+    const status = (await (await fetch(`${base}/api/status`, { headers })).json()) as { hub?: { sandboxes?: Array<Record<string, unknown>> } };
+    const listed = JSON.stringify(status);
+    expect(listed).toContain('"diskGiB":64');
+    expect(listed).toContain('"diskGrownFromGiB":20');
   });
 });
