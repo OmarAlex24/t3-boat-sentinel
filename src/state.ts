@@ -1017,6 +1017,43 @@ export function normalizeProjectWorkdir(input: string): string {
   return path;
 }
 
+function autoGitCommands(remoteUrl: string, workdir: string) {
+  const qUrl = `'${remoteUrl.replace(/'/g, `'\\''`)}'`;
+  const qDir = `'${workdir.replace(/'/g, `'\\''`)}'`;
+  const legacy = [
+    `if [ ! -d ${qDir}/.git ]; then git clone ${qUrl} ${qDir}; fi`,
+    `cd ${qDir}`,
+    "git fetch --all --prune",
+  ];
+  // A clone already fetched all branches and tags. Only a reused checkout needs a fetch.
+  const fresh = [
+    `if [ ! -d ${qDir}/.git ]; then git clone ${qUrl} ${qDir}; else git -C ${qDir} fetch --all --prune; fi`,
+    `cd ${qDir}`,
+  ];
+  const install = [
+    'DEFAULT_BRANCH=$(git symbolic-ref --short HEAD 2>/dev/null || echo main)',
+    'git reset --hard "origin/$DEFAULT_BRANCH" || true',
+    "if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then pnpm install --frozen-lockfile || pnpm install;",
+    "elif ( [ -f bun.lock ] || [ -f bun.lockb ] ) && command -v bun >/dev/null 2>&1; then bun install --frozen-lockfile || bun install;",
+    "elif [ -f package-lock.json ] && command -v npm >/dev/null 2>&1; then npm ci || npm install;",
+    "elif [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1; then cargo fetch || true;",
+    "fi",
+  ];
+  const bootCmd = `if [ -d ${qDir}/.git ]; then cd ${qDir} && git fetch origin --prune || true; fi`;
+  const bake = (checkout: string[]) => ["set -e", ...checkout, ...install].join("\n");
+  return { bakeCmd: bake(fresh), previousBakeCmd: bake(legacy), bootCmd };
+}
+
+// Recognize persisted auto projects by the entire generated command. Never
+// rewrite a custom script, even if it happens to include a clone or fetch.
+export function projectBakeCommand(project: ProjectConfig, bakeCmd: string, coldBoot = false): string {
+  const auto = project.repo && autoGitCommands(project.repo, project.workdir);
+  const generated = auto && (bakeCmd === auto.previousBakeCmd || bakeCmd === auto.bakeCmd);
+  const bake = auto && generated ? auto.bakeCmd : bakeCmd;
+  if (!coldBoot || !project.bootCmd || (auto && generated && project.bootCmd === auto.bootCmd)) return bake;
+  return `${bake}\n${project.bootCmd}`;
+}
+
 export function buildAutoProjectConfig(
   input: AutoProjectInput,
   klav?: Pick<NonNullable<SentinelConfig["klav"]>, "mode" | "gitHosts">,
@@ -1030,22 +1067,7 @@ export function buildAutoProjectConfig(
     throw new Error(`Invalid project name "${name || input.name}"`);
   }
   const workdir = input.workdir?.trim() ? normalizeProjectWorkdir(input.workdir) : `${BOAT_VM_HOME}/${name}`;
-  const qUrl = `'${remoteUrl.replace(/'/g, `'\\''`)}'`;
-  const qDir = `'${workdir.replace(/'/g, `'\\''`)}'`;
-  const bakeCmd = [
-    "set -e",
-    `if [ ! -d ${qDir}/.git ]; then git clone ${qUrl} ${qDir}; fi`,
-    `cd ${qDir}`,
-    "git fetch --all --prune",
-    'DEFAULT_BRANCH=$(git symbolic-ref --short HEAD 2>/dev/null || echo main)',
-    'git reset --hard "origin/$DEFAULT_BRANCH" || true',
-    "if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then pnpm install --frozen-lockfile || pnpm install;",
-    "elif ( [ -f bun.lock ] || [ -f bun.lockb ] ) && command -v bun >/dev/null 2>&1; then bun install --frozen-lockfile || bun install;",
-    "elif [ -f package-lock.json ] && command -v npm >/dev/null 2>&1; then npm ci || npm install;",
-    "elif [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1; then cargo fetch || true;",
-    "fi",
-  ].join("\n");
-  const bootCmd = `if [ -d ${qDir}/.git ]; then cd ${qDir} && git fetch origin --prune || true; fi`;
+  const { bakeCmd, bootCmd } = autoGitCommands(remoteUrl, workdir);
   const git = parseGitIdentityConfig(input.git, "git");
   const klavProfiles = (input.klavProfiles ?? []).map((profile, i) => validateKlavProfileName(profile, `klavProfiles[${i}]`));
   const klavAnthropicProfile = input.klavAnthropicProfile
