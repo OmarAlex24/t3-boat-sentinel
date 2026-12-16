@@ -236,6 +236,8 @@ class FakeInstaBox {
         id: `sn_test${this.snapshotSeq++}`,
         name: String(body?.name ?? ""),
         status: "pending",
+        // Like InstaBox: a snapshot of a running machine carries its memory and locks its spec
+        sizeLocked: machine.state !== "stopped",
         pendingGets: this.snapshotPendingGets,
       };
       this.snapshots.push(snap);
@@ -452,6 +454,53 @@ describe("InstaBoxProvider", () => {
     const suspend = fake.calls.find((c) => c.method === "POST" && c.path === "/machines/m_pause/suspend")!;
     expect(header(suspend, "idempotency-key")).toBeTruthy();
     expect(machine.state).toBe("suspended");
+  });
+
+  test("pause with discardMemory stops a running machine directly instead of suspending it", async () => {
+    const { fake, provider } = setup();
+    const machine = fake.seedMachine("m_fast");
+    await provider.pause("m_fast", { discardMemory: true });
+    const stop = fake.calls.find((c) => c.method === "POST" && c.path === "/machines/m_fast/stop")!;
+    expect(stop.body).toEqual({});
+    expect(header(stop, "idempotency-key")).toBeTruthy();
+    expect(fake.calls.some((c) => c.path === "/machines/m_fast/suspend")).toBe(false);
+    expect(machine.state).toBe("stopped");
+
+    // A suspended machine drops its memory image the same way; a stopped one needs nothing
+    const suspended = fake.seedMachine("m_fast_susp", "suspended");
+    await provider.pause("m_fast_susp", { discardMemory: true });
+    expect(fake.calls.find((c) => c.path === "/machines/m_fast_susp/stop")!.body).toEqual({ discardMemory: true });
+    expect(suspended.state).toBe("stopped");
+    fake.seedMachine("m_fast_stopped", "stopped");
+    await provider.pause("m_fast_stopped", { discardMemory: true });
+    expect(fake.calls.some((c) => c.method === "POST" && c.path.startsWith("/machines/m_fast_stopped/"))).toBe(false);
+
+    // An ordinary pause still suspends with memory intact
+    const idle = fake.seedMachine("m_idle");
+    await provider.pause("m_idle");
+    expect(fake.calls.some((c) => c.path === "/machines/m_idle/suspend")).toBe(true);
+    expect(fake.calls.some((c) => c.path === "/machines/m_idle/stop")).toBe(false);
+    expect(idle.state).toBe("suspended");
+  });
+
+  test("canResize refuses another spec for a size-locked restore and allows it otherwise", async () => {
+    const { fake, provider } = setup();
+    const locked = fake.seedMachine("m_can_locked", "running", { vcpus: 4, memMiB: 8192 });
+    locked.snapshot = { id: "sn_locked" };
+    fake.snapshots.push({ id: "sn_locked", name: "locked", status: "ready", sizeLocked: true });
+    await expect(provider.canResize("m_can_locked", "8cpu-16gb")).resolves.toEqual({ ok: false, reason: "size-locked snapshot" });
+    await expect(provider.canResize("m_can_locked", "4cpu-8gb")).resolves.toEqual({ ok: true });
+
+    const recorded = fake.seedMachine("m_can_meta", "running", { vcpus: 4, memMiB: 8192 });
+    recorded.metadata = { "t3-sentinel-size": "4cpu-8gb", "t3-sentinel-size-locked": "1" };
+    await expect(provider.canResize("m_can_meta", "8cpu-16gb")).resolves.toMatchObject({ ok: false });
+
+    const free = fake.seedMachine("m_can_free", "running", { vcpus: 4, memMiB: 8192 });
+    free.metadata = { "t3-sentinel-size": "4cpu-8gb", "t3-sentinel-size-locked": "0" };
+    await expect(provider.canResize("m_can_free", "8cpu-16gb")).resolves.toEqual({ ok: true });
+    await expect(provider.canResize("m_can_free", "no-such-size")).resolves.toMatchObject({ ok: false });
+    // Only reads: nothing was paused or stopped
+    expect(fake.calls.filter((c) => c.method !== "GET")).toEqual([]);
   });
 
   test("resume uses resume for suspended machines and start for stopped machines", async () => {
@@ -731,6 +780,32 @@ describe("InstaBoxProvider", () => {
     expect(snapshotIndex).toBeGreaterThan(resumeIndex);
     expect(suspendIndexes.some((i) => i > snapshotIndex)).toBe(true);
     expect(machine.state).toBe("suspended");
+  });
+
+  test("saveSnapshot diskOnly stops a running machine first, so the snapshot is not size-locked", async () => {
+    const { fake, provider } = setup();
+    const machine = fake.seedMachine("m_bake", "running");
+    await provider.saveSnapshot("m_bake", "base-t3", { diskOnly: true });
+    const stopIndex = fake.calls.findIndex((c) => c.method === "POST" && c.path === "/machines/m_bake/stop");
+    const snapshotIndex = fake.calls.findIndex((c) => c.method === "POST" && c.path === "/machines/m_bake/snapshots");
+    expect(stopIndex).toBeGreaterThanOrEqual(0);
+    expect(snapshotIndex).toBeGreaterThan(stopIndex);
+    expect(fake.calls.some((c) => c.path === "/machines/m_bake/suspend" || c.path === "/machines/m_bake/resume")).toBe(false);
+    expect(machine.state).toBe("stopped");
+    const snap = fake.snapshots.find((s) => s.name.startsWith("base-t3--"))!;
+    expect(snap).toMatchObject({ status: "ready", sizeLocked: false });
+
+    // Restores of it take the requested spec and can be resized later
+    const restored = await provider.create({ name: "from-bake", size: "4cpu-8gb", fromSnapshot: "base-t3" });
+    const create = fake.calls.find((c) => c.method === "POST" && c.path === "/machines" && c.body?.snapshotId === snap.id)!;
+    expect(create.body).toMatchObject({ vcpus: 4, memMiB: 8192 });
+    await expect(provider.canResize(restored, "8cpu-16gb")).resolves.toEqual({ ok: true });
+
+    // Without diskOnly a running machine is snapshotted live (size-locked), as before
+    fake.seedMachine("m_live", "running");
+    await provider.saveSnapshot("m_live", "live");
+    expect(fake.calls.some((c) => c.path === "/machines/m_live/stop")).toBe(false);
+    expect(fake.snapshots.find((s) => s.name.startsWith("live--"))).toMatchObject({ sizeLocked: true });
   });
 
   test("resume of a sizeLocked snapshot restore preserves memory instead of resizing", async () => {

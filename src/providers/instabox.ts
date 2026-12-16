@@ -631,16 +631,25 @@ export class InstaBoxProvider implements SandboxProvider {
     }
   }
 
-  async pause(id: string, opts?: { signal?: AbortSignal }): Promise<void> {
+  /**
+   * `discardMemory` stops instead of suspending: a resize discards memory anyway, so writing the
+   * RAM image first only delays it. A machine already suspended drops its image the same way.
+   */
+  async pause(id: string, opts?: { signal?: AbortSignal; discardMemory?: boolean }): Promise<void> {
     const m = await this.getMachine(id, opts);
     if (!m) throw new Error(`instabox machine not found: ${id}`);
-    if (m.state === "suspended" || m.state === "stopped") return;
+    if (m.state === "stopped") return;
+    if (m.state === "suspended") {
+      if (opts?.discardMemory) await this.stopMachine(id, { discardMemory: true }, opts.signal);
+      return;
+    }
     if (m.state === "suspending" || m.state === "stopping") {
       const deadline = Date.now() + this.machineReadyTimeoutMs;
       for (;;) {
         if (opts?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
         const now = await this.getMachine(id, opts);
         if (!now) throw new Error(`instabox machine not found: ${id}`);
+        if (now.state === "suspended" && opts?.discardMemory) return this.pause(id, opts);
         if (now.state === "suspended" || now.state === "stopped") return;
         if (now.state !== "suspending" && now.state !== "stopping") break;
         if (Date.now() >= deadline) throw new Error(`Timed out waiting for instabox machine ${id} to finish ${now.state}`);
@@ -653,8 +662,32 @@ export class InstaBoxProvider implements SandboxProvider {
       }
       await this.waitForMachineReady(id, this.machineReadyTimeoutMs, `pause ${id}`, opts?.signal);
     }
+    if (opts?.discardMemory) {
+      await this.stopMachine(id, {}, opts.signal);
+      return;
+    }
     const op = await this.lifecyclePost(id, "suspend", {}, this.operationTimeoutMs, opts?.signal);
     await this.waitOperation(op, this.operationTimeoutMs, `suspend ${id}`, opts?.signal);
+  }
+
+  private async stopMachine(id: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<void> {
+    const op = await this.lifecyclePost(id, "stop", body, this.operationTimeoutMs, signal);
+    await this.waitOperation(op, this.operationTimeoutMs, `stop ${id}`, signal);
+  }
+
+  /** A machine restored from a size-locked snapshot keeps that snapshot's spec; any other spec is refused. */
+  async canResize(id: string, targetSize: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+    let spec: InstaBoxSizeSpec;
+    try {
+      spec = this.resolveSize(targetSize);
+    } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+    const m = await this.getMachine(id);
+    if (!m) return { ok: false, reason: "machine not found" };
+    if (m.spec?.vcpus === spec.vcpus && m.spec?.memMiB === spec.memMiB) return { ok: true };
+    if (await this.machineUsesSizeLockedSnapshot(m)) return { ok: false, reason: "size-locked snapshot" };
+    return { ok: true };
   }
 
   private isUpgradeSpec(current: { vcpus?: number; memMiB?: number }, spec: InstaBoxSizeSpec): boolean {
@@ -755,8 +788,7 @@ export class InstaBoxProvider implements SandboxProvider {
     if (m.state === "suspended") {
       if (await this.shouldResizeSuspended(m, size, spec)) {
         // Only an explicit upgrade may discard memory. The resize needs a stopped machine; disk state remains.
-        const stopOp = await this.lifecyclePost(id, "stop", { discardMemory: true }, this.operationTimeoutMs, opts?.signal);
-        await this.waitOperation(stopOp, this.operationTimeoutMs, `stop suspended ${id}`, opts?.signal);
+        await this.stopMachine(id, { discardMemory: true }, opts?.signal);
       } else {
         // A normal wake must preserve the suspended memory image even when the recorded logical size
         // differs from a size-locked snapshot's actual spec.
@@ -790,9 +822,18 @@ export class InstaBoxProvider implements SandboxProvider {
     return "resumed";
   }
 
-  async saveSnapshot(id: string, name: string, opts?: { signal?: AbortSignal }): Promise<void> {
+  /**
+   * `diskOnly` stops the machine first (discarding its memory): a snapshot of a stopped machine is
+   * not size-locked, so machines restored from it can be resized later. Meant for throwaway VMs.
+   */
+  async saveSnapshot(id: string, name: string, opts?: { signal?: AbortSignal; diskOnly?: boolean }): Promise<void> {
     validateInstaBoxSnapshotName(name);
-    const source = await this.waitSnapshotSourceState(id, opts?.signal);
+    let source = await this.waitSnapshotSourceState(id, opts?.signal);
+    if (opts?.diskOnly && source.state !== "stopped") {
+      await this.pause(id, { signal: opts.signal, discardMemory: true });
+      source = await this.waitSnapshotSourceState(id, opts.signal);
+      if (source.state !== "stopped") throw new Error(`instabox machine ${id} is ${source.state}, not stopped, for a disk-only snapshot`);
+    }
     let restoreSuspended = false;
     if (source.state === "suspended") {
       // The API documents snapshots of running or stopped machines, not paused ones. Resume with

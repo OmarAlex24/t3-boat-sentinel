@@ -6,6 +6,7 @@ import { ResumeRejectedError, type BoatExecResult, type BoatSandbox, type Resume
 import { loadConfig, resolveAutoUpsizeConfig, type ResolvedAutoKillRunawayConfig, type SentinelConfig } from "./config.ts";
 import { createSentinelServer, type SentinelServerHandle } from "./index.ts";
 import { StateStore, type HubSandboxRecord } from "./state.ts";
+import type { SandboxProvider } from "./providers/types.ts";
 import { evaluateWatchdogOverload } from "./watchdog-overload.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -1097,6 +1098,115 @@ describe("Hub automatic sandbox upsize", () => {
     const third = await handle.hub!.upsizeHubSandbox("sb-1", "xxlarge", { trigger: "test" });
     expect(third).toMatchObject({ ok: false, skipped: "already-upsized" });
     expect(boat.resumed).toEqual([{ id: "sb-1", size: "xlarge" }]);
+  });
+});
+
+describe("an upsize never leaves the VM paused", () => {
+  /** The provider the Hub drives (the adapter around `MiniBoatClient`). */
+  const providerOf = (handle: SentinelServerHandle) => (handle.hub as unknown as { boat: SandboxProvider }).boat;
+
+  test("a resize the provider refuses is skipped before the pause: the VM keeps running and is not asked again", async () => {
+    const { handle, boat, vm } = await setupHub();
+    seedThread(handle, "sb-1", threadRow("thread-live", handle.state.getHub()!.projectIds["my-app"], true));
+    const provider = providerOf(handle);
+    const asked: string[] = [];
+    provider.canResize = async (_id, size) => {
+      asked.push(size);
+      return { ok: false, reason: "size-locked snapshot" };
+    };
+    const pauses: unknown[] = [];
+    const pause = provider.pause!.bind(provider);
+    provider.pause = async (id, opts) => {
+      pauses.push(opts);
+      return pause(id, opts);
+    };
+
+    const result = await handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
+    expect(result).toMatchObject({ ok: false, skipped: "unsupported-resize" });
+    expect(String((result as { error?: string }).error)).toContain("size-locked snapshot");
+    expect(pauses).toEqual([]);
+    expect(boat.stopped).toEqual([]);
+    expect(boat.resumed).toEqual([]);
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ size: "large", phase: "running" });
+    expect(handle.state.getHubSandbox("sb-1")!.upsizedAt ?? null).toBeNull();
+    expect(served(handle, "thread-live").status).toBe("running");
+
+    // Later overload reports neither pause the VM nor ask the provider again
+    await handle.hub!.handleWatchdogEvent(overloaded());
+    await handle.hub!.handleWatchdogEvent(overloaded());
+    expect(asked).toEqual(["xlarge"]);
+    expect(pauses).toEqual([]);
+    expect(vm.dispatches).toEqual([]);
+  });
+
+  test("a failed wake at the new size resumes the VM at its previous size and continues its chats", async () => {
+    const { handle, boat, vm } = await setupHub();
+    const projectId = handle.state.getHub()!.projectIds["my-app"];
+    seedThread(handle, "sb-1", threadRow("thread-live", projectId, true));
+    seedThread(handle, "sb-1", threadRow("thread-idle", projectId, false));
+    const originalResume = boat.resume.bind(boat);
+    const attempts: string[] = [];
+    boat.resume = async (id, size) => {
+      attempts.push(size);
+      if (size === "xlarge") {
+        throw new Error('instabox start failed: {"error":{"code":"spec_not_allowed","message":"requested size is not available on this plan"}}');
+      }
+      return originalResume(id, size);
+    };
+
+    await expect(handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" })).rejects.toThrow(/spec_not_allowed/);
+
+    expect(boat.stopped).toEqual(["sb-1"]);
+    expect(attempts).toEqual(["xlarge", "large"]);
+    expect(boat.resumed).toEqual([{ id: "sb-1", size: "large" }]);
+    const record = handle.state.getHubSandbox("sb-1")!;
+    expect(record).toMatchObject({ size: "large", phase: "running" });
+    expect(record.upsizedAt ?? null).toBeNull();
+    expect(record.upsizedFrom ?? null).toBeNull();
+    expect(record.wakeFailure ?? null).toBeNull();
+
+    const continuations = vm.dispatches.filter((d) => d.type === "message.dispatch");
+    expect(continuations.map((d) => d.threadId)).toEqual(["thread-live"]);
+    expect(String(continuations[0].text)).toContain("could not be scaled from large to xlarge");
+    expect(String(continuations[0].text)).toContain("resumed at large");
+    expect(String(continuations[0].text)).toContain("git status");
+
+    // The next overload report does not pause the VM for the same failing resize right away
+    await handle.hub!.handleWatchdogEvent(overloaded());
+    expect(boat.stopped).toEqual(["sb-1"]);
+    expect(attempts).toEqual(["xlarge", "large"]);
+  });
+
+  test("autoContinue false still resumes the VM after a failed upsize, without continuing chats", async () => {
+    const { handle, boat, vm } = await setupHub();
+    seedThread(handle, "sb-1", threadRow("thread-live", handle.state.getHub()!.projectIds["my-app"], true));
+    const originalResume = boat.resume.bind(boat);
+    boat.resume = async (id, size) => {
+      if (size === "xlarge") throw new ResumeRejectedError("transient resize failure");
+      return originalResume(id, size);
+    };
+    await expect(handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test", autoContinue: false })).rejects.toThrow();
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ size: "large", phase: "running" });
+    expect(vm.dispatches).toEqual([]);
+  });
+
+  test("the upsize pauses with discardMemory; an idle sleep does not", async () => {
+    const { handle } = await setupHub();
+    const provider = providerOf(handle);
+    const pauses: unknown[] = [];
+    const pause = provider.pause!.bind(provider);
+    provider.pause = async (id, opts) => {
+      pauses.push(opts);
+      return pause(id, opts);
+    };
+
+    await handle.hub!.sleepHubSandbox("sb-1", { reason: "idle" });
+    expect(pauses).toEqual([undefined]);
+    await handle.hub!.wakeHubSandbox("sb-1");
+
+    const result = await handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
+    expect(result.ok).toBe(true);
+    expect(pauses).toEqual([undefined, { discardMemory: true }]);
   });
 });
 
