@@ -998,6 +998,35 @@ describe("LifecycleManager hardening", () => {
     expect(state.getTemplates().descriptor).not.toBeNull();
   });
 
+  test("concurrent base bakes serialize instead of creating overlapping golden snapshot VMs", async () => {
+    const config = makeTestConfig();
+    const state = new StateStore(config.stateDir, config);
+    const boat = new MockBoat();
+    const lifecycle = new LifecycleManager(config, state, boat);
+    let releaseFirst!: () => void;
+    const firstMayFinish = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstReachedStop = false;
+    boat.onBeforeBakeStop = async () => {
+      if (!firstReachedStop) {
+        firstReachedStop = true;
+        await firstMayFinish;
+      }
+    };
+
+    const first = lifecycle.bake("base");
+    for (let i = 0; i < 100 && !firstReachedStop; i++) await Bun.sleep(5);
+    expect(firstReachedStop).toBe(true);
+    const second = lifecycle.bake("base");
+    await Bun.sleep(30);
+    expect(boat.created).toHaveLength(1);
+    releaseFirst();
+    await Promise.all([first, second]);
+    expect(boat.created).toHaveLength(2);
+    expect(boat.savedSnapshots.filter((snap) => snap.name === "base-t3")).toHaveLength(2);
+  });
+
   test("base bakes install and verify provider runtimes; project bakes upload settings and verify only", async () => {
     const config = makeTestConfig();
     const settingsFile = join(config.stateDir, "t3-settings.json");
@@ -1017,10 +1046,17 @@ describe("LifecycleManager hardening", () => {
     expect(uploads.some((u) => u.remote === "~/.t3-sentinel/devin-auth-xdg-open.mjs")).toBe(false);
     expect(bakeScript()).toContain("T3_PREPARE_ACP_AGENTS='devin'");
     expect(bakeScript()).toContain("T3_INSTALL_PROVIDERS='antigravity'");
+    expect(bakeScript()).toContain("T3_UPDATE_PROVIDERS='all'");
     expect(bakeScript()).toContain("T3_PREINSTALL_BROWSER=1");
     expect(bakeScript()).toContain("BAKE_PIN_BUN=1");
     expect(bakeScript()).not.toContain("T3_VERIFY_");
     expect(settingsUploads().map((u) => u.local)).toEqual([settingsFile]);
+
+    await lifecycle.bake("base", { updateProviders: ["codex", "claudeAgent", "codex", " "] });
+    expect(bakeScript()).toContain("T3_UPDATE_PROVIDERS='codex,claudeAgent'");
+
+    await lifecycle.bake("base", { updateProviders: false });
+    expect(bakeScript()).not.toContain("T3_UPDATE_PROVIDERS");
 
     await lifecycle.bake("my-app");
     expect(bakeScript()).toContain("T3_VERIFY_ACP_AGENTS='devin'");
@@ -1029,8 +1065,9 @@ describe("LifecycleManager hardening", () => {
     expect(bakeScript()).not.toContain("BAKE_PIN_BUN=1");
     expect(bakeScript()).not.toContain("T3_PREPARE_ACP_AGENTS");
     expect(bakeScript()).not.toContain("T3_INSTALL_PROVIDERS");
+    expect(bakeScript()).not.toContain("T3_UPDATE_PROVIDERS");
     expect(bakeScript()).not.toContain("BAKE_FAST=1");
-    expect(settingsUploads().map((u) => u.local)).toEqual([settingsFile, settingsFile]);
+    expect(settingsUploads().map((u) => u.local)).toEqual([settingsFile, settingsFile, settingsFile, settingsFile]);
 
     // Fast project bake passes BAKE_FAST=1 only when the project template is already cached (or no Hub)
     state.ensureHub("Boat", ["my-app"]);
@@ -1792,6 +1829,8 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       normalizeSettings?: (settings: Record<string, unknown>) => Record<string, unknown>;
       /** Providers returned by `server.updateProvider`. */
       updateProviderProviders?: unknown[];
+      /** Fail `server.updateProvider`, like an upstream package registry error. */
+      failUpdateProvider?: boolean;
       /** Fail `orchestration.launchThread` with this message. */
       rejectLaunch?: string;
       /** With `rejectLaunch`: report the thread on the shell stream just after the failure. */
@@ -2058,7 +2097,21 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
               JSON.stringify({
                 _tag: "Exit",
                 requestId: frame.id,
-                exit: { _tag: "Success", value: { providers: opts.updateProviderProviders ?? [] } },
+                exit: opts.failUpdateProvider
+                  ? {
+                      _tag: "Failure",
+                      cause: [
+                        {
+                          _tag: "Fail",
+                          error: {
+                            _tag: "ServerProviderUpdateError",
+                            provider: String(frame.payload?.provider ?? "unknown"),
+                            reason: "mock provider update failed",
+                          },
+                        },
+                      ],
+                    }
+                  : { _tag: "Success", value: { providers: opts.updateProviderProviders ?? [] } },
               }),
             );
             return;
@@ -6779,6 +6832,114 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(vmA.seenMethods.filter((m) => m.tag === "server.updateProvider")).toHaveLength(1);
       expect(vmB.seenMethods.filter((m) => m.tag === "server.updateProvider")).toHaveLength(1);
       expect(vmB.seenMethods.find((m) => m.tag === "server.updateProvider")?.payload).toEqual({ provider: "claude", updated: true });
+    });
+
+    type BakeCall = { target: string; updateProviders?: string[] | "all" | false; fast?: boolean };
+    const stubBakes = (handle: SentinelServerHandle): BakeCall[] => {
+      const calls: BakeCall[] = [];
+      handle.lifecycle.bake = async (target, opts) => {
+        calls.push({
+          target,
+          ...(opts?.updateProviders !== undefined ? { updateProviders: opts.updateProviders } : {}),
+          ...(opts?.fastProjectBake ? { fast: true } : {}),
+        });
+        return { snapshot: target === "base" ? "base-t3" : `env-${target}`, t3Version: "t3 v0.1.0" };
+      };
+      return calls;
+    };
+    const until = async (pred: () => boolean, timeoutMs = 3_000): Promise<void> => {
+      const started = Date.now();
+      while (!pred()) {
+        if (Date.now() - started > timeoutMs) throw new Error("condition not met in time");
+        await Bun.sleep(10);
+      }
+    };
+
+    test("four successful provider updates coalesce into one base bake and rebake only baked project snapshots", async () => {
+      const vm = startFakeVmT3Server("vm-upprov-coalesce", { updateProviderProviders: updatedProviders });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-upprov-coalesce-", {
+        patchConfig: (baseCfg) => ({
+          ...baseCfg,
+          projects: {
+            ...baseCfg.projects,
+            unbaked: { snapshot: "env-unbaked", workdir: "/home/user/unbaked" },
+          },
+        }),
+      });
+      handle.hub!.providerUpdateBakeDebounceMs = 25;
+      const bakeCalls = stubBakes(handle);
+      handle.state.setBake("my-app", { snapshot: "env-my-app", t3Version: "t3 v0.1.0", bakedAt: new Date().toISOString() });
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-upprov-coalesce");
+
+      const providers = ["codex", "claudeAgent", "opencode", "antigravity"];
+      for (const provider of providers) client.request(`update-${provider}`, "server.updateProvider", { provider });
+      for (const provider of providers) {
+        const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === `update-${provider}`);
+        expect((exit.exit as { _tag: string })._tag).toBe("Success");
+      }
+
+      await until(() => bakeCalls.some((call) => call.target === "base"));
+      await handle.hub!.waitForProviderUpdateBakes();
+      await until(() => bakeCalls.some((call) => call.target === "my-app"));
+      expect(bakeCalls.filter((call) => call.target === "base")).toEqual([
+        { target: "base", updateProviders: providers },
+      ]);
+      expect(bakeCalls.filter((call) => call.target === "my-app")).toEqual([{ target: "my-app", fast: true }]);
+      expect(bakeCalls.some((call) => call.target === "unbaked")).toBe(false);
+      await Bun.sleep(60);
+      expect(bakeCalls.filter((call) => call.target === "base")).toHaveLength(1);
+    });
+
+    test("a failed provider update does not schedule a snapshot bake", async () => {
+      const vm = startFakeVmT3Server("vm-upprov-fails", { failUpdateProvider: true });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-upprov-fails-");
+      handle.hub!.providerUpdateBakeDebounceMs = 10;
+      const bakeCalls = stubBakes(handle);
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-upprov-fails");
+
+      client.request("update-fails", "server.updateProvider", { provider: "codex" });
+      const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "update-fails");
+      expect((exit.exit as { _tag: string })._tag).toBe("Failure");
+      await Bun.sleep(50);
+      expect(bakeCalls).toEqual([]);
+    });
+
+    test("providers without snapshots keep the live update but skip the snapshot bake", async () => {
+      const vm = startFakeVmT3Server("vm-upprov-no-snapshots", { updateProviderProviders: updatedProviders });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-upprov-no-snapshots-");
+      handle.hub!.providerUpdateBakeDebounceMs = 10;
+      (handle.hub as unknown as { boat: { capabilities: Set<string> } }).boat.capabilities.delete("snapshots");
+      const bakeCalls = stubBakes(handle);
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-upprov-no-snapshots");
+
+      client.request("update-no-snapshots", "server.updateProvider", { provider: "codex" });
+      const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "update-no-snapshots");
+      expect((exit.exit as { _tag: string })._tag).toBe("Success");
+      await Bun.sleep(50);
+      expect(bakeCalls).toEqual([]);
+    });
+
+    test("hub stop clears a pending provider-update bake debounce", async () => {
+      const vm = startFakeVmT3Server("vm-upprov-stop", { updateProviderProviders: updatedProviders });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle } = await startHubWithVm(vm, "t3-sentinel-hub-upprov-stop-");
+      handle.hub!.providerUpdateBakeDebounceMs = 40;
+      const bakeCalls = stubBakes(handle);
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-upprov-stop");
+
+      client.request("update-stop", "server.updateProvider", { provider: "codex" });
+      const exit = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "update-stop");
+      expect((exit.exit as { _tag: string })._tag).toBe("Success");
+      handle.hub!.stop();
+      await Bun.sleep(70);
+      expect(bakeCalls).toEqual([]);
     });
   });
 

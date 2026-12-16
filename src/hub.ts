@@ -1382,6 +1382,12 @@ export class HubServer {
     inFlight: Set<string>;
     done: Promise<void>;
   } | null = null;
+  /** Provider update RPCs inside this window coalesce into one background golden-snapshot round. */
+  providerUpdateBakeDebounceMs = 5_000;
+  private readonly pendingProviderUpdateBake = new Set<string>();
+  private providerUpdateBakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private providerUpdateBakeActive: Promise<void> | null = null;
+  private providerUpdateBakeController: AbortController | null = null;
   /** `config.t3.version` at startup, before any self-update overrides it in memory. */
   private readonly initialConfigT3Version: string;
   /** Settings updates and overlay replays run one at a time, in arrival order. */
@@ -1787,6 +1793,10 @@ export class HubServer {
 
   stop(): void {
     this.cancelSelfUpdateProjectBakes();
+    if (this.providerUpdateBakeTimer) clearTimeout(this.providerUpdateBakeTimer);
+    this.providerUpdateBakeTimer = null;
+    this.pendingProviderUpdateBake.clear();
+    this.providerUpdateBakeController?.abort();
     if (this.selfUpdateClientCycleTimer) clearTimeout(this.selfUpdateClientCycleTimer);
     this.selfUpdateClientCycleTimer = null;
     if (this.parkedSweepTimer) clearInterval(this.parkedSweepTimer);
@@ -8624,6 +8634,101 @@ export class HubServer {
       .catch(() => {});
   }
 
+  /** Resolves once the current provider-update golden-snapshot round (if any) has settled. */
+  waitForProviderUpdateBakes(): Promise<void> {
+    return this.providerUpdateBakeActive ?? Promise.resolve();
+  }
+
+  private scheduleProviderUpdateBake(providerName: string): void {
+    if (!hasCapability(this.boat, "snapshots")) return;
+    this.pendingProviderUpdateBake.add(providerName);
+    if (this.providerUpdateBakeTimer) clearTimeout(this.providerUpdateBakeTimer);
+    this.providerUpdateBakeTimer = setTimeout(() => {
+      this.providerUpdateBakeTimer = null;
+      this.startProviderUpdateBakeWorker();
+    }, this.providerUpdateBakeDebounceMs);
+    (this.providerUpdateBakeTimer as { unref?: () => void }).unref?.();
+  }
+
+  private startProviderUpdateBakeWorker(): void {
+    if (this.providerUpdateBakeActive) return;
+    this.providerUpdateBakeActive = (async () => {
+      try {
+        while (this.pendingProviderUpdateBake.size > 0) {
+          const providers = [...this.pendingProviderUpdateBake];
+          this.pendingProviderUpdateBake.clear();
+          try {
+            await this.runProviderUpdateBakeRound(providers);
+          } catch (err) {
+            console.warn(`[hub] provider update snapshot round failed: ${redactForLog(err)}`);
+          }
+        }
+      } finally {
+        this.providerUpdateBakeActive = null;
+        if (this.pendingProviderUpdateBake.size > 0) this.startProviderUpdateBakeWorker();
+      }
+    })();
+  }
+
+  private async runProviderUpdateBakeRound(providers: string[]): Promise<void> {
+    console.log(`[hub] provider update(s) applied on running VMs; refreshing base-t3 for ${providers.join(", ")}`);
+    const controller = new AbortController();
+    this.providerUpdateBakeController = controller;
+    try {
+      try {
+        await this.lifecycle.bake("base", { updateProviders: providers, signal: controller.signal });
+      } catch (err) {
+        if (!(err instanceof BakeCancelledError || controller.signal.aborted)) {
+          console.warn(`[hub] base snapshot provider-update bake failed: ${redactForLog(err)}`);
+        }
+        return;
+      }
+
+      const bakedProjects = this.selfUpdateProjectTargets().filter((name) => {
+        const baked = Boolean(this.state.getBake(name));
+        if (!baked) console.log(`[hub] skipping provider-update rebake for "${name}": project has no snapshot yet`);
+        return baked;
+      });
+      const queue = [...bakedProjects];
+      const total = queue.length;
+      let completed = 0;
+      let failed = 0;
+      const concurrency = Math.max(1, Math.min(Math.floor(this.selfUpdateBakeConcurrency) || 1, queue.length));
+      const worker = async () => {
+        while (queue.length > 0 && !controller.signal.aborted) {
+          const name = queue.shift()!;
+          try {
+            await this.lifecycle.bake(name, {
+              t3Version: this.config.t3.version,
+              t3Channel: this.config.t3.channel,
+              fastProjectBake: true,
+              signal: controller.signal,
+            });
+            if (!controller.signal.aborted) {
+              completed += 1;
+              console.log(`[hub] project snapshot "${name}" rebaked after provider update (${completed}/${total})`);
+            }
+          } catch (err) {
+            if (err instanceof BakeCancelledError || controller.signal.aborted) {
+              console.log(`[hub] project snapshot rebake after provider update cancelled for "${name}"`);
+            } else {
+              failed += 1;
+              console.warn(`[hub] project snapshot rebake after provider update failed for "${name}": ${redactForLog(err)}`);
+            }
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      if (!controller.signal.aborted) {
+        console.log(
+          `[hub] provider update snapshot round finished (${providers.join(", ")}; ${completed}/${total} project snapshot(s) rebaked${failed > 0 ? `, ${failed} failed` : ""})`,
+        );
+      }
+    } finally {
+      if (this.providerUpdateBakeController === controller) this.providerUpdateBakeController = null;
+    }
+  }
+
   /**
    * `server.updateProvider` is environment-wide in the Hub: the newest running VM answers the client,
    * while every other open VM receives the same provider update for its own runtime.
@@ -8658,6 +8763,9 @@ export class HubServer {
       this.applyProviderStatuses(merged);
     }
     sendRpcExitSuccess(ws, reqId, value);
+    if (typeof input.provider === "string" && input.provider.trim()) {
+      this.scheduleProviderUpdateBake(input.provider.trim());
+    }
   }
 
   /**

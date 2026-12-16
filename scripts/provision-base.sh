@@ -445,6 +445,7 @@ run_provider_setup() {
     if command -v bun >/dev/null 2>&1; then js_runner="bun"; elif [ -x "$HOME/.bun/bin/bun" ]; then js_runner="$HOME/.bun/bin/bun"; fi
     SMOKE_TOK="$1" ACP_LIST="${T3_PREPARE_ACP_AGENTS:-}" PROV_LIST="${T3_INSTALL_PROVIDERS:-}" \
       VERIFY_ACP_LIST="${T3_VERIFY_ACP_AGENTS:-}" VERIFY_PROV_LIST="${T3_VERIFY_PROVIDERS:-}" \
+      UPDATE_LIST="${T3_UPDATE_PROVIDERS:-}" \
       VERIFY_TIMEOUT_SECS="${T3_PROVIDER_VERIFY_TIMEOUT_SECS:-180}" \
       CACHE_DIR="$HOME/.t3/caches" SETTINGS_PATH="$userdata_dir/settings.json" "$js_runner" -e '
       (async () => {
@@ -502,6 +503,7 @@ run_provider_setup() {
           ws.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
         });
       }
+      const note = (what) => (err) => console.error("[bake] " + what + " did not complete: " + (err && err.message ? err.message : err));
       for (const agentId of acpAgents) {
         console.error("[bake] preparing ACP Registry agent: " + agentId + "...");
         const res = await callUnary("server.prepareAcpRegistryAgent", { agentId }, 300000);
@@ -532,13 +534,81 @@ run_provider_setup() {
         console.error("[bake] provider runtime ready: " + instanceId);
       }
 
+      let configProviders = null;
+      const readConfigProviders = async () => {
+        const cfg = await callUnary("server.getConfig", {}, 30000).catch(note("server.getConfig"));
+        return cfg && Array.isArray(cfg.providers) ? cfg.providers : [];
+      };
+      const updateSpec = (process.env.UPDATE_LIST || "").trim();
+      if (updateSpec) {
+        console.error("[bake] checking provider CLI updates (" + updateSpec + ")...");
+        try {
+          const refresh = await callUnary("server.refreshProviders", {}, 180000).then(
+            (value) => value,
+            (err) => { note("server.refreshProviders")(err); return null; },
+          );
+          const rows = refresh && Array.isArray(refresh.providers) ? refresh.providers : await readConfigProviders();
+          configProviders = rows;
+          const installed = rows.filter((p) => p && typeof p === "object" && p.installed === true
+            && typeof p.instanceId === "string" && typeof p.driver === "string");
+          const targets = [];
+          const targetIds = new Set();
+          const addTarget = (p) => {
+            if (targetIds.has(p.instanceId)) return;
+            targetIds.add(p.instanceId);
+            targets.push(p);
+          };
+          if (updateSpec.toLowerCase() === "all") {
+            const outdated = installed.filter((p) => p.versionAdvisory && p.versionAdvisory.status === "behind_latest");
+            for (const p of outdated) {
+              if (p.versionAdvisory.canUpdate === true) addTarget(p);
+              else console.error("[bake] provider " + p.instanceId + " is behind latest but does not support one-click updates; skipping");
+            }
+          } else {
+            for (const name of csv(updateSpec)) {
+              const matches = installed.filter((p) => p.instanceId === name || p.driver === name);
+              if (matches.length === 0) console.error("[bake] warning: provider update requested for " + name + ", but no installed provider matches it");
+              for (const p of matches) addTarget(p);
+            }
+          }
+          if (targets.length === 0) {
+            console.error("[bake] no provider CLI updates needed");
+          }
+          let updated = false;
+          for (const p of targets) {
+            const label = p.instanceId + " (" + p.driver + ")";
+            try {
+              console.error("[bake] updating provider CLI " + label + "...");
+              const res = await callUnary("server.updateProvider", { provider: p.driver, instanceId: p.instanceId }, 150000);
+              updated = true;
+              const after = res && Array.isArray(res.providers)
+                ? res.providers.find((row) => row && row.instanceId === p.instanceId)
+                : null;
+              const state = after && after.updateState && typeof after.updateState === "object" ? after.updateState : null;
+              console.error("[bake] provider CLI update finished for " + label + (state && state.message ? ": " + state.message : ""));
+            } catch (err) {
+              console.error("[bake] warning: provider update failed for " + label + ": " + (err && err.message ? err.message : err));
+            }
+          }
+          if (updated) {
+            console.error("[bake] re-probing providers after CLI updates...");
+            const afterRefresh = await callUnary("server.refreshProviders", {}, 180000).then(
+              (value) => value,
+              (err) => { note("server.refreshProviders after provider updates")(err); return null; },
+            );
+            configProviders = afterRefresh && Array.isArray(afterRefresh.providers) ? afterRefresh.providers : null;
+          }
+        } catch (err) {
+          console.error("[bake] warning: provider update discovery failed: " + (err && err.message ? err.message : err));
+        }
+      }
+
       // Instances whose status cache must say installed. ACP Registry agents map to the
       // providerInstances entry (driver acpRegistry, config.agentId) that references them.
       const expected = new Set(verifyProvs);
       let settings = {};
       try { settings = JSON.parse(fs.readFileSync(process.env.SETTINGS_PATH, "utf8")); } catch {}
       const instances = (settings && settings.providerInstances) || {};
-      let configProviders = null;
       for (const agentId of verifyAgents) {
         const ids = Object.entries(instances)
           .filter(([, inst]) => inst && inst.driver === "acpRegistry" && inst.config && inst.config.source !== "local"
@@ -568,7 +638,6 @@ run_provider_setup() {
       };
       const pending = () => ids.filter((id) => { const c = readCache(id); return !(c && c.installed === true); });
       const remainingMs = () => Math.max(1000, deadline - Date.now());
-      const note = (what) => (err) => console.error("[bake] " + what + " did not complete: " + (err && err.message ? err.message : err));
 
       // A full pass re-probes every live instance and rewrites the caches. It joins a pass already in
       // flight (possibly the boot probe from before the installs), so also refresh each instance directly.
@@ -947,7 +1016,7 @@ if [ "$BAKE_CLEAN" = "1" ]; then
   # snapshot is taken. T3 probes providers at boot, before the installs above, and writes `installed:false`;
   # new VMs hydrate from those files, so a stale cache in the snapshot shows "Not found" until a re-check.
   if [ -n "${T3_PREPARE_ACP_AGENTS:-}" ] || [ -n "${T3_INSTALL_PROVIDERS:-}" ] \
-    || [ -n "${T3_VERIFY_ACP_AGENTS:-}" ] || [ -n "${T3_VERIFY_PROVIDERS:-}" ]; then
+    || [ -n "${T3_VERIFY_ACP_AGENTS:-}" ] || [ -n "${T3_VERIFY_PROVIDERS:-}" ] || [ -n "${T3_UPDATE_PROVIDERS:-}" ]; then
     run_provider_setup "$smoke_token"
   fi
 
