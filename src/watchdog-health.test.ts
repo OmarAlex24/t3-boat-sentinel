@@ -867,3 +867,150 @@ describe("project workdir fallback and /proc-verified orphan commands", () => {
     expect(step.notification).toBeNull();
   });
 });
+
+describe("agent slice MemoryHigh lift", () => {
+  type Deps = {
+    dir: string | null;
+    readText: (path: string) => Promise<string>;
+    run: (cmd: string, args: string[]) => Promise<void>;
+    log: (...args: unknown[]) => void;
+    logThrottled: (key: string, ...args: unknown[]) => void;
+  };
+  type State = { checkedAt: number; inFlight: boolean; lifts: number };
+  const wd = loadWatchdogDeclarations<{
+    agentsSliceCgroupDir: (selfCgroup: string | null, uid: number | undefined) => string | null;
+    agentsMemoryHighAction: (high: string | null, max: string | null) => string;
+    createAgentsMemoryHighState: () => State;
+    liftAgentsMemoryHigh: (state: State, nowMs: number, deps: Deps) => Promise<string>;
+  }>(["T3_AGENTS_SLICE", "AGENTS_MEMORY_HIGH_CHECK_MS", "agentsSliceCgroupDir", "agentsMemoryHighAction", "createAgentsMemoryHighState", "liftAgentsMemoryHigh"]);
+  const SLICE = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice/app-t3code-agents.slice";
+
+  /** A fake slice: values as the kernel prints them (newline-terminated); `set-property` writes memory.high. */
+  function fakeSlice(files: Record<string, string | null>, opts: { runError?: string } = {}) {
+    const runs: Array<[string, string[]]> = [];
+    const logs: string[] = [];
+    const throttled: string[] = [];
+    const reads: string[] = [];
+    const deps: Deps = {
+      dir: SLICE,
+      readText: async (path) => {
+        reads.push(path);
+        const value = files[path.slice(SLICE.length + 1)];
+        if (value === null || value === undefined) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+        return value;
+      },
+      run: async (cmd, args) => {
+        runs.push([cmd, args]);
+        if (opts.runError) throw new Error(opts.runError);
+        files["memory.high"] = "max\n";
+      },
+      log: (...args) => logs.push(args.join(" ")),
+      logThrottled: (key, ...args) => throttled.push(`${key}: ${args.join(" ")}`),
+    };
+    return { deps, runs, logs, throttled, reads, files };
+  }
+
+  test("finds the agent slice from the watchdog's own cgroup, an agent scope's, or the uid", () => {
+    expect(wd.agentsSliceCgroupDir("0::/user.slice/user-1000.slice/user@1000.service/app.slice/t3-sentinel-watchdog.service\n", 1000)).toBe(SLICE);
+    expect(
+      wd.agentsSliceCgroupDir(
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice/app-t3code-agents.slice/app-t3code-agents-506bd1a4b19b.slice/t3code-claude-c24631fc.scope\n",
+        1000,
+      ),
+    ).toBe(SLICE);
+    // cgroup v1 lines, the root cgroup or a container: the uid's user manager
+    expect(wd.agentsSliceCgroupDir("12:memory:/\n0::/\n", 1000)).toBe(SLICE);
+    expect(wd.agentsSliceCgroupDir("", 1001)).toBe(SLICE.replaceAll("1000", "1001"));
+    expect(wd.agentsSliceCgroupDir(null, undefined)).toBeNull();
+  });
+
+  test("lifts memory.high only when it is finite under a finite memory.max", () => {
+    expect(wd.agentsMemoryHighAction("4174606336\n", "6261907456\n")).toBe("lift");
+    expect(wd.agentsMemoryHighAction("max\n", "6261907456\n")).toBe("clear");
+    // Without T3's MemoryMax wall nothing protects t3 serve and sshd: never lift then
+    expect(wd.agentsMemoryHighAction("4174606336\n", "max\n")).toBe("no-memory-max");
+    expect(wd.agentsMemoryHighAction("4174606336\n", "0\n")).toBe("no-memory-max");
+    expect(wd.agentsMemoryHighAction("4174606336\n", "lots\n")).toBe("no-memory-max");
+    expect(wd.agentsMemoryHighAction("high\n", "6261907456\n")).toBe("unknown");
+    expect(wd.agentsMemoryHighAction(null, "6261907456\n")).toBe("missing");
+    expect(wd.agentsMemoryHighAction("4174606336\n", null)).toBe("missing");
+  });
+
+  test("lifts MemoryHigh at runtime without touching MemoryMax, logs once, and re-lifts when T3 applies it again", async () => {
+    const slice = fakeSlice({ "memory.high": "4174606336\n", "memory.max": "6261907456\n" });
+    const state = wd.createAgentsMemoryHighState();
+    const t0 = 1_000_000;
+
+    expect(await wd.liftAgentsMemoryHigh(state, t0, slice.deps)).toBe("lifted");
+    expect(slice.runs).toEqual([["systemctl", ["--user", "set-property", "--runtime", "app-t3code-agents.slice", "MemoryHigh=infinity"]]]);
+    expect(slice.logs).toEqual(["lifted app-t3code-agents.slice MemoryHigh=4174606336 (MemoryMax=6261907456 kept)"]);
+    expect(slice.files["memory.max"]).toBe("6261907456\n");
+
+    // Rate-limited: no cgroup read at all within the minute
+    const readsBefore = slice.reads.length;
+    expect(await wd.liftAgentsMemoryHigh(state, t0 + 59_999, slice.deps)).toBe("skipped");
+    expect(slice.reads.length).toBe(readsBefore);
+
+    // Once cleared, each minute costs two reads and runs nothing
+    expect(await wd.liftAgentsMemoryHigh(state, t0 + 60_000, slice.deps)).toBe("clear");
+    expect(slice.runs).toHaveLength(1);
+
+    // T3 applies it again (a restart or a live memory change): lifted again, logged throttled
+    slice.files["memory.high"] = "9663676416\n";
+    expect(await wd.liftAgentsMemoryHigh(state, t0 + 120_000, slice.deps)).toBe("lifted");
+    expect(slice.runs).toHaveLength(2);
+    expect(slice.logs).toHaveLength(1);
+    expect(slice.throttled).toEqual([
+      "agents-memory-high-again: lifted app-t3code-agents.slice MemoryHigh=9663676416 (MemoryMax=6261907456 kept); T3 had applied it again",
+    ]);
+  });
+
+  test("hosts without systemd, the slice or MemoryMax do nothing and log nothing; a failed lift is retried a minute later", async () => {
+    for (const files of [{ "memory.high": null, "memory.max": null }, { "memory.high": "4174606336\n", "memory.max": "max\n" }]) {
+      const slice = fakeSlice(files);
+      const state = wd.createAgentsMemoryHighState();
+      expect(["missing", "no-memory-max"]).toContain(await wd.liftAgentsMemoryHigh(state, 1, slice.deps));
+      expect(slice.runs).toEqual([]);
+      expect([...slice.logs, ...slice.throttled]).toEqual([]);
+    }
+    const noDir = fakeSlice({});
+    expect(await wd.liftAgentsMemoryHigh(wd.createAgentsMemoryHighState(), 1, { ...noDir.deps, dir: null })).toBe("missing");
+    expect(noDir.reads).toEqual([]);
+
+    const failing = fakeSlice({ "memory.high": "4174606336\n", "memory.max": "6261907456\n" }, { runError: "Failed to connect to bus" });
+    const state = wd.createAgentsMemoryHighState();
+    expect(await wd.liftAgentsMemoryHigh(state, 1_000, failing.deps)).toBe("failed");
+    expect(failing.throttled).toEqual(["agents-memory-high: could not lift app-t3code-agents.slice MemoryHigh: Failed to connect to bus"]);
+    expect(state.inFlight).toBe(false);
+    expect(await wd.liftAgentsMemoryHigh(state, 61_000, failing.deps)).toBe("failed");
+    expect(failing.runs).toHaveLength(2);
+  });
+
+  test("a check still in flight is never started twice", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const slice = fakeSlice({ "memory.high": "4174606336\n", "memory.max": "6261907456\n" });
+    const slowRead = slice.deps.readText;
+    slice.deps.readText = async (path) => {
+      await gate;
+      return slowRead(path);
+    };
+    const state = wd.createAgentsMemoryHighState();
+    const first = wd.liftAgentsMemoryHigh(state, 1_000, slice.deps);
+    state.checkedAt = 0; // even past the rate limit
+    expect(await wd.liftAgentsMemoryHigh(state, 120_000, slice.deps)).toBe("skipped");
+    release();
+    expect(await first).toBe("lifted");
+    expect(slice.runs).toHaveLength(1);
+  });
+
+  test("tick starts the check first, never awaits it, and no set-property call names MemoryMax", () => {
+    const tickStart = WATCHDOG_SCRIPT.indexOf("async function tick()");
+    const lift = WATCHDOG_SCRIPT.indexOf("maybeLiftAgentsMemoryHigh(now);", tickStart);
+    expect(lift).toBeGreaterThan(WATCHDOG_SCRIPT.indexOf("lastTickAt = now;", tickStart));
+    expect(lift).toBeLessThan(WATCHDOG_SCRIPT.indexOf("await checkOverload(now);", tickStart));
+    expect(WATCHDOG_SCRIPT).not.toContain("await maybeLiftAgentsMemoryHigh");
+    expect(WATCHDOG_SCRIPT).not.toMatch(/set-property[^\n]*MemoryMax/);
+    expect(WATCHDOG_SCRIPT).toContain('agentsSliceCgroupDir(selfCgroup, process.getuid?.())');
+  });
+});

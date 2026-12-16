@@ -690,6 +690,119 @@ print(json.dumps({"stdout": proc.stdout.decode(), "stderr": proc.stderr.decode()
   });
 });
 
+describe("provision-base.sh TMPDIR on the data disk", () => {
+  const tmpdirStep = SCRIPT.slice(SCRIPT.indexOf("# TMPDIR on the data disk for T3"), SCRIPT.indexOf("# Devin's ACP sign-in opens its browser URL"));
+  const supervisorHelpers = SCRIPT.slice(SCRIPT.indexOf("# --- Supervisor mode helpers"), SCRIPT.indexOf("restart_t3=0"));
+  const dropinDir = (home: string) => join(home, ".config", "systemd", "user", "t3code.service.d");
+  const dropin = (home: string) => join(dropinDir(home), "tmpdir.conf");
+
+  function dataTmp(): string {
+    const dir = mkdtempSync(join(tmpdir(), "t3-provision-data-tmp-"));
+    cleanups.push(() => {
+      chmodSync(dir, 0o755);
+      rmSync(dir, { recursive: true, force: true });
+    });
+    return dir;
+  }
+
+  function runTmpdir(home: string, dataTmpDir: string, supervisorMode = "0") {
+    return run(home, `supervisor_mode=${supervisorMode}\nrestart_t3=0\n${tmpdirStep}\necho "restart=$restart_t3"`, {
+      T3_SENTINEL_DATA_TMP_DIR: dataTmpDir,
+    });
+  }
+
+  test("writes the t3code drop-in when the data-disk temp dir exists, and restarts only when it changes", () => {
+    const home = fakeHome();
+    const data = dataTmp();
+    const first = runTmpdir(home, data);
+    expect(first.exitCode).toBe(0);
+    expect(first.stderr).toBe("");
+    expect(first.stdout.trim()).toBe("restart=1");
+    expect(readFileSync(dropin(home), "utf8")).toBe(`[Service]\nEnvironment=TMPDIR=${data}\n`);
+
+    const unchanged = runTmpdir(home, data);
+    expect(unchanged.stdout.trim()).toBe("restart=0");
+    expect(readFileSync(dropin(home), "utf8")).toBe(`[Service]\nEnvironment=TMPDIR=${data}\n`);
+  });
+
+  test("hosts without a writable data-disk temp dir get no drop-in, and a stale one is removed", () => {
+    const home = fakeHome();
+    const missing = join(home, "no-such-data-tmp");
+    const none = runTmpdir(home, missing);
+    expect(none.exitCode).toBe(0);
+    expect(none.stdout.trim()).toBe("restart=0");
+    expect(existsSync(dropin(home))).toBe(false);
+
+    const readOnly = dataTmp();
+    chmodSync(readOnly, 0o555);
+    if (process.getuid?.() !== 0) {
+      expect(runTmpdir(home, readOnly).stdout.trim()).toBe("restart=0");
+      expect(existsSync(dropin(home))).toBe(false);
+    }
+
+    mkdirSync(dropinDir(home), { recursive: true });
+    writeFileSync(dropin(home), "[Service]\nEnvironment=TMPDIR=/data/tmp\n");
+    const removed = runTmpdir(home, missing);
+    expect(removed.stdout.trim()).toBe("restart=1");
+    expect(existsSync(dropin(home))).toBe(false);
+  });
+
+  test("keeps a TMPDIR that the unit or another drop-in sets", () => {
+    const data = dataTmp();
+    for (const [file, line] of [
+      ["t3code.service.d/scratch.conf", "Environment=TMPDIR=/scratch"],
+      ["t3code.service.d/env.conf", 'Environment="FOO=1" "TMPDIR=/scratch"'],
+      ["t3code.service", "Environment=T3CODE_HOME=/x TMPDIR=/scratch"],
+    ] as const) {
+      const home = fakeHome();
+      const units = join(home, ".config", "systemd", "user");
+      mkdirSync(dropinDir(home), { recursive: true });
+      writeFileSync(join(units, file), `[Service]\n${line}\n`);
+      writeFileSync(dropin(home), `[Service]\nEnvironment=TMPDIR=${data}\n`);
+      const r = runTmpdir(home, data);
+      expect(r.exitCode).toBe(0);
+      expect(r.stdout.trim(), file).toBe("restart=1");
+      expect(existsSync(dropin(home)), file).toBe(false);
+    }
+
+    // Look-alikes are not a TMPDIR of the unit's own
+    const home = fakeHome();
+    mkdirSync(dropinDir(home), { recursive: true });
+    writeFileSync(join(dropinDir(home), "other.conf"), "[Service]\nEnvironment=MYTMPDIR=/x\n# Environment=TMPDIR=/y\nEnvironmentFile=-%h/TMPDIR=z\n");
+    expect(runTmpdir(home, data).stdout.trim()).toBe("restart=1");
+    expect(readFileSync(dropin(home), "utf8")).toBe(`[Service]\nEnvironment=TMPDIR=${data}\n`);
+  });
+
+  test("supervisor mode writes no drop-in; its T3 child gets the data-disk TMPDIR unless its environment has one", () => {
+    const data = dataTmp();
+    expect(runTmpdir(fakeHome(), data, "1").stdout.trim()).toBe("restart=0");
+
+    const childTmpdir = (env: Record<string, string>, dataDir: string) => {
+      const home = fakeHome();
+      expect(runTmpdir(home, dataDir, "1").stdout.trim()).toBe("restart=0");
+      expect(existsSync(dropin(home))).toBe(false);
+      const t3 = join(home, ".local", "bin", "t3");
+      writeFileSync(t3, ["#!/bin/sh", 'if [ "$1" = "serve" ]; then', '  printf "%s" "${TMPDIR:-<unset>}" >"$HOME/child.tmpdir"', "  exec sleep 30", "fi", "exit 0", ""].join("\n"));
+      chmodSync(t3, 0o755);
+      const body = `supervisor_mode=1
+${supervisorHelpers}
+trap 'sup_stop t3 2>/dev/null || true' EXIT
+t3_service_install
+sup_start t3
+for _ in $(seq 1 50); do [ -s "$HOME/child.tmpdir" ] && break; sleep 0.1; done
+sup_stop t3
+cat "$HOME/child.tmpdir" 2>/dev/null || true
+`;
+      const r = run(home, body, { T3_BASH_ENV: "", T3_SENTINEL_DATA_TMP_DIR: dataDir, ...env });
+      expect(r.exitCode).toBe(0);
+      return r.stdout.trim();
+    };
+    expect(childTmpdir({ TMPDIR: "" }, data)).toBe(data);
+    expect(childTmpdir({ TMPDIR: "/custom/tmp" }, data)).toBe("/custom/tmp");
+    expect(childTmpdir({ TMPDIR: "" }, join(data, "missing"))).toBe("<unset>");
+  });
+});
+
 describe("provision-base.sh Devin browser opener", () => {
   const openerStep = SCRIPT.slice(SCRIPT.indexOf("# Devin's ACP sign-in opens its browser URL"), SCRIPT.indexOf("\nt3_service_reload", SCRIPT.indexOf("# Devin's ACP sign-in opens its browser URL")));
 

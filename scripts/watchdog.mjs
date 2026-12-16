@@ -63,6 +63,11 @@ const AUTO_KILL_RUNAWAY_KEYS = ["saturatedIoSomeAvg300", "saturatedMemAvailPct",
 const NON_PROVIDER_AGENT_COMMS = new Set(["t3", "t3-server", "t3-code", "bash", "zsh", "sh", "systemd", "sshd", "dbus-daemon", "klav-forward", "supervisord"]);
 const AGENT_RUNTIME_TOKENS = new Set(["node", "node-mainthread", "mainthread", "bun", "bun-mainthread", "deno", "python", "python3"]);
 const RUNTIME_FLAGS_WITH_VALUE = new Set(["--require", "-r", "--import", "--loader", "--experimental-loader", "--inspect-port", "--cpu-prof-name", "--diagnostic-dir"]);
+// T3 gives its agent slice MemoryHigh = max(RAM - 6 GiB, RAM / 2) under MemoryMax = max(RAM - 4 GiB, RAM * 0.75)
+// whenever there is swap. Once swap is full the slice sits just above memory.high and below memory.max: the
+// kernel throttles every agent in it (the agent CLI itself too) for hours and never OOM-kills anything.
+const T3_AGENTS_SLICE = "app-t3code-agents.slice";
+const AGENTS_MEMORY_HIGH_CHECK_MS = 60_000;
 
 function validAutoKillRunawayValue(key, value) {
   switch (key) {
@@ -241,6 +246,16 @@ let eventCursor = null;
 let orphanCommandScanState = null;
 let runawayKillState = null;
 let runawayKillInFlight = false;
+const agentsMemoryHigh = createAgentsMemoryHighState();
+const AGENTS_SLICE_DIR = (() => {
+  let selfCgroup = "";
+  try {
+    selfCgroup = readFileSync("/proc/self/cgroup", "utf8");
+  } catch {
+    // no cgroup v2 info; fall back to the uid
+  }
+  return agentsSliceCgroupDir(selfCgroup, process.getuid?.());
+})();
 
 const CPU_COUNT = availableParallelism();
 let cpuPrev = readCpu();
@@ -300,6 +315,67 @@ function readMemoryPressure() {
     return parsePressure(readFileSync("/proc/pressure/memory", "utf8"));
   } catch {
     return null;
+  }
+}
+
+// The agent slice's cgroup directory in the user manager's tree, from this process's own cgroup
+// (`0::/user.slice/user-1000.slice/user@1000.service/app.slice/t3-sentinel-watchdog.service`), else from the uid.
+function agentsSliceCgroupDir(selfCgroup, uid) {
+  const line = String(selfCgroup ?? "").split("\n").find((l) => l.startsWith("0::/"));
+  const manager = line ? /^0::((?:\/[^/]+)*?\/user@\d+\.service)(?:\/|$)/.exec(line)?.[1] : undefined;
+  const root = manager ?? (Number.isInteger(uid) && uid >= 0 ? `/user.slice/user-${uid}.slice/user@${uid}.service` : null);
+  return root ? `/sys/fs/cgroup${root}/app.slice/app-t3code.slice/${T3_AGENTS_SLICE}` : null;
+}
+
+// What to do with the agent slice's memory.high. It is lifted only under a finite memory.max: that wall
+// (never touched) is what keeps `t3 serve` and sshd alive, OOM-killing inside the slice instead.
+function agentsMemoryHighAction(high, max) {
+  if (high === null || max === null) return "missing";
+  const h = high.trim();
+  const m = max.trim();
+  if (h === "max") return "clear";
+  if (!/^\d+$/.test(m) || Number(m) <= 0) return "no-memory-max";
+  if (!/^\d+$/.test(h)) return "unknown";
+  return "lift";
+}
+
+function createAgentsMemoryHighState() {
+  return { checkedAt: 0, inFlight: false, lifts: 0 };
+}
+
+// Lifts the agent slice's MemoryHigh (runtime only, MemoryMax kept). Checked on start and at most once per
+// AGENTS_MEMORY_HIGH_CHECK_MS: two small cgroup reads, so T3 applying it again (a restart, a memory change)
+// is undone within a minute. Hosts without systemd or the slice do nothing and log nothing.
+async function liftAgentsMemoryHigh(state, nowMs, deps) {
+  if (state.inFlight || (state.checkedAt > 0 && nowMs - state.checkedAt < AGENTS_MEMORY_HIGH_CHECK_MS)) return "skipped";
+  state.checkedAt = nowMs;
+  if (!deps.dir) return "missing";
+  state.inFlight = true;
+  try {
+    const read = async (name) => {
+      try {
+        return await deps.readText(`${deps.dir}/${name}`);
+      } catch {
+        return null;
+      }
+    };
+    const high = await read("memory.high");
+    const max = await read("memory.max");
+    const action = agentsMemoryHighAction(high, max);
+    if (action !== "lift") return action;
+    try {
+      await deps.run("systemctl", ["--user", "set-property", "--runtime", T3_AGENTS_SLICE, "MemoryHigh=infinity"]);
+    } catch (err) {
+      deps.logThrottled("agents-memory-high", `could not lift ${T3_AGENTS_SLICE} MemoryHigh:`, err?.message ?? String(err));
+      return "failed";
+    }
+    state.lifts++;
+    const line = `lifted ${T3_AGENTS_SLICE} MemoryHigh=${high.trim()} (MemoryMax=${max.trim()} kept)`;
+    if (state.lifts === 1) deps.log(line);
+    else deps.logThrottled("agents-memory-high-again", `${line}; T3 had applied it again`);
+    return "lifted";
+  } finally {
+    state.inFlight = false;
   }
 }
 
@@ -401,6 +477,19 @@ function evaluateOverload(auto, input) {
       },
     },
   };
+}
+
+function maybeLiftAgentsMemoryHigh(now) {
+  void liftAgentsMemoryHigh(agentsMemoryHigh, now, {
+    dir: AGENTS_SLICE_DIR,
+    readText: (path) => readFile(path, "utf8"),
+    run: (cmd, args) =>
+      new Promise((resolve, reject) => {
+        execFile(cmd, args, { timeout: 15_000 }, (err, _stdout, stderr) => (err ? reject(new Error(String(stderr || err.message).trim())) : resolve()));
+      }),
+    log,
+    logThrottled,
+  }).catch((err) => logThrottled("agents-memory-high", "agents slice MemoryHigh check failed:", err?.message ?? String(err)));
 }
 
 async function checkOverload(now) {
@@ -1627,6 +1716,9 @@ async function tick() {
     runawayKillState = createRunawayKillState();
   }
   lastTickAt = now;
+
+  // Never awaited: it must not hold the tick, and it is rate-limited to one check per minute.
+  maybeLiftAgentsMemoryHigh(now);
 
   // Check before touching T3's SQLite: memory/CPU pressure can make even local DB reads stall.
   await checkOverload(now);
