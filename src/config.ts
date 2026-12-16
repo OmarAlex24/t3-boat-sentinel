@@ -340,6 +340,10 @@ export function resolveProjectBashEnv(project: Pick<ProjectConfig, "bashEnv" | "
 export interface ProjectConfig {
   snapshot: string;
   size?: string;
+  /** Hub-owned project kind: `scratch` is T3's "No project", `local` a Hub-created folder without a remote. */
+  kind?: "scratch" | "local";
+  /** Display title for Hub-created local/scratch projects (config-file projects use their key). */
+  title?: string;
   /** Named Boat environment used only when creating brand-new chat VMs (not bakes or resumed VMs); it must already exist in Boat. */
   boatEnvironment?: string;
   /** Absolute path inside the VM sourced by every non-interactive bash through `BASH_ENV`; the file may be supplied later by the Boat environment. */

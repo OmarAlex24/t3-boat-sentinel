@@ -1760,6 +1760,12 @@ export class LifecycleManager {
       }
     };
 
+    // Hub-created scratch/local projects have no remote: their VMs still need the workspace folder
+    // before T3 `project.create` runs, and must never take the Git clone fallback.
+    if (project && (project.kind === "scratch" || project.kind === "local")) {
+      await this.boat.execOk(sandboxId, `mkdir -p ${shellQuote(project.workdir)}`, 15);
+    }
+
     // Self-heal if a project snapshot somehow missed `project.workdir` (prevents T3 project.create HTTP 500), or
     // kept the folder without its `.git` (a snapshot that lost the bake's early writes, its Bun cache truncated too)
     const lostCheckout = repoSync?.status === "skipped" && repoSync.reason === "not-a-repository" && !!project?.repo;
@@ -1821,7 +1827,7 @@ export class LifecycleManager {
     if (bootProviders.length > 0) envVars.push(`T3_INSTALL_PROVIDERS=${shellQuote(bootProviders.join(","))}`);
     if (project && project.registerProject !== false) {
       envVars.push(`PROJECT_WORKDIR=${shellQuote(project.workdir)}`);
-      envVars.push(`PROJECT_TITLE=${shellQuote(projectName)}`);
+      envVars.push(`PROJECT_TITLE=${shellQuote(project.title ?? projectName)}`);
     }
     const bashEnv = resolveProjectBashEnv(project);
     if (bashEnv) {
@@ -2337,7 +2343,7 @@ async function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined
   }
 }
 
-function shellQuote(s: string): string {
+export function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
