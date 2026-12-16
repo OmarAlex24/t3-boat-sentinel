@@ -488,10 +488,10 @@ provider:
   # portAccess: private          # default; use public only when the network should be unauthenticated
   # idleSuspendMinutes: 30       # 5-30, or 0 for always-on where the plan permits
 boat:
-  defaultSize: default         # default/medium/large -> 4 vCPU / 8 GiB; larger Boat sizes map upward
+  defaultSize: default         # default/medium -> 4 vCPU / 8 GiB, large -> 8 / 16, xlarge -> 16 / 32 (Boat's sizes)
 ```
 
-InstaBox sizes are explicit `{ vcpus, memMiB }` machine specs; `provider.sizeMap` can add aliases or override the built-in mappings. Snapshot restores that are size-locked automatically use the source machine size because InstaBox requires it. Set `INSTABOX_API_KEY` in Sentinel's environment (or `provider.apiKey`) before starting the daemon.
+InstaBox sizes are explicit `{ vcpus, memMiB }` machine specs; `provider.sizeMap` can add aliases or override the built-in mappings. Boat's size names keep Boat's specs (`default` 4 vCPU / 8 GiB, `large` 8 / 16, `xlarge` 16 / 32). InstaBox creates a size-locked snapshot restore at its source machine's spec; when that differs from the requested size, Sentinel stops the new machine once and starts it at the requested spec before first use (a spec the plan refuses keeps the snapshot's spec). Project bakes run at the project's size, so their snapshots, and the chats restored from them, already have it. Set `INSTABOX_API_KEY` in Sentinel's environment (or `provider.apiKey`) before starting the daemon.
 
 ---
 

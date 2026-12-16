@@ -104,8 +104,9 @@ hub:
 #
 # Or run Hub chats on InstaBox (instabox.sh) machines. Supports snapshots and memory-preserving
 # suspend/resume; private preview ports are token-gated by InstaBox and proxied by Sentinel.
-# InstaBox sizes are explicit vCPU/memory specs. Snapshot restores that are size-locked ignore the
-# configured size automatically (InstaBox requires the source machine size there).
+# InstaBox sizes are explicit vCPU/memory specs; Boat's size names keep Boat's specs (default 4 vCPU /
+# 8 GiB, large 8 / 16, xlarge 16 / 32). A size-locked snapshot restore comes up at its source machine's
+# spec, and Sentinel restarts it once at the configured size before first use.
 # provider:
 #   type: instabox
 #   apiKey: ${INSTABOX_API_KEY}  # optional; falls back to the INSTABOX_API_KEY environment variable
