@@ -26,10 +26,28 @@ interface ProviderEntry {
   instanceId?: unknown;
   enabled?: unknown;
   installed?: unknown;
+  version?: unknown;
   status?: unknown;
   auth?: { status?: unknown; action?: unknown } | null;
   models?: unknown;
   supportedRuntimeModes?: unknown;
+}
+
+/** Fields that describe the provider CLI a VM runs; they change together with its `version`. */
+const PROVIDER_VERSION_FIELDS = ["version", "versionAdvisory", "compatibilityAdvisory"] as const;
+
+/** A provider CLI's `x.y.z[-pre]` version from the forms CLIs print (`0.178.0`, `v2.1.348`, `codex-cli 0.178.0`). */
+export function providerCliVersion(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const match = /(?:^|\s)v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?(?=$|[\s(,;])/.exec(value.trim());
+  return match ? match[1] : null;
+}
+
+/** Orders provider CLI versions like semver; 0 unless both parse, so an unknown version never wins. */
+export function compareProviderVersions(a: unknown, b: unknown): number {
+  const av = providerCliVersion(a);
+  const bv = providerCliVersion(b);
+  return av && bv ? compareT3Versions(av, bv) : 0;
 }
 
 function entryOf(raw: unknown): (ProviderEntry & { instanceId: string }) | null {
@@ -139,6 +157,61 @@ export function mergeProviderCatalogMetadata(
   return changed ? merged : liveProviders;
 }
 
+function hasStockModels(entry: Record<string, unknown>): boolean {
+  return Array.isArray(entry.models) && entry.models.some((model) => !isCustomModel(model));
+}
+
+function copyVersionFields(target: Record<string, unknown>, source: Record<string, unknown>): void {
+  for (const key of PROVIDER_VERSION_FIELDS) {
+    if (Object.hasOwn(source, key)) target[key] = source[key];
+    else delete target[key];
+  }
+}
+
+/**
+ * Keeps each provider's CLI version from moving backwards. VMs (and bakes) on the same T3 can run
+ * different CLIs: an older one reports an older `version`, a stale `versionAdvisory` and fewer models.
+ *
+ * An entry of `providers` whose `version` is strictly older than the newest version `references`
+ * hold for its instance takes that reference's version fields (`version`, `versionAdvisory`,
+ * `compatibilityAdvisory`) and, when a reference at that version lists stock models, its catalog
+ * metadata (`models`, keeping the entry's custom ones, `displayName`, `supportedRuntimeModes`).
+ * Runtime state (`auth`, `status`, `enabled`, `message`, `usageLimits`, ...) stays as reported, so a
+ * sign-out, a disable or an uninstall still wins, and references never add instances. Versions that
+ * do not parse never compare; earlier references win ties. Returns the same array when unchanged.
+ */
+export function keepNewestProviderVersions(providers: unknown[], references: Iterable<unknown>): unknown[] {
+  const newest = new Map<string, { version: Record<string, unknown>; catalog: Record<string, unknown> | null }>();
+  for (const raw of references) {
+    const ref = entryOf(raw);
+    if (!ref || providerCliVersion(ref.version) === null) continue;
+    const entry = raw as Record<string, unknown>;
+    const current = newest.get(ref.instanceId);
+    const order = current ? compareProviderVersions(ref.version, current.version.version) : 1;
+    if (order > 0) newest.set(ref.instanceId, { version: entry, catalog: hasStockModels(entry) ? entry : null });
+    else if (order === 0 && current && !current.catalog && hasStockModels(entry)) current.catalog = entry;
+  }
+
+  let changed = false;
+  const merged = providers.map((raw) => {
+    const entry = entryOf(raw);
+    if (!entry || entry.installed === false) return raw;
+    const fresher = newest.get(entry.instanceId);
+    if (!fresher || compareProviderVersions(fresher.version.version, entry.version) <= 0) return raw;
+    const live = raw as Record<string, unknown>;
+    const next: Record<string, unknown> = { ...live };
+    copyVersionFields(next, fresher.version);
+    if (fresher.catalog) {
+      next.models = mergeCatalogModels(fresher.catalog.models as unknown[], live.models);
+      if (typeof fresher.catalog.displayName === "string") next.displayName = fresher.catalog.displayName;
+      if (Array.isArray(fresher.catalog.supportedRuntimeModes)) next.supportedRuntimeModes = fresher.catalog.supportedRuntimeModes;
+    }
+    changed = true;
+    return next;
+  });
+  return changed ? merged : providers;
+}
+
 /** A VM confirmed this provider works: signed in or ready, with models to pick. */
 export function isConfirmedProvider(p: ProviderEntry): boolean {
   return p.enabled !== false && p.installed !== false && modelCount(p) > 0 && (p.auth?.status === "authenticated" || p.status === "ready");
@@ -219,16 +292,62 @@ export class ProviderStatusBook {
       if (!voucher) return raw;
       changed = true;
       // An older VM's confirmation fills in auth/runtime state, but must not downgrade the model
-      // catalog a newer reporting VM already probed.
-      if (compareT3Versions(this.reportVersions.get(voucher.sandboxId) ?? null, reporterVersion) < 0 && modelCount(p) > 0) {
-        const mergedVoucher: Record<string, unknown> = { ...voucher.entry, models: p.models };
+      // catalog (older T3) or the CLI version (older provider CLI) the reporting VM already probed.
+      const olderT3 = compareT3Versions(this.reportVersions.get(voucher.sandboxId) ?? null, reporterVersion) < 0;
+      const olderCli = compareProviderVersions(voucher.entry.version, p.version) < 0;
+      if (!olderT3 && !olderCli) return voucher.entry;
+      const mergedVoucher: Record<string, unknown> = { ...voucher.entry };
+      if (olderCli) copyVersionFields(mergedVoucher, raw as Record<string, unknown>);
+      if (modelCount(p) > 0) {
+        mergedVoucher.models = p.models;
         if (Array.isArray(p.supportedRuntimeModes)) mergedVoucher.supportedRuntimeModes = p.supportedRuntimeModes;
         else delete mergedVoucher.supportedRuntimeModes;
-        return mergedVoucher;
       }
-      return voucher.entry;
+      return mergedVoucher;
     });
     return changed ? merged : providers;
+  }
+
+  /**
+   * The latest entries of the other live VMs on `reportVersion`'s T3 or a newer one (an older T3 may
+   * describe its catalog in an older shape), confirmed entries first.
+   */
+  peerEntries(reporter: string, isLive: (sandboxId: string) => boolean, reportVersion: string | null): Record<string, unknown>[] {
+    const confirmed: Record<string, unknown>[] = [];
+    const rest: Record<string, unknown>[] = [];
+    for (const [sandboxId, entries] of this.byVm) {
+      if (sandboxId === reporter || !isLive(sandboxId)) continue;
+      if (compareT3Versions(this.reportVersions.get(sandboxId) ?? null, reportVersion) < 0) continue;
+      for (const entry of entries.values()) (isConfirmedProvider(entry) ? confirmed : rest).push(entry);
+    }
+    return [...confirmed, ...rest];
+  }
+
+  /**
+   * How many provider CLIs each of `sandboxIds` last reported older than the newest version known for
+   * that instance, among these VMs and `known` (the Hub's list); only `instanceId` when given. An
+   * unreported or unparseable version is never stale, so a VM that has not reported yet is not behind.
+   */
+  staleProviderCounts(sandboxIds: string[], known: unknown[], instanceId?: string): Map<string, number> {
+    const newest = new Map<string, unknown>();
+    const consider = (raw: unknown) => {
+      const entry = entryOf(raw);
+      if (!entry || (instanceId !== undefined && entry.instanceId !== instanceId)) return;
+      if (providerCliVersion(entry.version) === null) return;
+      if (!newest.has(entry.instanceId) || compareProviderVersions(entry.version, newest.get(entry.instanceId)) > 0) {
+        newest.set(entry.instanceId, entry.version);
+      }
+    };
+    for (const raw of known) consider(raw);
+    for (const sandboxId of sandboxIds) for (const entry of this.byVm.get(sandboxId)?.values() ?? []) consider(entry);
+    const counts = new Map<string, number>();
+    for (const sandboxId of sandboxIds) {
+      const entries = this.byVm.get(sandboxId);
+      let stale = 0;
+      for (const [id, version] of newest) if (compareProviderVersions(entries?.get(id)?.version, version) < 0) stale++;
+      counts.set(sandboxId, stale);
+    }
+    return counts;
   }
 
   /** Newest T3 version that any currently live reporting VM has already reported, if known. */

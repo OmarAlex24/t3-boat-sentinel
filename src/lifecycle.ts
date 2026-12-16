@@ -25,7 +25,7 @@ import {
   type ResolvedAutoUpsizeConfig,
   type SentinelConfig,
 } from "./config.ts";
-import { mergeProviderCatalogMetadata, serverConfigT3Version } from "./hub-providers.ts";
+import { keepNewestProviderVersions, mergeProviderCatalogMetadata, serverConfigT3Version } from "./hub-providers.ts";
 import { applySettingsOverlay, isFullServerSettings } from "./hub-settings.ts";
 import { parseRunawayKilledDetail } from "./hub-vm-health.ts";
 import { KLAV_FORWARD_PORT, buildKlavGitProxyCleanupScript, releaseVmForwarder, type KlavClient } from "./klav.ts";
@@ -964,6 +964,16 @@ export class LifecycleManager {
         next.providers = serverConfig.providers;
       } else if (newerBakedCatalog && Array.isArray(existing.providers) && Array.isArray(serverConfig.providers)) {
         next.providers = mergeProviderCatalogMetadata(existing.providers, serverConfig.providers, { appendMissing: true });
+      }
+      // A bake on the same T3 can still update provider CLIs: a strictly newer CLI version brings its
+      // version, advisory and (when the probe listed any) stock models, never live auth/status/usage.
+      if (
+        Array.isArray(next.providers) &&
+        Array.isArray(serverConfig.providers) &&
+        next.providers !== serverConfig.providers &&
+        compareT3Versions(bakedVersion, existingVersion) >= 0
+      ) {
+        next.providers = keepNewestProviderVersions(next.providers, serverConfig.providers);
       }
       if (newerBakedCatalog) stampBakedVersion(next);
       // Only a complete ServerSettings object is seedable. Partial bake output (notably `{}`)

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { ResumeRejectedError, type BoatExecResult, type BoatSandbox, type ResumeResult } from "./boat.ts";
 import { loadConfig, resolveAutoUpsizeConfig, type ResolvedAutoKillRunawayConfig, type SentinelConfig } from "./config.ts";
 import { createSentinelServer, type SentinelServerHandle } from "./index.ts";
+import { InstaBoxProvider } from "./providers/instabox.ts";
 import { StateStore, type HubSandboxRecord } from "./state.ts";
 import type { SandboxProvider } from "./providers/types.ts";
 import { evaluateWatchdogOverload } from "./watchdog-overload.ts";
@@ -1112,7 +1113,7 @@ describe("an upsize never leaves the VM paused", () => {
     const asked: string[] = [];
     provider.canResize = async (_id, size) => {
       asked.push(size);
-      return { ok: false, reason: "size-locked snapshot" };
+      return { ok: false, reason: "size not offered" };
     };
     const pauses: unknown[] = [];
     const pause = provider.pause!.bind(provider);
@@ -1123,7 +1124,7 @@ describe("an upsize never leaves the VM paused", () => {
 
     const result = await handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
     expect(result).toMatchObject({ ok: false, skipped: "unsupported-resize" });
-    expect(String((result as { error?: string }).error)).toContain("size-locked snapshot");
+    expect(String((result as { error?: string }).error)).toContain("size not offered");
     expect(pauses).toEqual([]);
     expect(boat.stopped).toEqual([]);
     expect(boat.resumed).toEqual([]);
@@ -1207,6 +1208,101 @@ describe("an upsize never leaves the VM paused", () => {
     const result = await handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
     expect(result.ok).toBe(true);
     expect(pauses).toEqual([undefined, { discardMemory: true }]);
+  });
+});
+
+/**
+ * InstaBox's API for one VM restored from a size-locked base snapshot (4 vCPU / 8 GiB), answering as
+ * the live API does: the lock only fixed the create spec, so a stopped machine starts at any spec.
+ */
+function sizeLockedInstaBox(opts: { rejectStartSpec?: boolean } = {}) {
+  const machine = {
+    id: "m_locked",
+    name: "t3-locked",
+    state: "running",
+    spec: { vcpus: 4, memMiB: 8192 },
+    runtime: { ready: true },
+    metadata: { "t3-sentinel-size": "large", "t3-sentinel-size-locked": "1" },
+    snapshot: { id: "sn_locked" },
+  };
+  const posts: Array<{ action: string; body: Record<string, unknown> }> = [];
+  let ops = 0;
+  const json = (status: number, data: unknown) =>
+    new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
+  const fetch = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
+    const path = new URL(String(input)).pathname.replace(/^\/v1/, "");
+    const body = typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+    if (path === `/machines/${machine.id}` && (init.method ?? "GET") === "GET") return json(200, machine);
+    if (path === "/snapshots/sn_locked") {
+      return json(200, { id: "sn_locked", name: "base-t3", status: "ready", sizeLocked: true, defaultSpec: { vcpus: 4, memMiB: 8192 } });
+    }
+    const action = new RegExp(`^/machines/${machine.id}/(stop|start|suspend|resume)$`).exec(path)?.[1];
+    if (action && init.method === "POST") {
+      posts.push({ action, body });
+      if (action === "start" && opts.rejectStartSpec && body.vcpus !== undefined) {
+        return json(400, { error: { code: "spec_not_allowed", message: "requested size is not available on this plan", retryable: false } });
+      }
+      if (action === "stop") machine.state = "stopped";
+      if (action === "suspend") machine.state = "suspended";
+      if (action === "start" || action === "resume") machine.state = "running";
+      if (action === "start" && typeof body.vcpus === "number") machine.spec = { vcpus: body.vcpus, memMiB: Number(body.memMiB) };
+      return json(202, { id: `op_${++ops}`, machineId: machine.id, type: action, state: "succeeded", error: null });
+    }
+    return json(404, { error: { code: "not_found", message: `no route ${path}` } });
+  };
+  const provider = new InstaBoxProvider({ apiKey: "ibk_test", fetch, sleep: async () => {}, pollIntervalMs: 1 });
+  return { provider, machine, posts };
+}
+
+describe("upsizing an InstaBox VM restored from a size-locked snapshot", () => {
+  /** Routes the Hub's resize decisions through InstaBox; the Hub's own VM bookkeeping stays on `MiniBoatClient`. */
+  function driveThroughInstaBox(handle: SentinelServerHandle, instabox: ReturnType<typeof sizeLockedInstaBox>): void {
+    const provider = (handle.hub as unknown as { boat: SandboxProvider }).boat;
+    const pause = provider.pause!.bind(provider);
+    const resume = provider.resume!.bind(provider);
+    provider.canResize = (_id, size) => instabox.provider.canResize(instabox.machine.id, size);
+    provider.pause = async (id, opts) => {
+      await instabox.provider.pause(instabox.machine.id, opts);
+      return pause(id, opts);
+    };
+    provider.resume = async (id, size) => {
+      const res = await instabox.provider.resume(instabox.machine.id, size);
+      return res === "resumed" ? resume(id, size) : res;
+    };
+  }
+
+  test("the provider allows it, the stop discards memory, and the start sends the new spec", async () => {
+    const { handle, boat } = await setupHub();
+    const instabox = sizeLockedInstaBox();
+    driveThroughInstaBox(handle, instabox);
+
+    const result = await handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
+    expect(result).toMatchObject({ ok: true, previousSize: "large", targetSize: "xlarge" });
+    expect(instabox.posts).toEqual([
+      { action: "stop", body: {} },
+      { action: "start", body: { vcpus: 8, memMiB: 16384 } },
+    ]);
+    expect(instabox.machine).toMatchObject({ state: "running", spec: { vcpus: 8, memMiB: 16384 } });
+    expect(boat.resumed).toEqual([{ id: "sb-1", size: "xlarge" }]);
+    expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ size: "xlarge", upsizedFrom: "large", phase: "running" });
+  });
+
+  test("a size the plan refuses boots the VM at its current spec and rolls the upsize back", async () => {
+    const { handle, boat } = await setupHub();
+    const instabox = sizeLockedInstaBox({ rejectStartSpec: true });
+    driveThroughInstaBox(handle, instabox);
+
+    await expect(handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" })).rejects.toThrow(/spec_not_allowed/);
+    expect(instabox.posts).toEqual([
+      { action: "stop", body: {} },
+      { action: "start", body: { vcpus: 8, memMiB: 16384 } },
+      { action: "start", body: {} },
+    ]);
+    expect(instabox.machine).toMatchObject({ state: "running", spec: { vcpus: 4, memMiB: 8192 } });
+    expect(boat.resumed).toEqual([{ id: "sb-1", size: "large" }]);
+    const record = handle.state.getHubSandbox("sb-1")!;
+    expect(record).toMatchObject({ size: "large", phase: "running" });
+    expect(record.upsizedAt ?? null).toBeNull();
   });
 });
 
