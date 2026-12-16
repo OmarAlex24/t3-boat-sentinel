@@ -99,12 +99,14 @@ export function buildMovePreflightScript(sourceRoot: string, targetRoot: string,
   return [
     "export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never",
     `top=$(git -C ${src} rev-parse --show-toplevel 2>/dev/null) || { echo ${MOVE_MARKER}source-not-git; exit 0; }`,
-    `[ "$top" = ${src} ] || { echo ${MOVE_MARKER}source-not-root; exit 0; }`,
+    `src_real=$(cd ${src} 2>/dev/null && pwd -P) || { echo ${MOVE_MARKER}source-not-root; exit 0; }`,
+    `[ "$top" = "$src_real" ] || { echo ${MOVE_MARKER}source-not-root; exit 0; }`,
     repo
       ? `if [ ! -e ${dst} ]; then mkdir -p "$(dirname ${dst})" && git clone -q ${shellQuote(repo)} ${dst} >/dev/null 2>&1 || { echo ${MOVE_MARKER}clone-failed; exit 0; }; fi`
       : `[ -e ${dst} ] || { echo ${MOVE_MARKER}target-missing; exit 0; }`,
     `top=$(git -C ${dst} rev-parse --show-toplevel 2>/dev/null) || { echo ${MOVE_MARKER}target-not-git; exit 0; }`,
-    `[ "$top" = ${dst} ] || { echo ${MOVE_MARKER}target-not-root; exit 0; }`,
+    `dst_real=$(cd ${dst} 2>/dev/null && pwd -P) || { echo ${MOVE_MARKER}target-not-root; exit 0; }`,
+    `[ "$top" = "$dst_real" ] || { echo ${MOVE_MARKER}target-not-root; exit 0; }`,
     `echo ${MOVE_MARKER}ok`,
   ].join("\n");
 }
