@@ -15,7 +15,7 @@ import {
 } from "./auth.ts";
 import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, effectiveSecretsMode, secretsModeStatus, type ProjectConfig, type SentinelConfig } from "./config.ts";
 import { requestOrigin } from "./hub-mcp-oauth.ts";
-import { isChildThreadRow, parkBlocker, vmCloseBlocker } from "./hub-park-guard.ts";
+import { isChildThreadRow, parkBlocker, vmCloseBlocker, type ParkBlocker } from "./hub-park-guard.ts";
 import { withStoppedRunProjection } from "./hub-placeholder.ts";
 import { compareSearchMatches, dedupeSearchMatches, normalizeSearchQuery, type SavedThreadSearch } from "./hub-search.ts";
 import { repositoryIdentityFor } from "./repository-identity.ts";
@@ -108,6 +108,24 @@ export interface HubParkRequest {
   stoppedThreadId?: string;
 }
 
+/** What the Hub did with a `thread.settle` / `thread.archive` for a chat whose VM sleeps (see `recordSleepingThreadCommand`). */
+export type HubAsleepRecordResult =
+  /** The VM is not asleep (running, waking or being deleted): only the VM can apply the command. */
+  | { status: "not-asleep" }
+  /** Asleep, but T3 could refuse the command (a live run, a pending request...): nothing was recorded. */
+  | { status: "refused"; sandboxId: string; reason: string }
+  /** Applied to the Hub's row and queued for the VM's next wake; `repeated`: that archive was already queued. */
+  | { status: "recorded"; sandboxId: string; sequence: number; repeated: boolean };
+
+/** What the close policy does now with a sleeping VM one of whose chats was closed (see `sleepingClosePolicy`). */
+export type HubSleepingClosePolicy =
+  /** Not asleep any more (waking or being deleted): nothing to close. */
+  | { action: "unavailable" }
+  /** A chat on it is still open or running. */
+  | { action: "keep"; blocker: ParkBlocker }
+  /** Park it (its other chats are settled and kept), keep it stopped (`archiveAction: stop`), or delete it. */
+  | { action: "park" | "stop" | "delete" };
+
 /** The MCP client that made a request (its paired credential + mode limits), for enforcement and logs. */
 export interface HubMcpCaller {
   clientId: string;
@@ -179,6 +197,14 @@ export interface HubMcpBridge {
    * Refused while a chat on it is live or an open top-level chat is not settled.
    */
   parkSandbox: (sandboxId: string, request: HubParkRequest) => Promise<boolean>;
+  /**
+   * Records `thread.settle` or `thread.archive` for a chat whose VM sleeps (idle or parked) without
+   * waking it, exactly as the T3 app's own command is: applied to the Hub's row, pushed to every
+   * client and queued for the VM's next wake. A VM still going to sleep is waited for first.
+   */
+  recordSleepingThreadCommand: (threadId: string, command: Record<string, unknown>) => Promise<HubAsleepRecordResult>;
+  /** What the close policy (`boat.deleteWhen` / `settleAction` / `archiveAction`) does now with a sleeping VM. */
+  sleepingClosePolicy: (sandboxId: string) => HubSleepingClosePolicy;
   /** The thread rows a running VM lists now (delegated children included), or null when it cannot be read. */
   readVmThreads: (sandboxId: string) => Promise<Array<Record<string, unknown>> | null>;
   projectKeyFromHubId: (hubProjectId: string) => string | null;
@@ -4115,18 +4141,27 @@ export class HubMcpHandler {
         throw new HubMcpToolError("invalid_request", `Unsupported organize action "${action}".`);
     }
 
+    if (isDestructiveCleanup) {
+      // A chat whose VM sleeps (or is going to sleep) is closed as the T3 app closes it: recorded without a wake
+      const asleep = await this.bridge.recordSleepingThreadCommand(threadId, command);
+      if (asleep.status !== "not-asleep") return this.organizeSleepingThread(asleep, sb, threadId, action, caller, log);
+    }
+    const phase = (this.bridge.getSandboxForThread(threadId) ?? sb).phase;
+    if (phase !== "running") {
+      const retry = phase === "sleeping" && !isDestructiveCleanup ? "Wake it (send it a message) and try again." : "Try again once it is running.";
+      throw new HubMcpToolError("sandbox_not_running", `This chat's VM is ${phase}, so the ${action} was not applied. ${retry}`);
+    }
+
     let listedBefore: Array<Record<string, unknown>> | null = null;
-    if (isDestructiveCleanup && sb.phase === "running") listedBefore = await this.bridge.readVmThreads(sb.sandboxId);
+    if (isDestructiveCleanup) listedBefore = await this.bridge.readVmThreads(sb.sandboxId);
 
     let refused: string | null = null;
-    if (sb.phase === "running") {
-      const exit = await this.bridge.callVmUnary(sb.sandboxId, "orchestration.dispatchCommand", command, 10_000);
-      if (exit._tag === "Failure") {
-        if (!isDestructiveCleanup) {
-          throw new HubMcpToolError("orchestration_error", `Organize failed: ${formatRpcFailure(exit.cause)}`);
-        }
-        refused = formatRpcFailure(exit.cause);
+    const exit = await this.bridge.callVmUnary(sb.sandboxId, "orchestration.dispatchCommand", command, 10_000);
+    if (exit._tag === "Failure") {
+      if (!isDestructiveCleanup) {
+        throw new HubMcpToolError("orchestration_error", `Organize failed: ${formatRpcFailure(exit.cause)}`);
       }
+      refused = formatRpcFailure(exit.cause);
     }
 
     let sandboxDestroyed = false;
@@ -4144,19 +4179,10 @@ export class HubMcpHandler {
     }
     if (isDestructiveCleanup) {
       const trigger = `MCP t3_thread_organize ${action} of ${threadId} by ${JSON.stringify(caller.label)}`;
-      const keep =
-        sb.phase !== "running"
-          ? "its VM is not running, so the command was not applied"
-          : await this.vmCloseRefusal(sb.sandboxId, threadId, listedBefore, refused);
+      const keep = await this.vmCloseRefusal(sb.sandboxId, threadId, listedBefore, refused);
       if (keep !== null) {
         console.log(`[hub] not ${this.config.boat.archiveAction === "stop" ? "stopping" : "destroying"} ${sb.sandboxId}: ${keep} — trigger: ${trigger}`);
         log.outcome = refused !== null ? `the VM refused the ${action} (${refused}); VM kept` : `VM kept: ${keep}`;
-        if (sb.phase !== "running") {
-          throw new HubMcpToolError(
-            "sandbox_not_running",
-            `This chat's VM is ${sb.phase}, so the ${action} was not applied and the VM was kept. Close the chat from the T3 app, or wake it (send it a message) and try again.`,
-          );
-        }
       } else if (this.config.boat.archiveAction === "stop") {
         console.log(`[hub] stopping ${sb.sandboxId} (${sb.project}): no open or running chat left — trigger: ${trigger}`);
         await this.bridge.sleepSandbox(sb.sandboxId, "Paused via MCP");
@@ -4170,6 +4196,71 @@ export class HubMcpHandler {
     }
 
     return { sequence: this.nextSequence(), ok: true, threadId, action, sandboxDestroyed };
+  }
+
+  /**
+   * Settle or archive of a chat whose VM sleeps (idle or parked): recorded by the Hub without a wake
+   * (`recordSleepingThreadCommand`), then the close policy runs at once: a settle parks the VM when it
+   * parks settled chats; otherwise, once no chat on it is open or running, it stays stopped
+   * (`archiveAction: stop`) or is deleted now, as a running VM's MCP archive is. A chat T3 might refuse
+   * to close (a live run, a pending request...) fails and leaves the chat and its VM as they are.
+   */
+  private async organizeSleepingThread(
+    recorded: Exclude<HubAsleepRecordResult, { status: "not-asleep" }>,
+    sb: HubSandboxRecord,
+    threadId: string,
+    action: string,
+    caller: HubMcpCaller,
+    log: { sandboxId: string; outcome: string },
+  ): Promise<Record<string, unknown>> {
+    const sandboxId = recorded.sandboxId;
+    if (recorded.status === "refused") {
+      throw new HubMcpToolError(
+        "sandbox_not_running",
+        `This chat's VM is asleep and the ${action} needs it: ${recorded.reason}. Nothing was changed and the VM was kept; wake it (send it a message) and try again.`,
+      );
+    }
+    this.notifyThreadChanged(threadId);
+    const result = { sequence: recorded.sequence, ok: true, threadId, action };
+    const trigger = `MCP t3_thread_organize ${action} of ${threadId} by ${JSON.stringify(caller.label)}`;
+    const parksOnSettle = this.config.boat.settleAction === "park" && this.config.boat.deleteWhen === "archived-or-settled";
+    if (action === "settle" && parksOnSettle) {
+      const sandboxParked = await this.bridge.parkSandbox(sandboxId, { trigger, settledThreadId: threadId });
+      log.outcome = sandboxParked ? "settled while asleep; VM parked" : "settled while asleep; VM not parked";
+      return { ...result, sandboxDestroyed: false, sandboxParked };
+    }
+
+    const policy = this.bridge.sleepingClosePolicy(sandboxId);
+    const verb = this.config.boat.archiveAction === "stop" ? "stopping" : "destroying";
+    switch (policy.action) {
+      case "unavailable":
+        // It woke meanwhile: it gets the queued command first, and its watchdog closes it once done
+        console.log(`[hub] not ${verb} ${sandboxId}: it is no longer asleep — trigger: ${trigger}`);
+        log.outcome = `${action} recorded while asleep; VM kept: no longer asleep`;
+        break;
+      case "keep": {
+        const keep = `chat ${policy.blocker.threadId} is ${policy.blocker.reason}`;
+        console.log(`[hub] not ${verb} ${sandboxId}: ${keep} — trigger: ${trigger}`);
+        log.outcome = `${action} recorded while asleep; VM kept: ${keep}`;
+        break;
+      }
+      case "park": {
+        // Its other chats are settled and kept
+        const sandboxParked = await this.bridge.parkSandbox(sandboxId, { trigger });
+        log.outcome = `${action} recorded while asleep; ${sandboxParked ? "VM parked" : "VM not parked"}`;
+        return { ...result, sandboxDestroyed: false, sandboxParked };
+      }
+      case "stop":
+        console.log(`[hub] keeping ${sandboxId} (${sb.project}) stopped: no open or running chat left — trigger: ${trigger}`);
+        log.outcome = `${action} recorded while asleep; VM stays stopped`;
+        break;
+      case "delete":
+        console.log(`[hub] destroying ${sandboxId} (${sb.project}) without waking it: no open or running chat left — trigger: ${trigger}`);
+        await this.bridge.destroySandbox(sandboxId, `mcp-${action}`);
+        log.outcome = `${action} recorded while asleep; VM destroyed`;
+        return { ...result, sandboxDestroyed: true };
+    }
+    return { ...result, sandboxDestroyed: false };
   }
 
   private async vmCloseRefusal(

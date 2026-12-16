@@ -4487,6 +4487,25 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     });
   });
 
+  /** Calls a Hub MCP tool with a token paired under `label`, like an MCP client (T3 Code Desktop, zumith...). */
+  async function mcpTool(handle: SentinelServerHandle, cfg: SentinelConfig, label: string, name: string, args: Record<string, unknown>, tokenOverride?: string) {
+    const base = `http://127.0.0.1:${handle.server.port}`;
+    const tok = (await (
+      await fetch(`${base}/api/token`, {
+        method: "POST",
+        headers: { host: cfg.controlHost, authorization: `Bearer ${cfg.controlSecret}`, "content-type": "application/json" },
+        body: JSON.stringify({ slot: "hub", label }),
+      })
+    ).json()) as { token: string };
+    const res = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { host: "boat.boat.example.com", authorization: `Bearer ${tokenOverride ?? tok.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    });
+    const body = (await res.json()) as { result: { isError?: boolean; structuredContent: Record<string, unknown> } };
+    return { result: body.result, token: tok.token };
+  }
+
   describe("settled chats park their VM", () => {
     type HubClient = Awaited<ReturnType<typeof connectHubClient>>;
     const until = async (cond: () => boolean, timeoutMs = 5_000) => {
@@ -5179,25 +5198,6 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       };
     }
 
-    /** Calls a Hub MCP tool with a token paired under `label`, like an MCP client (T3 Code Desktop, zumith...). */
-    async function mcpTool(handle: SentinelServerHandle, cfg: SentinelConfig, label: string, name: string, args: Record<string, unknown>, tokenOverride?: string) {
-      const base = `http://127.0.0.1:${handle.server.port}`;
-      const tok = (await (
-        await fetch(`${base}/api/token`, {
-          method: "POST",
-          headers: { host: cfg.controlHost, authorization: `Bearer ${cfg.controlSecret}`, "content-type": "application/json" },
-          body: JSON.stringify({ slot: "hub", label }),
-        })
-      ).json()) as { token: string };
-      const res = await fetch(`${base}/mcp`, {
-        method: "POST",
-        headers: { host: "boat.boat.example.com", authorization: `Bearer ${tokenOverride ?? tok.token}`, "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
-      });
-      const body = (await res.json()) as { result: { isError?: boolean; structuredContent: Record<string, unknown> } };
-      return { result: body.result, token: tok.token };
-    }
-
     /** Captures the Hub's log lines for the rest of the test. */
     function captureLogs(): string[] {
       const logged: string[] = [];
@@ -5876,16 +5876,254 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(boat.deleted).toEqual([sandboxId]);
     });
 
-    test("an MCP archive of a chat whose VM is asleep is refused with a reason; the VM is kept", async () => {
-      const { vm, boat, handle, cfg, sandboxId } = await chatOnParkingHub("archive-mcp-asleep", { applyArchive: true });
-      vm.pushThreadRow("thread-p", { status: "idle", activeRunId: null, settledAt: null });
+    // ── Settling or archiving a chat over MCP while its VM sleeps never wakes it ─────────────────
+
+    type HubInternals = {
+      threadShells: Map<string, Record<string, unknown>>;
+      heldTurns: Map<string, unknown>;
+      inFlightSleeps: Map<string, Promise<void>>;
+      asleepDeleteTimers: Map<string, unknown>;
+      activeSandboxCount(): number;
+      readProjectionCache(threadId: string): Record<string, unknown> | null;
+    };
+    const internals = (handle: SentinelServerHandle) => handle.hub as unknown as HubInternals;
+    const dispatchedOnVmSince = (vm: ReturnType<typeof startFakeVmT3Server>, from: number) =>
+      vm.seenMethods.slice(from).filter((m) => m.tag === "orchestration.dispatchCommand");
+    const queuedTypes = (handle: SentinelServerHandle, sandboxId: string) =>
+      handle.state.getHubSandbox(sandboxId)?.queuedCommands?.map((c) => `${c.payload.type} ${c.threadId}`);
+    const IDLE_ROW = { status: "idle", activeRunId: null, activityRunStatus: null, settledAt: null };
+
+    /** `chatOnParkingHub` with "thread-p" idle and not settled (and `others` beside it, as the VM lists them), then an idle sleep. */
+    async function sleepingChatOnParkingHub(
+      prefix: string,
+      opts: { archiveAction?: "delete" | "stop"; others?: Record<string, Record<string, unknown>> } = {},
+    ) {
+      const hub = await chatOnParkingHub(prefix, { archiveAction: opts.archiveAction });
+      const { vm, client, handle, sandboxId } = hub;
+      for (const [id, fields] of Object.entries(opts.others ?? {})) {
+        vm.threads.set(id, { ...vm.threads.get("thread-p")!, id, title: `Chat ${id}` });
+        vm.pushThreadRow(id, { ...IDLE_ROW, ...fields });
+      }
+      vm.pushThreadRow("thread-p", IDLE_ROW);
+      await client.waitForFrame(shellThreadUpdate("thread-p", (t) => t.status === "idle"));
+      await until(() => Object.keys(opts.others ?? {}).every((id) => handle.state.getHubSandbox(sandboxId)!.threadIds.includes(id)));
       await handle.hub!.sleepHubSandbox(sandboxId);
-      const { result } = await mcpTool(handle, cfg, "zumith", "t3_thread_organize", { threadId: "thread-p", action: "archive" });
-      expect(result.isError).toBe(true);
-      expect(result.structuredContent).toMatchObject({ code: "sandbox_not_running" });
-      expect(boat.deleted).toEqual([]);
-      expect(handle.state.getHubSandbox(sandboxId)?.phase).toBe("sleeping");
+      expect(handle.state.getHubSandbox(sandboxId)).toMatchObject({ phase: "sleeping" });
+      expect(handle.state.getHubSandbox(sandboxId)!.parkedAt ?? null).toBeNull();
+      return hub;
+    }
+
+    test("an MCP settle of a chat whose VM sleeps is recorded without a wake, parks the VM and frees its slot", async () => {
+      const { vm, client, boat, handle, cfg, sandboxId } = await sleepingChatOnParkingHub("settle-mcp-asleep");
+      expect(internals(handle).readProjectionCache("thread-p")?.thread).toBeTruthy();
+      const activeBefore = internals(handle).activeSandboxCount();
+      const seenBefore = vm.seenMethods.length;
+      const logged = captureLogs();
+
+      const { result } = await mcpTool(handle, cfg, "zumith", "t3_thread_organize", { threadId: "thread-p", action: "settle" });
+      expect(result.isError).toBeUndefined();
+      expect(result.structuredContent).toMatchObject({ ok: true, threadId: "thread-p", action: "settle", sandboxDestroyed: false, sandboxParked: true });
+      // Settled in the Hub's row, its cached history and every client's sidebar; queued for the VM's next wake
+      const row = internals(handle).threadShells.get("thread-p")!;
+      expect(row).toMatchObject({ settledOverride: "settled", settledAt: expect.any(String) });
+      expect(internals(handle).readProjectionCache("thread-p")?.thread).toMatchObject({ settledOverride: "settled", settledAt: row.settledAt });
+      await client.waitForFrame(shellThreadUpdate("thread-p", (t) => t.settledOverride === "settled"));
+      expect(queuedTypes(handle, sandboxId)).toEqual(["thread.settle thread-p"]);
+      // Parked at once, without a wake: its Hub slot is free
+      expect(boat.resumed).toEqual([]);
+      expect(boat.stopped).toEqual([sandboxId]);
+      expect(dispatchedOnVmSince(vm, seenBefore)).toEqual([]);
+      expect(handle.state.getHubSandbox(sandboxId)).toMatchObject({ phase: "sleeping", parkedAt: expect.any(String) });
+      expect(internals(handle).activeSandboxCount()).toBe(activeBefore - 1);
+      expect(logged.some((l) => l.includes(`[hub] chat thread-p settled while ${sandboxId} sleeps: recorded without waking (1 command queued)`))).toBe(true);
+      expect(
+        logged.some((l) => l.includes(`[hub] parked sleeping sandbox ${sandboxId} (my-app): its chats are settled — trigger: MCP t3_thread_organize settle of thread-p by "zumith"`)),
+      ).toBe(true);
+      expect(logged.find((l) => l.includes("t3_thread_organize by"))).toContain("-> settled while asleep; VM parked");
+
+      // Settling it again: the VM stays parked, still without a wake
+      const again = await mcpTool(handle, cfg, "zumith", "t3_thread_organize", { threadId: "thread-p", action: "settle" });
+      expect(again.result.structuredContent).toMatchObject({ ok: true, sandboxParked: true, sandboxDestroyed: false });
+      expect(boat.resumed).toEqual([]);
+      expect(handle.state.getHubSandbox(sandboxId)!.parkedAt).toBeTruthy();
+
+      // The next wake delivers the settle to the VM first
+      await handle.hub!.wakeHubSandbox(sandboxId);
+      const sent = dispatchedOnVmSince(vm, seenBefore).map((m) => m.payload as { type?: string; threadId?: string });
+      expect(sent[0]).toMatchObject({ type: "thread.settle", threadId: "thread-p" });
+      expect(handle.state.getHubSandbox(sandboxId)!.queuedCommands).toBeUndefined();
     });
+
+    test("an MCP settle while another chat on the sleeping VM is not settled settles only that chat and keeps the VM unparked", async () => {
+      const { vm, boat, handle, cfg, sandboxId } = await sleepingChatOnParkingHub("settle-mcp-asleep-other", { others: { "thread-q": {} } });
+      const activeBefore = internals(handle).activeSandboxCount();
+      const seenBefore = vm.seenMethods.length;
+      const logged = captureLogs();
+      const { result } = await mcpTool(handle, cfg, "zumith", "t3_thread_organize", { threadId: "thread-p", action: "settle" });
+      expect(result.structuredContent).toMatchObject({ ok: true, sandboxDestroyed: false, sandboxParked: false });
+      expect(internals(handle).threadShells.get("thread-p")).toMatchObject({ settledOverride: "settled" });
+      expect(queuedTypes(handle, sandboxId)).toEqual(["thread.settle thread-p"]);
+      expect(boat.resumed).toEqual([]);
+      expect(dispatchedOnVmSince(vm, seenBefore)).toEqual([]);
+      expect(handle.state.getHubSandbox(sandboxId)!.parkedAt ?? null).toBeNull();
+      expect(internals(handle).activeSandboxCount()).toBe(activeBefore);
+      expect(logged.some((l) => l.includes(`not parking ${sandboxId}: chat thread-q is not settled — trigger: MCP t3_thread_organize settle of thread-p`))).toBe(true);
+      expect(logged.find((l) => l.includes("t3_thread_organize by"))).toContain("-> settled while asleep; VM not parked");
+    });
+
+    for (const archiveAction of ["delete", "stop"] as const) {
+      test(`an MCP archive of the last chat of a sleeping VM ${archiveAction === "delete" ? "deletes it at once" : "keeps it stopped"} without a wake`, async () => {
+        const { vm, boat, handle, cfg, sandboxId } = await sleepingChatOnParkingHub(`archive-mcp-asleep-${archiveAction}`, { archiveAction });
+        const activeBefore = internals(handle).activeSandboxCount();
+        const seenBefore = vm.seenMethods.length;
+        const logged = captureLogs();
+        const { result } = await mcpTool(handle, cfg, "zumith", "t3_thread_organize", { threadId: "thread-p", action: "archive" });
+        expect(result.isError).toBeUndefined();
+        expect(result.structuredContent).toMatchObject({ ok: true, threadId: "thread-p", action: "archive", sandboxDestroyed: archiveAction === "delete" });
+        expect(boat.resumed).toEqual([]);
+        expect(dispatchedOnVmSince(vm, seenBefore)).toEqual([]);
+        expect(internals(handle).threadShells.has("thread-p")).toBe(false);
+        expect(logged.some((l) => l.includes(`[hub] chat thread-p archived while ${sandboxId} sleeps: recorded without waking (1 command queued)`))).toBe(true);
+        const trigger = `— trigger: MCP t3_thread_organize archive of thread-p by "zumith"`;
+        if (archiveAction === "delete") {
+          // Deleted now (no archiveGraceSecs timer), as a running VM's MCP archive is: its slot is free
+          expect(boat.deleted).toEqual([sandboxId]);
+          expect(handle.state.getHubSandbox(sandboxId)).toBeUndefined();
+          expect(internals(handle).asleepDeleteTimers.has(sandboxId)).toBe(false);
+          expect(internals(handle).activeSandboxCount()).toBe(activeBefore - 1);
+          expect(logged.some((l) => l.includes(`[hub] destroying ${sandboxId} (my-app) without waking it: no open or running chat left ${trigger}`))).toBe(true);
+          expect(logged.find((l) => l.includes("t3_thread_organize by"))).toContain("-> archive recorded while asleep; VM destroyed");
+        } else {
+          expect(boat.deleted).toEqual([]);
+          expect(handle.state.getHubSandbox(sandboxId)).toMatchObject({ phase: "sleeping" });
+          expect(queuedTypes(handle, sandboxId)).toEqual(["thread.archive thread-p"]);
+          expect(logged.some((l) => l.includes(`[hub] keeping ${sandboxId} (my-app) stopped: no open or running chat left ${trigger}`))).toBe(true);
+        }
+      });
+    }
+
+    test("an MCP archive of the last chat of a parked VM deletes it without a wake", async () => {
+      const { boat, handle, cfg, sandboxId } = await sleepingChatOnParkingHub("archive-mcp-parked");
+      const settled = await mcpTool(handle, cfg, "zumith", "t3_thread_organize", { threadId: "thread-p", action: "settle" });
+      expect(settled.result.structuredContent).toMatchObject({ sandboxParked: true });
+      const { result } = await mcpTool(handle, cfg, "zumith", "t3_thread_organize", { threadId: "thread-p", action: "archive" });
+      expect(result.structuredContent).toMatchObject({ ok: true, action: "archive", sandboxDestroyed: true });
+      expect(boat.resumed).toEqual([]);
+      expect(boat.deleted).toEqual([sandboxId]);
+      expect(handle.state.getHubSandbox(sandboxId)).toBeUndefined();
+    });
+
+    test("an MCP archive while another chat on the sleeping VM is open records the archive and keeps the VM", async () => {
+      const { vm, boat, handle, cfg, sandboxId } = await sleepingChatOnParkingHub("archive-mcp-asleep-other", { others: { "thread-q": {} } });
+      const seenBefore = vm.seenMethods.length;
+      const logged = captureLogs();
+      const { result } = await mcpTool(handle, cfg, "T3 Code Desktop", "t3_thread_organize", { threadId: "thread-p", action: "archive" });
+      expect(result.structuredContent).toMatchObject({ ok: true, action: "archive", sandboxDestroyed: false });
+      expect(internals(handle).threadShells.has("thread-p")).toBe(false);
+      expect(queuedTypes(handle, sandboxId)).toEqual(["thread.archive thread-p"]);
+      expect(boat.resumed).toEqual([]);
+      expect(boat.deleted).toEqual([]);
+      expect(dispatchedOnVmSince(vm, seenBefore)).toEqual([]);
+      expect(handle.state.getHubSandbox(sandboxId)).toMatchObject({ phase: "sleeping" });
+      expect(logged.some((l) => l.includes(`[hub] not destroying ${sandboxId}: chat thread-q is not settled — trigger: MCP t3_thread_organize archive of thread-p`))).toBe(true);
+    });
+
+    test("an MCP archive of a sleeping VM's last open chat beside settled chats parks the VM instead of deleting them", async () => {
+      const { boat, handle, cfg, sandboxId } = await sleepingChatOnParkingHub("archive-mcp-asleep-settled", {
+        others: { "thread-q": { settledOverride: "settled", settledAt: new Date().toISOString() } },
+      });
+      const { result } = await mcpTool(handle, cfg, "zumith", "t3_thread_organize", { threadId: "thread-p", action: "archive" });
+      expect(result.structuredContent).toMatchObject({ ok: true, sandboxDestroyed: false, sandboxParked: true });
+      expect(boat.resumed).toEqual([]);
+      expect(boat.deleted).toEqual([]);
+      expect(handle.state.getHubSandbox(sandboxId)!.parkedAt).toBeTruthy();
+    });
+
+    const busyRows: Array<[string, (row: Record<string, unknown>) => Record<string, unknown>, string]> = [
+      ["a live run", (row) => ({ ...row, status: "running", activeRunId: "run-9", activityRunStatus: "running" }), "the chat has a live run"],
+      ["a pending request", (row) => ({ ...row, pendingRuntimeRequest: { kind: "user_input", blocking: true } }), "the chat waits on a request"],
+      ["background work", (row) => ({ ...row, pendingBackgroundTasks: [{ taskId: "cmd-1", kind: "command", awaited: true }] }), "the chat has background work"],
+      ["a delegated chat", (row) => ({ ...row, lineage: { parentThreadId: "thread-x", relationshipToParent: "subagent", rootThreadId: "thread-x" } }), "it is a delegated chat"],
+      ["a held message", (row) => row, "a message to the chat waits for its VM"],
+    ];
+    for (const action of ["settle", "archive"] as const) {
+      for (const [what, busy, reason] of busyRows) {
+        test(`an MCP ${action} of a sleeping chat with ${what} fails and leaves the chat and its VM as they are`, async () => {
+          const { boat, handle, cfg, sandboxId } = await sleepingChatOnParkingHub(`${action}-mcp-asleep-busy-${what.replaceAll(" ", "-")}`);
+          const before = busy(internals(handle).threadShells.get("thread-p")!);
+          internals(handle).threadShells.set("thread-p", before);
+          if (what === "a held message") {
+            internals(handle).heldTurns.set("thread-p", { threadId: "thread-p", sandboxId, turns: [], error: "wake failed", failedDelivery: true });
+          }
+          const logged = captureLogs();
+          const { result } = await mcpTool(handle, cfg, "zumith", "t3_thread_organize", { threadId: "thread-p", action });
+          expect(result.isError).toBe(true);
+          expect(result.structuredContent).toMatchObject({ code: "sandbox_not_running" });
+          expect(String(result.structuredContent.message)).toContain(reason);
+          expect(internals(handle).threadShells.get("thread-p")).toEqual(before);
+          expect(handle.state.getHubSandbox(sandboxId)).toMatchObject({ phase: "sleeping" });
+          expect(handle.state.getHubSandbox(sandboxId)!.queuedCommands).toBeUndefined();
+          expect(handle.state.getHubSandbox(sandboxId)!.parkedAt ?? null).toBeNull();
+          expect(boat.resumed).toEqual([]);
+          expect(boat.deleted).toEqual([]);
+          expect(logged.some((l) => l.includes("parked sleeping sandbox") || l.includes(`destroying ${sandboxId}`))).toBe(false);
+          expect(logged.find((l) => l.includes("t3_thread_organize by"))).toContain(`-> error: This chat's VM is asleep and the ${action} needs it: ${reason}.`);
+        });
+      }
+    }
+
+    for (const action of ["pin", "unpin", "unsettle", "unarchive", "mark_unread", "snooze", "unsnooze"] as const) {
+      test(`an MCP ${action} of a chat whose VM sleeps fails with sandbox_not_running instead of reporting ok`, async () => {
+        const { vm, boat, handle, cfg, sandboxId } = await sleepingChatOnParkingHub(`organize-mcp-asleep-${action}`);
+        const seenBefore = vm.seenMethods.length;
+        const args = action === "snooze" ? { snoozedUntil: new Date(Date.now() + 3_600_000).toISOString() } : {};
+        const { result } = await mcpTool(handle, cfg, "zumith", "t3_thread_organize", { threadId: "thread-p", action, ...args });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({ code: "sandbox_not_running" });
+        expect(String(result.structuredContent.message)).toContain(`This chat's VM is sleeping, so the ${action} was not applied`);
+        expect(boat.resumed).toEqual([]);
+        expect(dispatchedOnVmSince(vm, seenBefore)).toEqual([]);
+        expect(handle.state.getHubSandbox(sandboxId)!.queuedCommands).toBeUndefined();
+      });
+    }
+
+    for (const action of ["settle", "archive"] as const) {
+      test(`an MCP ${action} while its VM is going to sleep waits for the sleep, then ${action === "settle" ? "parks" : "deletes"} it without a wake`, async () => {
+        const { vm, client, boat, handle, cfg, sandboxId } = await chatOnParkingHub(`${action}-mcp-sleeping-race`);
+        vm.pushThreadRow("thread-p", IDLE_ROW);
+        await client.waitForFrame(shellThreadUpdate("thread-p", (t) => t.status === "idle"));
+        let release!: () => void;
+        const gate = new Promise<void>((r) => (release = r));
+        cleanups.push(() => release());
+        const stop = boat.stop.bind(boat);
+        boat.stop = async (id: string) => {
+          await gate;
+          return stop(id);
+        };
+        const sleeping = handle.hub!.sleepHubSandbox(sandboxId);
+        await until(() => internals(handle).inFlightSleeps.has(sandboxId));
+        const seenBefore = vm.seenMethods.length;
+        const call = mcpTool(handle, cfg, "zumith", "t3_thread_organize", { threadId: "thread-p", action });
+        await Bun.sleep(150);
+        // Still going to sleep: nothing recorded or sent yet
+        expect(handle.state.getHubSandbox(sandboxId)!.queuedCommands).toBeUndefined();
+        release();
+        await sleeping;
+        const { result } = await call;
+        expect(result.isError).toBeUndefined();
+        expect(boat.resumed).toEqual([]);
+        expect(dispatchedOnVmSince(vm, seenBefore)).toEqual([]);
+        if (action === "settle") {
+          expect(result.structuredContent).toMatchObject({ ok: true, sandboxParked: true });
+          expect(handle.state.getHubSandbox(sandboxId)).toMatchObject({ phase: "sleeping", parkedAt: expect.any(String) });
+          expect(queuedTypes(handle, sandboxId)).toEqual(["thread.settle thread-p"]);
+        } else {
+          expect(result.structuredContent).toMatchObject({ ok: true, sandboxDestroyed: true });
+          expect(boat.deleted).toEqual([sandboxId]);
+          expect(handle.state.getHubSandbox(sandboxId)).toBeUndefined();
+        }
+      });
+    }
 
     // ── A chat whose VM stopped mid-run is not shown running ────────────────────────────────────
 
