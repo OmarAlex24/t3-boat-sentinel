@@ -259,6 +259,20 @@ export interface HubGitCheckoutRecord extends GitCheckoutOutcome {
   klavSandboxId: string | null;
 }
 
+/** Durable owner of a terminal opened/attached before its chat is bound to a sandbox thread. */
+export interface HubDraftTerminalRecord {
+  threadId: string;
+  terminalId: string;
+  sandboxId: string;
+  /** Last upstream terminal-manager generation that confirmed this terminal, when known. */
+  managerId?: string;
+}
+
+/** Stable persistence key for one terminal belonging to one chat. */
+export function hubDraftTerminalKey(threadId: string, terminalId: string): string {
+  return JSON.stringify([threadId, terminalId]);
+}
+
 export interface HubStateRecord {
   environmentId: string;
   label: string;
@@ -295,6 +309,8 @@ export interface HubStateRecord {
   expiredThreads?: Record<string, HubExpiredThreadRecord>;
   /** Messages held for chats whose VM is waking, by thread id (see `HubHeldTurnsRecord`). */
   heldTurns?: Record<string, HubHeldTurnsRecord>;
+  /** Terminals opened for draft/unbound chats, keyed by `hubDraftTerminalKey(threadId, terminalId)`. */
+  draftTerminals?: Record<string, HubDraftTerminalRecord>;
 }
 
 export interface PersistedState {
@@ -441,6 +457,32 @@ export class StateStore {
         Number.isSafeInteger(prevHub?.gitCheckoutSequence) ? prevHub!.gitCheckoutSequence! : 0,
         ...Object.values(projectGitCheckoutAttempts),
       );
+      const draftTerminals: Record<string, HubDraftTerminalRecord> = {};
+      for (const [key, value] of Object.entries(prevHub?.draftTerminals ?? {})) {
+        const raw = value as Partial<HubDraftTerminalRecord> | undefined;
+        if (
+          typeof raw?.threadId === "string" &&
+          raw.threadId.length > 0 &&
+          raw.threadId.length <= 256 &&
+          typeof raw.terminalId === "string" &&
+          raw.terminalId.length > 0 &&
+          raw.terminalId.length <= 256 &&
+          typeof raw.sandboxId === "string" &&
+          raw.sandboxId.length > 0 &&
+          raw.sandboxId.length <= 256 &&
+          key.length <= 1024 &&
+          key === hubDraftTerminalKey(raw.threadId, raw.terminalId) &&
+          sandboxes[raw.sandboxId] &&
+          (raw.managerId === undefined || (typeof raw.managerId === "string" && raw.managerId.length <= 256))
+        ) {
+          draftTerminals[key] = {
+            threadId: raw.threadId,
+            terminalId: raw.terminalId,
+            sandboxId: raw.sandboxId,
+            ...(raw.managerId ? { managerId: raw.managerId } : {}),
+          };
+        }
+      }
       hub = {
         environmentId: prevHub?.environmentId ?? randomUUID(),
         label: config.hub?.label ?? prevHub?.label ?? "Boat",
@@ -467,6 +509,7 @@ export class StateStore {
           ? { expiredThreads: prevHub.expiredThreads }
           : {}),
         ...(prevHub?.heldTurns && Object.keys(prevHub.heldTurns).length > 0 ? { heldTurns: prevHub.heldTurns } : {}),
+        ...(Object.keys(draftTerminals).length > 0 ? { draftTerminals } : {}),
       };
     }
 
@@ -687,6 +730,45 @@ export class StateStore {
       delete this.data.hub.sandboxes[sandboxId];
       this.save();
     }
+  }
+
+  getHubDraftTerminal(threadId: string, terminalId: string): HubDraftTerminalRecord | undefined {
+    return this.data.hub?.draftTerminals?.[hubDraftTerminalKey(threadId, terminalId)];
+  }
+
+  listHubDraftTerminals(threadId?: string): HubDraftTerminalRecord[] {
+    const records = Object.values(this.data.hub?.draftTerminals ?? {});
+    return threadId === undefined ? records : records.filter((record) => record.threadId === threadId);
+  }
+
+  setHubDraftTerminal(record: HubDraftTerminalRecord): void {
+    const hub = this.ensureHub();
+    hub.draftTerminals ??= {};
+    hub.draftTerminals[hubDraftTerminalKey(record.threadId, record.terminalId)] = { ...record };
+    this.save();
+  }
+
+  removeHubDraftTerminal(threadId: string, terminalId: string): void {
+    const drafts = this.data.hub?.draftTerminals;
+    const key = hubDraftTerminalKey(threadId, terminalId);
+    if (!drafts?.[key]) return;
+    delete drafts[key];
+    if (Object.keys(drafts).length === 0) delete this.data.hub!.draftTerminals;
+    this.save();
+  }
+
+  removeHubDraftTerminalsForSandbox(sandboxId: string): void {
+    const drafts = this.data.hub?.draftTerminals;
+    if (!drafts) return;
+    let changed = false;
+    for (const [key, record] of Object.entries(drafts)) {
+      if (record.sandboxId !== sandboxId) continue;
+      delete drafts[key];
+      changed = true;
+    }
+    if (!changed) return;
+    if (Object.keys(drafts).length === 0) delete this.data.hub!.draftTerminals;
+    this.save();
   }
 
   getAllProjects(config: SentinelConfig): Record<string, ProjectConfig> {

@@ -71,6 +71,7 @@ import {
   type HubQueuedCommand,
 } from "./hub-asleep-commands.ts";
 import { HubStagedAttachmentStore } from "./hub-staged-store.ts";
+import { HubTerminalManager, type TerminalBridge, type TerminalClientSocket, type TerminalRpcExit } from "./hub-terminals.ts";
 import {
   CACHED_READ_STREAMS,
   CACHED_READ_TAGS,
@@ -314,15 +315,15 @@ interface RpcServerFrame {
 }
 
 interface PendingUpstreamCall {
-  resolve?: (exit: { _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }) => void;
+  resolve?: (exit: TerminalRpcExit) => void;
   onChunk?: (values: unknown[]) => void;
-  clientWs?: ServerWebSocket<HubWsData>;
+  clientWs?: TerminalClientSocket;
   clientReqId?: string | number;
   vmProjectId?: string;
   hubProjectId?: string;
   tag?: string;
   /** Called with the upstream Exit before it is relayed to the client; it may replace a Success `value`. */
-  onExit?: (exit: { _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }) => void;
+  onExit?: (exit: TerminalRpcExit) => void;
   /** Called instead of failing the client's request when the VM connection is lost before the call ends. */
   onLost?: (detail: "Sandbox stopped" | "Upstream VM disconnected") => void;
   /** Sees each chunk's values before they are relayed to the client; it may replace entries of `values`. */
@@ -407,7 +408,6 @@ const HOP_BY_HOP = new Set([
 ]);
 const STRIP_RESPONSE_HEADERS = new Set([...HOP_BY_HOP, "content-encoding", "content-length"]);
 
-const THREAD_ROUTED_PREFIXES = ["terminal."];
 const THREAD_ROUTED_METHODS = new Set([
   "orchestration.subscribeThread",
   "orchestration.getThreadProjection",
@@ -525,7 +525,7 @@ interface ProjectCloneRun {
  * - Multiplexes arbitrary unary and streaming RPC requests from any connected T3 client.
  * - Rewrites `vmProjectId <-> hubProjectId` transparently on every frame.
  */
-class HubVmBridge {
+class HubVmBridge implements TerminalBridge {
   private ws: WebSocket | null = null;
   private closed = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -881,11 +881,7 @@ class HubVmBridge {
     });
   }
 
-  callUnary(
-    tag: string,
-    payload: unknown,
-    timeoutMs = 60_000,
-  ): Promise<{ _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: unknown }> {
+  callUnary(tag: string, payload: unknown, timeoutMs = 60_000): Promise<TerminalRpcExit> {
     return new Promise((resolve) => {
       if (!this.isOpen()) {
         return resolve({ _tag: "Failure", cause: hubDefectCause("VM not connected") });
@@ -908,7 +904,7 @@ class HubVmBridge {
   }
 
   forwardToClient(
-    clientWs: ServerWebSocket<HubWsData>,
+    clientWs: TerminalClientSocket,
     clientReqId: string | number,
     tag: string,
     payload: unknown,
@@ -947,7 +943,12 @@ class HubVmBridge {
    * Opens a stream the Hub consumes itself: each chunk is acked here, then handed to `onValues`.
    * `onEnd` runs once when the VM ends it or the connection goes away (not after `sendInterrupt`).
    */
-  openStream(tag: string, payload: unknown, onValues: (values: unknown[]) => void, onEnd: () => void): string {
+  openStream(
+    tag: string,
+    payload: unknown,
+    onValues: (values: unknown[]) => void,
+    onEnd: (exit?: TerminalRpcExit, transportFailure?: boolean) => void,
+  ): string {
     const upReqId = `hub-s-${++this.reqCounter}`;
     this.pending.set(upReqId, {
       tag,
@@ -955,7 +956,7 @@ class HubVmBridge {
         this.sendRaw({ _tag: "Ack", requestId: upReqId });
         onValues(values);
       },
-      resolve: () => onEnd(),
+      resolve: (exit) => onEnd(exit, exit._tag === "Failure" && isHubTransportFailure(exit.cause)),
     });
     this.sendRaw({ _tag: "Request", id: upReqId, tag, payload, headers: [] });
     return upReqId;
@@ -1415,6 +1416,7 @@ export class HubServer {
 
   private readonly boat: SandboxProvider;
   private readonly findSharedProjectTemplate?: SharedProjectTemplateLookup;
+  private readonly terminals: HubTerminalManager;
   private readonly mcp: HubMcpHandler;
   private readonly mcpOAuth: HubMcpOAuthHandler;
   private authAccessRevision = 0;
@@ -1474,6 +1476,37 @@ export class HubServer {
     this.readStore = new ThreadReadStore(config.stateDir);
     this.stagedStore = new HubStagedAttachmentStore(config.stateDir);
     this.usageStore = new UsageHarvestStore(config.stateDir);
+    this.terminals = new HubTerminalManager({
+      state,
+      getSandbox: (sandboxId) => this.state.getHubSandbox(sandboxId),
+      threadToSandbox: (threadId) => this.threadToSandbox.get(threadId),
+      expiredThread: (threadId) => !!this.expiredThread(threadId),
+      parkedSandboxForThread: (threadId) => this.parkedSandboxForThread(threadId),
+      parkedRpcDetail: PARKED_RPC_DETAIL,
+      resolveSandboxForThread: async (threadId) => {
+        const sbId = this.threadToSandbox.get(threadId);
+        if (sbId) {
+          await this.inFlightSleeps.get(sbId)?.catch(() => {});
+          if (this.parkedSandboxForThread(threadId)) throw new Error(PARKED_RPC_DETAIL);
+        }
+        return this.resolveSandboxForThread(threadId);
+      },
+      wakeSandbox: async (sandboxId) => {
+        await this.inFlightSleeps.get(sandboxId)?.catch(() => {});
+        const current = this.state.getHubSandbox(sandboxId);
+        if (!current) throw new Error(THREAD_VM_GONE_DETAIL);
+        if (current.parkedAt) throw new Error(PARKED_RPC_DETAIL);
+        return this.wakeHubSandbox(sandboxId);
+      },
+      selectDraftSandbox: (threadId, payload) => this.selectTerminalDraftSandbox(threadId, payload),
+      ensureBridgeOpen: (sandbox) => this.ensureBridgeOpen(sandbox),
+      bridgeForSandbox: (sandboxId) => this.bridges.get(sandboxId),
+      isSandboxSleeping: (sandboxId) => this.inFlightSleeps.has(sandboxId),
+      sendChunk: (socket, requestId, values) => sendRpcFrame(socket, { _tag: "Chunk", requestId, values }),
+      sendExit: (socket, requestId, exit) => sendRpcFrame(socket, { _tag: "Exit", requestId, exit }),
+      sendExitSuccess: (socket, requestId, value) => sendRpcExitSuccess(socket, requestId, value),
+      sendExitFailure: (socket, requestId, message) => sendRpcExitFailure(socket, requestId, message),
+    });
     this.mcp = new HubMcpHandler(
       config,
       state,
@@ -3064,6 +3097,7 @@ export class HubServer {
     this.fanoutStreams.delete(ws);
     for (const key of Array.from(this.discoveredServersSubs.get(ws)?.keys() ?? [])) this.closeDiscoveredServersStream(ws, key);
     this.discoveredServersSubs.delete(ws);
+    this.terminals.handleClientClose(ws);
     ws.data.upstreamRequests.clear();
     ws.data.localStreams.clear();
   }
@@ -3149,6 +3183,7 @@ export class HubServer {
     if (frame._tag === "Interrupt") {
       const rawReqId = frame.requestId ?? "";
       const reqKey = String(rawReqId);
+      this.terminals.handleInterrupt(ws, rawReqId);
       ws.data.localStreams.delete(reqKey);
       this.providerStreams.get(ws)?.delete(reqKey);
       this.removeWorktreeSetupSub(ws, reqKey);
@@ -3174,6 +3209,8 @@ export class HubServer {
     const tag = frame.tag;
     const payload = frame.payload;
     const headers = frame.headers ?? [];
+
+    if (this.terminals.handleRequest(ws, reqId, tag, payload)) return;
 
     // 1. Environment-level Hub RPCs
     if (tag === "server.getConfig") {
@@ -3244,11 +3281,6 @@ export class HubServer {
     if (tag === "orchestration.getOlderSettledThreads") {
       // The merged snapshot already lists every thread (VM shells are read without `omitOlderSettled`)
       sendRpcExitSuccess(ws, reqId, { snapshotSequence: this.state.ensureHub().sequence, threads: [], counts: [] });
-      return;
-    }
-    if (tag === "subscribeTerminalMetadata") {
-      ws.data.localStreams.set(reqKey, { rawId: reqId, tag });
-      sendRpcFrame(ws, { _tag: "Chunk", requestId: reqId, values: [{ type: "snapshot", terminals: [] }] });
       return;
     }
     if (tag === "subscribeWorktreeSetup") {
@@ -3483,8 +3515,8 @@ export class HubServer {
       return;
     }
 
-    // 5. Thread-scoped RPCs (`orchestration.subscribeThread`, `terminal.*`, etc.)
-    if (THREAD_ROUTED_METHODS.has(tag) || THREAD_ROUTED_PREFIXES.some((p) => tag.startsWith(p))) {
+    // 5. Thread-scoped RPCs (`orchestration.subscribeThread`, projections, searches, etc.)
+    if (THREAD_ROUTED_METHODS.has(tag)) {
       const tid = extractThreadId(payload);
       if (!tid) {
         sendRpcExitFailure(ws, reqId, `Missing threadId for ${tag}`);
@@ -5660,6 +5692,7 @@ export class HubServer {
         `[hub] parked sandbox ${sandboxId} expired (${reason}); ${kept.size} chat(s) stay read only, deleting the sandbox`,
       );
       this.lifecycle.providerSessions.forgetSandbox(sandboxId);
+      this.terminals.onSandboxDestroyed(sandboxId);
       this.bridges.get(sandboxId)?.stop();
       this.bridges.delete(sandboxId);
       this.media.closeSandbox(sandboxId, MEDIA_GONE_CLOSE, "This chat's Boat VM no longer exists");
@@ -7859,6 +7892,7 @@ export class HubServer {
     const captured = harvest ? (await harvest || unused) : !sb.usageCaptureFailed;
     if (!captured) console.warn(`[hub] final usage read failed for ${sandboxId}; retry with usage-backfill before idle auto-archive`);
 
+    this.terminals.handleBridgeLost(sandboxId);
     this.bridges.get(sandboxId)?.stop();
     this.bridges.delete(sandboxId);
     // A paused VM sends no close: end its media sockets here; the preview reconnects once it wakes
@@ -7955,6 +7989,7 @@ export class HubServer {
     this.providerBook.forgetSandbox(sandboxId);
     this.providerSetupRouter.forgetSandbox(sandboxId);
     this.devinAuthCallbacks.clearSandbox(sandboxId);
+    this.terminals.onSandboxDestroyed(sandboxId);
 
     this.bridges.get(sandboxId)?.stop();
     this.bridges.delete(sandboxId);
@@ -8332,8 +8367,13 @@ export class HubServer {
   /** Synchronous answer metadata for `/internal/watchdog`; the event itself is then handled async. */
   watchdogEventAck(payload: WatchdogEventPayload): { hold?: boolean; holdUntilMs?: number } {
     if (payload.event !== "idle") return {};
-    const holdUntilMs = this.devinAuthCallbacks.holdUntilMs(payload.sandboxId, Date.now());
-    return holdUntilMs === undefined ? {} : { hold: true, holdUntilMs };
+    const now = Date.now();
+    const terminalHold =
+      payload.detail?.reason === "t3-unreachable" ? undefined : this.terminals.holdUntilMs(payload.sandboxId, now);
+    const holds = [this.devinAuthCallbacks.holdUntilMs(payload.sandboxId, now), terminalHold].filter(
+      (value): value is number => value !== undefined,
+    );
+    return holds.length === 0 ? {} : { hold: true, holdUntilMs: Math.max(...holds) };
   }
 
   async handleWatchdogEvent(payload: WatchdogEventPayload): Promise<void> {
@@ -8385,9 +8425,14 @@ export class HubServer {
         }
         break;
 
-      case "idle":
-        if (this.devinAuthCallbacks.holdsSandbox(sb.sandboxId, Date.now())) {
+      case "idle": {
+        const now = Date.now();
+        if (this.devinAuthCallbacks.holdsSandbox(sb.sandboxId, now)) {
           console.log(`[hub] not pausing idle sandbox ${sb.sandboxId}: a Devin sign-in is still pending`);
+          break;
+        }
+        if (payload.detail?.reason !== "t3-unreachable" && this.terminals.holdUntilMs(sb.sandboxId, now) !== undefined) {
+          console.log(`[hub] not pausing idle sandbox ${sb.sandboxId}: terminal activity is still active`);
           break;
         }
         await this.sleepHubSandbox(sb.sandboxId, {
@@ -8397,6 +8442,7 @@ export class HubServer {
               : IDLE_SLEEP_REASON,
         });
         break;
+      }
 
       case "overloaded": {
         const project = this.state.getAllProjects(this.config)[sb.project];
@@ -8522,6 +8568,7 @@ export class HubServer {
         this.adoptDiscoveredServersStreams(sandboxId);
         this.handOffLocalVcsStreams(sandboxId);
         this.adoptThreadBoundQuietStreams(sandboxId);
+        this.terminals.adoptBridge(bridge);
         if (this.lastPreviewProfiles !== undefined) {
           void this.bridges.get(sandboxId)?.callUnary("preview.reportProfiles", this.lastPreviewProfiles, 10_000);
         }
@@ -10363,6 +10410,21 @@ export class HubServer {
           });
         },
       );
+  }
+
+  /** Best running VM for a terminal opened before its draft chat is bound to a thread's VM. */
+  private selectTerminalDraftSandbox(threadId: string, payload: Record<string, unknown>): HubSandboxRecord | undefined {
+    const cwd = [payload.cwd, payload.worktreePath].find((value): value is string => typeof value === "string" && value.trim().length > 0);
+    if (cwd) return this.findSandboxByCwd(cwd);
+    const payloadProjectId = typeof payload.projectId === "string" && payload.projectId.trim().length > 0 ? payload.projectId : null;
+    if (payloadProjectId) {
+      const payloadProjectKey = this.projectKeyFromHubId(payloadProjectId);
+      return payloadProjectKey ? this.anyRunningSandboxForProject(payloadProjectKey) : undefined;
+    }
+    const shellProjectId = this.threadShells.get(threadId)?.projectId;
+    const projectKey = typeof shellProjectId === "string" ? this.projectKeyFromHubId(shellProjectId) : null;
+    if (projectKey) return this.anyRunningSandboxForProject(projectKey);
+    return this.anyRunningSandbox();
   }
 
   private findSandboxByCwd(cwd: string): HubSandboxRecord | undefined {
