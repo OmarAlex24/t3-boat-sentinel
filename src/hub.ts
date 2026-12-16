@@ -105,6 +105,7 @@ import {
   FLOW_CONTINUATION_COMMANDS,
   ProviderSetupRouter,
   ProviderStatusBook,
+  keepNewestProviderVersions,
   mergeProviderCatalogMetadata,
   providerSetupBusyDetail,
   serverConfigT3Version,
@@ -9400,16 +9401,29 @@ export class HubServer {
     return changed ? next : providers;
   }
 
-  /** Records a VM's provider list and returns it merged with what other live VMs confirmed. */
+  /**
+   * Records a VM's provider list and returns it merged with what other live VMs confirmed. A VM on an
+   * older T3 keeps the newer model catalog; a VM with an older provider CLI (same T3 included) keeps
+   * that provider's newer version, advisory and catalog, from the Hub's list or another live VM.
+   */
   private mergeVmProviders(sandboxId: string, providers: unknown[], reportVersion?: string | null): unknown[] {
     const version = reportVersion ?? this.catalogVersionForSandbox(sandboxId);
-    const merged = this.providerBook.merge(sandboxId, this.withProviderAccountEmails(providers), (id) => this.isLiveSandbox(id), version);
+    const isLive = (id: string) => this.isLiveSandbox(id);
+    let merged = this.providerBook.merge(sandboxId, this.withProviderAccountEmails(providers), isLive, version);
     const cached = this.state.getHub()?.serverConfig;
-    if (!cached || typeof cached !== "object" || !Array.isArray(cached.providers)) return merged;
+    const cachedProviders = cached && typeof cached === "object" && Array.isArray(cached.providers) ? cached.providers : null;
     const cachedVersion = serverConfigT3Version(cached);
-    const newerLiveReport = this.providerBook.newestReportedVersion((id) => this.isLiveSandbox(id));
-    if (compareT3Versions(version, cachedVersion) >= 0 && compareT3Versions(version, newerLiveReport) >= 0) return merged;
-    return mergeProviderCatalogMetadata(merged, cached.providers);
+    if (cachedProviders) {
+      const newerLiveReport = this.providerBook.newestReportedVersion(isLive);
+      if (compareT3Versions(version, cachedVersion) < 0 || compareT3Versions(version, newerLiveReport) < 0) {
+        merged = mergeProviderCatalogMetadata(merged, cachedProviders);
+      }
+    }
+    const references = [
+      ...(cachedProviders && compareT3Versions(cachedVersion, version) >= 0 ? cachedProviders : []),
+      ...this.providerBook.peerEntries(sandboxId, isLive, version),
+    ];
+    return keepNewestProviderVersions(merged, references);
   }
 
   /** Feeds a booted VM's provider list to the session store (capture on `authenticated`). */
@@ -9637,9 +9651,22 @@ export class HubServer {
         if (compareT3Versions(version, newestVersion) > 0) newestVersion = version;
       }
       const newestTier = tierPool.filter((b) => compareT3Versions(this.sandboxT3Version(b.sandbox), newestVersion) === 0);
+      // Within that tier the newest provider CLIs win too (the instance asked for, else all of them):
+      // a VM restored from a fresh base bake over a long-lived one. Then idle VMs, then the newest VM.
+      const cachedProviders = this.state.getHub()?.serverConfig?.providers;
+      const stale = this.providerBook.staleProviderCounts(
+        newestTier.map((b) => b.sandbox.sandboxId),
+        Array.isArray(cachedProviders) ? cachedProviders : [],
+        instanceId ?? undefined,
+      );
+      const fewestStale = Math.min(...stale.values());
+      const createdAtMs = (b: HubVmBridge) => Date.parse(this.state.getHubSandbox(b.sandbox.sandboxId)?.createdAt ?? "") || 0;
+      const freshest = newestTier
+        .filter((b) => stale.get(b.sandbox.sandboxId) === fewestStale)
+        .sort((a, b) => createdAtMs(b) - createdAtMs(a));
       bridge = instanceId
-        ? (newestTier.find((b) => !load(b).any) ?? newestTier.find((b) => !load(b).onInstance) ?? newestTier[0])
-        : (newestTier.find((b) => !load(b).any) ?? newestTier[0]);
+        ? (freshest.find((b) => !load(b).any) ?? freshest.find((b) => !load(b).onInstance) ?? freshest[0])
+        : (freshest.find((b) => !load(b).any) ?? freshest[0]);
     }
     if (!bridge) return null;
     // Antigravity validation alone can take ~90s on a VM; MCP callers use a shorter bounded timeout.

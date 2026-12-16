@@ -540,8 +540,8 @@ export class InstaBoxProvider implements SandboxProvider {
     if (snapshot) body.snapshotId = snapshot.id;
     else body.templateId = this.templateId;
 
-    // A size-locked snapshot has exactly one valid spec: its source machine's. Passing any
-    // size fields is rejected, so omit them entirely there.
+    // A size-locked snapshot is restored at its source machine's spec: size fields on the create are
+    // rejected, so omit them there. The machine can still be resized once stopped.
     if (!snapshot?.sizeLocked) {
       body.vcpus = spec.vcpus;
       body.memMiB = spec.memMiB;
@@ -675,18 +675,20 @@ export class InstaBoxProvider implements SandboxProvider {
     await this.waitOperation(op, this.operationTimeoutMs, `stop ${id}`, signal);
   }
 
-  /** A machine restored from a size-locked snapshot keeps that snapshot's spec; any other spec is refused. */
+  /**
+   * `sizeLocked` only fixes the spec a snapshot restore is created with: a stopped machine starts at
+   * any spec, so every machine can be resized. A spec the plan refuses fails at start instead
+   * (`startStoppedMachine` boots the machine at its current spec then).
+   */
   async canResize(id: string, targetSize: string): Promise<{ ok: true } | { ok: false; reason: string }> {
-    let spec: InstaBoxSizeSpec;
     try {
-      spec = this.resolveSize(targetSize);
+      this.resolveSize(targetSize);
     } catch (err) {
       return { ok: false, reason: err instanceof Error ? err.message : String(err) };
     }
     const m = await this.getMachine(id);
     if (!m) return { ok: false, reason: "machine not found" };
-    if (m.spec?.vcpus === spec.vcpus && m.spec?.memMiB === spec.memMiB) return { ok: true };
-    if (await this.machineUsesSizeLockedSnapshot(m)) return { ok: false, reason: "size-locked snapshot" };
+    if (m.state === "deleted" || m.state === "deleting" || m.state === "error") return { ok: false, reason: `machine is ${m.state}` };
     return { ok: true };
   }
 
@@ -697,41 +699,52 @@ export class InstaBoxProvider implements SandboxProvider {
   }
 
   /**
-   * Normal wakes pass the sandbox's recorded size; auto-upsize is the caller that changes it.
-   * The create-time metadata distinguishes those two cases for machines restored from a size-locked
-   * snapshot. Older machines without that metadata use the safe direction heuristic: only an actual
-   * upgrade may discard suspended memory; sideways/smaller mismatches boot with memory preserved.
+   * Whether `m` still runs the spec it inherited from a size-locked snapshot: such a restore is created
+   * at the snapshot's spec, whatever size it was asked for. False once the machine was resized since
+   * (its spec no longer matches the snapshot's `defaultSpec`). When the source snapshot can no longer
+   * be read, an inherited spec is assumed, so a routine start never changes it.
    */
-  private async machineUsesSizeLockedSnapshot(m: InstaBoxMachine): Promise<boolean> {
+  private async keepsSizeLockedSpec(m: InstaBoxMachine): Promise<boolean> {
     const recorded = m.metadata?.[SIZE_LOCKED_METADATA_KEY];
-    if (recorded === "1") return true;
     if (recorded === "0") return false;
     const snapshotId = m.snapshot?.id;
-    if (!snapshotId) return false;
+    if (!snapshotId) return recorded === "1";
+    let snapshot: InstaBoxSnapshot | null;
     try {
-      const res = await this.request<InstaBoxSnapshot>("GET", `/snapshots/${encodeURIComponent(snapshotId)}`);
-      return res.data?.sizeLocked === true;
+      snapshot = (await this.request<InstaBoxSnapshot>("GET", `/snapshots/${encodeURIComponent(snapshotId)}`)).data;
     } catch {
-      // If the source snapshot was deleted or cannot be read, prefer memory preservation over data loss.
       return true;
     }
+    if (recorded !== "1" && snapshot?.sizeLocked !== true) return false;
+    const inherited = snapshot?.defaultSpec;
+    if (!inherited?.vcpus || !inherited.memMiB) return true;
+    return inherited.vcpus === m.spec?.vcpus && inherited.memMiB === m.spec?.memMiB;
   }
 
-  private async shouldResizeSuspended(m: InstaBoxMachine, size: string, spec: InstaBoxSizeSpec): Promise<boolean> {
+  /**
+   * Normal wakes pass the size the machine was created with; auto-upsize is the caller that changes
+   * it. Only an explicit upgrade may discard suspended memory: a routine wake resumes the memory image
+   * as-is, even when a size-locked restore runs another spec than its recorded size.
+   */
+  private shouldResizeSuspended(m: InstaBoxMachine, size: string, spec: InstaBoxSizeSpec): boolean {
     const currentSpec = m.spec ?? {};
     if (currentSpec.vcpus === spec.vcpus && currentSpec.memMiB === spec.memMiB) return false;
     if (!this.isUpgradeSpec(currentSpec, spec)) return false;
     const originalSize = m.metadata?.[SIZE_METADATA_KEY];
-    const explicitChange = originalSize ? originalSize !== size : true;
-    // A size-locked restore has exactly one legal spec. A routine wake whose configured size differs
-    // must resume its memory image as-is. An explicit upsize is rejected before memory is discarded.
-    if (await this.machineUsesSizeLockedSnapshot(m)) {
-      if (originalSize && explicitChange) {
-        throw new Error(`instabox machine ${m.id} was restored from a size-locked snapshot and cannot be resized to "${size}"`);
-      }
-      return false;
-    }
-    return explicitChange;
+    return originalSize ? originalSize !== size : true;
+  }
+
+  /**
+   * Whether a cold start sends `spec`. It does on an explicit resize (another size than the create-time
+   * one) or an upgrade. A routine start of a size-locked restore keeps the spec it inherited from its
+   * snapshot; one resized since gets its recorded size back.
+   */
+  private async shouldResizeStopped(m: InstaBoxMachine, size: string, spec: InstaBoxSizeSpec): Promise<boolean> {
+    const currentSpec = m.spec ?? {};
+    if (currentSpec.vcpus === spec.vcpus && currentSpec.memMiB === spec.memMiB) return false;
+    const originalSize = m.metadata?.[SIZE_METADATA_KEY];
+    if ((originalSize && originalSize !== size) || this.isUpgradeSpec(currentSpec, spec)) return true;
+    return !(await this.keepsSizeLockedSpec(m));
   }
 
   private async startStoppedMachine(
@@ -758,8 +771,6 @@ export class InstaBoxProvider implements SandboxProvider {
     const m = await this.getMachine(id, opts);
     if (!m || m.state === "deleted" || m.state === "deleting" || m.state === "error") return "data_expired";
     const spec = this.resolveSize(size);
-    const currentSpec = m.spec ?? {};
-    const sizeDiffers = currentSpec.vcpus !== spec.vcpus || currentSpec.memMiB !== spec.memMiB;
 
     if (m.state === "running") {
       if (!this.machineReady(m)) await this.waitForMachineReady(id, this.machineReadyTimeoutMs, `resume ${id}`, opts?.signal);
@@ -786,12 +797,12 @@ export class InstaBoxProvider implements SandboxProvider {
     }
 
     if (m.state === "suspended") {
-      if (await this.shouldResizeSuspended(m, size, spec)) {
+      if (this.shouldResizeSuspended(m, size, spec)) {
         // Only an explicit upgrade may discard memory. The resize needs a stopped machine; disk state remains.
         await this.stopMachine(id, { discardMemory: true }, opts?.signal);
       } else {
         // A normal wake must preserve the suspended memory image even when the recorded logical size
-        // differs from a size-locked snapshot's actual spec.
+        // differs from the machine's actual spec.
         const op = await this.lifecyclePost(id, "resume", {}, this.operationTimeoutMs, opts?.signal);
         await this.waitOperation(op, this.operationTimeoutMs, `resume ${id}`, opts?.signal);
         await this.waitForMachineReady(id, this.machineReadyTimeoutMs, `resume ${id}`, opts?.signal);
@@ -807,24 +818,17 @@ export class InstaBoxProvider implements SandboxProvider {
       return "resumed";
     }
     const startBody: Record<string, unknown> = {};
-    if (sizeDiffers) {
-      const locked = await this.machineUsesSizeLockedSnapshot(m);
-      const originalSize = m.metadata?.[SIZE_METADATA_KEY];
-      if (locked && originalSize && originalSize !== size) {
-        throw new Error(`instabox machine ${m.id} was restored from a size-locked snapshot and cannot be resized to "${size}"`);
-      }
-      if (!locked) {
-        startBody.vcpus = spec.vcpus;
-        startBody.memMiB = spec.memMiB;
-      }
+    if (await this.shouldResizeStopped(latest, size, spec)) {
+      startBody.vcpus = spec.vcpus;
+      startBody.memMiB = spec.memMiB;
     }
     await this.startStoppedMachine(id, startBody, opts?.signal);
     return "resumed";
   }
 
   /**
-   * `diskOnly` stops the machine first (discarding its memory): a snapshot of a stopped machine is
-   * not size-locked, so machines restored from it can be resized later. Meant for throwaway VMs.
+   * `diskOnly` stops the machine first (discarding its memory), so restores boot fresh instead of
+   * resuming the source's processes. Meant for throwaway VMs.
    */
   async saveSnapshot(id: string, name: string, opts?: { signal?: AbortSignal; diskOnly?: boolean }): Promise<void> {
     validateInstaBoxSnapshotName(name);

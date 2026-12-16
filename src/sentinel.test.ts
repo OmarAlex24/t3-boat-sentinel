@@ -46,7 +46,14 @@ import { handleMcpRequest } from "./mcp.ts";
 import { CelestoProvider, SandboxSdkProvider, createSandboxProvider, defaultPreviewAllowedHosts, type ExternalSdkProviderLike } from "./providers/index.ts";
 import { asSandboxProvider, type CreateSandboxOptions, type ProviderCapability, type SandboxProvider } from "./providers/types.ts";
 import { PROVIDER_SESSION_TMPFS_ROOT, ProviderSessionStore, providerSessionTmpfsAuthId } from "./provider-sessions.ts";
-import { ProviderSetupRouter, ProviderStatusBook, mergeProviderCatalogMetadata } from "./hub-providers.ts";
+import {
+  ProviderSetupRouter,
+  ProviderStatusBook,
+  compareProviderVersions,
+  keepNewestProviderVersions,
+  mergeProviderCatalogMetadata,
+  providerCliVersion,
+} from "./hub-providers.ts";
 import { StateStore, buildAutoProjectConfig, normalizeProjectWorkdir } from "./state.ts";
 import { BAKE_STEPS, bakeProgress, formatElapsed, type BakeStep } from "./bake-progress.ts";
 import { T3ReleaseResolver } from "./t3-release.ts";
@@ -7608,6 +7615,114 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(vmB.seenMethods.find((m) => m.tag === "server.refreshProviders")?.payload).toEqual({});
     });
 
+    describe("provider CLI versions across VMs on the same T3", () => {
+      const t3Version = "0.1.17-nightly.20261215.6288";
+      const astra63 = { slug: "gpt-6.3-astra", name: "GPT 6.3 Astra", isCustom: false, capabilities: null };
+      const astra6 = { slug: "gpt-6-astra", name: "GPT 6 Astra", isCustom: false, capabilities: null };
+      const customGpt = { slug: "company-gpt", name: "Company GPT", isCustom: true, capabilities: null };
+      const codex = (version: string, models: unknown[], patch: Record<string, unknown> = {}) => ({
+        instanceId: "codex",
+        driver: "codex",
+        displayName: "Codex",
+        enabled: true,
+        installed: true,
+        version,
+        versionAdvisory:
+          version === "0.178.0"
+            ? { status: "current", currentVersion: version, latestVersion: "0.178.0", canUpdate: true }
+            : { status: "behind_latest", currentVersion: version, latestVersion: "0.178.0", canUpdate: true },
+        status: "ready",
+        auth: { status: "authenticated", type: "chatgpt" },
+        models,
+        ...patch,
+      });
+      const newerCodex = codex("0.178.0", [astra63, astra6]);
+      const olderCodex = codex("0.160.0", [astra6, customGpt]);
+      const config = (provider: unknown) => ({ environment: { serverVersion: t3Version }, providers: [provider], settings: {} });
+      const hubCodex = (handle: SentinelServerHandle) =>
+        providerById(handle.state.getHub()?.serverConfig?.providers, "codex") as Record<string, unknown> | undefined;
+
+      test("an older-CLI VM's reports never downgrade a newer VM's codex version, advisory or models, but a sign-out still shows", async () => {
+        const { vmB, handle } = await twoChatVms(
+          "t3-sentinel-cli-downgrade-",
+          { configSnapshot: config(newerCodex) },
+          { configSnapshot: config(olderCodex) },
+        );
+        // vm-b's (older codex) boot snapshot is harvested after vm-a's
+        await until(() => vmB.seenMethods.some((m) => m.tag === "subscribeServerLifecycle"));
+        await until(() => modelSlugs(hubCodex(handle)).includes("company-gpt"));
+        expect(handle.state.getHubSandbox("sb-1")?.t3Version).toBe(t3Version);
+        expect(handle.state.getHubSandbox("sb-2")?.t3Version).toBe(t3Version);
+        expect(hubCodex(handle)).toMatchObject({ version: "0.178.0", versionAdvisory: { status: "current" } });
+        expect(modelSlugs(hubCodex(handle))).toEqual(["gpt-6.3-astra", "gpt-6-astra", "company-gpt"]);
+
+        // A live report from the older VM: same answer
+        vmB.pushConfigItems([{ version: 1, type: "providerStatuses", payload: { providers: [codex("0.160.0", [astra6, customGpt], { usageLimits: { remaining: 7 } })] } }]);
+        await until(() => (hubCodex(handle)?.usageLimits as { remaining?: number } | undefined)?.remaining === 7);
+        expect(hubCodex(handle)).toMatchObject({ version: "0.178.0", versionAdvisory: { status: "current", currentVersion: "0.178.0" } });
+        expect(modelSlugs(hubCodex(handle))).toEqual(["gpt-6.3-astra", "gpt-6-astra", "company-gpt"]);
+
+        // A real sign-out on the older VM still shows, with the newer version and catalog kept
+        vmB.pushConfigItems([
+          {
+            version: 1,
+            type: "providerStatuses",
+            payload: { providers: [codex("0.160.0", [astra6, customGpt], { status: "warning", auth: { status: "unauthenticated" }, message: "Sign in to Codex." })] },
+          },
+        ]);
+        await until(() => (hubCodex(handle)?.auth as { status?: string } | undefined)?.status === "unauthenticated");
+        expect(hubCodex(handle)).toMatchObject({ status: "warning", message: "Sign in to Codex.", version: "0.178.0", versionAdvisory: { status: "current" } });
+        expect(modelSlugs(hubCodex(handle))).toEqual(["gpt-6.3-astra", "gpt-6-astra", "company-gpt"]);
+      });
+
+      test("server.refreshProviders and MCP refresh prefer the VM with the newest codex, then the newest VM", async () => {
+        const { vmA, vmB, handle, client } = await twoChatVms(
+          "t3-sentinel-cli-refresh-",
+          { configSnapshot: config(olderCodex), refreshProviders: [olderCodex] },
+          { configSnapshot: config(newerCodex), refreshProviders: [newerCodex] },
+        );
+        await until(() => vmB.seenMethods.some((m) => m.tag === "subscribeServerLifecycle"));
+        await until(() => hubCodex(handle)?.version === "0.178.0");
+        await setRow(client, vmA, "thread-a", { status: "idle" });
+        await setRow(client, vmB, "thread-b", { status: "idle" });
+        // The stale VM is the newer one here, so only the codex version picks vm-b
+        handle.state.updateHubSandbox("sb-1", (s) => {
+          s.createdAt = new Date(Date.now() + 60_000).toISOString();
+        });
+        const refreshes = (vm: ReturnType<typeof startFakeVmT3Server>) => vm.seenMethods.filter((m) => m.tag === "server.refreshProviders");
+
+        client.request("refresh-all", "server.refreshProviders", {});
+        const all = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refresh-all");
+        expect((all.exit as { _tag: string })._tag).toBe("Success");
+        client.request("refresh-codex", "server.refreshProviders", { instanceId: "codex" });
+        const one = await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refresh-codex");
+        expect((one.exit as { _tag: string })._tag).toBe("Success");
+        type ExecuteTool = (name: string, args: Record<string, unknown>, caller: HubMcpCaller) => Promise<{ isError?: boolean }>;
+        const mcp = (handle.hub as unknown as { mcp: { executeTool: ExecuteTool } }).mcp;
+        const caller: HubMcpCaller = {
+          clientId: "capabilities-cli-test",
+          label: "Capabilities CLI test",
+          peerLink: false,
+          access: "full-access",
+          readOnly: false,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        };
+        expect((await mcp.executeTool("orchestrator_capabilities", { refresh: true }, caller)).isError).toBeFalsy();
+        expect(refreshes(vmA)).toEqual([]);
+        expect(refreshes(vmB).map((m) => m.payload)).toEqual([{}, { instanceId: "codex" }, { refreshModels: true }]);
+
+        // Once both run the same codex, the newest VM answers
+        vmB.pushConfigItems([{ version: 1, type: "providerStatuses", payload: { providers: [codex("0.160.0", [astra6])] } }]);
+        vmA.pushConfigItems([{ version: 1, type: "providerStatuses", payload: { providers: [codex("0.160.0", [astra6], { message: "same codex" })] } }]);
+        await until(() => hubCodex(handle)?.message === "same codex");
+        client.request("refresh-tie", "server.refreshProviders", {});
+        await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === "refresh-tie");
+        expect(refreshes(vmA)).toHaveLength(1);
+        expect(refreshes(vmB)).toHaveLength(3);
+      });
+    });
+
     test("MCP orchestrator_capabilities refresh re-probes a running VM and stays cache-only with 0 VMs", async () => {
       const staleModels = [{ slug: "claude-fable-5-1", name: "Fable 5.1", isCustom: false, capabilities: null }];
       const freshModels = [{ slug: "claude-fable-5-2", name: "Fable 5.2", isCustom: false, capabilities: null }];
@@ -8565,6 +8680,81 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(claudeAfterOlderBake?.models).toEqual([...newModels, customModel]);
       expect(claudeAfterOlderBake?.displayName).toBe("Claude Code");
       expect((handle.state.getHub()?.serverConfig?.environment as Record<string, unknown>)?.serverVersion).toBe(newVersion);
+    }, 25_000);
+
+    test("a base rebake on the same T3 with a newer provider CLI updates its version and advisory, never live auth or models", async () => {
+      const t3Version = "0.1.17-nightly.20261215.6288";
+      const liveModels = [
+        { slug: "gpt-6-astra", name: "GPT 6 Astra", isCustom: false, capabilities: null },
+        { slug: "company-gpt", name: "Company GPT", isCustom: true, capabilities: null },
+      ];
+      const liveCodex = {
+        instanceId: "codex",
+        driver: "codex",
+        displayName: "Codex",
+        enabled: true,
+        installed: true,
+        version: "0.160.0",
+        versionAdvisory: { status: "behind_latest", currentVersion: "0.160.0", latestVersion: "0.178.0", canUpdate: true },
+        status: "ready",
+        auth: { status: "authenticated", type: "chatgpt" },
+        usageLimits: { remaining: 42 },
+        models: liveModels,
+      };
+      const vm = startFakeVmT3Server("vm-bake-cli-version", {
+        configSnapshot: {
+          cwd: "/home/user/live-cli",
+          keybindings: [],
+          environment: { serverVersion: t3Version },
+          providers: [liveCodex],
+          settings: fullSettings(),
+        },
+      });
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-bake-cli-version-");
+      const client = await connectHubClient(handle, cfg);
+      client.request("cfg", "subscribeServerConfig", {});
+      await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "cfg");
+      await launchThreadOnHub(client, "thread-bake-cli-version");
+      await until(() => handle.state.getHub()?.serverConfig?.cwd === "/home/user/live-cli");
+      const codex = () => providerById(handle.state.getHub()?.serverConfig?.providers, "codex") as Record<string, unknown> | undefined;
+      expect(codex()?.version).toBe("0.160.0");
+
+      // The bake VM upgraded codex but never signed in: no models, unauthenticated
+      const bakedCodex = {
+        ...liveCodex,
+        version: "0.178.0",
+        versionAdvisory: { status: "current", currentVersion: "0.178.0", latestVersion: "0.178.0", canUpdate: true },
+        status: "warning",
+        message: "Sign in to Codex.",
+        auth: { status: "unauthenticated" },
+        usageLimits: undefined,
+        models: [],
+      };
+      boat.bakeT3Version = t3Version;
+      boat.bakeServerConfig = { cwd: "/home/user/rebaked-cli", keybindings: [], providers: [bakedCodex], settings: fullSettings() };
+      await handle.lifecycle.bake("base");
+
+      expect(codex()).toMatchObject({
+        version: "0.178.0",
+        versionAdvisory: { status: "current", currentVersion: "0.178.0" },
+        status: "ready",
+        auth: { status: "authenticated", type: "chatgpt" },
+        usageLimits: { remaining: 42 },
+        models: liveModels,
+      });
+      expect(codex()?.message).toBeUndefined();
+      expect((handle.state.getHub()?.serverConfig?.environment as Record<string, unknown>)?.serverVersion).toBe(t3Version);
+
+      // A later bake with an older CLI on the same T3 never rolls it back
+      boat.bakeServerConfig = {
+        cwd: "/home/user/older-cli-bake",
+        keybindings: [],
+        providers: [{ ...bakedCodex, version: "0.170.0", versionAdvisory: { status: "behind_latest", canUpdate: true } }],
+        settings: fullSettings(),
+      };
+      await handle.lifecycle.bake("base");
+      expect(codex()).toMatchObject({ version: "0.178.0", versionAdvisory: { status: "current" }, models: liveModels });
     }, 25_000);
 
     test("incomplete bake settings do not break updateSettings or drop pre-bake overlay edits", async () => {
@@ -15562,6 +15752,111 @@ describe("provider status merge and setup routing (hub-providers)", () => {
       models: newerModels,
       supportedRuntimeModes: ["auto", "full-access"],
     });
+  });
+
+  test("provider CLI versions parse the forms CLIs print and compare like semver; unknown versions never win", () => {
+    expect(providerCliVersion("0.178.0")).toBe("0.178.0");
+    expect(providerCliVersion("v2.1.348")).toBe("2.1.348");
+    expect(providerCliVersion("codex-cli 0.178.0")).toBe("0.178.0");
+    expect(providerCliVersion("2.1.348 (Claude Code)")).toBe("2.1.348");
+    expect(providerCliVersion("1.19.6-beta.2+build.7")).toBe("1.19.6-beta.2");
+    for (const unknown of [null, undefined, "", "latest", "1.19", 42]) expect(providerCliVersion(unknown)).toBeNull();
+    expect(compareProviderVersions("0.178.0", "0.160.0")).toBe(1);
+    expect(compareProviderVersions("v1.5.27", "1.5.31")).toBe(-1);
+    expect(compareProviderVersions("0.10.0", "0.9.9")).toBe(1);
+    expect(compareProviderVersions("1.19.6-beta.2", "1.19.6")).toBe(-1);
+    expect(compareProviderVersions("2.1.348", "v2.1.348")).toBe(0);
+    expect(compareProviderVersions("0.178.0", null)).toBe(0);
+    expect(compareProviderVersions("garbage", "0.160.0")).toBe(0);
+  });
+
+  test("an older provider CLI keeps the newest version, advisory and stock catalog, with live state and custom models", () => {
+    const custom = { slug: "company-gpt", name: "Company GPT", isCustom: true, capabilities: null };
+    const newer = {
+      instanceId: "codex",
+      displayName: "Codex",
+      enabled: true,
+      installed: true,
+      version: "0.178.0",
+      versionAdvisory: { status: "current" },
+      status: "ready",
+      auth: { status: "authenticated" },
+      models: [{ slug: "gpt-6.3-astra", isCustom: false }, { slug: "gpt-6-astra", isCustom: false }],
+    };
+    const older = {
+      ...newer,
+      version: "0.160.0",
+      versionAdvisory: { status: "behind_latest" },
+      compatibilityAdvisory: { latestVersionStatus: "supported" },
+      status: "warning",
+      auth: { status: "unauthenticated" },
+      message: "Sign in again.",
+      usageLimits: { remaining: 3 },
+      models: [{ slug: "gpt-6-astra", isCustom: false }, custom],
+    };
+
+    const [kept] = keepNewestProviderVersions([older], [newer]) as Array<Record<string, unknown>>;
+    expect(kept).toMatchObject({
+      version: "0.178.0",
+      versionAdvisory: { status: "current" },
+      status: "warning",
+      auth: { status: "unauthenticated" },
+      message: "Sign in again.",
+      usageLimits: { remaining: 3 },
+    });
+    // The advisory travels with its version: one the newer entry does not carry is dropped
+    expect(kept.compatibilityAdvisory).toBeUndefined();
+    expect((kept.models as Array<{ slug: string }>).map((m) => m.slug)).toEqual(["gpt-6.3-astra", "gpt-6-astra", "company-gpt"]);
+
+    // A newer reference without stock models (an unauthenticated bake) moves only the version fields
+    const [versionOnly] = keepNewestProviderVersions([older], [{ ...newer, models: [] }]) as Array<Record<string, unknown>>;
+    expect(versionOnly).toMatchObject({ version: "0.178.0", versionAdvisory: { status: "current" }, models: older.models });
+    // ...and takes the catalog of another reference at that version that has one
+    const [catalog] = keepNewestProviderVersions([older], [{ ...newer, models: [] }, newer]) as Array<Record<string, unknown>>;
+    expect((catalog.models as Array<{ slug: string }>).map((m) => m.slug)).toEqual(["gpt-6.3-astra", "gpt-6-astra", "company-gpt"]);
+
+    // Same or newer versions, unknown versions, uninstalls and absent instances pass through as reported
+    const same = [{ ...older, version: "0.178.0" }];
+    expect(keepNewestProviderVersions(same, [newer])).toBe(same);
+    const newest = [{ ...older, version: "0.180.0" }];
+    expect(keepNewestProviderVersions(newest, [newer])).toBe(newest);
+    const unknown = [{ ...older, version: null }];
+    expect(keepNewestProviderVersions(unknown, [newer])).toBe(unknown);
+    const uninstalled = [{ ...older, installed: false }];
+    expect(keepNewestProviderVersions(uninstalled, [newer])).toBe(uninstalled);
+    expect(keepNewestProviderVersions([], [newer])).toEqual([]);
+  });
+
+  test("an older-CLI voucher keeps the reporter's newer CLI version; stale provider counts rank VMs by CLI freshness", () => {
+    const newerUnchecked = ag({
+      status: "warning",
+      auth: { status: "unknown" },
+      models: [],
+      version: "1.5.31",
+      versionAdvisory: { status: "current" },
+    });
+    const olderConfirmed = ag({ status: "ready", auth: { status: "authenticated" }, models, version: "1.5.27", versionAdvisory: { status: "behind_latest" } });
+    const book = new ProviderStatusBook();
+    book.record("vm-old", [olderConfirmed], "0.1.17");
+    const [merged] = book.merge("vm-new", [newerUnchecked], live, "0.1.17") as Array<Record<string, unknown>>;
+    expect(merged).toMatchObject({ status: "ready", auth: { status: "authenticated" }, models, version: "1.5.31", versionAdvisory: { status: "current" } });
+    // An equal or newer voucher still fills in as before
+    const sameVersion = book.merge("vm-new", [{ ...newerUnchecked, version: "1.5.27" }], live, "0.1.17");
+    expect(sameVersion).toEqual([olderConfirmed]);
+
+    // Peer entries come from other live VMs on the reporter's T3 or newer, confirmed first
+    book.record("vm-older-t3", [ag({ version: "9.9.9" })], "0.1.16");
+    expect(book.peerEntries("vm-new", live, "0.1.17")).toEqual([olderConfirmed]);
+    expect(book.peerEntries("vm-new", (id) => id !== "vm-old", "0.1.17")).toEqual([]);
+
+    // vm-new reported 1.5.31, vm-old 1.5.27; vm-silent has not reported
+    book.record("vm-new", [newerUnchecked], "0.1.17");
+    expect(book.staleProviderCounts(["vm-old", "vm-new", "vm-silent"], [])).toEqual(
+      new Map([["vm-old", 1], ["vm-new", 0], ["vm-silent", 0]]),
+    );
+    // A newer version the Hub knows (a fresh bake) makes every VM that reported an older one stale
+    expect(book.staleProviderCounts(["vm-old", "vm-new"], [ag({ version: "1.6.0" })], "antigravity")).toEqual(new Map([["vm-old", 1], ["vm-new", 1]]));
+    expect(book.staleProviderCounts(["vm-old", "vm-new"], [], "codex")).toEqual(new Map([["vm-old", 0], ["vm-new", 0]]));
   });
 
   test("only a less informed entry is replaced, and only by another live VM's confirmed entry", () => {
