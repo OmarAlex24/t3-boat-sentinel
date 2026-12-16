@@ -247,6 +247,31 @@ export interface HubThreadLinkOriginRecord {
   };
 }
 
+/**
+ * One peer link a chat VM holds (that VM's own T3 link to another environment), remembered so links
+ * of sleeping VMs still name their destination and a management call reaches the VM that owns it.
+ * `linkId` is set once two VMs link the same destination and stays with this entry.
+ */
+export interface HubPeerOwnerRecord {
+  /** Sandbox id of the VM holding the link. */
+  source: string;
+  /** The destination's real environment id. */
+  environmentId: string;
+  label: string;
+  linkId?: string;
+}
+
+/** A thread handoff the Hub forwarded, kept so a retried start (reply lost) checks it instead of starting another. */
+export interface HubThreadHandoffRecord {
+  threadId: string;
+  sourceSandboxId: string;
+  destinationEnvironmentId: string;
+  /** Unknown until the source VM answers the start. */
+  handoffId: string | null;
+  destinationThreadId: string | null;
+  requestedAt: string;
+}
+
 /** A safe fresh-Hub-VM checkout outcome plus the local attempt/config identity it belongs to. */
 export interface HubGitCheckoutRecord extends GitCheckoutOutcome {
   /** ISO time when the checkout outcome was observed. */
@@ -340,6 +365,10 @@ export interface HubStateRecord {
   heldTurns?: Record<string, HubHeldTurnsRecord>;
   /** Terminals opened for draft/unbound chats, keyed by `hubDraftTerminalKey(threadId, terminalId)`. */
   draftTerminals?: Record<string, HubDraftTerminalRecord>;
+  /** Peer links held by chat VMs (see `HubPeerOwnerRecord`); dropped with their VM. */
+  peerOwners?: HubPeerOwnerRecord[];
+  /** Handoffs started through the Hub, by source thread id (see `HubThreadHandoffRecord`); dropped with their VM. */
+  threadHandoffs?: Record<string, HubThreadHandoffRecord>;
 }
 
 export interface PersistedState {
@@ -545,6 +574,16 @@ export class StateStore {
           : {}),
         ...(prevHub?.heldTurns && Object.keys(prevHub.heldTurns).length > 0 ? { heldTurns: prevHub.heldTurns } : {}),
         ...(Object.keys(draftTerminals).length > 0 ? { draftTerminals } : {}),
+        ...(Array.isArray(prevHub?.peerOwners) && prevHub.peerOwners.length > 0
+          ? { peerOwners: prevHub.peerOwners.filter((o) => sandboxes[o.source]) }
+          : {}),
+        ...(prevHub?.threadHandoffs && Object.keys(prevHub.threadHandoffs).length > 0
+          ? {
+              threadHandoffs: Object.fromEntries(
+                Object.entries(prevHub.threadHandoffs).filter(([, r]) => sandboxes[r.sourceSandboxId]),
+              ),
+            }
+          : {}),
       };
     }
 
@@ -761,8 +800,14 @@ export class StateStore {
   }
 
   removeHubSandbox(sandboxId: string): void {
-    if (this.data.hub?.sandboxes[sandboxId]) {
-      delete this.data.hub.sandboxes[sandboxId];
+    const hub = this.data.hub;
+    if (hub?.sandboxes[sandboxId]) {
+      delete hub.sandboxes[sandboxId];
+      // Its peer links and handoffs went with it
+      if (hub.peerOwners) hub.peerOwners = hub.peerOwners.filter((o) => o.source !== sandboxId);
+      for (const [threadId, record] of Object.entries(hub.threadHandoffs ?? {})) {
+        if (record.sourceSandboxId === sandboxId) delete hub.threadHandoffs![threadId];
+      }
       this.save();
     }
   }
