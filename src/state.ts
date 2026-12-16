@@ -109,6 +109,11 @@ export interface HubSandboxRecord {
   /** Runaway auto-kill config last injected into this VM (`false` when explicitly disabled). */
   autoKillRunaway?: ResolvedAutoKillRunawayConfig | false;
   /**
+   * Extra VM project ids created inside this sandbox after boot (for example a scratch thread promoted
+   * to a project), mapped to their Hub project ids. The primary mapping remains `vmProjectId`/`hubProjectId`.
+   */
+  projectIdAliases?: Record<string, string>;
+  /**
    * Archive and settle commands the Hub recorded for this VM's chats while it slept, without waking
    * it (see `hub-asleep-commands.ts`); delivered to it in order on its next wake. Dropped with the VM.
    */
@@ -273,6 +278,26 @@ export function hubDraftTerminalKey(threadId: string, terminalId: string): strin
   return JSON.stringify([threadId, terminalId]);
 }
 
+/**
+ * Project metadata edited through the Hub (`projects.mutate`). Kept separate from `sentinel.yaml`
+ * projects and dynamic project registration so edits survive restarts without rewriting user config.
+ * Values are already JSON-shaped T3 project fields; `undefined` means untouched, `null` means cleared.
+ */
+export interface HubProjectOverride {
+  title?: string;
+  workspaceRoot?: string;
+  defaultModelSelection?: unknown;
+  defaultThreadEnvMode?: unknown;
+  autoPull?: boolean;
+  projectIcon?: unknown;
+  faviconPath?: string | null;
+  scripts?: unknown[];
+  trackedFolders?: unknown[];
+  pinnedAt?: string | null;
+  archivedAt?: string | null;
+  updatedAt?: string;
+}
+
 export interface HubStateRecord {
   environmentId: string;
   label: string;
@@ -284,6 +309,10 @@ export interface HubStateRecord {
   threadLinkOrigins?: Record<string, HubThreadLinkOriginRecord>;
   /** Permanent UUID per configured project key (e.g. "horizon-stack" -> "<uuid>"). */
   projectIds: Record<string, string>;
+  /** Hub-side project metadata mutations, keyed by project key. */
+  projectOverrides?: Record<string, HubProjectOverride>;
+  /** Configured projects hidden through `project.delete`, keyed by project key. */
+  removedProjects?: Record<string, true>;
   /** Monotonic counter for fresh-VM Git checkout attempts in this environment. */
   gitCheckoutSequence?: number;
   /** Newest checkout attempt started for each Hub project id (including attempts that have not finished). */
@@ -489,6 +518,12 @@ export class StateStore {
         sequence: typeof prevHub?.sequence === "number" ? prevHub.sequence : 1,
         clients: Array.isArray(prevHub?.clients) ? prevHub.clients : [],
         projectIds,
+        ...(prevHub?.projectOverrides && typeof prevHub.projectOverrides === "object"
+          ? { projectOverrides: prevHub.projectOverrides }
+          : {}),
+        ...(prevHub?.removedProjects && typeof prevHub.removedProjects === "object"
+          ? { removedProjects: prevHub.removedProjects }
+          : {}),
         ...(gitCheckoutSequence > 0 ? { gitCheckoutSequence } : {}),
         ...(Object.keys(projectGitCheckoutAttempts).length > 0 ? { projectGitCheckoutAttempts } : {}),
         ...(Object.keys(projectGitCheckouts).length > 0 ? { projectGitCheckouts } : {}),
@@ -808,12 +843,64 @@ export class StateStore {
     return stored;
   }
 
+  updateDynamicProject(name: string, fn: (project: ProjectConfig) => void): ProjectConfig | null {
+    const project = this.data.dynamicProjects?.[name];
+    if (!project) return null;
+    fn(project);
+    this.save();
+    return project;
+  }
+
+  /** Merge one Hub-owned project metadata patch (`undefined` leaves a field untouched; `null` clears nullable fields). */
+  setHubProjectOverride(projectKey: string, patch: HubProjectOverride): HubProjectOverride {
+    const hub = this.ensureHub();
+    hub.projectOverrides ??= {};
+    const current = hub.projectOverrides[projectKey] ?? {};
+    const next: HubProjectOverride = { ...current };
+    for (const [key, value] of Object.entries(patch) as Array<[keyof HubProjectOverride, unknown]>) {
+      if (value === undefined) continue;
+      (next as Record<string, unknown>)[key] = value;
+    }
+    hub.projectOverrides[projectKey] = next;
+    this.save();
+    return next;
+  }
+
+  removeHubProjectOverride(projectKey: string): void {
+    const overrides = this.data.hub?.projectOverrides;
+    if (!overrides?.[projectKey]) return;
+    delete overrides[projectKey];
+    if (Object.keys(overrides).length === 0) delete this.data.hub!.projectOverrides;
+    this.save();
+  }
+
+  markHubProjectRemoved(projectKey: string): void {
+    const hub = this.ensureHub();
+    hub.removedProjects ??= {};
+    if (hub.removedProjects[projectKey]) return;
+    hub.removedProjects[projectKey] = true;
+    this.save();
+  }
+
+  clearHubProjectRemoved(projectKey: string): void {
+    const removed = this.data.hub?.removedProjects;
+    if (!removed?.[projectKey]) return;
+    delete removed[projectKey];
+    if (Object.keys(removed).length === 0) delete this.data.hub!.removedProjects;
+    this.save();
+  }
+
   removeDynamicProject(name: string): string | null {
     if (!this.data.dynamicProjects?.[name]) return null;
     delete this.data.dynamicProjects[name];
     const removedHubId = this.data.hub?.projectIds[name] ?? null;
     if (this.data.hub?.projectIds[name]) {
       delete this.data.hub.projectIds[name];
+    }
+    if (this.data.hub) {
+      delete this.data.hub.projectOverrides?.[name];
+      delete this.data.hub.removedProjects?.[name];
+      delete this.data.hub.projectTemplates[name];
     }
     if (removedHubId && this.data.hub) {
       delete this.data.hub.projectGitCheckoutAttempts?.[removedHubId];

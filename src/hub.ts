@@ -61,6 +61,7 @@ import {
 } from "./hub-mcp.ts";
 import { HubMcpOAuthHandler } from "./hub-mcp-oauth.ts";
 import { HubMcpGateway } from "./hub-mcp-gateway.ts";
+import { HubProjectsWorkspace, applyProjectOverrideToShell, effectiveProjectConfig } from "./hub-projects.ts";
 import { isChildThreadRow, isLiveThreadRow, parkBlocker, vmCloseBlocker } from "./hub-park-guard.ts";
 import { VmHealthMonitor, parseRunawayKilledDetail, type VmHealthSandbox } from "./hub-vm-health.ts";
 import { DEFAULT_AUTO_KILL_RUNAWAY } from "./watchdog-runaway.ts";
@@ -219,6 +220,7 @@ import {
   BakeCancelledError,
   createProjectSandbox,
   createSandboxOptionsForProject,
+  shellQuote,
   type LifecycleManager,
   type WatchdogEventPayload,
 } from "./lifecycle.ts";
@@ -331,6 +333,8 @@ interface PendingUpstreamCall {
   clientReqId?: string | number;
   vmProjectId?: string;
   hubProjectId?: string;
+  /** Rewrites every VM project id this sandbox may use (its primary project plus promoted-project aliases). */
+  rewriteToHub?: (value: unknown) => unknown;
   tag?: string;
   /** Called with the upstream Exit before it is relayed to the client; it may replace a Success `value`. */
   onExit?: (exit: TerminalRpcExit) => void;
@@ -434,7 +438,7 @@ const THREAD_ROUTED_METHODS = new Set([
   "threads.moveWorkspace",
 ]);
 
-const WORKSPACE_ROUTED_PREFIXES = ["vcs.", "git.", "projects.", "review."];
+const WORKSPACE_ROUTED_PREFIXES = ["vcs.", "git.", "projects.", "review.", "workspace."];
 
 /**
  * Event streams every chat VM publishes for its own chats only: the Hub merges them from every open
@@ -942,12 +946,13 @@ export class HubVmBridge implements TerminalBridge {
     onValues?: PendingUpstreamCall["onValues"],
   ): string {
     const upReqId = `hub-f-${++this.reqCounter}`;
-    const rewrittenPayload = rewriteProjectIds(payload, this.sandbox.hubProjectId, this.sandbox.vmProjectId);
+    const rewrittenPayload = rewriteSandboxProjectIds(payload, this.sandbox, "to-vm");
     this.pending.set(upReqId, {
       clientWs,
       clientReqId,
       vmProjectId: this.sandbox.vmProjectId,
       hubProjectId: this.sandbox.hubProjectId,
+      rewriteToHub: (value) => rewriteSandboxProjectIds(value, this.sandbox, "to-hub"),
       tag,
       onExit,
       onLost,
@@ -1025,10 +1030,7 @@ export class HubVmBridge implements TerminalBridge {
         }
       }
       if (call.clientWs && call.clientReqId !== undefined) {
-        const rewritten =
-          call.vmProjectId && call.hubProjectId
-            ? rewriteProjectIds(frame.values, call.vmProjectId, call.hubProjectId)
-            : frame.values;
+        const rewritten = call.rewriteToHub ? call.rewriteToHub(frame.values) : frame.values;
         sendRpcFrame(call.clientWs, { _tag: "Chunk", requestId: call.clientReqId, values: rewritten });
       }
       return;
@@ -1053,10 +1055,10 @@ export class HubVmBridge implements TerminalBridge {
         if (exit._tag === "Success") {
           // Track asset/upload URL tokens issued by this VM so HTTP GET /api/assets & POST /api/attachments route back to it
           this.inspectIssuedTokens(call.tag, exit.value);
-          if (call.vmProjectId && call.hubProjectId) {
+          if (call.rewriteToHub) {
             exit = {
               _tag: "Success",
-              value: rewriteProjectIds(exit.value, call.vmProjectId, call.hubProjectId),
+              value: call.rewriteToHub(exit.value),
             };
           }
         }
@@ -1456,6 +1458,7 @@ export class HubServer {
 
   private readonly boat: SandboxProvider;
   private readonly findSharedProjectTemplate?: SharedProjectTemplateLookup;
+  private readonly projectsWorkspace: HubProjectsWorkspace;
   private readonly terminals: HubTerminalManager;
   private readonly mcpGateway: HubMcpGateway;
   private readonly mcp: HubMcpHandler;
@@ -1524,6 +1527,55 @@ export class HubServer {
       if (current.parkedAt) throw new Error(PARKED_RPC_DETAIL);
       return this.wakeHubSandbox(sandboxId);
     };
+    this.projectsWorkspace = new HubProjectsWorkspace({
+      config,
+      state,
+      threadToSandbox: (threadId) => this.threadToSandbox.get(threadId),
+      getThreadShell: (threadId) => {
+        const row = this.threadShells.get(threadId);
+        return row ? this.servedShellRow(threadId, row) : undefined;
+      },
+      expiredThread: (threadId) => this.expiredThread(threadId) !== undefined,
+      expiredThreadDetail: (threadId) => expiredNoticeFor(this.expiredThread(threadId), this.parkedTtlMs),
+      expiredThreadForWorktree: (cwd) => {
+        const inside = (wt: unknown) => typeof wt === "string" && wt !== "" && (cwd === wt || cwd.startsWith(`${wt}/`));
+        for (const threadId of Object.keys(this.state.getHub()?.expiredThreads ?? {})) {
+          if (inside(this.threadShells.get(threadId)?.worktreePath)) return threadId;
+        }
+        return undefined;
+      },
+      parkedRpcDetail: PARKED_RPC_DETAIL,
+      sleepingRpcDetail: SLEEPING_RPC_DETAIL,
+      threadGoneRpcDetail: THREAD_VM_GONE_DETAIL,
+      listSandboxes: () => this.state.listHubSandboxes(),
+      projectKeyFromHubId: (hubProjectId) => this.projectKeyFromHubId(hubProjectId),
+      projectKeyFromWorkdir: (cwd) => this.projectKeyFromWorkdir(cwd),
+      ensureHubProjectId: (projectKey) => {
+        const hub = this.state.ensureHub(
+          this.config.hub?.label ?? "Boat",
+          Object.keys(this.state.getAllProjects(this.config)),
+        );
+        if (hub.projectIds[projectKey]) return hub.projectIds[projectKey];
+        const id = randomUUID();
+        this.state.updateHub((h) => {
+          h.projectIds[projectKey] = id;
+        });
+        return id;
+      },
+      buildProjectShell: (projectKey, project) => this.buildProjectShell(projectKey, project),
+      notifyProjectAdded: (projectKey) => this.notifyProjectAdded(projectKey),
+      notifyProjectRemoved: (hubProjectId) => this.notifyProjectRemoved(hubProjectId),
+      activeThreadIdsForProject: (projectKey, hubProjectId) => this.activeThreadIdsForProject(projectKey, hubProjectId),
+      isDestroying: (sandboxId) => this.destroyingSandboxes.has(sandboxId),
+      inFlightSleep: (sandboxId) => this.inFlightSleeps.has(sandboxId),
+      wakeSandbox: wakeSandboxForRpc,
+      resolveSandboxForThread: (threadId) => this.resolveSandboxForThread(threadId),
+      ensureBridgeOpen: (sandbox) => this.ensureBridgeOpen(sandbox),
+      bridgeForSandbox: (sandboxId) => this.bridges.get(sandboxId),
+      sendExit: (socket, requestId, exit) => sendRpcFrame(socket, { _tag: "Exit", requestId, exit }),
+      sendExitSuccess: (socket, requestId, value) => sendRpcExitSuccess(socket, requestId, value),
+      sendExitFail: (socket, requestId, error) => sendRpcExitFail(socket, requestId, error),
+    });
     this.terminals = new HubTerminalManager({
       state,
       getSandbox: (sandboxId) => this.state.getHubSandbox(sandboxId),
@@ -2661,6 +2713,12 @@ export class HubServer {
         environment: desc,
         auth: cachedAuth,
         settings,
+        scratchWorkspaceRoot:
+          typeof cached.scratchWorkspaceRoot === "string" && cached.scratchWorkspaceRoot
+            ? cached.scratchWorkspaceRoot
+            : "/home/user/.t3/scratch",
+        newProjectsRoot:
+          typeof cached.newProjectsRoot === "string" && cached.newProjectsRoot ? cached.newProjectsRoot : "/home/user/.t3/projects",
       };
     }
     return {
@@ -2702,6 +2760,8 @@ export class HubServer {
         otlpMetricsEnabled: false,
         otlpLogsEnabled: false,
       },
+      scratchWorkspaceRoot: "/home/user/.t3/scratch",
+      newProjectsRoot: "/home/user/.t3/projects",
       // Every ServerSettings key has a decoding default; a VM's real settings replace these
       settings: effectiveFallbackSettings,
     };
@@ -2716,38 +2776,49 @@ export class HubServer {
         h.projectIds[key] = projectId;
       });
     }
+    const override = hub.projectOverrides?.[key];
+    const effective = effectiveProjectConfig(proj, override);
+    const title = typeof override?.title === "string" && override.title ? override.title : effective.title ?? key;
     // The app offers "Run on Boat" for a local project whose repository identity matches; a VM's
     // captured identity wins, else it is derived from the project's repo like a T3 server does
-    const derivedIdentity = proj.repo ? repositoryIdentityFor(proj.repo, proj.workdir) : null;
+    const derivedIdentity = proj.repo ? repositoryIdentityFor(proj.repo, effective.workdir) : null;
     const cached = hub.projectTemplates[key]?.shell;
+    let shell: Record<string, unknown>;
     if (cached && typeof cached === "object") {
       const captured = (cached as { repositoryIdentity?: unknown }).repositoryIdentity;
-      return {
+      shell = {
         ...cached,
         id: projectId,
-        title: key,
-        workspaceRoot: proj.workdir,
+        title,
+        workspaceRoot: effective.workdir,
         ...(!captured && derivedIdentity ? { repositoryIdentity: derivedIdentity } : {}),
+        ...(proj.kind === "scratch" && !(cached as { projectIcon?: unknown }).projectIcon
+          ? { projectIcon: { kind: "lucide", name: "message-square-dashed", color: "gray" } }
+          : {}),
+      };
+    } else {
+      shell = {
+        id: projectId,
+        title,
+        workspaceRoot: effective.workdir,
+        ...(derivedIdentity ? { repositoryIdentity: derivedIdentity } : {}),
+        ...(proj.kind === "scratch" ? { projectIcon: { kind: "lucide", name: "message-square-dashed", color: "gray" } } : {}),
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: null,
       };
     }
-    return {
-      id: projectId,
-      title: key,
-      workspaceRoot: proj.workdir,
-      ...(derivedIdentity ? { repositoryIdentity: derivedIdentity } : {}),
-      defaultModelSelection: null,
-      scripts: [],
-      createdAt: now,
-      updatedAt: now,
-      deletedAt: null,
-    };
+    return applyProjectOverrideToShell(shell, override);
   }
 
   private buildHubProjects(): Record<string, unknown>[] {
     const allProjects = this.state.getAllProjects(this.config);
     const out: Record<string, unknown>[] = [];
+    const removed = this.state.getHub()?.removedProjects ?? {};
     for (const [key, proj] of Object.entries(allProjects)) {
-      if (proj.registerProject === false) continue;
+      if (proj.registerProject === false || removed[key]) continue;
       out.push(this.buildProjectShell(key, proj));
     }
     return out;
@@ -3034,6 +3105,32 @@ export class HubServer {
         return withCors(Response.json({ error: "unauthorized" }, { status: 401 }));
       }
       return withCors(Response.json(this.buildMergedShellSnapshot()));
+    }
+
+    // 6b. T3's project service HTTP surface, backed by the same mutation handler as the `projects.mutate` RPC.
+    if (req.method === "GET" && path === "/api/projects") {
+      if (!authenticateClient(hub.clients, req.headers)) {
+        return withCors(Response.json(environmentAuthInvalidBody(), { status: 401 }));
+      }
+      return withCors(Response.json(this.projectsWorkspace.projectSnapshot()));
+    }
+    if (req.method === "POST" && path === "/api/projects/mutate") {
+      if (!authenticateClient(hub.clients, req.headers)) {
+        return withCors(Response.json(environmentAuthInvalidBody(), { status: 401 }));
+      }
+      const body = await req.json().catch(() => null);
+      let result;
+      try {
+        result = await this.projectsWorkspace.mutateProject(body);
+      } catch (err) {
+        return withCors(Response.json(environmentInternalErrorBody("project_mutation_failed", err), { status: 500 }));
+      }
+      if (!result.ok) {
+        return withCors(
+          Response.json(environmentRequestInvalidBody(result.httpReason ?? "invalid_command"), { status: 400 }),
+        );
+      }
+      return withCors(Response.json(result.project));
     }
 
     // 7. Attachment upload route (staged locally if pre-spawn, else proxied to owning VM)
@@ -4024,7 +4121,7 @@ export class HubServer {
       const sb = await this.resolveSandboxForThread(threadId);
       const bridge = sb ? this.bridges.get(sb.sandboxId) : undefined;
       if (!sb || !bridge?.isOpen()) return { _tag: "Failure", cause: hubDefectCause("The chat's VM is not connected") };
-      const payload = rewriteProjectIds(command, sb.hubProjectId, sb.vmProjectId);
+      const payload = rewriteSandboxProjectIds(command, sb, "to-vm");
       return await bridge.callUnary("orchestration.dispatchCommand", payload, 20_000);
     } catch (err) {
       return { _tag: "Failure", cause: hubDefectCause(err instanceof Error ? err.message : String(err)) };
@@ -4095,7 +4192,7 @@ export class HubServer {
 
       const exit = await bridge.callUnary("orchestration.launchThread", nextPayload, 120_000);
       if (exit._tag === "Success") {
-        const val = rewriteProjectIds(exit.value, sb.vmProjectId, sb.hubProjectId) as Record<string, unknown>;
+        const val = rewriteSandboxProjectIds(exit.value, sb, "to-hub") as Record<string, unknown>;
         const actualTid = typeof val.threadId === "string" ? val.threadId : threadId;
         this.bindThreadToSandbox(actualTid, sb.sandboxId);
         // Extract worktreePath if created
@@ -4152,7 +4249,7 @@ export class HubServer {
         const forwarded = await this.replayStagedAttachmentsInPayload(
           sb,
           bridge,
-          rewriteProjectIds(payload, sb.hubProjectId, sb.vmProjectId) as Record<string, unknown>,
+          rewriteSandboxProjectIds(payload, sb, "to-vm") as Record<string, unknown>,
         );
         const exit = await bridge.callUnary("orchestration.dispatchCommand", forwarded, 60_000);
         if (exit._tag === "Success") {
@@ -4227,7 +4324,7 @@ export class HubServer {
       const nextPayload = await this.replayStagedAttachmentsInPayload(
         sb,
         bridge,
-        rewriteProjectIds(payload, sb.hubProjectId, sb.vmProjectId) as Record<string, unknown>,
+        rewriteSandboxProjectIds(payload, sb, "to-vm") as Record<string, unknown>,
       );
       const exit = await bridge.callUnary("orchestration.dispatchCommand", nextPayload, 60_000);
       if (exit._tag === "Success") {
@@ -4451,7 +4548,7 @@ export class HubServer {
         const payload = await this.replayStagedAttachmentsInPayload(
           sb,
           bridge,
-          rewriteProjectIds({ ...pending.record.payload, threadId }, sb.hubProjectId, sb.vmProjectId) as Record<string, unknown>,
+          rewriteSandboxProjectIds({ ...pending.record.payload, threadId }, sb, "to-vm") as Record<string, unknown>,
           { failLost: true },
         );
         exit = await bridge.callUnary("orchestration.dispatchCommand", payload, 60_000);
@@ -4459,7 +4556,7 @@ export class HubServer {
       if (exit._tag !== "Success") throw new Error(`The chat's VM could not start it: ${formatRpcFailure(exit.cause)}`);
       if (pending.cancelled) return await this.discardCancelledLaunch(sb, threadId);
 
-      const value = rewriteProjectIds(exit.value, sb.vmProjectId, sb.hubProjectId) as {
+      const value = rewriteSandboxProjectIds(exit.value, sb, "to-hub") as {
         projection?: { thread?: { worktreePath?: string | null } };
       } | null;
       this.completePendingLaunch(pending, sb, {
@@ -4835,7 +4932,7 @@ export class HubServer {
       const bridge = await this.ensureBridgeOpen(sb);
       const exit = await bridge.callUnary(
         "orchestration.dispatchCommand",
-        rewriteProjectIds(payload, sb.hubProjectId, sb.vmProjectId),
+        rewriteSandboxProjectIds(payload, sb, "to-vm"),
         60_000,
       );
       if (exit._tag !== "Success") console.warn(`[hub] deferred ${String(payload.type)} for ${threadId} failed: ${formatRpcFailure(exit.cause)}`);
@@ -4912,7 +5009,7 @@ export class HubServer {
       }
       const exit = await bridge.callUnary(
         "orchestration.dispatchCommand",
-        rewriteProjectIds(payload, sb.hubProjectId, sb.vmProjectId),
+        rewriteSandboxProjectIds(payload, sb, "to-vm"),
         60_000,
       );
       if (exit._tag !== "Success") console.warn(`[hub] held ${String(payload.type)} for ${threadId} failed: ${formatRpcFailure(exit.cause)}`);
@@ -5063,7 +5160,7 @@ export class HubServer {
         payload ??= await this.replayStagedAttachmentsInPayload(
           sb,
           bridge,
-          rewriteProjectIds(turn.payload, sb.hubProjectId, sb.vmProjectId) as Record<string, unknown>,
+          rewriteSandboxProjectIds(turn.payload, sb, "to-vm") as Record<string, unknown>,
           { failLost: true },
         );
         const exit = await bridge.callUnary("orchestration.dispatchCommand", payload, 60_000);
@@ -5124,7 +5221,7 @@ export class HubServer {
     if (!bridge?.isOpen()) return;
     const exit = await bridge.callUnary("orchestration.getThreadProjection", { threadId }, 5_000);
     if (exit._tag !== "Success" || !exit.value || typeof exit.value !== "object") return;
-    this.storeProjectionCache(threadId, rewriteProjectIds(exit.value, sb.vmProjectId, sb.hubProjectId) as Record<string, unknown>);
+    this.storeProjectionCache(threadId, rewriteSandboxProjectIds(exit.value, sb, "to-hub") as Record<string, unknown>);
   }
 
   /** The wake failed: the held messages show as failed runs (never sent later), with the reason. */
@@ -5349,6 +5446,18 @@ export class HubServer {
   /** The VM's chats still in the active list (not archived, deleted or a subagent), besides `except`. */
   private openTopLevelThreads(sb: HubSandboxRecord, except?: string): string[] {
     return sb.threadIds.filter((tid) => tid !== except && isOpenTopLevelRow(this.threadShells.get(tid)));
+  }
+
+  /** Every non-deleted thread the Hub knows for a project, including launch placeholders still booting. */
+  private activeThreadIdsForProject(projectKey: string, hubProjectId: string): string[] {
+    const ids = new Set<string>();
+    for (const [threadId, shell] of this.threadShells) {
+      if (shell.projectId === hubProjectId && shell.deletedAt == null) ids.add(threadId);
+    }
+    for (const pending of this.pendingThreads.values()) {
+      if (pending.record.projectKey === projectKey) ids.add(pending.record.threadId);
+    }
+    return Array.from(ids);
   }
 
   /** True when `cwd` is the worktree of a chat whose VM is parked or asleep (not waking), or a read-only chat. */
@@ -5623,7 +5732,7 @@ export class HubServer {
           const bridge = await this.ensureBridgeOpen(sb, this.wakeBridgeTimeoutMs);
           const exit = await bridge.callUnary(
             "orchestration.dispatchCommand",
-            rewriteProjectIds(next.payload, sb.hubProjectId, sb.vmProjectId),
+            rewriteSandboxProjectIds(next.payload, sb, "to-vm"),
             60_000,
           );
           if (exit._tag === "Success") {
@@ -6357,7 +6466,7 @@ export class HubServer {
           this.dropProjectionCache(threadId);
           return;
         }
-        const projection = rewriteProjectIds(exit.value, sb.vmProjectId, sb.hubProjectId) as Record<string, unknown>;
+        const projection = rewriteSandboxProjectIds(exit.value, sb, "to-hub") as Record<string, unknown>;
         this.storeProjectionCache(threadId, projection);
         await this.cacheThreadReads(sb, bridge, threadId, projection, deadline).catch((err) => {
           console.warn(`[hub] could not cache the panels of thread ${threadId}:`, err instanceof Error ? err.message : err);
@@ -6486,8 +6595,8 @@ export class HubServer {
     payload: Record<string, unknown>,
     deadline: number,
   ): Promise<unknown> {
-    const vmPayload = rewriteProjectIds(replayPayload(tag, payload), sb.hubProjectId, sb.vmProjectId);
-    const toHub = (value: unknown) => rewriteProjectIds(value, sb.vmProjectId, sb.hubProjectId);
+    const vmPayload = rewriteSandboxProjectIds(replayPayload(tag, payload), sb, "to-vm");
+    const toHub = (value: unknown) => rewriteSandboxProjectIds(value, sb, "to-hub");
     if (!CACHED_READ_STREAMS.has(tag)) {
       return bridge
         .callUnary(tag, vmPayload, remainingMs(deadline))
@@ -6642,6 +6751,10 @@ export class HubServer {
     payload: unknown,
     headers: unknown,
   ): Promise<void> {
+    if (this.projectsWorkspace.handlesTag(tag)) {
+      await this.projectsWorkspace.handleRequest(ws, reqId, tag, payload, headers);
+      return;
+    }
     const obj = (payload && typeof payload === "object" ? payload : {}) as Record<string, unknown>;
     const tid = extractThreadId(obj);
     const cwd = typeof obj.cwd === "string" ? obj.cwd : typeof obj.workspaceRoot === "string" ? obj.workspaceRoot : null;
@@ -6986,7 +7099,7 @@ export class HubServer {
       if (exit._tag !== "Success") continue;
       for (const token of issuedUrlTokens("assets.createUrl", exit.value)) this.urlTokenToSandbox.set(token, sb.sandboxId);
       this.attachmentToSandbox.set(attachmentId, sb.sandboxId);
-      sendRpcExitSuccess(ws, reqId, rewriteProjectIds(exit.value, sb.vmProjectId, sb.hubProjectId));
+      sendRpcExitSuccess(ws, reqId, rewriteSandboxProjectIds(exit.value, sb, "to-hub"));
       return;
     }
     sendRpcExitFail(ws, reqId, notFound);
@@ -7238,7 +7351,7 @@ export class HubServer {
 
     const supportsSnapshots = hasCapability(this.boat, "snapshots") && typeof this.boat.listSnapshots === "function";
     let snapshotToUse: string | undefined = supportsSnapshots ? project.snapshot : undefined;
-    let effectiveProject: ProjectConfig = project;
+    let effectiveProject: ProjectConfig = effectiveProjectConfig(project, hub.projectOverrides?.[projectKey]);
     let fallbackCloning = false;
     if (supportsSnapshots) {
       let snapshots = await this.boat.listSnapshots!();
@@ -7255,7 +7368,7 @@ export class HubServer {
           snapshotToUse = this.config.boat.baseSnapshot;
           fallbackCloning = true;
           effectiveProject = {
-            ...project,
+            ...effectiveProject,
             bootCmd: project.bootCmd ? `${project.bakeCmd}\n${project.bootCmd}` : project.bakeCmd,
           };
         } else {
@@ -7265,7 +7378,7 @@ export class HubServer {
     } else if (project.bakeCmd) {
       fallbackCloning = true;
       effectiveProject = {
-        ...project,
+        ...effectiveProject,
         bootCmd: project.bootCmd ? `${project.bakeCmd}\n${project.bootCmd}` : project.bakeCmd,
       };
     }
@@ -7285,8 +7398,8 @@ export class HubServer {
     const checkoutFingerprint = gitCheckoutFingerprint({
       projectKey,
       projectId: hubProjectId,
-      repo: project.repo,
-      workdir: project.workdir,
+      repo: effectiveProject.repo,
+      workdir: effectiveProject.workdir,
       gitProfile: checkoutGitProfile,
       syncEnabled: project.syncToRemoteOnStart !== false,
     });
@@ -7485,7 +7598,11 @@ export class HubServer {
         injectProviderSessions: true,
         installProviderRuntimes: !supportsSnapshots,
         // A fallback clone is already fresh; a project snapshot is as old as its bake
-        syncRepoToRemote: !fallbackCloning && project.syncToRemoteOnStart !== false,
+        syncRepoToRemote:
+          !fallbackCloning &&
+          project.kind !== "scratch" &&
+          project.kind !== "local" &&
+          project.syncToRemoteOnStart !== false,
         onGitCheckout: recordGitCheckout,
         ...(fallbackCloning ? { coldBakeBoot: true } : {}),
         autoUpsize: this.autoUpsizeConfigForSize(projectKey, size),
@@ -7499,6 +7616,8 @@ export class HubServer {
       } else if (fallbackCloning) {
         // A cold bake/boot command may clone successfully, but its success carries no validated Git ref.
         recordGitCheckout({ status: "unverified", reason: "fallback-clone-unverified" });
+      } else if (project.kind === "scratch" || project.kind === "local") {
+        recordGitCheckout({ status: "skipped", reason: "not-a-repository" });
       } else if (project.syncToRemoteOnStart === false) {
         recordGitCheckout({ status: "skipped", reason: "sync-disabled" });
       } else {
@@ -7533,7 +7652,7 @@ export class HubServer {
       const vmProjectId = await ensureT3Project(
         endpoint.url,
         provisioned.upstreamToken,
-        projectKey,
+        effectiveProject.title ?? projectKey,
         effectiveProject.workdir,
         endpoint.headers,
       );
@@ -7573,8 +7692,10 @@ export class HubServer {
       this.state.setHubSandbox(record);
       this.threadToSandbox.set(threadId, sandboxId);
       this.attachBridge(record);
-      await this.bridges.get(sandboxId)!.waitUntilOpen(20_000);
+      const spawnBridge = this.bridges.get(sandboxId)!;
+      await spawnBridge.waitUntilOpen(20_000);
       lap("bridge");
+      await this.projectsWorkspace.replayProjectMutation(record, spawnBridge);
       await this.settingsReplayDone(sandboxId);
       lap("settings");
       // T3 may still report the status it probed before the sign-in was placed; re-check in the background
@@ -7774,6 +7895,7 @@ export class HubServer {
     this.emitWake({ type: "wake-start", sandboxId, threadIds: [...sb.threadIds] });
     console.log(`[hub] waking sleeping sandbox ${sandboxId} (${sb.project})`);
     const project = this.state.getAllProjects(this.config)[sb.project];
+    const effectiveProject = project ? effectiveProjectConfig(project, this.state.getHub()?.projectOverrides?.[sb.project]) : undefined;
     let step = "resume";
     let resumed = false;
     let newKlavSandbox: string | null = null;
@@ -7932,7 +8054,15 @@ export class HubServer {
 
       step = "bridge";
       this.attachBridge(updated);
-      await this.bridges.get(sandboxId)!.waitUntilOpen(this.wakeBridgeTimeoutMs);
+      const wakeBridge = this.bridges.get(sandboxId)!;
+      await wakeBridge.waitUntilOpen(this.wakeBridgeTimeoutMs);
+      if (effectiveProject && !effectiveProject.repo) {
+        // A scratch/local folder can have been renamed while the VM slept; T3 validates the target on replay.
+        await this.boat.execOk(sandboxId, `mkdir -p ${shellQuote(effectiveProject.workdir)}`, 15).catch((err) => {
+          console.warn(`[hub] could not create the scratch/local project folder on ${sandboxId}: ${redactForLog(err)}`);
+        });
+      }
+      await this.projectsWorkspace.replayProjectMutation(updated, wakeBridge);
       step = "settings-replay";
       await this.settingsReplayDone(sandboxId);
       // Before anything else reaches the VM (held visits, held messages): what was recorded while it slept
@@ -8978,12 +9108,15 @@ export class HubServer {
             };
           });
         }
+        for (const project of snap.projects ?? []) {
+          if (typeof project.id === "string" && project.id !== sb.vmProjectId) this.projectsWorkspace.adoptVmProject(sb, project.id, project);
+        }
         // T3 0.1.13 follows the snapshot with one that only resolves the projects' repository identity:
         // its `threads` is empty and the app keeps the threads it has, so it neither lists nor removes chats
         if ("resolvedRepositoryIdentityRoots" in item) continue;
         const listed = new Set<string>();
         for (const t of snap.threads ?? []) {
-          let rewritten = rewriteProjectIds(t, sb.vmProjectId, sb.hubProjectId) as Record<string, unknown>;
+          let rewritten = rewriteSandboxProjectIds(t, sb, "to-hub") as Record<string, unknown>;
           const tid = String(rewritten.id ?? "");
           if (!tid) continue;
           listed.add(tid);
@@ -9018,8 +9151,10 @@ export class HubServer {
           this.deleteThreadShell(tid);
           this.broadcastShellItem({ kind: "thread.removed", sequence: this.state.nextHubSequence(), location: "active", threadId: tid });
         }
+      } else if (item.kind === "project.updated" && item.project && typeof item.project === "object") {
+        this.projectsWorkspace.handleVmProjectShell(sb, item.project);
       } else if (item.kind === "thread.updated" && item.thread && typeof item.thread === "object") {
-        let rewritten = rewriteProjectIds(item.thread, sb.vmProjectId, sb.hubProjectId) as Record<string, unknown>;
+        let rewritten = rewriteSandboxProjectIds(item.thread, sb, "to-hub") as Record<string, unknown>;
         const tid = String(rewritten.id ?? "");
         if (!tid || this.skipVmShellItem(tid)) continue;
         if (item.location !== "archive") {
@@ -10149,8 +10284,11 @@ export class HubServer {
   }
 
   private projectKeyFromWorkdir(cwd: string): string | null {
+    const hub = this.state.getHub();
     for (const [k, p] of Object.entries(this.state.getAllProjects(this.config))) {
-      if (cwd === p.workdir || cwd.startsWith(`${p.workdir}/`)) return k;
+      if (hub?.removedProjects?.[k]) continue;
+      const workdir = effectiveProjectConfig(p, hub?.projectOverrides?.[k]).workdir;
+      if (cwd === workdir || cwd.startsWith(`${workdir}/`)) return k;
     }
     return null;
   }
@@ -11530,6 +11668,55 @@ export function rewriteProjectIds(val: unknown, fromId: string, toId: string): u
     return out;
   }
   return val;
+}
+
+/** Rewrites the sandbox's primary project id plus any projects created inside it after boot. */
+export function rewriteSandboxProjectIds(
+  val: unknown,
+  sandbox: Pick<HubSandboxRecord, "hubProjectId" | "vmProjectId" | "projectIdAliases">,
+  direction: "to-hub" | "to-vm",
+): unknown {
+  let out = val;
+  if (direction === "to-hub") {
+    for (const [vmId, hubId] of Object.entries(sandbox.projectIdAliases ?? {})) {
+      out = rewriteProjectIds(out, vmId, hubId);
+    }
+    return rewriteProjectIds(out, sandbox.vmProjectId, sandbox.hubProjectId);
+  }
+  out = rewriteProjectIds(out, sandbox.hubProjectId, sandbox.vmProjectId);
+  for (const [vmId, hubId] of Object.entries(sandbox.projectIdAliases ?? {})) {
+    out = rewriteProjectIds(out, hubId, vmId);
+  }
+  return out;
+}
+
+function environmentAuthInvalidBody(): Record<string, unknown> {
+  return {
+    _tag: "EnvironmentAuthInvalidError",
+    code: "auth_invalid",
+    reason: "missing_credential",
+    traceId: randomUUID(),
+  };
+}
+
+function environmentRequestInvalidBody(reason: "invalid_command" | "project_not_empty"): Record<string, unknown> {
+  return {
+    _tag: "EnvironmentRequestInvalidError",
+    code: "invalid_request",
+    reason,
+    traceId: randomUUID(),
+  };
+}
+
+function environmentInternalErrorBody(reason: "project_mutation_failed", err: unknown): Record<string, unknown> {
+  const detail = err instanceof Error ? err.message : String(err);
+  return {
+    _tag: "EnvironmentInternalError",
+    code: "internal_error",
+    reason,
+    ...(detail ? { detail } : {}),
+    traceId: randomUUID(),
+  };
 }
 
 function withCors(res: Response): Response {
