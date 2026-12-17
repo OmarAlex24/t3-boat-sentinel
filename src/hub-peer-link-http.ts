@@ -244,8 +244,8 @@ export class HubPeerLinkHttpHandler {
   ): Response | (Admitted & { threadId: string; read: Exclude<PeerThreadRead, { kind: "missing" }> }) {
     const admitted = this.admit(req, "thread");
     if (admitted instanceof Response) return admitted;
-    const threadId = url.searchParams.get("thread");
-    if (!threadId || required.some((name) => !url.searchParams.get(name))) {
+    const threadId = url.searchParams.get("thread")?.trim();
+    if (!threadId || required.some((name) => !url.searchParams.get(name)?.trim())) {
       return threadRefusal(400, "invalid_request", admitted.linkExpiresAt);
     }
     const read = this.deps.readThread(threadId);
@@ -304,6 +304,7 @@ export class HubPeerLinkHttpHandler {
     }
     if (!bridge.isOpen() || req.signal.aborted) return threadRefusal(500, "thread_read_failed", linkExpiresAt);
     const { stream, body } = this.openStream(client.id, threadId, subscribePayload, snapshotHash, req.signal);
+    if (stream.closed) return threadRefusal(500, "thread_read_failed", linkExpiresAt);
     let settle: ((event: FirstUpstreamEvent) => void) | null = null;
     const first = new Promise<FirstUpstreamEvent>((resolve) => {
       settle = resolve;
@@ -320,6 +321,10 @@ export class HubPeerLinkHttpHandler {
     const event = await first;
     clearTimeout(timer);
     stream.onClosed = null;
+    if (!this.stillLinked(client.id)) {
+      this.closeStream(stream, true);
+      return threadRefusal(401, "unauthorized");
+    }
     if (event.kind === "chunk" || (event.kind === "end" && event.exit?._tag === "Success")) {
       // Items that arrived meanwhile are queued on the stream; it stays open for the live ones
       return eventStreamResponse(body, linkExpiresAt);
@@ -465,7 +470,7 @@ export class HubPeerLinkHttpHandler {
     // Older history lives on the VM: a chat whose VM does not run cannot page it now (never a wake)
     if (read.kind !== "running") return threadRefusal(503, "thread_vm_sleeping", linkExpiresAt);
     const sandbox = read.sandbox;
-    const query = new URLSearchParams({ cursor: url.searchParams.get("cursor")! });
+    const query = new URLSearchParams({ cursor: url.searchParams.get("cursor")!.trim() });
     if (url.searchParams.get("compactIds") === "1") query.set("compactIds", "1");
     const headers = new Headers(sandbox.upstreamHeaders ?? {});
     headers.set("authorization", `Bearer ${sandbox.upstreamToken}`);
@@ -503,9 +508,9 @@ export class HubPeerLinkHttpHandler {
     const admitted = this.admitThreadRead(req, url, ["item"]);
     if (admitted instanceof Response) return admitted;
     const { linkExpiresAt, threadId, read } = admitted;
-    const itemId = url.searchParams.get("item")!;
+    const itemId = url.searchParams.get("item")!.trim();
     if (read.kind === "local") {
-      const item = this.deps.localTurnItem(threadId, itemId);
+      const item = findProjectionTurnItem(read.projection, itemId) ?? this.deps.localTurnItem(threadId, itemId);
       return item ? linkJson({ item }, 200, linkExpiresAt) : threadRefusal(503, "thread_vm_sleeping", linkExpiresAt);
     }
     const sandbox = read.sandbox;

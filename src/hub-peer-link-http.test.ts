@@ -755,7 +755,7 @@ describe("linked thread stream from a running VM", () => {
     expect(bridge.interrupts).toContain(streamD.upReqId);
     expect(h.internals.peerLinkHttp.streamCount()).toBe(0);
 
-    // 5. Revoked while its VM has not answered yet: the read fails now, not after the first-item bound
+    // 5. Revoked while its VM has not answered yet: the read fails as 401 unauthorized now, not after the first-item bound
     bridge.onOpen = null;
     const e = addLink(h, "link-e", "full-access");
     const started = Date.now();
@@ -764,8 +764,8 @@ describe("linked thread stream from a running VM", () => {
     const waitingUp = bridge.last().upReqId;
     await call(h, "POST", "/api/auth/clients/revoke", { token: owner, body: JSON.stringify({ sessionId: "link-e" }) });
     const refused = await pending;
-    expect(refused.status).toBe(500);
-    expect(await refused.json()).toEqual({ error: "thread_read_failed" });
+    expect(refused.status).toBe(401);
+    expect(await refused.json()).toEqual({ error: "unauthorized" });
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(bridge.interrupts).toContain(waitingUp);
   });
@@ -1371,5 +1371,110 @@ describe("pairing through a linked environment", () => {
     expect(ok.status).toBe(200);
     expect(((await ok.json()) as { redirectTo: string }).redirectTo).toContain("code=");
     expect(h.hub.getAuth().listPairingLinks()).toHaveLength(0);
+  });
+
+  test("scoped clients cannot escalate privileges via /api/auth/pairing-token or revoke endpoints", async () => {
+    const h = makeHub();
+    const linkToken = addLink(h, "link-full", "full-access");
+    const pairAs = async (scopes: string[], label: string) => {
+      const minted = (await (
+        await call(h, "POST", "/api/peer-link/client-pairing", { token: linkToken, body: pairingBody({ scopes, clientLabel: label }) })
+      ).json()) as { credential: string };
+      const tok = (await (
+        await call(h, "POST", "/oauth/token", {
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ subject_token: minted.credential }).toString(),
+        })
+      ).json()) as { access_token: string };
+      return tok.access_token;
+    };
+
+    const readOnlyToken = await pairAs(["orchestration:read"], "Reader");
+    for (const [path, body] of [
+      ["/api/auth/pairing-token", {}],
+      ["/api/auth/pairing-links/revoke", { id: "any" }],
+      ["/api/auth/clients/revoke", { sessionId: "other" }],
+      ["/api/auth/clients/revoke-others", {}],
+    ] as const) {
+      const res = await call(h, "POST", path, {
+        token: readOnlyToken,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({
+        _tag: "EnvironmentScopeRequiredError",
+        code: "insufficient_scope",
+        requiredPermission: "access:write",
+      });
+    }
+
+    const accessWriterToken = await pairAs(["orchestration:read", "access:write"], "Delegator");
+    // Cannot escalate by omitting scopes (defaults to all standard client scopes) or requesting unheld scopes
+    for (const body of [
+      {},
+      { scopes: ["orchestration:read", "orchestration:operate"] },
+      { purpose: "peer-link", access: "auto" },
+    ]) {
+      const res = await call(h, "POST", "/api/auth/pairing-token", {
+        token: accessWriterToken,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ _tag: "EnvironmentScopeRequiredError", code: "insufficient_scope" });
+    }
+    // Can mint within the scopes it holds
+    const okScoped = await call(h, "POST", "/api/auth/pairing-token", {
+      token: accessWriterToken,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ scopes: ["orchestration:read"] }),
+    });
+    expect(okScoped.status).toBe(200);
+    const okLink = await call(h, "POST", "/api/auth/pairing-token", {
+      token: accessWriterToken,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ purpose: "peer-link", access: "read-only" }),
+    });
+    expect(okLink.status).toBe(200);
+  });
+
+  test("whitespace-only thread/cursor/item params return 400 and local /item resolves streamed status items without waking", async () => {
+    const h = makeHub();
+    const token = addLink(h, "link-ro", "read-only");
+    for (const path of [
+      "/api/links/thread/stream?thread=%20%20",
+      "/api/links/thread/history?thread=t1&cursor=%20",
+      "/api/links/thread/item?thread=t1&item=%20",
+    ]) {
+      const res = await call(h, "GET", path, { token });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid_request" });
+    }
+
+    const sleeping = seedSandbox(h, "sb-sleep", { phase: "sleeping", sleepingSince: new Date().toISOString() });
+    const streamRes = await call(h, "GET", streamPath(sleeping.threadId), { token });
+    expect(streamRes.status).toBe(200);
+    const reader = sse(streamRes);
+    const { item } = await reader.next();
+    await reader.cancel();
+    const snapshot = item as {
+      projection: { visibleTurnItems: Array<{ item?: { id?: string } }> };
+    };
+    const noticeId = snapshot.projection.visibleTurnItems.find((r) => r.item?.id)?.item?.id;
+    expect(noticeId).toBeTruthy();
+
+    const itemRes = await call(
+      h,
+      "GET",
+      `/api/links/thread/item?thread=${encodeURIComponent(sleeping.threadId)}&item=${encodeURIComponent(noticeId!)}`,
+      { token },
+    );
+    expect(itemRes.status).toBe(200);
+    const itemBody = (await itemRes.json()) as { item: { id: string } };
+    expect(itemBody.item.id).toBe(noticeId);
+    if (t3Contracts) expect(t3Contracts.decodeSuccess("peerLinks.threadItem", itemBody)).toEqual({ ok: true });
+    expect(h.provider.resumed).toEqual([]);
+    expect(h.state.getHubSandbox("sb-sleep")?.phase).toBe("sleeping");
   });
 });

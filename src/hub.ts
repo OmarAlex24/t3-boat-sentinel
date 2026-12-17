@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import type { ServerWebSocket } from "bun";
 import type { WebSocketUpgradeServer } from "./ws-upgrade.ts";
 import {
+  AUTH_STANDARD_CLIENT_SCOPES,
   CLIENT_TOKEN_TTL_SECS,
   DEFAULT_T3_PERMISSIONS,
   DEFAULT_T3_SCOPES,
@@ -3130,6 +3131,10 @@ export class HubServer {
     if (req.method === "POST" && path === "/api/auth/pairing-token") {
       const client = authenticateClient(hub.clients, req.headers);
       if (!client) return withCors(Response.json({ error: "unauthorized" }, { status: 401 }));
+      const callerPerms = this.clientPermissions(client.id);
+      if (!callerPerms.includes("access:write")) {
+        return withCors(Response.json(environmentScopeRequiredBody("access:write"), { status: 403 }));
+      }
       let body: Record<string, unknown> = {};
       try {
         const text = await req.text();
@@ -3170,6 +3175,17 @@ export class HubServer {
         }
         scopes = rawScopes as string[];
       }
+      // A scoped client cannot mint a pairing granting permissions it does not itself hold
+      const delegatedScopes = rawAccess
+        ? mcpClientScopes(rawAccess as AuthMcpClientAccess)
+        : (scopes ?? AUTH_STANDARD_CLIENT_SCOPES);
+      if (delegatedScopes.length === 0) {
+        return withCors(Response.json({ error: "invalid_request", message: "scopes must not be empty" }, { status: 400 }));
+      }
+      const missingPerm = delegatedScopes.find((perm) => !callerPerms.includes(perm));
+      if (missingPerm) {
+        return withCors(Response.json(environmentScopeRequiredBody(missingPerm), { status: 403 }));
+      }
       const issued = this.auth.newPairingCode({
         label,
         access: rawAccess as AuthMcpClientAccess | undefined,
@@ -3196,6 +3212,9 @@ export class HubServer {
     if (req.method === "POST" && path === "/api/auth/pairing-links/revoke") {
       const client = authenticateClient(hub.clients, req.headers);
       if (!client) return withCors(Response.json({ error: "unauthorized" }, { status: 401 }));
+      if (!this.clientPermissions(client.id).includes("access:write")) {
+        return withCors(Response.json(environmentScopeRequiredBody("access:write"), { status: 403 }));
+      }
       let body: { id?: unknown };
       try {
         body = (await req.json()) as { id?: unknown };
@@ -3214,6 +3233,9 @@ export class HubServer {
     if (req.method === "POST" && path === "/api/auth/clients/revoke") {
       const client = authenticateClient(hub.clients, req.headers);
       if (!client) return withCors(Response.json({ error: "unauthorized" }, { status: 401 }));
+      if (!this.clientPermissions(client.id).includes("access:write")) {
+        return withCors(Response.json(environmentScopeRequiredBody("access:write"), { status: 403 }));
+      }
       let body: { sessionId?: unknown };
       try {
         body = (await req.json()) as { sessionId?: unknown };
@@ -3255,6 +3277,9 @@ export class HubServer {
     if (req.method === "POST" && path === "/api/auth/clients/revoke-others") {
       const client = authenticateClient(hub.clients, req.headers);
       if (!client) return withCors(Response.json({ error: "unauthorized" }, { status: 401 }));
+      if (!this.clientPermissions(client.id).includes("access:write")) {
+        return withCors(Response.json(environmentScopeRequiredBody("access:write"), { status: 403 }));
+      }
       let revokedCount = 0;
       this.state.updateHub((h) => {
         const before = h.clients.length;
@@ -12460,6 +12485,16 @@ function environmentAuthInvalidBody(): Record<string, unknown> {
     _tag: "EnvironmentAuthInvalidError",
     code: "auth_invalid",
     reason: "missing_credential",
+    traceId: randomUUID(),
+  };
+}
+
+function environmentScopeRequiredBody(requiredPermission: string): Record<string, unknown> {
+  return {
+    _tag: "EnvironmentScopeRequiredError",
+    code: "insufficient_scope",
+    requiredScope: requiredPermission,
+    requiredPermission,
     traceId: randomUUID(),
   };
 }
