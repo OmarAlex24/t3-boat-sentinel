@@ -1463,11 +1463,12 @@ describe("pairing through a linked environment", () => {
     };
     const noticeId = snapshot.projection.visibleTurnItems.find((r) => r.item?.id)?.item?.id;
     expect(noticeId).toBeTruthy();
+    if (!noticeId) throw new Error("expected status notice turn item in sleeping snapshot");
 
     const itemRes = await call(
       h,
       "GET",
-      `/api/links/thread/item?thread=${encodeURIComponent(sleeping.threadId)}&item=${encodeURIComponent(noticeId!)}`,
+      `/api/links/thread/item?thread=${encodeURIComponent(sleeping.threadId)}&item=${encodeURIComponent(noticeId)}`,
       { token },
     );
     expect(itemRes.status).toBe(200);
