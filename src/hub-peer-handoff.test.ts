@@ -718,11 +718,13 @@ describe("peer HTTP routes", () => {
       proxied.push(new URL(req.url).pathname);
       return new Response("vm");
     };
+    // A link destination route the Hub serves itself: an interactive client's session is refused, never proxied
     const peerOnly = await hub.handleHttp(
-      new Request("http://hub.test/api/links/thread/history?thread=t1", { headers: { authorization: "Bearer client-1-token" } }),
+      new Request("http://hub.test/api/links/thread/history?thread=t1&cursor=c1", { headers: { authorization: "Bearer client-1-token" } }),
       server,
     );
-    expect(peerOnly?.status).toBe(404);
+    expect(peerOnly?.status).toBe(401);
+    expect(await peerOnly?.json()).toEqual({ error: "unauthorized" });
     const unknownPeer = await hub.handleHttp(
       new Request("http://hub.test/api/peer-link/other", { method: "POST", headers: { authorization: "Bearer client-1-token" } }),
       server,

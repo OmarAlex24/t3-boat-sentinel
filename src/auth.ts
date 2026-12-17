@@ -97,6 +97,29 @@ export const DEFAULT_T3_PERMISSIONS = [
   "relay:configure",
 ] as const;
 
+/**
+ * T3 Code's `AuthStandardClientScopes`: every permission but `relay:configure`, in T3's order. A
+ * client pairing a linked environment mints (`/api/peer-link/client-pairing`) never carries more.
+ */
+export const AUTH_STANDARD_CLIENT_SCOPES = [
+  "orchestration:read",
+  "orchestration:operate",
+  "settings:write",
+  "providers:manage",
+  "environment:maintain",
+  "preview:operate",
+  "diagnostics:read",
+  "terminal:read",
+  "terminal:operate",
+  "source-control:write",
+  "filesystem:read",
+  "filesystem:write",
+  "relay:read",
+  "access:read",
+  "access:write",
+  "relay:write",
+] as const;
+
 export function randomToken(bytes = 32): string {
   return randomBytes(bytes).toString("base64url");
 }
@@ -164,6 +187,37 @@ export interface ClientCredentialRecord {
   access?: AuthMcpClientAccess;
   /** Rolling ISO expiry for peer-link / MCP OAuth sessions; unset means non-expiring client token. */
   expiresAt?: string;
+  /** Permissions a scoped pairing granted (e.g. one a linked environment minted); unset means `DEFAULT_T3_PERMISSIONS`. */
+  scopes?: string[];
+}
+
+/** The part of the state store the rolling peer-link expiry writes to. */
+export interface PeerLinkClientStore {
+  updateHub(fn: (hub: { clients: ClientCredentialRecord[] }) => void): unknown;
+}
+
+/**
+ * Renews a peer link's rolling expiry (`PEER_LINK_TOKEN_TTL_SECS` from now) once it is more than
+ * `PEER_LINK_RENEWAL_STEP_MS` behind, and returns the expiry to send as `t3-link-expires-at`.
+ * Undefined for any other session. `/mcp` and the link destination routes share it.
+ */
+export function renewPeerLinkExpiry(
+  state: PeerLinkClientStore,
+  client: ClientCredentialRecord,
+  now = Date.now(),
+): string | undefined {
+  if (client.peerLink !== true) return undefined;
+  const targetMs = now + PEER_LINK_TOKEN_TTL_SECS * 1000;
+  const currentMs = client.expiresAt ? Date.parse(client.expiresAt) : 0;
+  if (!Number.isFinite(currentMs) || targetMs - currentMs >= PEER_LINK_RENEWAL_STEP_MS) {
+    const renewedIso = new Date(targetMs).toISOString();
+    state.updateHub((h) => {
+      const rec = h.clients.find((c) => c.id === client.id);
+      if (rec) rec.expiresAt = renewedIso;
+    });
+    return renewedIso;
+  }
+  return client.expiresAt;
 }
 
 /**
@@ -252,9 +306,14 @@ export class SlotAuth {
     return { ok: false, reason: "unknown_or_used" };
   }
 
-  redeemPairingCode(code: string): boolean {
+  /**
+   * Consumes a one-time code for an interactive client session (`/oauth/token`) and returns its entry
+   * (`scopes`, `label`); null for an unknown, expired or used code. A peer-link code is refused and
+   * left unconsumed: it can never mint a desktop or mobile client session.
+   */
+  redeemClientPairingCode(code: string): PairingEntry | null {
     const trimmed = code.trim();
-    if (!trimmed) return false;
+    if (!trimmed) return null;
     const now = Date.now();
     for (const [stored, entry] of this.pairings) {
       if (entry.expiresAt <= now) {
@@ -262,13 +321,16 @@ export class SlotAuth {
         continue;
       }
       if (safeEqual(stored, trimmed)) {
-        // Peer-link-only codes cannot mint full interactive desktop/mobile client sessions on /oauth/token.
-        if (entry.purpose === "peer-link") return false;
+        if (entry.purpose === "peer-link") return null;
         this.pairings.delete(stored);
-        return true;
+        return entry;
       }
     }
-    return false;
+    return null;
+  }
+
+  redeemPairingCode(code: string): boolean {
+    return this.redeemClientPairingCode(code) !== null;
   }
 
   issueTicket(use: TicketUse, clientId: string): { ticket: string; expiresAt: string } {
