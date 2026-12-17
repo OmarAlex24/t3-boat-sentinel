@@ -6,8 +6,7 @@ import {
   isAuthMcpClientAccess,
   isInteractionMode,
   isRuntimeMode,
-  PEER_LINK_RENEWAL_STEP_MS,
-  PEER_LINK_TOKEN_TTL_SECS,
+  renewPeerLinkExpiry,
   type AuthMcpClientAccess,
   type ClientCredentialRecord,
   type ProviderInteractionMode,
@@ -855,7 +854,7 @@ export class HubMcpHandler {
       );
     }
     const caller = parsedCaller.caller;
-    const linkExpiresAt = this.maybeRenewPeerLink(client);
+    const linkExpiresAt = renewPeerLinkExpiry(this.state, client);
 
     if (req.method === "DELETE") {
       const sid = req.headers.get("mcp-session-id");
@@ -1039,22 +1038,6 @@ export class HubMcpHandler {
         ...(senderThread ? { senderThread } : {}),
       },
     };
-  }
-
-  private maybeRenewPeerLink(client: ClientCredentialRecord): string | undefined {
-    if (client.peerLink !== true) return undefined;
-    const now = Date.now();
-    const targetMs = now + PEER_LINK_TOKEN_TTL_SECS * 1000;
-    const currentMs = client.expiresAt ? Date.parse(client.expiresAt) : 0;
-    if (!Number.isFinite(currentMs) || targetMs - currentMs >= PEER_LINK_RENEWAL_STEP_MS) {
-      const renewedIso = new Date(targetMs).toISOString();
-      this.state.updateHub((h) => {
-        const rec = h.clients.find((c) => c.id === client.id);
-        if (rec) rec.expiresAt = renewedIso;
-      });
-      return renewedIso;
-    }
-    return client.expiresAt;
   }
 
   private assertCanWrite(caller: HubMcpCaller): void {

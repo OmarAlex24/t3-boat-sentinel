@@ -921,6 +921,18 @@ describe("Hub Linked Environment (Native T3 Peer Link)", () => {
     const boat = new MiniBoatClient();
     const handle = createSentinelServer(cfg, boat, { startBackgroundLoops: false });
     cleanups.push(() => handle.stop());
+    const base = `http://127.0.0.1:${handle.server.port}`;
+
+    // Before any VM template is harvested, the Hub already serves the link destination routes itself
+    const fresh = await fetch(`${base}/.well-known/t3/environment`, { headers: { host: cfg.hub!.host } });
+    expect(fresh.status).toBe(200);
+    const freshCaps = ((await fresh.json()) as { capabilities: Record<string, unknown> }).capabilities;
+    expect(freshCaps.linkThreadStream).toBe(true);
+    expect(freshCaps.linkClientPairing).toBe(true);
+    expect(freshCaps.linkPairingForLink).toBe(true);
+    expect(freshCaps.mcpHostedApproval).toBeUndefined();
+    expect(freshCaps.mcpApprovalCodes).toBeUndefined();
+    expect(freshCaps.accessTokenRenewal).toBeUndefined();
 
     // Simulate a VM template that advertised capabilities the Hub does not implement
     handle.state.setTemplates(
@@ -943,16 +955,15 @@ describe("Hub Linked Environment (Native T3 Peer Link)", () => {
       null,
     );
 
-    const base = `http://127.0.0.1:${handle.server.port}`;
     const res = await fetch(`${base}/.well-known/t3/environment`, { headers: { host: cfg.hub!.host } });
     expect(res.status).toBe(200);
     const desc = (await res.json()) as { capabilities: Record<string, unknown> };
     expect(desc.capabilities.mcpModeLimitHeader).toBe(true);
     expect(desc.capabilities.linkFence).toBe(true);
     expect(desc.capabilities.peerLinkPairingCodes).toBe(true);
-    expect(desc.capabilities.linkThreadStream).toBeUndefined();
-    expect(desc.capabilities.linkClientPairing).toBeUndefined();
-    expect(desc.capabilities.linkPairingForLink).toBeUndefined();
+    expect(desc.capabilities.linkThreadStream).toBe(true);
+    expect(desc.capabilities.linkClientPairing).toBe(true);
+    expect(desc.capabilities.linkPairingForLink).toBe(true);
     expect(desc.capabilities.mcpHostedApproval).toBeUndefined();
     expect(desc.capabilities.mcpApprovalCodes).toBeUndefined();
     expect(desc.capabilities.accessTokenRenewal).toBeUndefined();
@@ -2253,6 +2264,48 @@ describe("Hub Linked Environment (Native T3 Peer Link)", () => {
     const event = threadStreamValues(eventFrame).find((v) => v.kind === "event")!.event!;
     expect(event.type).toBe("thread.metadata-updated");
     expect(event.payload).toMatchObject({ id: tid, title: renamed.title, delegatedFrom });
+  });
+
+  test("the linked environment reads the running chat natively over /api/links/thread/stream through the VM bridge", async () => {
+    const { handle, vm, base, hubHost, peer, tid, delegatedFrom } = await launchDelegatedChat("link-read");
+    const hubProjectId = handle.state.listHubSandboxes().find((s) => s.threadIds.includes(tid))!.hubProjectId;
+    const controller = new AbortController();
+    cleanups.push(() => controller.abort());
+    const res = await fetch(`${base}/api/links/thread/stream?${new URLSearchParams({ thread: tid, compactIds: "1" })}`, {
+      headers: { host: hubHost, authorization: `Bearer ${peer.accessToken}` },
+      signal: controller.signal,
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/event-stream");
+    expect(res.headers.get("t3-link-expires-at")).toBeTruthy();
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    const nextItem = async (pred: (item: ThreadStreamValue) => boolean): Promise<ThreadStreamValue> => {
+      for (;;) {
+        let i: number;
+        while ((i = buf.indexOf("\n\n")) >= 0) {
+          const event = buf.slice(0, i);
+          buf = buf.slice(i + 2);
+          if (!event.startsWith("data: ")) continue;
+          const item = JSON.parse(event.slice(6)) as ThreadStreamValue;
+          if (pred(item)) return item;
+        }
+        const { value, done } = await reader.read();
+        if (done) throw new Error("stream ended");
+        buf += decoder.decode(value, { stream: true });
+      }
+    };
+    const snap = await nextItem((v) => v.kind === "snapshot");
+    expect(snap.snapshotSequence).toBeGreaterThan(0);
+    expect(snap.projection?.thread?.projectId).toBe(hubProjectId);
+    expect(snap.projection?.thread?.delegatedFrom).toEqual(delegatedFrom);
+
+    const renamed = { ...vm.threads.get(tid)!, title: "Renamed over the link" };
+    vm.pushThreadEvent(tid, { type: "thread.metadata-updated", payload: renamed });
+    const event = await nextItem((v) => v.kind === "event");
+    expect(event.event?.payload).toMatchObject({ id: tid, title: "Renamed over the link", projectId: hubProjectId, delegatedFrom });
+    controller.abort();
   });
 
   test("getThreadProjection from a running VM serves delegatedFrom; a parent the VM names and a chat with none are sent as the VM sends them", async () => {

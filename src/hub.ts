@@ -77,6 +77,7 @@ import {
   privatePeerRoute,
   readBoundedBody,
 } from "./hub-peer-links.ts";
+import { HubPeerLinkHttpHandler, findProjectionTurnItem, type PeerThreadRead } from "./hub-peer-link-http.ts";
 import { isChildThreadRow, isLiveThreadRow, parkBlocker, vmCloseBlocker, waitsOnPerson } from "./hub-park-guard.ts";
 import { VmHealthMonitor, parseRunawayKilledDetail, type VmHealthSandbox } from "./hub-vm-health.ts";
 import { DEFAULT_AUTO_KILL_RUNAWAY } from "./watchdog-runaway.ts";
@@ -1529,6 +1530,8 @@ export class HubServer {
   private readonly mcpGateway: HubMcpGateway;
   private readonly mcp: HubMcpHandler;
   private readonly mcpOAuth: HubMcpOAuthHandler;
+  /** The Hub as a peer link's destination: linked-thread reads and client/link pairing over HTTP. */
+  private readonly peerLinkHttp: HubPeerLinkHttpHandler;
   private authAccessRevision = 0;
 
   constructor(
@@ -1848,6 +1851,22 @@ export class HubServer {
     this.mcpOAuth = new HubMcpOAuthHandler(config, state, this.auth, rateLimiter, () =>
       this.broadcastAuthAccessSnapshot(),
     );
+    this.peerLinkHttp = new HubPeerLinkHttpHandler({
+      state,
+      auth: this.auth,
+      rateLimiter,
+      readThread: (threadId) => this.peerThreadRead(threadId),
+      localTurnItem: (threadId, itemId) =>
+        findProjectionTurnItem(this.pendingThreads.get(threadId)?.record.projection ?? this.readProjectionCache(threadId), itemId),
+      ensureBridgeOpen: (sandbox) => this.ensureBridgeOpen(sandbox),
+      bridgeFor: (sandboxId) => this.bridges.get(sandboxId),
+      rewriteToHub: (value, sandbox) => rewriteSandboxProjectIds(value, sandbox, "to-hub"),
+      decorateStreamItem: (threadId, item) => {
+        const delegatedFrom = this.delegatedFromOf(threadId);
+        return delegatedFrom ? threadStreamItemWithDelegatedFrom(item, threadId, delegatedFrom) : item;
+      },
+      broadcastAuthAccess: () => this.broadcastAuthAccessSnapshot(),
+    });
     // What sleeping chats show follows the wake transitions: waking, then handed to the VM or why it failed
     this.onWakeTransition((e) => {
       if (e.type === "wake-start") this.onWakeStatus(e.sandboxId, { phase: "waking" });
@@ -2119,6 +2138,7 @@ export class HubServer {
     for (const timer of this.asleepDeleteTimers.values()) clearTimeout(timer);
     this.asleepDeleteTimers.clear();
     for (const run of this.projectCloneRuns.values()) this.stopProjectCloneTicker(run);
+    this.peerLinkHttp.stop();
     for (const bridge of this.bridges.values()) {
       bridge.stop();
     }
@@ -2692,15 +2712,14 @@ export class HubServer {
       mcpModeLimitHeader: true,
       linkFence: true,
       peerLinkPairingCodes: true,
+      // The Hub as a link's destination (`HubPeerLinkHttpHandler`): another environment reads its
+      // threads over `/api/links/thread/*` and pairs a client or link over `/api/peer-link/client-pairing`
+      linkThreadStream: true,
+      linkClientPairing: true,
+      linkPairingForLink: true,
     };
     delete caps.accessTokenRenewal;
     // Strip capabilities harvested from VM templates that the Hub HTTP layer does not serve directly.
-    // The link ones are read from a link's destination: another environment would call the Hub's
-    // `/api/links/thread/*` and `/api/peer-link/client-pairing`, which only a chat VM serves (the RPCs
-    // `peerLinks.subscribeThread`/`pairClient`/`pairLink` are this Hub as a link's source).
-    delete caps.linkThreadStream;
-    delete caps.linkClientPairing;
-    delete caps.linkPairingForLink;
     delete caps.mcpHostedApproval;
     delete caps.mcpApprovalCodes;
     // Sentinel Hub has no offline staging slot: base-t3 is the live snapshot. Never invite the
@@ -2742,8 +2761,8 @@ export class HubServer {
       payload: {
         pairingLinks,
         clientSessions: (hub?.clients ?? []).map((c) => {
-          const perms = c.access ? mcpClientScopes(c.access) : (session.permissions as string[]);
-          const scopes = c.access ? filterLegacy(perms) : (session.scopes as string[]);
+          const perms = c.scopes ?? (c.access ? mcpClientScopes(c.access) : (session.permissions as string[]));
+          const scopes = c.scopes || c.access ? filterLegacy(perms) : (session.scopes as string[]);
           return {
             sessionId: c.id,
             subject: c.label,
@@ -2764,6 +2783,8 @@ export class HubServer {
 
   private broadcastAuthAccessSnapshot(): void {
     this.authAccessRevision += 1;
+    // A revoked (or expired) link's open thread streams end at once
+    this.peerLinkHttp.pruneRevokedClients();
     for (const client of this.clients) {
       for (const [, sub] of client.data.localStreams) {
         if (sub.tag === "subscribeAuthAccess") {
@@ -3023,6 +3044,9 @@ export class HubServer {
     if (mcpOAuthResponse) {
       return withCors(mcpOAuthResponse);
     }
+    // A linked environment's reads and pairings: never a browser's, so no CORS
+    const peerLinkResponse = await this.peerLinkHttp.handleHttp(req, url);
+    if (peerLinkResponse) return peerLinkResponse;
     const ip = clientIpFromRequest(req);
     const hub = this.state.ensureHub(this.config.hub?.label ?? "Boat", Object.keys(this.state.getAllProjects(this.config)));
 
@@ -3039,13 +3063,28 @@ export class HubServer {
       }
       const form = new URLSearchParams(await req.text());
       const code = form.get("subject_token") ?? "";
-      if (!this.auth.redeemPairingCode(code)) {
+      const entry = this.auth.redeemClientPairingCode(code);
+      if (!entry) {
         this.rateLimiter?.recordFailure("hub-pair", ip, 15 * 60_000);
         return withCors(Response.json({ error: "invalid_grant" }, { status: 400 }));
       }
       this.rateLimiter?.recordSuccess("hub-pair", ip);
+      // A scoped pairing (e.g. minted by a linked environment) grants only its scopes, narrowed by `scope`
+      let grantedScopes: string[] | undefined;
+      if (entry.scopes) {
+        const requested = form.get("scope");
+        if (requested !== null && requested.trim() !== "") {
+          const asked = new Set(requested.trim().split(/\s+/));
+          grantedScopes = entry.scopes.filter((s) => asked.has(s));
+          if (grantedScopes.length === 0) {
+            return withCors(Response.json({ error: "invalid_scope" }, { status: 400 }));
+          }
+        } else {
+          grantedScopes = [...entry.scopes];
+        }
+      }
       const token = randomToken(32);
-      const label = form.get("client_label")?.trim() || form.get("client_device_type")?.trim() || "T3 client";
+      const label = form.get("client_label")?.trim() || form.get("client_device_type")?.trim() || entry.label || "T3 client";
       this.state.updateHub((h) => {
         h.clients.push({
           id: randomUUID(),
@@ -3053,11 +3092,12 @@ export class HubServer {
           label,
           pairedAt: new Date().toISOString(),
           lastSyncedSandboxId: null,
+          ...(grantedScopes ? { scopes: grantedScopes } : {}),
         });
       });
       this.broadcastAuthAccessSnapshot();
       const session = this.buildAuthSession();
-      const scopes = (session.scopes as string[]).join(" ");
+      const scopes = (grantedScopes ?? (session.scopes as string[])).join(" ");
       console.log(`[hub] paired new T3 client (${label})`);
       return withCors(
         Response.json({
@@ -3076,7 +3116,14 @@ export class HubServer {
       if (!client) {
         return withCors(Response.json({ error: "unauthorized" }, { status: 401 }));
       }
-      return withCors(Response.json({ ...this.buildAuthSession(), sessionId: client.id }));
+      const session = this.buildAuthSession();
+      if (client.scopes) {
+        // A scoped client (paired through a linked environment) holds only what it was granted
+        const legacySet = new Set<string>(DEFAULT_T3_SCOPES);
+        session.permissions = [...client.scopes];
+        session.scopes = client.scopes.filter((s) => legacySet.has(s));
+      }
+      return withCors(Response.json({ ...session, sessionId: client.id }));
     }
 
     // 3b. Mint a pairing code (interactive or peer-link) for T3 Desktop Settings / LinkRequestCard
@@ -3388,8 +3435,7 @@ export class HubServer {
       }
     }
     if (isPeerScopedPath(path)) {
-      // The peer routes the Hub serves are answered above; linked-thread reads and client pairing are
-      // capabilities it does not advertise, and never go to an arbitrary chat VM
+      // The peer routes the Hub serves are answered above; any other one never goes to an arbitrary chat VM
       const route = privatePeerRoute(req.method, path);
       return withCors(Response.json({ error: "not_found" }, { status: route.ok ? 404 : route.status }));
     }
@@ -4750,6 +4796,7 @@ export class HubServer {
         }
         this.localThreadSubs.set(actualThreadId, [...(this.localThreadSubs.get(actualThreadId) ?? []), ...movingSubs]);
       }
+      this.peerLinkHttp.moveThread(threadId, actualThreadId);
 
       this.deleteThreadShell(threadId);
       this.threadToSandbox.delete(threadId);
@@ -4861,7 +4908,7 @@ export class HubServer {
     for (const id of this.stagedIdsIn(pending.record.payload)) this.dropStagedAttachment(id);
     this.forgetPendingLaunch(threadId);
     this.deleteThreadShell(threadId);
-    this.localThreadSubs.delete(threadId);
+    this.dropLocalThreadSubs(threadId);
     this.worktreeSetupSnapshots.delete(threadId);
     const setupSubs = this.worktreeSetupSubs.get(threadId);
     if (setupSubs) {
@@ -5001,6 +5048,17 @@ export class HubServer {
     return subs;
   }
 
+  /** True while the Hub serves the chat's view itself: to a client's socket, or to a linked environment's stream. */
+  private hasLocalThreadViewers(threadId: string): boolean {
+    return this.liveLocalThreadSubs(threadId).length > 0 || this.peerLinkHttp.hasLocalStreams(threadId);
+  }
+
+  /** The chat is gone: the Hub's streams of it end (sockets' and linked environments'). */
+  private dropLocalThreadSubs(threadId: string): void {
+    this.localThreadSubs.delete(threadId);
+    this.peerLinkHttp.closeThread(threadId);
+  }
+
   /**
    * Sends a newer Hub-built projection to the thread's local streams. With `onlyServed`, a stream
    * that kept the client's own copy (got only `synchronized`) is left alone, so a projection without
@@ -5008,6 +5066,8 @@ export class HubServer {
    */
   private pushLocalThreadSnapshot(threadId: string, hubProjection: Record<string, unknown>, onlyServed = false): void {
     const projection = this.servedProjection(threadId, hubProjection);
+    // A linked environment's stream was always served a snapshot (never only `synchronized`)
+    this.peerLinkHttp.pushLocalSnapshot(threadId, projection);
     for (const sub of this.liveLocalThreadSubs(threadId)) {
       if (onlyServed && !sub.servedSnapshot) continue;
       sub.servedSnapshot = true;
@@ -5021,6 +5081,7 @@ export class HubServer {
 
   /** Moves a thread's local streams to its VM. A stream that got the Hub's copy asks for a full snapshot. */
   private handOffLocalThreadSubs(threadId: string, sb: HubSandboxRecord): void {
+    this.peerLinkHttp.handOff(threadId, sb);
     const subs = this.liveLocalThreadSubs(threadId);
     this.localThreadSubs.delete(threadId);
     if (subs.length === 0) return;
@@ -5039,6 +5100,36 @@ export class HubServer {
       }
       bridge.forwardToClient(sub.ws, sub.reqId, "orchestration.subscribeThread", payload, sub.headers, undefined, undefined, onValues);
     }
+  }
+
+  /**
+   * Where a linked environment reads a chat now (`/api/links/thread/*`), in the order a client's
+   * `subscribeThread` is answered: the Hub's own view while it holds the chat's messages, of a parked,
+   * read-only, sleeping, waking or booting chat (never waking its VM), else the chat's running VM.
+   */
+  private peerThreadRead(threadId: string): PeerThreadRead {
+    const pending = this.pendingThreads.get(threadId);
+    const shell = this.threadShells.get(threadId) ?? (pending?.record.shell as Record<string, unknown> | undefined);
+    const sb = this.sandboxOfThread(threadId);
+    const expired = this.expiredThread(threadId);
+    if (!shell && !pending && !expired && !sb) return { kind: "missing" };
+    if (shell && shell.deletedAt != null) return { kind: "missing" };
+    const local = (projection: Record<string, unknown> | null): PeerThreadRead => ({
+      kind: "local",
+      projection: this.servedProjection(threadId, projection),
+    });
+    if (this.showsHeldView(threadId)) return local(sb ? this.sleepingThreadView(threadId, sb.sandboxId) : null);
+    if (expired || this.parkedSandboxForThread(threadId) || this.idleSleepingSandboxForThread(threadId)) {
+      return local(this.parkedThreadView(threadId));
+    }
+    if (pending) return local(pending.record.projection);
+    const waking = this.sleepingSandboxForThread(threadId);
+    if (waking) return local(this.sleepingThreadView(threadId, waking.sandboxId));
+    if (sb && sb.phase === "running" && !this.inFlightSleeps.has(sb.sandboxId) && !this.destroyingSandboxes.has(sb.sandboxId)) {
+      return { kind: "running", sandbox: sb };
+    }
+    // Still provisioning, tearing down, or its VM is gone: whatever copy the Hub has
+    return local(this.readProjectionCache(threadId) ?? (shell ? projectionFromShell(shell) : null));
   }
 
   /** The remote parent a chat launched over a peer link named (`delegatedFrom`), if any. */
@@ -5836,7 +5927,7 @@ export class HubServer {
     const count = updated?.queuedCommands?.length ?? entries.length;
     const verb = cmdType === "thread.archive" ? "archived" : cmdType === "thread.group.set" ? ((payload.group ?? null) === null ? "ungrouped" : "grouped") : "settled";
     console.log(`[hub] chat ${threadId} ${verb} while ${sb.sandboxId} sleeps: recorded without waking (${count} command${count === 1 ? "" : "s"} queued)`);
-    if (applied.location === "active" && this.liveLocalThreadSubs(threadId).length > 0) {
+    if (applied.location === "active" && this.hasLocalThreadViewers(threadId)) {
       const view = this.sleepingThreadView(threadId, sb.sandboxId);
       if (view) this.pushLocalThreadSnapshot(threadId, view, !this.readProjectionCache(threadId));
     }
@@ -6031,7 +6122,7 @@ export class HubServer {
     this.forgetHeldTurns(threadId);
     this.recordedReads.delete(threadId);
     this.deleteThreadShell(threadId);
-    this.localThreadSubs.delete(threadId);
+    this.dropLocalThreadSubs(threadId);
     this.dropProjectionCache(threadId);
     const sequence = this.state.nextHubSequence();
     this.broadcastShellItem({ kind: "thread.removed", sequence, location: "active", threadId });
@@ -6092,7 +6183,7 @@ export class HubServer {
       else delete h.expiredThreads;
     });
     this.deleteThreadShell(threadId);
-    this.localThreadSubs.delete(threadId);
+    this.dropLocalThreadSubs(threadId);
     this.recordedReads.delete(threadId);
     this.dropProjectionCache(threadId);
     const sequence = this.state.nextHubSequence();
@@ -6391,7 +6482,7 @@ export class HubServer {
         this.recordedReads.delete(threadId);
         if (kept.has(threadId)) continue;
         this.deleteThreadShell(threadId);
-        this.localThreadSubs.delete(threadId);
+        this.dropLocalThreadSubs(threadId);
         this.dropProjectionCache(threadId);
         this.broadcastShellItem({ kind: "thread.removed", sequence: this.state.nextHubSequence(), location: "active", threadId });
       }
@@ -6426,7 +6517,7 @@ export class HubServer {
     if (!sb) return;
     for (const threadId of sb.threadIds) {
       this.mcp.notifyThreadChanged(threadId);
-      if (this.liveLocalThreadSubs(threadId).length === 0) continue;
+      if (!this.hasLocalThreadViewers(threadId)) continue;
       const view = this.sleepingThreadView(threadId, sandboxId);
       if (view) this.pushLocalThreadSnapshot(threadId, view, !this.readProjectionCache(threadId));
     }
@@ -6627,8 +6718,7 @@ export class HubServer {
         this.handOffLocalThreadSubs(threadId, sb);
         continue;
       }
-      const subs = this.liveLocalThreadSubs(threadId);
-      if (subs.length === 0) continue;
+      if (!this.hasLocalThreadViewers(threadId)) continue;
       const view = this.sleepingThreadView(threadId, sandboxId);
       if (view) this.pushLocalThreadSnapshot(threadId, view, !this.readProjectionCache(threadId));
     }
@@ -8745,7 +8835,7 @@ export class HubServer {
       this.forgetHeldTurns(tid);
       this.recordedReads.delete(tid);
       this.deleteThreadShell(tid);
-      this.localThreadSubs.delete(tid);
+      this.dropLocalThreadSubs(tid);
       this.dropProjectionCache(tid);
       this.broadcastShellItem({
         kind: "thread.removed",
@@ -8814,7 +8904,7 @@ export class HubServer {
     if (!sbId || this.upsizeContinuesInFlight.has(threadId) || !continues?.delete(threadId)) return false;
     console.log(`[hub] chat ${threadId} stopped while ${sbId} scales: it will not be continued`);
     this.broadcastServedRow(threadId);
-    if (this.liveLocalThreadSubs(threadId).length > 0) {
+    if (this.hasLocalThreadViewers(threadId)) {
       const view = this.sleepingThreadView(threadId, sbId);
       if (view) this.pushLocalThreadSnapshot(threadId, view, !this.readProjectionCache(threadId));
     }
@@ -10484,7 +10574,7 @@ export class HubServer {
   /** What this device may do: the access a scoped (MCP/peer) credential was granted, else full access. */
   private clientPermissions(clientId: string): readonly string[] {
     const record = this.state.getHub()?.clients.find((c) => c.id === clientId);
-    return record?.access ? mcpClientScopes(record.access) : DEFAULT_T3_PERMISSIONS;
+    return record?.scopes ?? (record?.access ? mcpClientScopes(record.access) : DEFAULT_T3_PERMISSIONS);
   }
 
   private openRunningBridges(): HubVmBridge[] {
