@@ -808,7 +808,7 @@ export interface SentinelConfig {
   mcpProxy?: McpProxyConfig;
   /** Optional unified single-environment Hub multiplexer (1 T3 Environment -> N parallel Boat VMs, 1 chat = 1 VM). */
   hub?: HubConfig;
-  /** Resolved environment setting for dynamic project registration only. */
+  /** Environment-local owner spellings for dynamic registration and case-sensitive Git rewrites. */
   githubGitProfiles?: EnvironmentEntryConfig["githubGitProfiles"];
   /** Optional isolated Hub environments hosted by this one Sentinel process. */
   environments?: Record<string, EnvironmentEntryConfig>;
@@ -1532,12 +1532,14 @@ function parseEnvironmentsConfig(
     const githubGitProfiles: Record<string, string> = {};
     if (raw.githubGitProfiles !== undefined) {
       const field = `${path}.githubGitProfiles`;
+      const logins = new Set<string>();
       for (const [owner, profile] of Object.entries(configObject(raw.githubGitProfiles, field))) {
         const login = owner.toLowerCase();
-        if (!/^[a-z0-9](?:-?[a-z0-9])*$/.test(login) || login.length > 39 || Object.hasOwn(githubGitProfiles, login)) {
+        if (!/^[a-z0-9](?:-?[a-z0-9])*$/i.test(owner) || login.length > 39 || logins.has(login)) {
           throw new Error(`Invalid or duplicate GitHub owner in ${field}: ${owner}`);
         }
-        githubGitProfiles[login] = validateKlavProfileName(profile, `${field}.${owner}`);
+        logins.add(login);
+        githubGitProfiles[owner] = validateKlavProfileName(profile, `${field}.${owner}`);
       }
     }
     const entry: EnvironmentEntryConfig = {

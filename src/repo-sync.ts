@@ -122,6 +122,45 @@ function shellQuote(s: string): string {
 /** Marker in the script, so tests (and logs of exec calls) can tell it apart. */
 export const REPO_SYNC_MARKER = "t3-sentinel-repo-sync";
 
+/** POSIX shell shared by fresh sync and generated setup commands. Leaves $branch and $def for checkout. */
+export function buildDefaultBranchFetchScript(mode: "sync" | "setup"): string {
+  const git = mode === "sync" ? "bounded git" : "git";
+  const noDefault = mode === "sync" ? "out failed no-default-branch" : "exit 1";
+  const failed = mode === "sync" ? "out failed fetch-failed" : "exit 1";
+  return `read_default() { def=$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || true); }
+select_branch() {
+  case "$def" in origin/*) candidate=\${def#origin/} ;; *) return 1 ;; esac
+  case "$candidate" in ''|-*|HEAD|*[!A-Za-z0-9._/-]*) return 1 ;; esac
+  [ "\${#candidate}" -le 200 ] && git check-ref-format "refs/heads/$candidate" >/dev/null 2>&1 || return 1
+  branch=$candidate
+}
+fetch_branch() {
+  ${git} fetch --quiet --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch" >/dev/null 2>&1
+}
+read_default
+if [ -z "$def" ]; then
+  ${git} remote set-head origin --auto >/dev/null 2>&1 || true
+  read_default
+fi
+select_branch || ${noDefault}
+if ! fetch_branch; then
+  previous=$branch
+  if ${git} remote set-head origin --auto >/dev/null 2>&1; then
+    read_default
+  else
+    # set-head needs an existing tracking ref. A renamed branch can be new to the snapshot.
+    ref=$(${git} ls-remote --symref origin HEAD 2>/dev/null | awk '$1 == "ref:" && $3 == "HEAD" {print $2}')
+    case "$ref" in refs/heads/*) def="origin/\${ref#refs/heads/}" ;; *) ${failed} ;; esac
+  fi
+  select_branch && [ "$branch" != "$previous" ] && fetch_branch || ${failed}
+  git symbolic-ref refs/remotes/origin/HEAD "refs/remotes/$def" >/dev/null 2>&1 || ${failed}
+  # Update only a single-branch clone's old refspec so the new branch can track its upstream.
+  if [ "$(git config --get-all remote.origin.fetch 2>/dev/null)" = "+refs/heads/$previous:refs/remotes/origin/$previous" ]; then
+    git config remote.origin.fetch "+refs/heads/$branch:refs/remotes/origin/$branch" >/dev/null 2>&1 || ${failed}
+  fi
+fi`;
+}
+
 /**
  * @param workdir the project checkout (must be the repo root, or nothing happens)
  * @param budgetSecs no step that changes the tree starts after this many seconds: if the Hub gave up
@@ -154,14 +193,7 @@ top=$(git rev-parse --show-toplevel 2>/dev/null) || out skipped not-a-repository
 [ "$top" = "$(pwd -P)" ] || out skipped not-repo-root
 git remote get-url origin >/dev/null 2>&1 || out skipped no-origin
 from=$(git rev-parse -q --verify HEAD 2>/dev/null || true)
-bounded git fetch --quiet --prune --no-tags origin >/dev/null 2>&1 || out failed fetch-failed
-def=$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || true)
-if [ -z "$def" ]; then
-  bounded git remote set-head origin --auto >/dev/null 2>&1 || true
-  def=$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || true)
-fi
-[ -n "$def" ] || out failed no-default-branch
-branch=$(printf '%s' "\${def#origin/}" | tr -cd 'A-Za-z0-9._/-')
+${buildDefaultBranchFetchScript("sync")}
 [ "$SECONDS" -lt "$BUDGET" ] || out failed out-of-time
 changed=$(git status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')
 stray=$(git clean -n -d ${excludes} 2>/dev/null | wc -l | tr -d ' ')

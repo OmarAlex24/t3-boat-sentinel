@@ -1001,6 +1001,7 @@ describe("provision-base.sh Klav Git proxy cleanup", () => {
     const env = { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: "1" };
     const git = (args: string[]) => Bun.spawnSync(["git", "config", "--global", ...args], { env });
     expect(git(['url.http://127.0.0.1:8790/github-git/.insteadOf', "https://github.com/"]).exitCode).toBe(0);
+    expect(git(['url.http://127.0.0.1:8790/github-git/Acme/.insteadOf', "https://github.com/Acme/"]).exitCode).toBe(0);
     expect(git(['url.http://127.0.0.1:8790/other-git/.insteadOf', "https://gitee.com/"]).exitCode).toBe(0);
     expect(git(['url.http://127.0.0.1:9999/other/.insteadOf', "https://example.com/"]).exitCode).toBe(0);
     expect(git(["user.name", "Bake User"]).exitCode).toBe(0);

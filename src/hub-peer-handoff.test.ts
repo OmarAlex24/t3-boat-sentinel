@@ -940,7 +940,7 @@ describe("threads.moveWorkspace", () => {
     expect((await client.waitExit("move")).value).toEqual({ projectId: apiId, cwd: "/home/user/api" });
     const script = provider.execCalls.find((c) => c.script.includes("t3-sentinel-move:"))!;
     expect(script.id).toBe("sb-a");
-    expect(script.script).toContain("git clone -q 'https://github.com/acme/api.git' '/home/user/api'");
+    expect(script.script).toContain("git clone --single-branch -q 'https://github.com/acme/api.git' '/home/user/api'");
     expect(script.script).toContain("rev-parse --show-toplevel");
     expect(a.bridge.callsOf("projects.mutate")[0].payload).toMatchObject({ type: "project.create", projectId: apiId, workspaceRoot: "/home/user/api" });
     expect(a.bridge.callsOf("threads.moveWorkspace")[0].payload).toEqual({ threadId: "thread-sb-a", target: { type: "project", projectId: apiId } });

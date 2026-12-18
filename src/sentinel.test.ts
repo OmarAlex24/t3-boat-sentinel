@@ -27,7 +27,7 @@ import {
   type KlavProvisionOptions,
 } from "./klav.ts";
 import { HubWakeCooldownError, redactForLog, wakeBackoffMs } from "./hub-wake.ts";
-import { BakeCancelledError, LifecycleManager, gitIdentityScript, isRedundantAutoGitFetchBootCmd } from "./lifecycle.ts";
+import { BakeCancelledError, LifecycleManager, gitIdentityScript } from "./lifecycle.ts";
 import { formatRpcFailure, type HubMcpCaller } from "./hub-mcp.ts";
 import { buildPlaceholderThread, failPlaceholderThread, placeholderInputFrom } from "./hub-placeholder.ts";
 import { chatThreadIdOf, threadGoneError } from "./hub.ts";
@@ -54,7 +54,7 @@ import {
   mergeProviderCatalogMetadata,
   providerCliVersion,
 } from "./hub-providers.ts";
-import { StateStore, buildAutoProjectConfig, normalizeProjectWorkdir } from "./state.ts";
+import { StateStore, buildAutoProjectConfig, normalizeProjectWorkdir, projectBootCommand } from "./state.ts";
 import { BAKE_STEPS, bakeProgress, formatElapsed, type BakeStep } from "./bake-progress.ts";
 import { T3ReleaseResolver } from "./t3-release.ts";
 import { ATTACHMENT_UPLOAD_URL_TTL_MS, parseUploadRequest } from "./hub-attachments.ts";
@@ -846,9 +846,10 @@ describe("LifecycleManager hardening", () => {
   test("boot fast-paths: skips redundant auto git-fetch bootCmd after repo sync and limits scheduled bake retries to once per day", async () => {
     const workdir = "/home/user/demo-repo";
     const autoBootCmd = `if [ -d '${workdir}'/.git ]; then cd '${workdir}' && git fetch origin --prune || true; fi`;
-    expect(isRedundantAutoGitFetchBootCmd(autoBootCmd, workdir)).toBe(true);
-    expect(isRedundantAutoGitFetchBootCmd("git fetch origin", workdir)).toBe(false);
-    expect(isRedundantAutoGitFetchBootCmd(`${autoBootCmd}\nnpm run build`, workdir)).toBe(false);
+    expect(projectBootCommand({ bootCmd: autoBootCmd, workdir }, true)).toBeUndefined();
+    for (const bootCmd of ["git fetch origin", `${autoBootCmd}\nnpm run build`]) {
+      expect(projectBootCommand({ bootCmd, workdir }, true)).toBe(bootCmd);
+    }
 
     // scheduledBakeTick attempts a failing project at most once per UTC day instead of every 15 min
     const config = makeTestConfig();
@@ -927,6 +928,8 @@ describe("LifecycleManager hardening", () => {
 
   test("a project bake wraps bakeCmd in an ephemeral Klav Git proxy and removes it before the snapshot", async () => {
     const config = makeTestConfig();
+    config.projects["my-app"].repo = "https://github.com/Acme/my-app.git";
+    config.githubGitProfiles = { OtherOrg: "github-git" };
     config.klav = {
       mode: "proxy",
       defaultTtl: "8h",
@@ -961,7 +964,7 @@ describe("LifecycleManager hardening", () => {
       {
         sandboxId: "sb-2",
         project: { profiles: ["github-git"], gitProfile: "github-git" },
-        opts: { exclusiveProfiles: ["github-git"] },
+        opts: { exclusiveProfiles: ["github-git"], repo: "https://github.com/Acme/my-app.git", githubGitProfiles: { OtherOrg: "github-git" } },
       },
     ]);
     expect(revoked).toEqual(["bake-klav-1"]);
@@ -1396,10 +1399,12 @@ describe("LifecycleManager hardening", () => {
       boat.vmHome = fakeVmHome();
       const state = new StateStore(config.stateDir, config);
       const provisioned: Array<{ sandboxId: string; proj: ProjectKlavConfig }> = [];
+      const scopes: Array<KlavProvisionOptions | undefined> = [];
       const revoked: string[] = [];
       let revokeFailures = 0;
       const klav: KlavClient = {
-        async provisionForSandbox(_b, sandboxId, proj) {
+        async provisionForSandbox(_b, sandboxId, proj, _home, opts) {
+          scopes.push(opts);
           provisioned.push({ sandboxId, proj });
           return { agentName: `ksb-${sandboxId}-${provisioned.length}`, project: "llm" };
         },
@@ -1416,8 +1421,21 @@ describe("LifecycleManager hardening", () => {
         const path = boat.vmPath("~/.claude/settings.json");
         return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as { env: Record<string, string> }) : null;
       };
-      return { boat, state, lifecycle, provisioned, revoked, claudeSettings, failNextRevokes: (n: number) => (revokeFailures = n) };
+      return { boat, state, lifecycle, provisioned, scopes, revoked, claudeSettings, failNextRevokes: (n: number) => (revokeFailures = n) };
     }
+
+    test("classic slot spawn and wake pass the same Git routing scope to the shared provider", async () => {
+      const scope = { repo: "https://github.com/Acme/app.git", githubGitProfiles: { Team: "github-git" } };
+      const { lifecycle, scopes } = setup(c => {
+        c.klav = { ...klavGlobal, gitProfile: "github-git" };
+        c.githubGitProfiles = scope.githubGitProfiles;
+        c.projects["my-app"].repo = scope.repo;
+      });
+      const { slot } = await lifecycle.spawn("my-app");
+      await lifecycle.handleWatchdogEvent({ slot: "boat-1", sandboxId: slot.sandboxId!, event: "idle" });
+      await lifecycle.wake("boat-1");
+      expect(scopes).toEqual([scope, scope]);
+    });
 
     test("a static project inherits top-level anthropic/openai profiles on spawn and wake", async () => {
       const { boat, lifecycle, provisioned, revoked, claudeSettings } = setup((c) => {
@@ -11122,7 +11140,10 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
   test("a sync that hangs past its timeout does not hold the chat: the VM boots on the snapshot's code", async () => {
     const vm = startFakeVmT3Server("vm-sync-hang");
     cleanups.push(() => vm.server.stop(true));
-    const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-hub-sync-hang-");
+    const { project } = buildAutoProjectConfig({ repo: "acme/my-app" });
+    const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-hub-sync-hang-", {
+      patchConfig: c => ({ ...c, projects: { "my-app": project } }),
+    });
     handle.lifecycle.repoSyncTimeoutMs = 300;
     boat.execHook = (_id, script) => (script.includes(REPO_SYNC_MARKER) ? new Promise<BoatExecResult>(() => {}) : undefined);
     const client = await connectHubClient(handle, cfg);
@@ -11130,6 +11151,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     const started = Date.now();
     await launchThreadOnHub(client, "thread-hang");
     expect(Date.now() - started).toBeLessThan(4_000);
+    expect(boat.execScripts).not.toContain(project.bootCmd!);
     expect(handle.state.getHubSandbox("sb-1")?.phase).toBe("running");
     expect(boat.execScripts.some((s) => s.includes(RUN_PROVISION))).toBe(true);
     const done = await client.waitForFrame(
@@ -11163,8 +11185,10 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       releaseKlav = resolve;
     });
     const events: string[] = [];
+    let gitScope: KlavProvisionOptions | undefined;
     const orderingKlav: KlavClient = {
-      async provisionForSandbox(_boat, sandboxId) {
+      async provisionForSandbox(_boat, sandboxId, _project, _home, opts) {
+        gitScope = opts;
         events.push("klav:start");
         await klavReady;
         events.push("klav:done");
@@ -11196,6 +11220,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
 
     const bakeBoot = boat.execCalls.find(({ script }) => script.startsWith(auto.project.bakeCmd!));
     expect(bakeBoot?.timeout).toBe(900);
+    expect(gitScope?.repo).toBe(auto.project.repo);
     expect(events.indexOf("klav:done")).toBeGreaterThanOrEqual(0);
     expect(events.indexOf("klav:done")).toBeLessThan(events.indexOf("git:clone"));
   });
@@ -13523,7 +13548,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     expect((tildeExit.exit as { value: { cwd: string } }).value.cwd).toBe("/home/user/tilde-app");
     const tildeProject = handle.state.getAllProjects(cfg)["tilde-app"];
     expect(tildeProject.workdir).toBe("/home/user/tilde-app");
-    expect(tildeProject.bakeCmd).toContain("git clone 'https://github.com/OmarAlex24/tilde-app.git' '/home/user/tilde-app'");
+    expect(tildeProject.bakeCmd).toContain("git clone --single-branch 'https://github.com/OmarAlex24/tilde-app.git' '/home/user/tilde-app'");
     expect(tildeProject.bootCmd).toContain("'/home/user/tilde-app'");
     expect(`${tildeProject.bakeCmd}\n${tildeProject.bootCmd}`).not.toContain("~");
     await waitForFrame(
@@ -15089,10 +15114,12 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       seq = 0;
       failProvision: string | null = null;
       provisioned: ProjectKlavConfig[] = [];
+      scopes: Array<KlavProvisionOptions | undefined> = [];
       constructor(readonly log: string[]) {}
-      async provisionForSandbox(_b: unknown, _sandboxId: string, proj: ProjectKlavConfig) {
+      async provisionForSandbox(_b: unknown, _sandboxId: string, proj: ProjectKlavConfig, _home?: string, opts?: KlavProvisionOptions) {
         this.log.push("klav:start");
         this.provisioned.push(proj);
+        this.scopes.push(opts);
         if (this.failProvision) throw new Error(this.failProvision);
         const agentName = `ksb-new-${++this.seq}`;
         return { agentName, project: "dev" };
@@ -15253,11 +15280,18 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     });
 
     test("wake provisions a fresh Klav sandbox after the forwarder is released", async () => {
-      const { hub, handle, log, events } = await startKlavHub();
+      const repo = "https://github.com/Acme/my-app.git";
+      const { hub, handle, log, events, klav } = await startKlavHub(c => ({
+        ...c,
+        klav: { ...c.klav!, gitProfile: "github-git" },
+        githubGitProfiles: { Team: "github-git" },
+        projects: { "my-app": { ...c.projects["my-app"], repo } },
+      }));
       await hub.sleepHubSandbox("sb-k");
       log.length = 0;
       const [a, b] = await Promise.all([hub.wakeHubSandbox("sb-k"), hub.wakeHubSandbox("sb-k")]);
       expect(a).toBe(b);
+      expect(klav.scopes).toEqual([{ repo, githubGitProfiles: { Team: "github-git" } }]);
       expect(log).toEqual(["resume", "vm:klav-forward-down", "klav:start"]);
       const sb = handle.state.getHubSandbox("sb-k")!;
       expect(sb.phase).toBe("running");
@@ -16223,9 +16257,16 @@ describe("repo sync to remote (fresh chat VMs)", () => {
     if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
     return r.stdout.toString().trim();
   };
-  const runSync = (workdir: string, keep: string[] = []) => {
-    const r = Bun.spawnSync(["bash", "-c", buildRepoSyncScript(workdir, 30, keep)], { env: gitEnv });
-    return { result: parseRepoSyncOutput(r.stdout.toString()), raw: r.stdout.toString() + r.stderr.toString() };
+  const runSync = (workdir: string, keep: string[] = [], expectedRepo?: string) => {
+    const trace = join(dirname(workdir), "sync.trace");
+    writeFileSync(trace, "");
+    const r = Bun.spawnSync(["bash", "-c", buildRepoSyncScript(workdir, 30, keep, expectedRepo)], {
+      env: { ...gitEnv, GIT_TRACE2_EVENT: trace },
+    });
+    const commands = readFileSync(trace, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line))
+      .filter(e => e.event === "start" && ["fetch", "remote", "ls-remote"].includes(e.argv[1]) && e.argv[2] !== "get-url")
+      .map(e => e.argv.slice(1).join(" "));
+    return { result: parseRepoSyncOutput(r.stdout.toString(), !!expectedRepo), raw: r.stdout.toString() + r.stderr.toString(), commands };
   };
 
   /** An origin with `main`, a pusher clone, and a "snapshot" checkout baked from it. */
@@ -16251,8 +16292,76 @@ describe("repo sync to remote (fresh chat VMs)", () => {
       git(pusher, "push", "-q", "origin", "main");
       return git(pusher, "rev-parse", "HEAD");
     };
-    return { root, origin, work, pushNew };
+    return { root, origin, work, pusher, pushNew };
   }
+
+  const fetchBranch = (name: string) => `fetch --quiet --no-tags origin +refs/heads/${name}:refs/remotes/origin/${name}`;
+
+  test("sync fetches only the known default, even with a wildcard refspec and other new objects", () => {
+    const { origin, work, pusher, pushNew } = setupRepos();
+    const latest = pushNew("v2\n");
+    git(pusher, "checkout", "-qb", "unrelated");
+    writeFileSync(join(pusher, "app.ts"), "unrelated content\n");
+    git(pusher, "commit", "-qam", "unrelated");
+    git(pusher, "push", "-q", "origin", "unrelated");
+    const other = git(pusher, "rev-parse", "HEAD");
+    const { result, commands } = runSync(work, [], origin);
+    expect(result).toMatchObject({ status: "synced", branch: "main", to: latest, originVerified: true });
+    expect(commands).toEqual([fetchBranch("main")]);
+    expect(git(work, "for-each-ref", "refs/remotes/origin/unrelated")).toBe("");
+    expect(Bun.spawnSync(["git", "cat-file", "-e", other], { cwd: work, env: gitEnv }).exitCode).not.toBe(0);
+    expect(git(work, "rev-list", "--count", "HEAD")).toBe("2");
+  });
+
+  test("sync discovers missing origin/HEAD before fetching, and stops if discovery fails", () => {
+    const { origin, work, pushNew } = setupRepos();
+    const latest = pushNew("v2\n");
+    git(work, "remote", "set-head", "origin", "--delete");
+    const synced = runSync(work);
+    expect(synced.commands).toEqual(["remote set-head origin --auto", fetchBranch("main")]);
+    expect(synced.result).toMatchObject({ status: "synced", to: latest });
+    git(work, "remote", "set-head", "origin", "--delete");
+    git(origin, "symbolic-ref", "HEAD", "refs/heads/missing");
+    const failed = runSync(work);
+    expect(failed.commands).toEqual(["remote set-head origin --auto"]);
+    expect(failed.result).toEqual({ status: "failed", reason: "no-default-branch" });
+  });
+
+  test("sync recovers a renamed default absent from a single-branch snapshot and repairs tracking", () => {
+    const { root, origin, pushNew } = setupRepos();
+    const work = join(root, "single");
+    git(root, "clone", "-q", "--single-branch", "file://" + origin, work);
+    const latest = pushNew("renamed\n");
+    git(origin, "branch", "-m", "main", "release/trunk");
+    const synced = runSync(work);
+    expect(synced.commands).toEqual([
+      fetchBranch("main"), "remote set-head origin --auto", "ls-remote --symref origin HEAD", fetchBranch("release/trunk"),
+    ]);
+    expect(synced.result).toMatchObject({ status: "synced", to: latest, branch: "release/trunk" });
+    expect(synced.raw).not.toContain(origin);
+    expect(git(work, "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/release/trunk");
+    expect(runSync(work).commands).toEqual([fetchBranch("release/trunk")]);
+  });
+
+  test("sync retries only the newly selected default when its tracking ref already exists", () => {
+    const { origin, work, pushNew } = setupRepos();
+    git(work, "update-ref", "refs/remotes/origin/trunk", "HEAD");
+    const latest = pushNew("new default\n");
+    git(origin, "branch", "-m", "main", "trunk");
+    const synced = runSync(work);
+    expect(synced.commands).toEqual([fetchBranch("main"), "remote set-head origin --auto", fetchBranch("trunk")]);
+    expect(synced.result).toMatchObject({ status: "synced", branch: "trunk", to: latest });
+    expect(git(work, "config", "remote.origin.fetch")).toBe("+refs/heads/*:refs/remotes/origin/*");
+  });
+
+  test("a default outside the safe branch alphabet never becomes a different refspec or raw output", () => {
+    const { work } = setupRepos();
+    git(work, "symbolic-ref", "refs/remotes/origin/HEAD", 'refs/remotes/origin/ma"in');
+    const failed = runSync(work);
+    expect(failed.commands).toEqual([]);
+    expect(failed.result).toEqual({ status: "failed", reason: "no-default-branch" });
+    expect(failed.raw).not.toContain('ma"in');
+  });
 
   test("a dirty snapshot is reset to origin's default branch; ignored caches and sentinel's files survive", () => {
     const { work, pushNew } = setupRepos();
@@ -16310,6 +16419,7 @@ describe("repo sync to remote (fresh chat VMs)", () => {
     writeFileSync(join(work, "stray.log"), "x\n");
     const failed = runSync(work);
     expect(failed.result).toEqual({ status: "failed", reason: "fetch-failed" });
+    expect(failed.commands.filter(s => s.startsWith("fetch "))).toEqual([fetchBranch("main")]);
     expect(failed.raw).not.toContain("ghs_secret");
     // Nothing was touched
     expect(git(work, "rev-parse", "HEAD")).toBe(before);
@@ -16405,6 +16515,7 @@ describe("repo sync to remote (fresh chat VMs)", () => {
     const bootCall = boat.execCalls.find(({ script }) => script === "echo ordinary-boot");
     expect(syncCall?.timeout).toBe(40);
     expect(cloneCall?.timeout).toBe(900);
+    expect(cloneCall?.script).toContain("git clone --single-branch ");
     expect(bootCall?.timeout).toBe(180);
     expect(git(workdir, "rev-list", "--count", "HEAD")).toBe(originCount);
     expect(existsSync(join(workdir, ".git", "shallow"))).toBe(false);

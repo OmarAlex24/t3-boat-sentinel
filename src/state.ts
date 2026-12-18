@@ -6,7 +6,7 @@ import { namespacedProjectSnapshotName, parseGitIdentityConfig, validateKlavGitR
 import type { HubQueuedCommand } from "./hub-asleep-commands.ts";
 import { normalizeSettingsOverlay, type HubSettingsOverlay } from "./hub-settings.ts";
 import { isKlavSandboxId } from "./klav.ts";
-import { sanitizeGitCheckoutOutcome, type GitCheckoutOutcome } from "./repo-sync.ts";
+import { buildDefaultBranchFetchScript, sanitizeGitCheckoutOutcome, type GitCheckoutOutcome } from "./repo-sync.ts";
 import type { SyncedFilesManifest } from "./sync-dirs.ts";
 
 export type SlotPhase = "empty" | "provisioning" | "running" | "waking" | "sleeping" | "destroying";
@@ -433,7 +433,10 @@ export class StateStore {
     }
     this.filePath = join(stateDir, "state.json");
     this.envBaseSnapshot = config.boat.baseSnapshot;
-    this.githubGitProfiles = config.githubGitProfiles;
+    // Registration is case-insensitive. Keep the original config spelling for Git's insteadOf.
+    this.githubGitProfiles = config.githubGitProfiles && Object.fromEntries(
+      Object.entries(config.githubGitProfiles).map(([owner, profile]) => [owner.toLowerCase(), profile]),
+    );
     this.data = this.load(config);
     this.save();
   }
@@ -1051,41 +1054,69 @@ export function normalizeProjectWorkdir(input: string): string {
   return path;
 }
 
+function autoGitBootCommands(workdir: string) {
+  const qDir = `'${workdir.replace(/'/g, `'\\''`)}'`;
+  const previous = `if [ -d ${qDir}/.git ]; then cd ${qDir} && git fetch origin --prune || true; fi`;
+  const current = `if [ -d ${qDir}/.git ]; then (
+cd ${qDir} || exit 1
+${buildDefaultBranchFetchScript("setup")}
+) || true; fi`;
+  return { previous, current };
+}
+
+/** Upgrade persisted auto hooks, or omit them when sync or a cold checkout already handled Git. */
+export function projectBootCommand(project: Pick<ProjectConfig, "workdir" | "bootCmd">, skipAutoFetch: boolean): string | undefined {
+  if (!project.bootCmd) return;
+  const { previous, current } = autoGitBootCommands(project.workdir);
+  const cmd = project.bootCmd.trim();
+  if (cmd !== previous && cmd !== current) return project.bootCmd;
+  return skipAutoFetch ? undefined : current;
+}
+
 function autoGitCommands(remoteUrl: string, workdir: string) {
   const qUrl = `'${remoteUrl.replace(/'/g, `'\\''`)}'`;
   const qDir = `'${workdir.replace(/'/g, `'\\''`)}'`;
-  const legacy = [
-    `if [ ! -d ${qDir}/.git ]; then git clone ${qUrl} ${qDir}; fi`,
-    `cd ${qDir}`,
-    "git fetch --all --prune",
-  ];
-  // A clone already fetched all branches and tags. Only a reused checkout needs a fetch.
-  const fresh = [
-    `if [ ! -d ${qDir}/.git ]; then git clone ${qUrl} ${qDir}; else git -C ${qDir} fetch --all --prune; fi`,
-    `cd ${qDir}`,
-  ];
   const install = [
-    'DEFAULT_BRANCH=$(git symbolic-ref --short HEAD 2>/dev/null || echo main)',
-    'git reset --hard "origin/$DEFAULT_BRANCH" || true',
     "if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then pnpm install --frozen-lockfile || pnpm install;",
     "elif ( [ -f bun.lock ] || [ -f bun.lockb ] ) && command -v bun >/dev/null 2>&1; then bun install --frozen-lockfile || bun install;",
     "elif [ -f package-lock.json ] && command -v npm >/dev/null 2>&1; then npm ci || npm install;",
     "elif [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1; then cargo fetch || true;",
     "fi",
   ];
-  const bootCmd = `if [ -d ${qDir}/.git ]; then cd ${qDir} && git fetch origin --prune || true; fi`;
-  const bake = (checkout: string[]) => ["set -e", ...checkout, ...install].join("\n");
-  return { bakeCmd: bake(fresh), previousBakeCmd: bake(legacy), bootCmd };
+  // Only a reused checkout needs a fetch. A clone already checked out the default branch.
+  const bakeCmd = [
+    "set -e",
+    `if [ ! -d ${qDir}/.git ]; then`,
+    `git clone --single-branch ${qUrl} ${qDir}`,
+    `cd ${qDir}`,
+    "else",
+    `cd ${qDir}`,
+    buildDefaultBranchFetchScript("setup"),
+    'git checkout -q -f -B "$branch" "$def"',
+    "fi",
+    ...install,
+  ].join("\n");
+  // Match both persisted formats verbatim. These strings are never executed.
+  const previousBakeCmds = [
+    [`if [ ! -d ${qDir}/.git ]; then git clone ${qUrl} ${qDir}; fi`, `cd ${qDir}`, "git fetch --all --prune"],
+    [`if [ ! -d ${qDir}/.git ]; then git clone ${qUrl} ${qDir}; else git -C ${qDir} fetch --all --prune; fi`, `cd ${qDir}`],
+  ].map(checkout => [
+    "set -e", ...checkout,
+    'DEFAULT_BRANCH=$(git symbolic-ref --short HEAD 2>/dev/null || echo main)',
+    'git reset --hard "origin/$DEFAULT_BRANCH" || true',
+    ...install,
+  ].join("\n"));
+  return { bakeCmd, previousBakeCmds, bootCmd: autoGitBootCommands(workdir).current };
 }
 
 // Recognize persisted auto projects by the entire generated command. Never
 // rewrite a custom script, even if it happens to include a clone or fetch.
 export function projectBakeCommand(project: ProjectConfig, bakeCmd: string, coldBoot = false): string {
   const auto = project.repo && autoGitCommands(project.repo, project.workdir);
-  const generated = auto && (bakeCmd === auto.previousBakeCmd || bakeCmd === auto.bakeCmd);
+  const generated = auto && (auto.previousBakeCmds.includes(bakeCmd) || bakeCmd === auto.bakeCmd);
   const bake = auto && generated ? auto.bakeCmd : bakeCmd;
-  if (!coldBoot || !project.bootCmd || (auto && generated && project.bootCmd === auto.bootCmd)) return bake;
-  return `${bake}\n${project.bootCmd}`;
+  const boot = coldBoot && projectBootCommand(project, !!generated);
+  return boot ? `${bake}\n${boot}` : bake;
 }
 
 export function buildAutoProjectConfig(

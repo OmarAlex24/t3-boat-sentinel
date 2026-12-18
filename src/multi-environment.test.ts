@@ -441,6 +441,8 @@ projects:
   test("GitHub owner defaults only apply to matching dynamic HTTPS projects in the selected environment", () => {
     const cfg = loadConfig(writeYaml(ownerRoutes("{ Acme: github-git, org: org-git }")));
     const [boat, insta] = resolveEnvironmentConfigs(cfg);
+    expect(insta.config.githubGitProfiles).toEqual({ Acme: "github-git", org: "org-git" });
+    expect(boat.config.githubGitProfiles).toBeUndefined();
     const store = new StateStore(insta.config.stateDir, insta.config);
     const other = new StateStore(boat.config.stateDir, boat.config);
     const project = { ...insta.config.projects.app, repo: "https://github.com/AcMe/new-app.git" };

@@ -153,7 +153,7 @@ hub:
 #     # Optional Git profile for one shared YAML project, only in this environment.
 #     # projectGitProfiles:
 #     #   my-app: github-git
-#     # Optional default for newly registered GitHub HTTPS repositories by owner.
+#     # Selects a profile for new GitHub repositories and routes this owner's URLs for that profile.
 #     # githubGitProfiles:
 #     #   example-org: github-git
 #     provider:
@@ -377,7 +377,8 @@ boat:
 #   # anthropicProfile: cliproxy   # Claude Code gets http://127.0.0.1:8790/cliproxy + klav-placeholder
 #   # openaiProfile: openai        # env.sh/env.systemd get OPENAI_BASE_URL + OPENAI_API_KEY=klav-placeholder
 #   # Optional zero-trust Git HTTPS routing. The profile is automatically included in `klav sandbox start`;
-#   # VMs rewrite https://<host>/ to the local klav-forward, so clone/fetch/push need no GitHub token inside the VM.
+#   # VMs rewrite https://<host>/<owner>/ for the project and matching GitHub owners.
+#   # A configured host with no known owner keeps its host-wide rewrite.
 #   # gitProfile: github-git
 #   # gitHosts: [github.com]         # bare hostnames only; add other Git hosts here when needed
 #   # Self-hosted klav-proxy only: keep proxyPort set. Omitting it lets the klav CLI use its default/routing.
@@ -452,18 +453,18 @@ projects:
     bakeCmd: |
       set -e
       if [ ! -d /home/user/my-app/.git ]; then
-        git clone https://github.com/your-org/my-app.git /home/user/my-app
+        git clone --single-branch https://github.com/your-org/my-app.git /home/user/my-app
+      else
+        cd /home/user/my-app
+        git fetch --no-tags origin HEAD
+        git reset --hard FETCH_HEAD
       fi
       cd /home/user/my-app
-      git fetch --all --prune
-      git reset --hard origin/$(git symbolic-ref --short HEAD 2>/dev/null || echo main)
       if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile;
       elif [ -f bun.lock ] || [ -f bun.lockb ]; then bun install --frozen-lockfile;
       elif [ -f package-lock.json ]; then npm ci; fi
-    bootCmd: |
-      cd /home/user/my-app && git fetch origin --prune || true
     # New chat VMs start on the remote's latest default branch (default true): before T3 starts, sentinel
-    # fetches origin and resets the workdir to origin/<default branch>, discarding what the bake left
+    # fetches only that branch and resets the workdir to origin/<default branch>, discarding what the bake left
     # (lockfiles, stray files). Ignored files (node_modules, build caches) are kept. Resumed VMs are never
     # touched. If the fetch fails or takes over 40s, the chat starts on the snapshot's code.
     # If the snapshot or checkout is missing (or the checkout has no .git), the cold clone/recovery
