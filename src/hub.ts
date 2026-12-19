@@ -226,7 +226,7 @@ import {
   VM_SETTINGS_PATH,
   type SettingsUpdateInput,
 } from "./hub-settings.ts";
-import { isKlavSandboxId, releaseVmForwarder, type KlavClient } from "./klav.ts";
+import { isKlavSandboxId, klavGitScope, releaseVmForwarder, type KlavClient } from "./klav.ts";
 import {
   HubWakeCooldownError,
   redactForLog,
@@ -7891,7 +7891,8 @@ export class HubServer {
         notifyProgress("booting", `VM ${sandboxId} created — attaching zero-trust Klav proxy...`);
         // Runs alongside the file upload and repo sync; provisioning waits for it before T3 starts
         const klavStartedAt = Date.now();
-        klavTask = this.klav.provisionForSandbox(this.boat, sandboxId, klavProject).then(
+        const scope = klavGitScope(this.config, effectiveProject);
+        klavTask = this.klav.provisionForSandbox(this.boat, sandboxId, klavProject, undefined, scope).then(
           (prov) => {
             klavAgentName = prov.agentName;
             settleCheckoutBinding(prov.klavSandboxId);
@@ -8322,7 +8323,8 @@ export class HubServer {
           releaseVmForwarder(this.boat, sandboxId, { termTimeoutSecs: this.forwarderTermTimeoutSecs }),
         ]);
         step = "klav-provision";
-        const prov = await this.klav.provisionForSandbox(this.boat, sandboxId, klavProject);
+        const scope = klavGitScope(this.config, effectiveProject);
+        const prov = await this.klav.provisionForSandbox(this.boat, sandboxId, klavProject, undefined, scope);
         newKlavSandbox = prov.agentName;
         nextKlavAgent = prov.agentName;
       }

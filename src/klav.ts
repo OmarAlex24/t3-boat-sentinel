@@ -3,7 +3,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SandboxProvider } from "./providers/types.ts";
-import { KLAV_DEFAULT_GIT_HOSTS, resolveKlavRouting, type KlavGlobalConfig, type ProjectKlavConfig } from "./config.ts";
+import {
+  KLAV_DEFAULT_GIT_HOSTS, resolveKlavRouting, validateKlavGitHost, validateKlavProfileName,
+  type KlavGlobalConfig, type ProjectConfig, type ProjectKlavConfig, type SentinelConfig,
+} from "./config.ts";
+import { repositoryPathFromRemoteUrl } from "./repository-identity.ts";
 
 export type KlavSandboxTransport = Pick<SandboxProvider, "upload" | "execOk">;
 
@@ -30,7 +34,17 @@ export function isKlavSandboxId(value: unknown): value is string {
   return typeof value === "string" && KLAV_SANDBOX_ID_RE.test(value);
 }
 
-export interface KlavProvisionOptions {
+interface KlavGitScope {
+  repo?: string;
+  githubGitProfiles?: SentinelConfig["githubGitProfiles"];
+}
+
+/** The provider is shared across environments. Pass routing context per VM, including on wake. */
+export function klavGitScope(config: SentinelConfig, project: ProjectConfig | undefined): KlavGitScope {
+  return { repo: project?.repo, githubGitProfiles: config.githubGitProfiles };
+}
+
+export interface KlavProvisionOptions extends KlavGitScope {
   /** Starts the proxy sandbox with exactly these profiles instead of merging the configured global/project set. */
   exclusiveProfiles?: string[];
 }
@@ -106,11 +120,33 @@ export function buildKlavSystemdEnvCommand(envShPath: string, envSystemdPath: st
   ].join("\n");
 }
 
-/** `git config` lines that send each configured HTTPS Git host through this sandbox's Klav profile. */
-export function buildKlavGitInsteadOfCommands(gitProfile: string, gitHosts: readonly string[] = KLAV_DEFAULT_GIT_HOSTS): string[] {
-  return [...new Set(gitHosts.map((host) => host.toLowerCase()))].map(
-    (host) => `git config --global --add url."http://127.0.0.1:${KLAV_FORWARD_PORT}/${gitProfile}/".insteadOf "https://${host}/"`,
-  );
+/** Restrict each host to known owners, retaining host-wide authentication when none are known. */
+export function buildKlavGitInsteadOfCommands(
+  gitProfile: string,
+  gitHosts: readonly string[] = KLAV_DEFAULT_GIT_HOSTS,
+  scope: KlavGitScope = {},
+): string[] {
+  const profile = validateKlavProfileName(gitProfile, "klav.gitProfile");
+  const hosts = new Set(gitHosts.map(host => validateKlavGitHost(host, "klav.gitHosts")));
+  return [...hosts].flatMap(host => {
+    const prefixes = new Set<string>();
+    const addOwner = (owner?: string) => {
+      if (!owner || owner === "." || owner === ".." || !/^[A-Za-z0-9._-]+$/.test(owner)) return;
+      // Git matches insteadOf case-sensitively and removes the entire prefix from the URL.
+      prefixes.add(`${owner}/`);
+      prefixes.add(`${owner.toLowerCase()}/`);
+    };
+    if (scope.repo?.startsWith(`https://${host}/`)) addOwner(repositoryPathFromRemoteUrl(scope.repo)?.split("/")[0]);
+    if (host === "github.com") {
+      for (const [owner, route] of Object.entries(scope.githubGitProfiles ?? {})) {
+        if (route === profile) addOwner(owner);
+      }
+    }
+    if (!prefixes.size) prefixes.add("");
+    return [...prefixes].map(prefix =>
+      `git config --global --add url."http://127.0.0.1:${KLAV_FORWARD_PORT}/${profile}/${prefix}".insteadOf "https://${host}/${prefix}"`,
+    );
+  });
 }
 
 /** Removes every Git rewrite pointed at this VM's loopback Klav forwarder, regardless of profile. */
@@ -566,7 +602,7 @@ export class KlavCliProvider implements KlavClient {
           "klav-forward up --daemon",
           'eval "$(klav-forward env)"',
         ],
-        routing.gitProfile ? buildKlavGitInsteadOfCommands(routing.gitProfile, this.cfg.gitHosts ?? KLAV_DEFAULT_GIT_HOSTS) : [],
+        routing.gitProfile ? buildKlavGitInsteadOfCommands(routing.gitProfile, this.cfg.gitHosts, opts) : [],
       );
       const t3McpMerge = buildKlavT3McpMergeCommand({
         settingsPath: `${remoteHome}/.t3/userdata/settings.json`,

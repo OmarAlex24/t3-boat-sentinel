@@ -29,7 +29,7 @@ import {
 import { keepNewestProviderVersions, mergeProviderCatalogMetadata, serverConfigT3Version } from "./hub-providers.ts";
 import { applySettingsOverlay, isFullServerSettings } from "./hub-settings.ts";
 import { parseRunawayKilledDetail } from "./hub-vm-health.ts";
-import { KLAV_FORWARD_PORT, buildKlavGitProxyCleanupScript, releaseVmForwarder, type KlavClient } from "./klav.ts";
+import { KLAV_FORWARD_PORT, buildKlavGitProxyCleanupScript, klavGitScope, releaseVmForwarder, type KlavClient } from "./klav.ts";
 import {
   ProviderSessionStore,
   STAGED_SESSIONS_DIR,
@@ -68,7 +68,7 @@ import {
   type SyncDiff,
   type SyncedFilesManifest,
 } from "./sync-dirs.ts";
-import { projectBakeCommand, type SlotRecord, type StateStore } from "./state.ts";
+import { projectBakeCommand, projectBootCommand, type SlotRecord, type StateStore } from "./state.ts";
 import { T3ReleaseResolver, compareT3Versions, normalizeT3Version, sameT3Version } from "./t3-release.ts";
 import { ensureT3Project, launchT3Thread, type LaunchThreadOptions } from "./t3rpc.ts";
 import { templateVcsRefs } from "./vcs-refs.ts";
@@ -499,7 +499,8 @@ export class LifecycleManager {
           const klavProject = effectiveProjectKlav(this.config.klav, effectiveProject);
           if (klavProject && this.klav) {
             // Runs alongside the file upload; provisioning waits for it before T3 starts
-            klavTask = this.klav.provisionForSandbox(this.boat, sandboxId, klavProject).then((prov) => {
+            const scope = klavGitScope(this.config, effectiveProject);
+            klavTask = this.klav.provisionForSandbox(this.boat, sandboxId, klavProject, undefined, scope).then((prov) => {
               klavAgentName = prov.agentName;
               return prov;
             });
@@ -696,7 +697,8 @@ export class LifecycleManager {
           if (current.klavAgentName) {
             await this.klav.revokeForSandbox(current.klavAgentName).catch(() => {});
           }
-          const prov = await this.klav.provisionForSandbox(this.boat, sandboxId, klavProject);
+          const scope = klavGitScope(this.config, project);
+          const prov = await this.klav.provisionForSandbox(this.boat, sandboxId, klavProject, undefined, scope);
           nextKlavAgent = prov.agentName;
         }
 
@@ -1207,7 +1209,7 @@ export class LifecycleManager {
               gitProfile: bakeGitProfile,
             },
             undefined,
-            { exclusiveProfiles: [bakeGitProfile] },
+            { ...klavGitScope(this.config, project), exclusiveProfiles: [bakeGitProfile] },
           );
           bakeKlavSandbox = prov.agentName;
         }
@@ -1800,7 +1802,7 @@ export class LifecycleManager {
         try {
           await this.boat.execOk(
             sandboxId,
-            `rm -rf ${shellQuote(project.workdir)} ~/.bun/install/cache && mkdir -p "$(dirname ${shellQuote(project.workdir)})" && git clone ${shellQuote(project.repo)} ${shellQuote(project.workdir)}`,
+            `rm -rf ${shellQuote(project.workdir)} ~/.bun/install/cache && mkdir -p "$(dirname ${shellQuote(project.workdir)})" && git clone --single-branch ${shellQuote(project.repo)} ${shellQuote(project.workdir)}`,
             BAKE_CMD_TIMEOUT_SECS,
           );
         } catch (err) {
@@ -1820,11 +1822,13 @@ export class LifecycleManager {
 
     await waitForBeforeBoot();
 
-    const fetched = repoSync?.status === "synced" || gitCheckout?.reason === "recovery-clone-unverified";
-    if (project?.bootCmd && !(fetched && isRedundantAutoGitFetchBootCmd(project.bootCmd, project.workdir))) {
+    // A failed bounded sync must not trigger another fetch with the longer boot timeout.
+    const handledGit = repoSync?.status === "synced" || repoSync?.status === "failed" || gitCheckout?.reason === "recovery-clone-unverified";
+    const bootCmd = project && projectBootCommand(project, handledGit);
+    if (bootCmd) {
       const coldBakeBoot = opts.coldBakeBoot === true;
       const bootTimeoutSecs = coldBakeBoot ? BAKE_CMD_TIMEOUT_SECS : BOOT_CMD_TIMEOUT_SECS;
-      await this.boat.execOk(sandboxId, project.bootCmd, bootTimeoutSecs).catch(err => {
+      await this.boat.execOk(sandboxId, bootCmd, bootTimeoutSecs).catch(err => {
         throw coldBakeBoot
           ? gitRecoverySetupError(err, klavRouting?.gitProfile, bootTimeoutSecs)
           : gitSetupError(err, klavRouting?.gitProfile);
@@ -2420,15 +2424,6 @@ export function gitIdentityScript(identity: GitIdentityConfig | null): string | 
   if (identity.userEmail) cmds.push(`git config --global user.email ${shellQuote(identity.userEmail)}`);
   if (cmds.length === 0) return null;
   return `{ { ${cmds.join(" && ")}; } || echo "[provision] could not set the git identity" >&2; }`;
-}
-
-/**
- * Matches the auto-generated `bootCmd` from `buildAutoProjectConfig` (a single `git fetch origin --prune`),
- * which is completely redundant right after `syncRepoToRemote` has already fetched and reset `origin`.
- */
-export function isRedundantAutoGitFetchBootCmd(bootCmd: string, workdir: string): boolean {
-  const qDir = shellQuote(workdir);
-  return bootCmd.trim() === `if [ -d ${qDir}/.git ]; then cd ${qDir} && git fetch origin --prune || true; fi`;
 }
 
 /**

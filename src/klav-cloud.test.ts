@@ -796,6 +796,62 @@ describe("KlavCliProvider proxy sandbox delivery", () => {
     }
   });
 
+  test("re-provisioning scopes a legacy host rewrite to project and same-profile owners in real Git", async () => {
+    const dir = tempDir("t3-klav-git-owner-");
+    try {
+      const { bin } = writeFakeKlav(dir);
+      const home = join(dir, "home");
+      const boat = new LocalExecutingTransport(home, writeFakeKlavForward(dir)) as LocalExecutingTransport & KlavSandboxTransport;
+      const provider = new KlavCliProvider({ ...globalKlav, bin, gitProfile: "other-git", gitHosts: ["github.com", "gitee.com"] });
+      const url = (repo: string) => gitOutput(home, ["ls-remote", "--get-url", `https://github.com/${repo}`]);
+      await provider.provisionForSandbox(boat, "vm1", {}, home);
+      expect(url("pingdotgg/t3code.git")).toBe("http://127.0.0.1:8790/other-git/pingdotgg/t3code.git");
+
+      await provider.provisionForSandbox(boat, "vm1", { gitProfile: "github-git" }, home, {
+        repo: "https://github.com/OmarAlex24/zumith.git",
+        githubGitProfiles: { omaralex24: "github-git", PrivateOrg: "github-git", Other: "other-git" },
+      });
+      for (const repo of ["OmarAlex24/zumith.git", "omaralex24/zumith.git", "PrivateOrg/shared", "privateorg/shared"]) {
+        expect(url(repo)).toBe(`http://127.0.0.1:8790/github-git/${repo}`);
+      }
+      for (const repo of ["pingdotgg/t3code.git", "Other/repo", "OmarAlex24-fork/repo"]) {
+        expect(url(repo)).toBe(`https://github.com/${repo}`);
+      }
+      expect(gitOutput(home, ["ls-remote", "--get-url", "https://gitee.com/o/r"])).toBe("http://127.0.0.1:8790/github-git/o/r");
+      const entries = gitOutput(home, ["config", "--global", "--get-regexp", "insteadof"]);
+      expect(entries.split("\n")).toHaveLength(5);
+      await boat.execOk("vm1", buildKlavGitInsteadOfCleanupScript());
+      expect(url("OmarAlex24/zumith.git")).toBe("https://github.com/OmarAlex24/zumith.git");
+      expect(gitOutput(home, ["config", "--global", "--get-regexp", "insteadof"])).toBe("");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Git owner prefixes are host-specific, strictly validated and never contain URL credentials", () => {
+    const hosts = ["GitHub.com", "github.com", "git.example.org"];
+    const commands = buildKlavGitInsteadOfCommands("team", hosts, {
+      repo: "https://git.example.org/My_Org.dev/subgroup/repo.git?token=secret",
+      githubGitProfiles: { Acme: "team", other: "other" },
+    });
+    expect(commands).toEqual([
+      'git config --global --add url."http://127.0.0.1:8790/team/Acme/".insteadOf "https://github.com/Acme/"',
+      'git config --global --add url."http://127.0.0.1:8790/team/acme/".insteadOf "https://github.com/acme/"',
+      'git config --global --add url."http://127.0.0.1:8790/team/My_Org.dev/".insteadOf "https://git.example.org/My_Org.dev/"',
+      'git config --global --add url."http://127.0.0.1:8790/team/my_org.dev/".insteadOf "https://git.example.org/my_org.dev/"',
+    ]);
+    const fallback = buildKlavGitInsteadOfCommands("team");
+    for (const owner of [".", "..", "bad owner", "bad%2Fname", "bad'quote", 'bad"quote', "$(id)", "bad;cmd", "bad\ncmd"]) {
+      expect(buildKlavGitInsteadOfCommands("team", undefined, {
+        repo: `https://github.com/${owner}/app.git`,
+        githubGitProfiles: { [owner]: "team", "bad/path": "team" },
+      })).toEqual(fallback);
+    }
+    for (const repo of ["https://user:secret@github.com/org/r", "https://github.com.evil/org/r", "git@github.com:org/r"]) {
+      expect(buildKlavGitInsteadOfCommands("team", undefined, { repo })).toEqual(fallback);
+    }
+  });
+
   const proxyId = "aaaaaaaa-0000-4000-8000-000000000001";
 
   test("returns the proxy sandbox id for checkout binding only when the VM forwarder exactly matches it", async () => {
@@ -897,13 +953,14 @@ describe("KlavCliProvider proxy sandbox delivery", () => {
         "bake-vm",
         { profiles: ["github-git"], gitProfile: "github-git" },
         undefined,
-        { exclusiveProfiles: ["github-git"] },
+        { exclusiveProfiles: ["github-git"], repo: "https://github.com/Org/app.git" },
       );
 
       const args = readFileSync(argsFile, "utf8").trim().split("\n");
       expect(args.filter((x, i) => args[i - 1] === "--profile")).toEqual(["github-git"]);
       const script = boat.scripts.join("\n");
-      expect(script).toContain('url."http://127.0.0.1:8790/github-git/".insteadOf');
+      expect(script).toContain('url."http://127.0.0.1:8790/github-git/Org/".insteadOf "https://github.com/Org/"');
+      expect(script).not.toContain('insteadOf "https://github.com/"');
       expect(script).not.toContain("OPENAI_BASE_URL");
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -913,8 +970,8 @@ describe("KlavCliProvider proxy sandbox delivery", () => {
   test("the bake cleanup removes every 127.0.0.1:8790 Git insteadOf entry from a real gitconfig", () => {
     const home = tempDir("t3-klav-git-cleanup-");
     try {
-      const env = { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: "1" };
-      for (const command of buildKlavGitInsteadOfCommands("github-git", ["github.com", "gitee.com"])) {
+      const env = { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: "1", PATH: `${writeFakeKlavForward(home)}:${process.env.PATH}` };
+      for (const command of buildKlavGitInsteadOfCommands("github-git", ["github.com", "gitee.com"], { repo: "https://github.com/Org/app.git" })) {
         const seeded = Bun.spawnSync(["bash", "-c", command], { env });
         expect(seeded.exitCode).toBe(0);
       }
