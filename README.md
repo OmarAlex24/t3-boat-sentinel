@@ -213,7 +213,7 @@ The `bashEnv` file must be idempotent: in a shell where bash already loaded `BAS
 
 [OmarAlex24/ci-cache](https://github.com/OmarAlex24/ci-cache) (Apache-2.0) is a Cloudflare Worker on R2 whose branch-tier sessions can feed four kinds of build reuse: the **Turbo** remote cache, Rust compile objects through **sccache**, the Go build/test cache through **`GOCACHEPROG`**, and **Portable Archives** for portable build outputs. A sandbox key always writes only the branch tier: it cannot write CI's protected `main/` tier.
 
-For Boat VMs, put the ci-cache client scripts and the two secret variables (`CI_CACHE_URL` and `CI_CACHE_SANDBOX_KEY`) in a named Boat environment. ci-cache's `skill/ci-cache/scripts/connect-sandbox.sh` wires that environment without printing the key. Then opt the project into the hook with `ciCache` (or an explicit `bashEnv`):
+For **Boat** VMs, you can put the ci-cache client scripts and the two secret variables (`CI_CACHE_URL` and `CI_CACHE_SANDBOX_KEY`) in a named Boat environment (`connect-sandbox.sh` wires that environment without printing the key), then opt the project in with `ciCache: true`:
 
 ```yaml
 projects:
@@ -222,26 +222,48 @@ projects:
     ciCache: true
 ```
 
+For **InstaBox** (and any other provider without Boat environments), configure top-level `ciCache:` (compatible with both `secretsMode: klav` and `secretsMode: standalone`; multi-env entries under `environments:` inherit it and can override fields such as `label` or `keysFile`):
+
+```yaml
+ciCache:
+  url: https://ci-cache.example.workers.dev
+  keysFile: /opt/t3-sentinel/secrets/ci-cache-keys.env   # mode 0600 from mint-sandbox-key.sh
+  ref: v1.4.0                                            # pinned OmarAlex24/ci-cache tag or SHA
+
+projects:
+  my-app:
+    repo: https://github.com/your-org/my-app.git
+    ciCache: true
+```
+
+When top-level `ciCache:` (or any project with `ciCache` enabled) is configured:
+
+- **`bake base`** pins Node `24.24.0` alongside Bun `1.4.5` (matching CI byte-for-byte without touching `/usr/local/bin/pnpm`) and installs the SHA-256-verified ci-cache client scripts at `ref` into `~/.ci-cache/` with a `~/.ci-cache/.sentinel-ref` marker (zero secrets touch any bake).
+- **Chat VM boot** looks up the project's `sk_...` key from `ciCache.keysFile` (falling back to Sentinel's process environment) using `CI_CACHE_SANDBOX_KEY_<REPO>` (plus `__<LABEL>` when `label` is set and not `sandbox`, or explicit `keyEnv`), and transfers a 0600 `.ci-cache-boot.env` inside the provisioning file bundle. `provision-base.sh` installs it to `/dev/shm/.t3-sentinel-auth/ci-cache.env` (0600 tmpfs inside a 0700 directory), shreds the staging copy, wires `t3code.service.d/ci-cache-env.conf` (or supervisor sourcing) plus a managed `~/.bashrc` block for interactive shells, and never passes `CI_CACHE_SANDBOX_KEY` in exec arguments or command history. If an older snapshot lacks `~/.ci-cache/` for `ref`, boot installs the client scripts fail-open.
+
 `ciCache: true` resolves `bashEnv` to `/home/user/.ci-cache/ci-cache-hook.sh` when `bashEnv` is not set. The object form only enables the integration with `enabled: true`; an explicit `bashEnv` always wins:
 
 ```yaml
 projects:
   my-app:
-    boatEnvironment: my-app
     ciCache:
       enabled: true
       hookPath: /home/user/.ci-cache/ci-cache-hook.sh
+      # url: https://ci-cache.example.workers.dev
+      # label: instabox
+      # keyEnv: CI_CACHE_SANDBOX_KEY_MY_APP
+      # ref: v1.4.0
 ```
 
-On a brand-new disposable chat VM, the current `ci-cache-hook.sh` initializes the branch session itself on the first non-interactive build shell when the Boat environment has supplied the client and secrets. The agent does **not** need to run `bash ~/.ci-cache/ci-cache-env.sh && source ~/.ci-cache.env` manually before that first build. Later shells reuse the serialized renewal path: `CI_CACHE_HOOK_LOADED` prevents recursive work, `~/.ci-cache.env.lock` serializes renewal, a failure backs off through `~/.ci-cache.env.hook-backoff`, and redacted diagnostics stay in the 0600 `~/.ci-cache/hook.log` instead of polluting the command output. The hook remains a silent no-op when the ci-cache client or secrets are absent.
+On a brand-new disposable chat VM, the current `ci-cache-hook.sh` initializes the branch session itself on the first non-interactive build shell when the client and secrets are present. The agent does **not** need to run `bash ~/.ci-cache/ci-cache-env.sh && source ~/.ci-cache.env` manually before that first build. Later shells reuse the serialized renewal path: `CI_CACHE_HOOK_LOADED` prevents recursive work, `~/.ci-cache.env.lock` (and per-worktree state under `~/.ci-cache/envs/` / `~/.ci-cache/state/`) serializes renewal, a failure backs off through `~/.ci-cache.env.hook-backoff`, and redacted diagnostics stay in the 0600 `~/.ci-cache/hook.log` instead of polluting the command output. The hook remains a silent no-op when the ci-cache client or secrets are absent.
 
 For Go, `GOCACHEPROG` requires Go 1.24 or newer. Prefer installing such a toolchain in the image or project bake; if the repository relies on toolchain switching, do not set `GOTOOLCHAIN=local` or otherwise disable the default `GOTOOLCHAIN=auto` behavior. Sentinel does not need to rewrite `GOTOOLCHAIN`.
 
 Secret and snapshot hygiene matters as much as the hook:
 
-- Never paste or print an `sk_...` sandbox key in a chat, terminal log, PR, snapshot, or `sentinel.yaml`. Put it in Boat with the ci-cache connector/stdin flow; if one is ever printed, rotate it.
-- `boatEnvironment` is read only when a brand-new chat VM is created. Bakes do not use it, so Boat environment secrets are not frozen into golden snapshots.
-- `~/.ci-cache.env` contains the short-lived session token (never the sandbox key). Before saving a bake, Sentinel removes `~/.ci-cache.env`, `~/.ci-cache.env.lock`, `~/.ci-cache.env.hook-backoff`, and `~/.ci-cache/hook.log`, and refuses the snapshot if those session artifacts survive. The ci-cache client scripts under `~/.ci-cache/` may remain; stale sessions and tokens may not.
+- Never paste or print an `sk_...` sandbox key in a chat, terminal log, PR, snapshot, or `sentinel.yaml`. Sentinel actively rejects secret-shaped keys (`key`, `sandboxKey`, `token`, etc.) and `sk_` values anywhere in `ciCache:` YAML fields; store keys only in a 0600 `keysFile`, Sentinel's process environment, or a Boat environment (if one is ever printed, rotate it).
+- `boatEnvironment` and `.ci-cache-boot.env` are used only for chat VMs. Bakes never receive sandbox keys, so keys are never frozen into golden snapshots.
+- `~/.ci-cache.env` and per-worktree state under `~/.ci-cache/envs/` and `~/.ci-cache/state/` contain short-lived session tokens (never the sandbox key). Before saving a bake, Sentinel wipes `~/.ci-cache.env*`, `~/.ci-cache/hook.log`, `~/.ci-cache/state`, `~/.ci-cache/envs`, `~/.ci-cache/parity.status`, `~/.ci-cache/s-*.sock`, `t3code.service.d/ci-cache-env.conf`, `/dev/shm/.t3-sentinel-auth`, and any supervisor/bashrc ci-cache env entries, and refuses the snapshot if any session artifact or credential survives. The zero-secret client scripts under `~/.ci-cache/` (and `.sentinel-ref`) remain; stale sessions and tokens never do.
 
 ---
 

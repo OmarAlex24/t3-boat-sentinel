@@ -13,11 +13,14 @@ import {
 } from "./providers/types.ts";
 import {
   effectiveProjectKlav,
+  formatCiCacheBootEnv,
   hasAnyLlmProxy,
   resolveAutoKillRunawayConfig,
+  resolveBaseBakeCiCacheRef,
   resolveGitIdentity,
   resolveKlavRouting,
   resolveProjectBashEnv,
+  resolveProjectCiCache,
   resolveProviderPortVisibility,
   type GitIdentityConfig,
   type ProjectConfig,
@@ -702,7 +705,9 @@ export class LifecycleManager {
           nextKlavAgent = prov.agentName;
         }
 
-        if (this.config.t3.autoUpdateOnWake || !current.upstreamToken) {
+        const resolvedWakeCiCache = resolveProjectCiCache(this.config, project, current.project ?? "");
+        const needsCiCacheRestore = !!(resolvedWakeCiCache?.url && resolvedWakeCiCache?.key);
+        if (this.config.t3.autoUpdateOnWake || !current.upstreamToken || needsCiCacheRestore) {
           const wdSecret = current.watchdogSecret ?? randomToken(32);
           await this.provisionRunningVm(
             slotName,
@@ -1275,8 +1280,13 @@ export class LifecycleManager {
         `BAKE_CLEAN=1`,
       ];
       if (useFastProjectBake) bakeEnv.push(`BAKE_FAST=1`);
-      // base-t3 carries the Bun that project bakes and chats run `bun install --frozen-lockfile` with
-      if (isBase) bakeEnv.push(`BAKE_PIN_BUN=1`);
+      // base-t3 carries the Bun and Node that project bakes and chats run builds with
+      if (isBase) {
+        bakeEnv.push(`BAKE_PIN_BUN=1`);
+        bakeEnv.push(`BAKE_PIN_NODE=1`);
+        const bakeCiCacheRef = resolveBaseBakeCiCacheRef(this.config, allProjects);
+        if (bakeCiCacheRef) bakeEnv.push(`BAKE_CI_CACHE_REF=${shellQuote(bakeCiCacheRef)}`);
+      }
       const updateProviders = isBase ? (opts?.updateProviders ?? "all") : false;
       const updateProviderSpec =
         updateProviders === "all"
@@ -1646,6 +1656,11 @@ export class LifecycleManager {
       }
     }
     const staged = opts.injectProviderSessions && canStageSessions ? this.providerSessions.stagedCredentials() : [];
+    const resolvedCiCache = resolveProjectCiCache(this.config, project, projectName);
+    const ciCacheBootEnv =
+      resolvedCiCache?.url && resolvedCiCache?.key
+        ? formatCiCacheBootEnv(resolvedCiCache.url, resolvedCiCache.key)
+        : null;
     const bootSecrets = JSON.stringify(
       {
         slot: watchdogSlotKey,
@@ -1720,6 +1735,7 @@ export class LifecycleManager {
       const res = await this.uploadProvisionBundle(sandboxId, {
         installDevinAuthOpener: opts.installDevinAuthOpener === true,
         staged,
+        ciCacheBootEnv,
         bootSecrets,
         claudeSettings,
         mcpServersManifest,
@@ -1740,6 +1756,7 @@ export class LifecycleManager {
     } else {
       injected = await this.uploadProvisionFilesOneByOne(sandboxId, {
         installDevinAuthOpener: opts.installDevinAuthOpener === true,
+        ciCacheBootEnv,
         bootSecrets,
         claudeSettings,
         mcpServersManifest,
@@ -1860,6 +1877,9 @@ export class LifecycleManager {
     const bashEnv = resolveProjectBashEnv(project);
     if (bashEnv) {
       envVars.push(`T3_BASH_ENV=${shellQuote(bashEnv)}`);
+    }
+    if (resolvedCiCache) {
+      envVars.push(`T3_CI_CACHE_REF=${shellQuote(resolvedCiCache.ref)}`);
     }
     const previewAllowedHosts = defaultPreviewAllowedHosts(this.config);
     if (previewAllowedHosts) {
@@ -2016,6 +2036,7 @@ export class LifecycleManager {
     input: {
       installDevinAuthOpener: boolean;
       staged: StagedCredential[];
+      ciCacheBootEnv: string | null;
       bootSecrets: string;
       claudeSettings: string | null;
       mcpServersManifest: string | null;
@@ -2051,6 +2072,14 @@ export class LifecycleManager {
     }
     files.push(...credFiles);
 
+    if (input.ciCacheBootEnv !== null) {
+      files.push({
+        source: encode(input.ciCacheBootEnv),
+        dest: `${STAGED_SESSIONS_DIR}/.ci-cache-boot.env`,
+        mode: "600",
+        forceMode: "600",
+      });
+    }
     files.push({ source: encode(input.bootSecrets), dest: "~/.t3-sentinel/boot-secrets.json", mode: "600" });
     if (input.claudeSettings !== null) {
       files.push({ source: encode(input.claudeSettings), dest: "~/.claude/settings.json", mode: "600", forceMode: "600" });
@@ -2120,6 +2149,7 @@ export class LifecycleManager {
     sandboxId: string,
     input: {
       installDevinAuthOpener: boolean;
+      ciCacheBootEnv: string | null;
       bootSecrets: string;
       claudeSettings: string | null;
       mcpServersManifest: string | null;
@@ -2163,6 +2193,14 @@ export class LifecycleManager {
       const bootSecretsPath = join(tmpDir, "boot-secrets.json");
       writeFileSync(bootSecretsPath, input.bootSecrets, { mode: 0o600 });
       await this.boat.upload(sandboxId, bootSecretsPath, "~/.t3-sentinel/boot-secrets.json");
+
+      if (input.ciCacheBootEnv !== null) {
+        const ciCachePath = join(tmpDir, "ci-cache-boot.env");
+        writeFileSync(ciCachePath, input.ciCacheBootEnv, { mode: 0o600 });
+        await this.boat.execOk(sandboxId, `mkdir -p ${STAGED_SESSIONS_DIR} && chmod 700 ${STAGED_SESSIONS_DIR}`, 30);
+        await this.boat.upload(sandboxId, ciCachePath, `${STAGED_SESSIONS_DIR}/.ci-cache-boot.env`);
+        await this.boat.execOk(sandboxId, `chmod 600 ${STAGED_SESSIONS_DIR}/.ci-cache-boot.env`, 30);
+      }
 
       if (input.claudeSettings !== null) {
         const claudeSettingsPath = join(tmpDir, "claude-settings.json");

@@ -1062,6 +1062,8 @@ describe("LifecycleManager hardening", () => {
     expect(bakeScript()).toContain("T3_UPDATE_PROVIDERS='all'");
     expect(bakeScript()).toContain("T3_PREINSTALL_BROWSER=1");
     expect(bakeScript()).toContain("BAKE_PIN_BUN=1");
+    expect(bakeScript()).toContain("BAKE_PIN_NODE=1");
+    expect(bakeScript()).not.toContain("BAKE_CI_CACHE_REF");
     expect(bakeScript()).not.toContain("T3_VERIFY_");
     expect(settingsUploads().map((u) => u.local)).toEqual([settingsFile]);
 
@@ -1076,6 +1078,8 @@ describe("LifecycleManager hardening", () => {
     expect(bakeScript()).toContain("T3_VERIFY_PROVIDERS='antigravity'");
     expect(bakeScript()).not.toContain("T3_PREINSTALL_BROWSER=1");
     expect(bakeScript()).not.toContain("BAKE_PIN_BUN=1");
+    expect(bakeScript()).not.toContain("BAKE_PIN_NODE=1");
+    expect(bakeScript()).not.toContain("BAKE_CI_CACHE_REF");
     expect(bakeScript()).not.toContain("T3_PREPARE_ACP_AGENTS");
     expect(bakeScript()).not.toContain("T3_INSTALL_PROVIDERS");
     expect(bakeScript()).not.toContain("T3_UPDATE_PROVIDERS");
@@ -1092,6 +1096,42 @@ describe("LifecycleManager hardening", () => {
     });
     await lifecycle.bake("my-app", { t3Version: "0.1.14", fastProjectBake: true });
     expect(bakeScript()).toContain("BAKE_FAST=1");
+  });
+
+  test("base bake passes BAKE_CI_CACHE_REF when ciCache is configured and never stages ci-cache secrets during bakes", async () => {
+    const config = makeTestConfig();
+    const secretKey = "sk_bake_must_never_see_this_key_999";
+    const keysFile = join(config.stateDir, "ci-cache-keys.env");
+    writeFileSync(keysFile, `CI_CACHE_SANDBOX_KEY_MY_APP=${secretKey}\n`, { mode: 0o600 });
+    config.ciCache = { url: "https://cache.example.workers.dev", keysFile };
+    config.projects["my-app"]!.ciCache = true;
+    const state = new StateStore(config.stateDir, config);
+    const boat = new MockBoat();
+    const uploadedPaths: string[] = [];
+    const uploadedContents: string[] = [];
+    boat.upload = async (...args: unknown[]) => {
+      uploadedPaths.push(String(args[2]));
+      uploadedContents.push(readFileSync(String(args[1]), "utf8"));
+    };
+    const lifecycle = new LifecycleManager(config, state, boat);
+    const bakeScript = () => boat.execScripts.filter((s) => s.includes("BAKE_CLEAN=1")).at(-1) ?? "";
+
+    await lifecycle.bake("base");
+    expect(bakeScript()).toContain("BAKE_PIN_BUN=1");
+    expect(bakeScript()).toContain("BAKE_PIN_NODE=1");
+    expect(bakeScript()).toContain("BAKE_CI_CACHE_REF='v1.4.0'");
+
+    config.ciCache.ref = "v1.4.2";
+    await lifecycle.bake("base");
+    expect(bakeScript()).toContain("BAKE_CI_CACHE_REF='v1.4.2'");
+
+    await lifecycle.bake("my-app");
+    expect(bakeScript()).not.toContain("BAKE_CI_CACHE_REF");
+    expect(bakeScript()).not.toContain("BAKE_PIN_NODE=1");
+
+    expect(uploadedPaths.some((p) => p.includes(".ci-cache-boot.env"))).toBe(false);
+    for (const content of uploadedContents) expect(content).not.toContain(secretKey);
+    for (const script of boat.execScripts) expect(script).not.toContain(secretKey);
   });
 
   test("a bake from a snapshot waits for Boat to finish restoring the VM's home before writing to it, and syncs before the stop", async () => {
@@ -10907,6 +10947,50 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(archive).toContain('"autoGrowDisk": {');
       expect(archive).toContain('"path": "/data"');
       expect(archive).toContain('"maxGiB": 100');
+    });
+
+    test("stages .ci-cache-boot.env inside the single provision bundle on chat VM boot without leaking sk_ in exec scripts", async () => {
+      const vm = startFakeVmT3Server("bundle-cicache");
+      cleanups.push(() => vm.server.stop(true));
+      const vmHome = fakeVmHome();
+      const local = mkdtempSync(join(tmpdir(), "t3-sentinel-cicache-keys-"));
+      tempDirs.push(local);
+      const secretKey = "sk_instabox_bundle_secret_424242";
+      const keysFile = join(local, "keys.env");
+      writeFileSync(keysFile, `CI_CACHE_SANDBOX_KEY_MY_APP__INSTABOX='${secretKey}'\n`, { mode: 0o600 });
+
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-sentinel-bundle-cicache-", {
+        patchConfig: (c) => ({
+          ...c,
+          ciCache: {
+            url: "https://cache.example.workers.dev",
+            keysFile,
+            ref: "v1.4.0",
+            label: "instabox",
+          },
+          projects: {
+            ...c.projects,
+            "my-app": { ...c.projects["my-app"]!, ciCache: true },
+          },
+        }),
+      });
+      boat.vmHome = vmHome;
+
+      const client = await connectHubClient(handle, cfg);
+      await launchThreadOnHub(client, "thread-bundle-cicache");
+
+      expect(boat.uploads).toHaveLength(1);
+      const archive = Buffer.from(boat.uploads[0]!.bytes).toString("latin1");
+      expect(archive).toContain(`CI_CACHE_URL=https://cache.example.workers.dev\nCI_CACHE_SANDBOX_KEY=${secretKey}\n`);
+      for (const script of boat.execScripts) {
+        expect(script).not.toContain(secretKey);
+        expect(script).not.toContain("CI_CACHE_SANDBOX_KEY=");
+      }
+      const placeScript = boat.execScripts.find((s) => s.includes(".ci-cache-boot.env")) ?? "";
+      expect(placeScript).toContain(".t3-sentinel/provider-sessions/.ci-cache-boot.env");
+      const provisionCmd = boat.execScripts.find((s) => s.includes("bash ~/.t3-sentinel/provision-base.sh")) ?? "";
+      expect(provisionCmd).toContain("T3_BASH_ENV='/home/user/.ci-cache/ci-cache-hook.sh'");
+      expect(provisionCmd).toContain("T3_CI_CACHE_REF='v1.4.0'");
     });
 
     test("every file lands at its path with its mode; the .env after the repo sync; no staging is left", async () => {
