@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
@@ -1173,5 +1173,508 @@ ${tokenStep}
     const marker = JSON.parse(r.stdout.trim().split("\n")[0]!) as { upstreamToken?: string; upstreamTokenFile?: string };
     expect(marker.upstreamToken).toBe(token);
     expect(marker.upstreamTokenFile).toBeUndefined();
+  });
+});
+
+describe("provision-base.sh pinned Node", () => {
+  const pinNodeStep = SCRIPT.slice(
+    SCRIPT.indexOf("# --- Pinned Node in golden-base bakes"),
+    SCRIPT.indexOf("# --- ci-cache client install"),
+  );
+  const pinned = /node_version="([^"]+)"/.exec(pinNodeStep)![1]!;
+
+  function makeFakeNodeTarball(home: string, versionOutput: string): { tarPath: string; sha: string } {
+    const stage = join(home, "tar-stage");
+    const root = join(stage, `node-v${pinned}-linux-x64`, "bin");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, "node"), `#!/bin/sh\necho ${versionOutput}\n`);
+    writeFileSync(join(root, "npm"), "#!/bin/sh\necho fake-npm\n");
+    writeFileSync(join(root, "npx"), "#!/bin/sh\necho fake-npx\n");
+    writeFileSync(join(root, "corepack"), "#!/bin/sh\necho fake-corepack\n");
+    for (const tool of ["node", "npm", "npx", "corepack"]) chmodSync(join(root, tool), 0o755);
+    const tarPath = join(home, `node-v${pinned}-linux-x64.tar.xz`);
+    const pack = Bun.spawnSync(["tar", "-cJf", tarPath, "-C", stage, `node-v${pinned}-linux-x64`]);
+    expect(pack.exitCode).toBe(0);
+    const sha = createHash("sha256").update(readFileSync(tarPath)).digest("hex");
+    return { tarPath, sha };
+  }
+
+  function runPinNode(opts: {
+    found: string;
+    tarVersion?: string;
+    pinnedSha?: string;
+    arch?: string;
+    shadowNode?: string;
+    env?: Record<string, string>;
+  }) {
+    const home = mkdtempSync(join(tmpdir(), "t3-provision-node-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const mockBin = join(home, "mock-bin");
+    const installRoot = join(home, "usr-local-lib");
+    const binDir = join(home, "usr-local-bin");
+    mkdirSync(join(home, ".t3-sentinel"), { recursive: true });
+    mkdirSync(mockBin, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+
+    writeFileSync(join(binDir, "node"), `#!/bin/sh\necho ${opts.found}\n`);
+    chmodSync(join(binDir, "node"), 0o755);
+    writeFileSync(join(binDir, "pnpm"), "#!/bin/sh\necho existing-pnpm-untouched\n");
+    chmodSync(join(binDir, "pnpm"), 0o755);
+
+    const { tarPath, sha } = makeFakeNodeTarball(home, opts.tarVersion ?? `v${pinned}`);
+    const tools: Record<string, string> = {
+      curl: `#!/bin/sh\necho "$*" >> "$HOME/curl.log"\nwhile [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done\ncp "${tarPath}" "$out"\n`,
+      uname: `#!/bin/sh\necho ${opts.arch ?? "x86_64"}\n`,
+      sudo: '#!/bin/sh\n[ "$1" = "-n" ] && shift\n[ "$1" = "chown" ] && exit 0\nexec "$@"\n',
+    };
+    for (const [name, body] of Object.entries(tools)) {
+      writeFileSync(join(mockBin, name), body);
+      chmodSync(join(mockBin, name), 0o755);
+    }
+
+    const pathParts = [mockBin, binDir, "/usr/bin", "/bin"];
+    if (opts.shadowNode) {
+      const shadowDir = join(home, "shadow-bin");
+      mkdirSync(shadowDir, { recursive: true });
+      writeFileSync(join(shadowDir, "node"), `#!/bin/sh\necho ${opts.shadowNode}\n`);
+      chmodSync(join(shadowDir, "node"), 0o755);
+      pathParts.unshift(shadowDir);
+    }
+
+    const expectedSha = opts.pinnedSha ?? sha;
+    const file = join(home, "pin-node-snippet.sh");
+    writeFileSync(
+      file,
+      `set -Eeuo pipefail\nBAKE_CLEAN="\${BAKE_CLEAN:-0}"\nsentinel_dir="$HOME/.t3-sentinel"\n${pinNodeStep.replace(/node_tar_sha256="[0-9a-f]+"/, `node_tar_sha256="${expectedSha}"`)}`,
+    );
+    const proc = Bun.spawnSync(["bash", file], {
+      env: {
+        ...process.env,
+        HOME: home,
+        PATH: pathParts.join(":"),
+        BAKE_CLEAN: "1",
+        BAKE_PIN_NODE: "1",
+        T3_SENTINEL_NODE_INSTALL_ROOT: installRoot,
+        T3_SENTINEL_NODE_BIN_DIR: binDir,
+        ...opts.env,
+      },
+    });
+    return {
+      home,
+      installRoot,
+      binDir,
+      exitCode: proc.exitCode,
+      stderr: proc.stderr.toString(),
+      downloads: existsSync(join(home, "curl.log")) ? readFileSync(join(home, "curl.log"), "utf8").trim().split("\n") : [],
+      installedNode: Bun.spawnSync([join(binDir, "node")]).stdout.toString().trim(),
+      pnpmContent: readFileSync(join(binDir, "pnpm"), "utf8"),
+    };
+  }
+
+  test("replaces an older Node with pinned 24.24.0, verifies SHA-256, symlinks core tools, and preserves pnpm", () => {
+    expect(pinned).toBe("24.24.0");
+    const r = runPinNode({ found: "v22.14.0" });
+    expect(r.exitCode).toBe(0);
+    expect(r.downloads).toHaveLength(1);
+    expect(r.downloads[0]).toContain(`https://nodejs.org/dist/v${pinned}/node-v${pinned}-linux-x64.tar.xz`);
+    expect(r.stderr).toContain(`[provision] Node v${pinned} SHA-256 verified and installed`);
+    expect(r.installedNode).toBe(`v${pinned}`);
+    for (const tool of ["node", "npm", "npx", "corepack"]) {
+      const linkPath = join(r.binDir, tool);
+      expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(linkPath)).toBe(join(r.installRoot, `node-v${pinned}`, "bin", tool));
+    }
+    expect(lstatSync(join(r.binDir, "pnpm")).isSymbolicLink()).toBe(false);
+    expect(r.pnpmContent).toContain("existing-pnpm-untouched");
+  });
+
+  test("skips cleanly when Node already matches, when BAKE_PIN_NODE=0, or on non-x86_64", () => {
+    const matching = runPinNode({ found: `v${pinned}` });
+    expect(matching.exitCode).toBe(0);
+    expect(matching.downloads).toEqual([]);
+
+    const disabled = runPinNode({ found: "v22.14.0", env: { BAKE_PIN_NODE: "0" } });
+    expect(disabled.exitCode).toBe(0);
+    expect(disabled.downloads).toEqual([]);
+    expect(disabled.installedNode).toBe("v22.14.0");
+
+    const arm = runPinNode({ found: "v22.14.0", arch: "aarch64" });
+    expect(arm.exitCode).toBe(0);
+    expect(arm.downloads).toEqual([]);
+    expect(arm.stderr).toContain("warning: no pinned Node build for aarch64; keeping Node v22.14.0");
+    expect(arm.installedNode).toBe("v22.14.0");
+  });
+
+  test("refuses SHA-256 mismatch and refuses snapshot when another node shadows PATH", () => {
+    const mismatch = runPinNode({ found: "v22.14.0", pinnedSha: "0".repeat(64) });
+    expect(mismatch.exitCode).toBe(1);
+    expect(mismatch.stderr).toContain(`[provision] Node v${pinned} SHA-256 mismatch; refusing to install`);
+    expect(mismatch.installedNode).toBe("v22.14.0");
+
+    const shadowed = runPinNode({ found: "v22.14.0", shadowNode: "v20.0.0" });
+    expect(shadowed.exitCode).toBe(1);
+    expect(shadowed.stderr).toContain("refusing to snapshot");
+  });
+});
+
+describe("provision-base.sh ci-cache client install", () => {
+  const clientStep = SCRIPT.slice(
+    SCRIPT.indexOf("# --- ci-cache client install"),
+    SCRIPT.indexOf("# --- klav-forward install/verify"),
+  );
+
+  function runClientInstall(opts: { env: Record<string, string>; failCurl?: boolean; home?: string }) {
+    const home = opts.home ?? mkdtempSync(join(tmpdir(), "t3-provision-cicache-client-"));
+    if (!opts.home) cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const bin = join(home, "bin");
+    mkdirSync(join(home, ".t3-sentinel"), { recursive: true });
+    mkdirSync(bin, { recursive: true });
+
+    const installerPayload = `#!/usr/bin/env bash
+set -euo pipefail
+echo "installer-args: $*"
+mkdir -p "$HOME/.ci-cache"
+printf '# hook installed %s\\n' "$2" > "$HOME/.ci-cache/ci-cache-hook.sh"
+`;
+    writeFileSync(join(home, "fake-installer.sh"), installerPayload);
+    writeFileSync(
+      join(bin, "curl"),
+      opts.failCurl
+        ? '#!/bin/sh\necho "$*" >> "$HOME/curl.log"\nexit 22\n'
+        : '#!/bin/sh\necho "$*" >> "$HOME/curl.log"\nwhile [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done\ncp "$HOME/fake-installer.sh" "$out"\n',
+    );
+    chmodSync(join(bin, "curl"), 0o755);
+
+    const file = join(home, "cicache-client-snippet.sh");
+    writeFileSync(file, `set -Eeuo pipefail\nBAKE_CLEAN="\${BAKE_CLEAN:-0}"\nsentinel_dir="$HOME/.t3-sentinel"\n${clientStep}\n`);
+    const proc = Bun.spawnSync(["bash", file], {
+      env: { ...process.env, HOME: home, PATH: `${bin}:/usr/bin:/bin`, ...opts.env },
+    });
+    return {
+      home,
+      exitCode: proc.exitCode,
+      stdout: proc.stdout.toString(),
+      stderr: proc.stderr.toString(),
+      downloads: existsSync(join(home, "curl.log")) ? readFileSync(join(home, "curl.log"), "utf8").trim().split("\n") : [],
+    };
+  }
+
+  test("installs client scripts on bake with BAKE_CI_CACHE_REF, writes .sentinel-ref, and skips re-download on boot", () => {
+    const bake = runClientInstall({ env: { BAKE_CLEAN: "1", BAKE_CI_CACHE_REF: "v1.4.0" } });
+    expect(bake.exitCode).toBe(0);
+    expect(bake.stdout).toBe("");
+    expect(bake.downloads).toHaveLength(1);
+    expect(bake.downloads[0]).toContain("https://raw.githubusercontent.com/OmarAlex24/ci-cache/v1.4.0/scripts/install-sandbox.sh");
+    expect(readFileSync(join(bake.home, ".ci-cache", ".sentinel-ref"), "utf8").trim()).toBe("v1.4.0");
+    expect(readFileSync(join(bake.home, ".ci-cache", "ci-cache-hook.sh"), "utf8")).toContain("v1.4.0");
+
+    // Boot with the same ref skips downloading completely
+    const bootHit = runClientInstall({ home: bake.home, env: { BAKE_CLEAN: "0", T3_CI_CACHE_REF: "v1.4.0" } });
+    expect(bootHit.exitCode).toBe(0);
+    expect(bootHit.downloads).toHaveLength(1); // still only the bake download
+
+    // Boot with a newer ref refreshes client scripts and updates .sentinel-ref
+    const bootUpgrade = runClientInstall({ home: bake.home, env: { BAKE_CLEAN: "0", T3_CI_CACHE_REF: "v1.5.0" } });
+    expect(bootUpgrade.exitCode).toBe(0);
+    expect(bootUpgrade.downloads).toHaveLength(2);
+    expect(readFileSync(join(bake.home, ".ci-cache", ".sentinel-ref"), "utf8").trim()).toBe("v1.5.0");
+  });
+
+  test("fails loudly on bake install errors but fails open on VM boot fallback", () => {
+    const bakeFail = runClientInstall({ env: { BAKE_CLEAN: "1", BAKE_CI_CACHE_REF: "v1.4.0" }, failCurl: true });
+    expect(bakeFail.exitCode).toBe(1);
+    expect(bakeFail.stderr).toContain("ci-cache client install failed (ref=v1.4.0); refusing to snapshot");
+
+    const bootFail = runClientInstall({ env: { BAKE_CLEAN: "0", T3_CI_CACHE_REF: "v1.4.0" }, failCurl: true });
+    expect(bootFail.exitCode).toBe(0);
+    expect(bootFail.stderr).toContain("warning: ci-cache client install failed (ref=v1.4.0); continuing without it");
+  });
+});
+
+describe("provision-base.sh ci-cache v1.4.0 bake wipe & leak guard", () => {
+  const wipeAndVerifyStep = SCRIPT.slice(
+    SCRIPT.indexOf("  wipe_userdata() {"),
+    SCRIPT.indexOf("  # Fast project bake:"),
+  );
+
+  test("BAKE_CLEAN=1 wipes ~/.ci-cache/state, envs, ci-cache-env.conf, tmpfs auth, supervisor ci_cache_env, and .bashrc block while keeping hook and .sentinel-ref", () => {
+    const home = fakeHome();
+    const shm = fakeShm();
+    const unitsDir = join(home, ".config", "systemd", "user", "t3code.service.d");
+    const ciCacheDir = join(home, ".ci-cache");
+    const sentinelDir = join(home, ".t3-sentinel");
+    mkdirSync(unitsDir, { recursive: true });
+    mkdirSync(join(ciCacheDir, "state"), { recursive: true });
+    mkdirSync(join(ciCacheDir, "envs"), { recursive: true });
+    mkdirSync(join(shm, ".t3-sentinel-auth"), { recursive: true });
+    mkdirSync(sentinelDir, { recursive: true });
+
+    writeFileSync(join(ciCacheDir, "ci-cache-hook.sh"), "# keep hook\n");
+    writeFileSync(join(ciCacheDir, ".sentinel-ref"), "v1.4.0\n");
+    writeFileSync(join(ciCacheDir, "hook.log"), "log\n");
+    writeFileSync(join(ciCacheDir, "parity.status"), "ok\n");
+    writeFileSync(join(ciCacheDir, "s-1234abcd.sock"), "");
+    writeFileSync(join(ciCacheDir, "state", "wt-token"), "session-token\n");
+    writeFileSync(join(ciCacheDir, "envs", "abc123.env"), "export TURBO_TOKEN=secret\n");
+    writeFileSync(join(unitsDir, "ci-cache-env.conf"), "[Service]\nEnvironmentFile=-/dev/shm/.t3-sentinel-auth/ci-cache.env\n");
+    writeFileSync(join(shm, ".t3-sentinel-auth", "ci-cache.env"), "CI_CACHE_SANDBOX_KEY=sk_secret\n");
+    writeFileSync(join(sentinelDir, "ci-cache.env"), "CI_CACHE_SANDBOX_KEY=sk_fallback\n");
+    writeFileSync(
+      join(sentinelDir, "t3-supervisor.sh"),
+      "#!/usr/bin/env bash\nexport BASH_ENV=/home/user/.ci-cache/ci-cache-hook.sh\nci_cache_env=/dev/shm/.t3-sentinel-auth/ci-cache.env\n",
+    );
+    writeFileSync(
+      join(home, ".bashrc"),
+      "# t3-sentinel-bash-env START\nstale\n# t3-sentinel-bash-env END\n# user line\n# t3-sentinel-ci-cache-env START\n. /dev/shm/.t3-sentinel-auth/ci-cache.env\n# t3-sentinel-ci-cache-env END\n",
+    );
+
+    const proc = Bun.spawnSync(["bash", join(import.meta.dir, "..", "scripts", "provision-base.sh")], {
+      env: {
+        ...process.env,
+        HOME: home,
+        T3_SENTINEL_SUPERVISOR: "1",
+        T3_SENTINEL_SHM_DIR: shm,
+        BAKE_CLEAN: "1",
+        BAKE_FAST: "1",
+        T3_VERSION: "0.1.14",
+        T3_CHANNEL: "stable",
+      },
+    });
+    expect(proc.exitCode).toBe(0);
+    expect(existsSync(join(ciCacheDir, "state"))).toBe(false);
+    expect(existsSync(join(ciCacheDir, "envs"))).toBe(false);
+    expect(existsSync(join(ciCacheDir, "hook.log"))).toBe(false);
+    expect(existsSync(join(ciCacheDir, "parity.status"))).toBe(false);
+    expect(existsSync(join(ciCacheDir, "s-1234abcd.sock"))).toBe(false);
+    expect(existsSync(join(unitsDir, "ci-cache-env.conf"))).toBe(false);
+    expect(existsSync(join(shm, ".t3-sentinel-auth"))).toBe(false);
+    expect(existsSync(join(sentinelDir, "ci-cache.env"))).toBe(false);
+    expect(readFileSync(join(ciCacheDir, "ci-cache-hook.sh"), "utf8")).toBe("# keep hook\n");
+    expect(readFileSync(join(ciCacheDir, ".sentinel-ref"), "utf8")).toBe("v1.4.0\n");
+    const sup = readFileSync(join(sentinelDir, "t3-supervisor.sh"), "utf8");
+    expect(sup).toContain('ci_cache_env=""');
+    expect(sup).not.toContain("/dev/shm/.t3-sentinel-auth/ci-cache.env");
+    expect(readFileSync(join(home, ".bashrc"), "utf8")).toBe("# user line\n");
+  });
+
+  test("leak verification guard refuses to snapshot if ~/.ci-cache/state, envs, ci-cache-env.conf, or tmpfs ci-cache.env survives", () => {
+    const cases: Array<{ label: string; create: (home: string, shm: string) => void; expectMatch: string }> = [
+      {
+        label: "~/.ci-cache/state",
+        create: (home) => {
+          mkdirSync(join(home, ".ci-cache", "state"), { recursive: true });
+          writeFileSync(join(home, ".ci-cache", "state", "session"), "tok");
+        },
+        expectMatch: ".ci-cache/state",
+      },
+      {
+        label: "~/.ci-cache/envs",
+        create: (home) => {
+          mkdirSync(join(home, ".ci-cache", "envs"), { recursive: true });
+          writeFileSync(join(home, ".ci-cache", "envs", "wt.env"), "tok");
+        },
+        expectMatch: ".ci-cache/envs",
+      },
+      {
+        label: "ci-cache-env.conf",
+        create: (home) => {
+          mkdirSync(join(home, ".config", "systemd", "user", "t3code.service.d"), { recursive: true });
+          writeFileSync(join(home, ".config", "systemd", "user", "t3code.service.d", "ci-cache-env.conf"), "[Service]\n");
+        },
+        expectMatch: "ci-cache-env.conf",
+      },
+      {
+        label: "tmpfs ci-cache.env",
+        create: (_home, shm) => {
+          mkdirSync(join(shm, ".t3-sentinel-auth"), { recursive: true });
+          writeFileSync(join(shm, ".t3-sentinel-auth", "ci-cache.env"), "CI_CACHE_SANDBOX_KEY=sk_leaked\n");
+        },
+        expectMatch: "ci-cache.env",
+      },
+    ];
+
+    for (const c of cases) {
+      const home = fakeHome();
+      const shm = fakeShm();
+      c.create(home, shm);
+      const r = run(
+        home,
+        `t3_services_stop() { :; }
+${wipeAndVerifyStep}
+wipe_userdata() { return 0; }
+wipe_and_verify_clean`,
+        { BAKE_CLEAN: "1", T3_SENTINEL_SHM_DIR: shm },
+      );
+      expect(r.exitCode, c.label).toBe(1);
+      expect(r.stderr, c.label).toContain("provider credential or ci-cache session files survived the wipe; refusing to snapshot");
+      expect(r.stderr, c.label).toContain(c.expectMatch);
+    }
+  });
+});
+
+describe("provision-base.sh ci-cache tmpfs boot hydration", () => {
+  const supervisorHelpers = SCRIPT.slice(SCRIPT.indexOf("# --- Supervisor mode helpers"), SCRIPT.indexOf("restart_t3=0"));
+  const bashrcHelpers = SCRIPT.slice(SCRIPT.indexOf("bash_env_bashrc_block()"), SCRIPT.indexOf("# Installs provider runtimes"));
+  const stagedAndDropinStep = SCRIPT.slice(
+    SCRIPT.indexOf("# Staged session and bundle copies"),
+    SCRIPT.indexOf('if [ -n "${T3_PREVIEW_ALLOWED_HOSTS:-}" ]; then'),
+  );
+
+  function runBootHydration(
+    home: string,
+    shm: string,
+    opts: { supervisorMode?: "0" | "1"; env?: Record<string, string> } = {},
+  ) {
+    const supMode = opts.supervisorMode ?? "0";
+    const body = `${supervisorHelpers}
+${bashrcHelpers}
+supervisor_mode=${supMode}
+restart_t3=0
+t3_binary_changed=0
+t3_service_install() {
+  if [ "$supervisor_mode" = "1" ]; then
+    write_supervisor t3 "$userdata_dir/logs/boot-service.log" "$t3" serve
+    t3_supervisor_script_changed=$write_supervisor_changed
+  fi
+}
+mkdir -p "$units"
+[ -f "$units/t3code.service" ] || : > "$units/t3code.service"
+${stagedAndDropinStep}
+echo "restart=$restart_t3"
+echo "ci_cache_env_file=$ci_cache_env_file"
+`;
+    return run(home, body, { T3_SENTINEL_SHM_DIR: shm, T3_BASH_ENV: "", ...opts.env });
+  }
+
+  test("moves staged .ci-cache-boot.env into 0600 tmpfs, shreds staging copy, writes systemd drop-in & .bashrc block", () => {
+    const home = fakeHome();
+    const shm = fakeShm();
+    const stagedDir = join(home, ".t3-sentinel", "provider-sessions");
+    mkdirSync(stagedDir, { recursive: true });
+    const envBody = "CI_CACHE_URL=https://cache.example.workers.dev\nCI_CACHE_SANDBOX_KEY=sk_tmpfs_boot_12345\n";
+    writeFileSync(join(stagedDir, ".ci-cache-boot.env"), envBody, { mode: 0o600 });
+    writeFileSync(join(home, ".bashrc"), "# existing bashrc\n");
+
+    const first = runBootHydration(home, shm, {
+      env: { T3_BASH_ENV: "/home/user/.ci-cache/ci-cache-hook.sh" },
+    });
+    expect(first.exitCode).toBe(0);
+    expect(first.stderr).toBe("");
+    expect(first.stdout).toContain("restart=1");
+
+    const tmpfsDir = join(shm, ".t3-sentinel-auth");
+    const tmpfsFile = join(tmpfsDir, "ci-cache.env");
+    expect(statSync(tmpfsDir).mode & 0o777).toBe(0o700);
+    expect(statSync(tmpfsFile).mode & 0o777).toBe(0o600);
+    expect(readFileSync(tmpfsFile, "utf8")).toBe(envBody);
+    expect(existsSync(stagedDir)).toBe(false);
+    expect(existsSync(join(home, ".ci-cache-boot.env"))).toBe(false);
+
+    const dropin = join(home, ".config", "systemd", "user", "t3code.service.d", "ci-cache-env.conf");
+    expect(readFileSync(dropin, "utf8")).toBe(`[Service]\nEnvironmentFile=-${tmpfsFile}\n`);
+
+    const bashrc = readFileSync(join(home, ".bashrc"), "utf8");
+    expect(bashrc.startsWith("# t3-sentinel-bash-env START\n")).toBe(true);
+    expect(bashrc).toContain("# t3-sentinel-ci-cache-env START");
+    expect(bashrc).toContain(tmpfsFile);
+
+    // Verify sourcing ~/.bashrc exposes CI_CACHE_URL and CI_CACHE_SANDBOX_KEY in an interactive-like shell
+    const sourced = Bun.spawnSync(["bash", "-c", 'source "$HOME/.bashrc"; printf "%s|%s" "${CI_CACHE_URL:-}" "${CI_CACHE_SANDBOX_KEY:-}"'], {
+      env: { ...process.env, HOME: home },
+    });
+    expect(sourced.exitCode).toBe(0);
+    expect(sourced.stdout.toString()).toBe("https://cache.example.workers.dev|sk_tmpfs_boot_12345");
+
+    // Re-running with identical staged content does not trigger a T3 restart
+    mkdirSync(stagedDir, { recursive: true });
+    writeFileSync(join(stagedDir, ".ci-cache-boot.env"), envBody, { mode: 0o600 });
+    const second = runBootHydration(home, shm, {
+      env: { T3_BASH_ENV: "/home/user/.ci-cache/ci-cache-hook.sh" },
+    });
+    expect(second.exitCode).toBe(0);
+    expect(second.stdout).toContain("restart=0");
+  });
+
+  test("falls back to 0600 ~/.t3-sentinel/ci-cache.env when shm dir is unavailable", () => {
+    const home = fakeHome();
+    const missingShm = join(home, "no-such-shm");
+    const stagedDir = join(home, ".t3-sentinel", "provider-sessions");
+    mkdirSync(stagedDir, { recursive: true });
+    writeFileSync(
+      join(stagedDir, ".ci-cache-boot.env"),
+      "CI_CACHE_URL=https://cache.example.workers.dev\nCI_CACHE_SANDBOX_KEY=sk_fallback_123\n",
+      { mode: 0o600 },
+    );
+
+    const r = runBootHydration(home, missingShm);
+    expect(r.exitCode).toBe(0);
+    const fallbackFile = join(home, ".t3-sentinel", "ci-cache.env");
+    expect(statSync(fallbackFile).mode & 0o777).toBe(0o600);
+    expect(readFileSync(fallbackFile, "utf8")).toContain("sk_fallback_123");
+    const dropin = join(home, ".config", "systemd", "user", "t3code.service.d", "ci-cache-env.conf");
+    expect(readFileSync(dropin, "utf8")).toBe(`[Service]\nEnvironmentFile=-${fallbackFile}\n`);
+  });
+
+  test("leaves Boat/provider-managed env untouched when Sentinel stages no ci-cache credentials", () => {
+    const home = fakeHome();
+    const shm = fakeShm();
+    const dropin = join(home, ".config", "systemd", "user", "t3code.service.d", "ci-cache-env.conf");
+    mkdirSync(dirname(dropin), { recursive: true });
+    writeFileSync(dropin, "[Service]\nEnvironmentFile=-/dev/shm/.t3-sentinel-auth/ci-cache.env\n");
+    writeFileSync(home + "/.bashrc", "# user bashrc\n");
+
+    const r = runBootHydration(home, shm);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("restart=1");
+    expect(existsSync(dropin)).toBe(false);
+    expect(readFileSync(join(home, ".bashrc"), "utf8")).toBe("# user bashrc\n");
+
+    const second = runBootHydration(home, shm);
+    expect(second.exitCode).toBe(0);
+    expect(second.stdout).toContain("restart=0");
+  });
+
+  test("supervisor mode sources tmpfs ci-cache.env into t3 serve child without writing a systemd drop-in", () => {
+    const home = fakeHome();
+    const shm = fakeShm();
+    const stagedDir = join(home, ".t3-sentinel", "provider-sessions");
+    mkdirSync(stagedDir, { recursive: true });
+    writeFileSync(
+      join(stagedDir, ".ci-cache-boot.env"),
+      "CI_CACHE_URL=https://cache.example.workers.dev\nCI_CACHE_SANDBOX_KEY=sk_sup_child_999\n",
+      { mode: 0o600 },
+    );
+    const t3 = join(home, ".local", "bin", "t3");
+    writeFileSync(
+      t3,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "serve" ]; then',
+        '  printf "%s|%s" "${CI_CACHE_URL:-}" "${CI_CACHE_SANDBOX_KEY:-}" >"$HOME/child.cicache"',
+        "  exec sleep 30",
+        "fi",
+        "exit 0",
+        "",
+      ].join("\n"),
+    );
+    chmodSync(t3, 0o755);
+
+    const body = `${supervisorHelpers}
+${bashrcHelpers}
+supervisor_mode=1
+restart_t3=0
+t3_binary_changed=0
+trap 'sup_stop t3 2>/dev/null || true' EXIT
+${stagedAndDropinStep}
+sup_start t3
+for _ in $(seq 1 50); do [ -s "$HOME/child.cicache" ] && break; sleep 0.1; done
+sup_stop t3
+cat "$HOME/child.cicache" 2>/dev/null || true
+`;
+    const r = run(home, body, { T3_SENTINEL_SHM_DIR: shm, T3_BASH_ENV: "" });
+    expect(r.exitCode).toBe(0);
+    expect(r.stderr).toBe("");
+    expect(r.stdout.trim()).toBe("https://cache.example.workers.dev|sk_sup_child_999");
+    expect(existsSync(join(home, ".config", "systemd", "user", "t3code.service.d", "ci-cache-env.conf"))).toBe(false);
   });
 });

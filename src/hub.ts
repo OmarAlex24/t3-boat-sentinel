@@ -46,6 +46,7 @@ import {
   resolveAutoKillRunawayConfig,
   resolveAutoUpsizeConfig,
   resolveKlavRouting,
+  resolveProjectCiCache,
   resolveProviderPortVisibility,
   resolveVmHealthThresholds,
   type ProjectConfig,
@@ -8336,17 +8337,20 @@ export class HubServer {
       const resolvedAutoGrowDisk = resolveAutoGrowDiskConfig(this.config, project, this.boat);
       const previousAutoKillRunaway = sb.autoKillRunaway ?? DEFAULT_AUTO_KILL_RUNAWAY;
       const autoKillRunawayChanged = JSON.stringify(previousAutoKillRunaway) !== JSON.stringify(resolvedAutoKillRunaway);
-      // Sleep wipes the VM's tmpfs credential targets. Whenever the host has stored sessions, wake
-      // needs a provisioning pass even if no token or watchdog setting changed, so their symlinks
-      // resolve again before T3 serves provider status.
+      // Sleep wipes the VM's tmpfs credential targets. Whenever the host has stored sessions or
+      // Sentinel-hydrated ci-cache credentials, wake needs a provisioning pass even if no token or
+      // watchdog setting changed, so tmpfs files exist before T3 serves provider status or runs shells.
       const needsProviderSessionRestore = this.lifecycle.providerSessions.listStored().length > 0;
+      const resolvedWakeCiCache = resolveProjectCiCache(this.config, project, sb.project);
+      const needsCiCacheRestore = !!(resolvedWakeCiCache?.url && resolvedWakeCiCache?.key);
       const needsVmProvision = !!(
         llmToken ||
         mcpToken ||
         resolvedAutoUpsize ||
         resolvedAutoGrowDisk ||
         autoKillRunawayChanged ||
-        needsProviderSessionRestore
+        needsProviderSessionRestore ||
+        needsCiCacheRestore
       );
       const current = this.state.getHubSandbox(sandboxId) ?? sb;
       if (needsVmProvision) {

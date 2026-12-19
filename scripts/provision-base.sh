@@ -91,6 +91,108 @@ install_bun_for_bake() {
 }
 install_bun_for_bake
 
+# --- Pinned Node in golden-base bakes (BAKE_PIN_NODE=1) ---
+# Match CI's Node 24.x toolchain byte-for-byte in base-t3 without clobbering /usr/local/bin/pnpm or /opt/npm/bin/pnpm.
+node_version="24.24.0"
+node_tar_sha256="e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17" # node-v24.24.0-linux-x64.tar.xz
+install_node_for_bake() {
+  [ "$BAKE_CLEAN" = "1" ] && [ "${BAKE_PIN_NODE:-0}" = "1" ] || return 0
+  local found
+  found="$(node --version 2>/dev/null || echo none)"
+  [ "$found" != "v$node_version" ] || return 0
+  if [ "$(uname -m)" != "x86_64" ]; then
+    echo "[provision] warning: no pinned Node build for $(uname -m); keeping Node $found" >&2
+    return 0
+  fi
+  local tmp="$sentinel_dir/node-download"
+  local install_root="${T3_SENTINEL_NODE_INSTALL_ROOT:-/usr/local/lib}"
+  local bin_dir="${T3_SENTINEL_NODE_BIN_DIR:-/usr/local/bin}"
+  local target_dir="$install_root/node-v$node_version"
+  rm -rf "$tmp" && mkdir -p "$tmp"
+  echo "[provision] replacing Node $found with Node v$node_version" >&2
+  curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 -o "$tmp/node.tar.xz" \
+    "https://nodejs.org/dist/v$node_version/node-v$node_version-linux-x64.tar.xz"
+  if [ "$(sha256sum "$tmp/node.tar.xz" | awk '{print $1}')" != "$node_tar_sha256" ]; then
+    rm -rf "$tmp"
+    echo "[provision] Node v$node_version SHA-256 mismatch; refusing to install" >&2
+    exit 1
+  fi
+  tar -xJf "$tmp/node.tar.xz" -C "$tmp"
+  sudo -n rm -rf "$target_dir"
+  sudo -n mkdir -p "$install_root" "$bin_dir"
+  sudo -n cp -a "$tmp/node-v$node_version-linux-x64" "$target_dir"
+  sudo -n chown -R root:root "$target_dir"
+  local tool
+  for tool in node npm npx corepack; do
+    if [ -e "$target_dir/bin/$tool" ]; then
+      sudo -n ln -sfn "$target_dir/bin/$tool" "$bin_dir/$tool"
+    fi
+  done
+  rm -rf "$tmp"
+  hash -r 2>/dev/null || true
+  found="$(node --version 2>/dev/null || echo none)"
+  if [ "$found" != "v$node_version" ]; then
+    echo "[provision] installed Node v$node_version to $target_dir, but node on PATH ($(command -v node || echo missing)) is $found; refusing to snapshot" >&2
+    exit 1
+  fi
+  echo "[provision] Node v$node_version SHA-256 verified and installed to $target_dir" >&2
+}
+install_node_for_bake
+
+# --- ci-cache client install (zero secrets) ---
+# Installs OmarAlex24/ci-cache's SHA-256-verified client scripts into ~/.ci-cache/.
+# Runs during golden-base bakes (BAKE_CI_CACHE_REF, strict) and as a boot fallback (T3_CI_CACHE_REF, fail-open).
+install_ci_cache_client() {
+  local ref=""
+  if [ "$BAKE_CLEAN" = "1" ]; then
+    ref="${BAKE_CI_CACHE_REF:-}"
+  else
+    ref="${T3_CI_CACHE_REF:-}"
+  fi
+  [ -n "$ref" ] || return 0
+
+  case "$ref" in
+    *..*|/*|*/)
+      echo "[provision] invalid ci-cache ref: $ref" >&2
+      [ "$BAKE_CLEAN" = "1" ] && exit 1
+      return 0
+      ;;
+  esac
+  if ! printf '%s' "$ref" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
+    echo "[provision] invalid ci-cache ref: $ref" >&2
+    [ "$BAKE_CLEAN" = "1" ] && exit 1
+    return 0
+  fi
+
+  local marker="$HOME/.ci-cache/.sentinel-ref"
+  local hook="$HOME/.ci-cache/ci-cache-hook.sh"
+  if [ -f "$hook" ] && [ "$(cat "$marker" 2>/dev/null || true)" = "$ref" ]; then
+    return 0
+  fi
+
+  local base="${CI_CACHE_SOURCE:-https://raw.githubusercontent.com/OmarAlex24/ci-cache}"
+  local url="${base%/}/${ref}/scripts/install-sandbox.sh"
+  local tmp="$sentinel_dir/ci-cache-install-sandbox.sh"
+  rm -f "$tmp"
+  echo "[provision] installing ci-cache client scripts (ref=$ref)" >&2
+  if curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 -o "$tmp" "$url" \
+    && CI_CACHE_SOURCE="${base%/}" bash "$tmp" --ref "$ref" >&2; then
+    rm -f "$tmp"
+    mkdir -p "$HOME/.ci-cache"
+    printf '%s\n' "$ref" > "$marker"
+    chmod 644 "$marker"
+    echo "[provision] ci-cache client scripts installed (ref=$ref)" >&2
+  else
+    rm -f "$tmp"
+    if [ "$BAKE_CLEAN" = "1" ]; then
+      echo "[provision] ci-cache client install failed (ref=$ref); refusing to snapshot" >&2
+      exit 1
+    fi
+    echo "[provision] warning: ci-cache client install failed (ref=$ref); continuing without it" >&2
+  fi
+}
+install_ci_cache_client
+
 # --- klav-forward install/verify during golden-base bakes (never Tailscale-dependent) ---
 install_klav_forward_for_bake() {
   [ "$BAKE_CLEAN" = "1" ] || return 0
@@ -199,6 +301,11 @@ write_supervisor() {
     else
       echo 'unset BASH_ENV'
     fi
+    if [ -n "${ci_cache_env_file:-}" ]; then
+      printf 'ci_cache_env=%q\n' "$ci_cache_env_file"
+    else
+      echo 'ci_cache_env=""'
+    fi
     cat <<'SUP'
 exec 9>"$lock"
 flock -n 9 || exit 0
@@ -210,6 +317,7 @@ while true; do
   (
     if [ -f "$HOME/.klav-forward/env.systemd" ]; then set -a; . "$HOME/.klav-forward/env.systemd"; set +a; fi
     if [ -f "$HOME/.t3-sentinel/preview.env" ]; then set -a; . "$HOME/.t3-sentinel/preview.env"; set +a; fi
+    if [ -n "${ci_cache_env:-}" ] && [ -r "$ci_cache_env" ]; then set -a; . "$ci_cache_env"; set +a; fi
     if [ -z "${TMPDIR:-}" ] && [ -d "$data_tmp" ] && [ -w "$data_tmp" ]; then export TMPDIR="$data_tmp"; fi
     exec 9>&- "${cmd[@]}"
   ) >>"$log" 2>&1 </dev/null &
@@ -433,6 +541,60 @@ bash_env_bashrc_sync() {
     {
       bash_env_bashrc_block
       cat "$stripped"
+    } >"$desired"
+  else
+    cat "$stripped" >"$desired"
+  fi
+  if [ ! -f "$bashrc" ] || ! cmp -s "$desired" "$bashrc"; then
+    cat "$desired" >"$bashrc"
+  fi
+  rm -f "$stripped" "$desired"
+}
+
+ci_cache_bashrc_block() {
+  local quoted="'${ci_cache_env_file//\'/\'\\\'\'}'"
+  cat <<EOF
+# t3-sentinel-ci-cache-env START
+if [ -r ${quoted} ]; then
+  set -a
+  . ${quoted}
+  set +a
+fi
+# t3-sentinel-ci-cache-env END
+EOF
+}
+
+ci_cache_bashrc_strip() {
+  awk '
+    $0 == "# t3-sentinel-ci-cache-env START" { skipping = 1; next }
+    skipping && $0 == "# t3-sentinel-ci-cache-env END" { skipping = 0; next }
+    !skipping { print }
+  ' "$1"
+}
+
+ci_cache_bashrc_sync() {
+  local bashrc="$HOME/.bashrc"
+  if [ -z "${ci_cache_env_file:-}" ]; then
+    if [ ! -f "$bashrc" ] || ! grep -q '^# t3-sentinel-ci-cache-env START$' "$bashrc"; then
+      return 0
+    fi
+  fi
+
+  local stripped desired
+  stripped="$(mktemp "$sentinel_dir/bashrc-cicache-stripped.XXXXXX")"
+  desired="$(mktemp "$sentinel_dir/bashrc-cicache-desired.XXXXXX")"
+  if [ -f "$bashrc" ]; then
+    ci_cache_bashrc_strip "$bashrc" >"$stripped"
+  else
+    : >"$stripped"
+  fi
+  if [ -n "${ci_cache_env_file:-}" ]; then
+    {
+      if [ -s "$stripped" ]; then
+        cat "$stripped"
+        [ "$(tail -c 1 "$stripped" | wc -l)" -gt 0 ] || printf '\n'
+      fi
+      ci_cache_bashrc_block
     } >"$desired"
   else
     cat "$stripped" >"$desired"
@@ -932,9 +1094,9 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       "$userdata_dir/logs" "$userdata_dir/worktrees" "$userdata_dir/attachments" "$userdata_dir/auth" \
       "$userdata_dir/browser-profiles" "$userdata_dir/preview-downloads" \
       "$userdata_dir"/usage-scan-cache*.json "$userdata_dir/usage-summary-cache-v1.json" "$userdata_dir/usage-antigravity-cache-v1.json" "$userdata_dir/usage-opencode-cache-v1.json" "$userdata_dir/usage-cursor-account-cache-v2.json" "$HOME/.t3/usage-host-id" \
-      "$sentinel_dir/watchdog.json" "$sentinel_dir/boot-secrets.json" "$sentinel_dir/t3-settings.json" "$sentinel_dir/mcp-servers.json" "$sentinel_dir/saw-thread" "$sentinel_dir/browser-setup.log" "$sentinel_dir/preview.env" \
-      "$HOME/.klav-forward" "$units/t3code.service.d/klav-env.conf" "$units/t3code.service.d/preview-env.conf" "$units/t3code.service.d/bash-env.conf" \
-      "$HOME/.ci-cache.env" "$HOME/.ci-cache.env.lock" "$HOME/.ci-cache.env.hook-backoff" "$HOME/.ci-cache/hook.log" \
+      "$sentinel_dir/watchdog.json" "$sentinel_dir/boot-secrets.json" "$sentinel_dir/t3-settings.json" "$sentinel_dir/mcp-servers.json" "$sentinel_dir/saw-thread" "$sentinel_dir/browser-setup.log" "$sentinel_dir/preview.env" "$sentinel_dir/ci-cache.env" \
+      "$HOME/.klav-forward" "$units/t3code.service.d/klav-env.conf" "$units/t3code.service.d/preview-env.conf" "$units/t3code.service.d/bash-env.conf" "$units/t3code.service.d/ci-cache-env.conf" \
+      "$HOME/.ci-cache.env" "$HOME/.ci-cache.env.lock" "$HOME/.ci-cache.env.hook-backoff" "$HOME/.ci-cache/hook.log" "$HOME/.ci-cache/state" "$HOME/.ci-cache/envs" "$HOME/.ci-cache/parity.status" "$HOME/.ci-cache"/s-*.sock \
       "$sentinel_dir/provider-sessions" \
       "$tmpfs_auth_root" \
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/antigravity-oauth-token \
@@ -954,8 +1116,19 @@ if [ "$BAKE_CLEAN" = "1" ]; then
     for supervisor_script in "$sentinel_dir"/*-supervisor.sh; do
       [ -f "$supervisor_script" ] || continue
       sed -i 's/^export BASH_ENV=.*/unset BASH_ENV/' "$supervisor_script"
+      sed -i 's/^ci_cache_env=.*/ci_cache_env=""/' "$supervisor_script"
     done
     ( T3_BASH_ENV=''; bash_env_bashrc_sync )
+    if [ -f "$HOME/.bashrc" ] && grep -q '^# t3-sentinel-ci-cache-env START$' "$HOME/.bashrc" 2>/dev/null; then
+      _ci_bashrc_tmp="$(mktemp "$sentinel_dir/bashrc-cicache.XXXXXX")"
+      awk '
+        $0 == "# t3-sentinel-ci-cache-env START" { skipping = 1; next }
+        skipping && $0 == "# t3-sentinel-ci-cache-env END" { skipping = 0; next }
+        !skipping { print }
+      ' "$HOME/.bashrc" >"$_ci_bashrc_tmp"
+      cat "$_ci_bashrc_tmp" >"$HOME/.bashrc"
+      rm -f "$_ci_bashrc_tmp"
+    fi
   }
   wipe_and_verify_clean() {
     t3_services_stop
@@ -985,7 +1158,11 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       done
       find "$HOME/.t3/caches" -maxdepth 1 -name 'acp-auth-*.json' -print
       find "$HOME" -maxdepth 1 \( -name .ci-cache.env -o -name .ci-cache.env.lock -o -name .ci-cache.env.hook-backoff \) -print
-      find "$HOME/.ci-cache" -maxdepth 1 -name hook.log -print
+      find "$HOME/.ci-cache" -maxdepth 1 \( -name hook.log -o -name parity.status -o -name 's-*.sock' \) -print
+      [ ! -e "$HOME/.ci-cache/state" ] || find "$HOME/.ci-cache/state" -print
+      [ ! -e "$HOME/.ci-cache/envs" ] || find "$HOME/.ci-cache/envs" -print
+      [ ! -e "$units/t3code.service.d/ci-cache-env.conf" ] || printf '%s\n' "$units/t3code.service.d/ci-cache-env.conf"
+      [ ! -e "$sentinel_dir/ci-cache.env" ] || printf '%s\n' "$sentinel_dir/ci-cache.env"
       [ ! -e "$tmpfs_auth_root" ] || find "$tmpfs_auth_root" -mindepth 1 -print
     } 2>/dev/null || true)"
     if [ -n "$leaked" ]; then
@@ -1299,13 +1476,34 @@ shred_tree_files() {
   find "$1" -type f -exec shred -u -- {} + 2>/dev/null || true
 }
 
-# Install provider sign-ins staged by sentinel (fresh VMs only), then drop the staging copies
+# Install provider sign-ins and optional ci-cache credentials staged by sentinel (fresh VMs only), then drop the staging copies
+ci_cache_env_file=""
 staged_sessions="$sentinel_dir/provider-sessions"
 if [ -d "$staged_sessions" ]; then
+  staged_ci_cache="$staged_sessions/.ci-cache-boot.env"
+  if [ -f "$staged_ci_cache" ]; then
+    if [ -d "$shm_dir" ] && [ -w "$shm_dir" ]; then
+      ci_cache_env_target="$tmpfs_auth_root/ci-cache.env"
+      (umask 077 && mkdir -p "$tmpfs_auth_root")
+      chmod 700 "$tmpfs_auth_root"
+      if [ -f "$sentinel_dir/ci-cache.env" ]; then
+        shred -u "$sentinel_dir/ci-cache.env" 2>/dev/null || rm -f "$sentinel_dir/ci-cache.env"
+      fi
+    else
+      ci_cache_env_target="$sentinel_dir/ci-cache.env"
+    fi
+    if [ ! -f "$ci_cache_env_target" ] || ! cmp -s "$staged_ci_cache" "$ci_cache_env_target"; then
+      install -m 600 "$staged_ci_cache" "$ci_cache_env_target"
+      restart_t3=1
+    fi
+    ci_cache_env_file="$ci_cache_env_target"
+    shred -u "$staged_ci_cache" 2>/dev/null || rm -f "$staged_ci_cache"
+  fi
   while IFS= read -r -d '' staged; do
     # Staging mirrors $HOME (e.g. .t3/userdata/providers/..., .local/share/devin/credentials.toml).
     # Older sentinels staged Antigravity paths relative to ~/.t3/userdata (providers/...): keep those there.
     rel="${staged#"$staged_sessions"/}"
+    [ "$rel" != ".ci-cache-boot.env" ] || continue
     case "$rel" in
       .*) dest="$HOME/$rel"; home_rel="$rel" ;;
       providers/*) dest="$userdata_dir/$rel"; home_rel=".t3/userdata/$rel" ;;
@@ -1343,6 +1541,13 @@ if [ -d "$staged_sessions" ]; then
   shred_tree_files "$staged_sessions"
   rm -rf "$staged_sessions"
 fi
+if [ -z "$ci_cache_env_file" ]; then
+  if [ -f "$tmpfs_auth_root/ci-cache.env" ]; then
+    ci_cache_env_file="$tmpfs_auth_root/ci-cache.env"
+  elif [ -f "$sentinel_dir/ci-cache.env" ]; then
+    ci_cache_env_file="$sentinel_dir/ci-cache.env"
+  fi
+fi
 
 if [ "$supervisor_mode" = "1" ] || [ "$t3_binary_changed" = "1" ] || [ ! -f "$units/t3code.service" ]; then
   t3_service_install
@@ -1355,6 +1560,25 @@ if [ -f "$HOME/.klav-forward/env.systemd" ]; then
   fi
   restart_t3=1
 fi
+
+# Optional Sentinel-hydrated ci-cache credentials (tmpfs /dev/shm/.t3-sentinel-auth/ci-cache.env).
+# Left absent when Sentinel did not stage credentials so provider-managed env vars (e.g. Boat environments) stay untouched.
+ci_cache_env_dropin="$units/t3code.service.d/ci-cache-env.conf"
+if [ -n "$ci_cache_env_file" ]; then
+  if [ "$supervisor_mode" != "1" ]; then
+    new_ci_cache_dropin="[Service]
+EnvironmentFile=-${ci_cache_env_file}"
+    if [ ! -f "$ci_cache_env_dropin" ] || [ "$(cat "$ci_cache_env_dropin" 2>/dev/null || true)" != "$new_ci_cache_dropin" ]; then
+      mkdir -p "$units/t3code.service.d"
+      printf '%s\n' "$new_ci_cache_dropin" > "$ci_cache_env_dropin"
+      restart_t3=1
+    fi
+  fi
+elif [ -f "$ci_cache_env_dropin" ]; then
+  rm -f "$ci_cache_env_dropin"
+  [ "$supervisor_mode" = "1" ] || restart_t3=1
+fi
+ci_cache_bashrc_sync
 
 # Optional per-project BASH_ENV: every non-interactive bash started under T3 sources this file.
 # The target need not exist yet (a Boat environment may hydrate it later); bash ignores a missing BASH_ENV file.
@@ -1479,7 +1703,7 @@ if [ -f "$sentinel_dir/boot-secrets.json" ] && [ -f "$sentinel_dir/watchdog.mjs"
 
   if [ "$supervisor_mode" = "1" ]; then
     # shellcheck disable=SC2016 # $HOME expands in the watchdog's own login shell
-    T3_BASH_ENV='' write_supervisor watchdog "$sentinel_dir/watchdog.log" bash -lc 'exec node --no-warnings "$HOME/.t3-sentinel/watchdog.mjs"'
+    T3_BASH_ENV='' ci_cache_env_file='' write_supervisor watchdog "$sentinel_dir/watchdog.log" bash -lc 'exec node --no-warnings "$HOME/.t3-sentinel/watchdog.mjs"'
     if sup_running watchdog; then sup_kill_child watchdog; else sup_start watchdog; fi
   else
   cat >"$units/t3-sentinel-watchdog.service" <<'UNIT'

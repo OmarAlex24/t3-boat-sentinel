@@ -414,12 +414,305 @@ export interface KlavGlobalConfig {
 
 /** Default hook installed by OmarAlex24/ci-cache's sandbox installer and Boat environment connector. */
 export const DEFAULT_CI_CACHE_HOOK_PATH = "/home/user/.ci-cache/ci-cache-hook.sh";
+/** Default pinned OmarAlex24/ci-cache git tag for scripts/install-sandbox.sh. */
+export const DEFAULT_CI_CACHE_REF = "v1.4.0";
+
+export interface CiCacheGlobalConfig {
+  /** Base ci-cache Worker URL (`https://...`), inherited by projects that enable `ciCache`. */
+  url?: string;
+  /** Local 0600 `keys.env` file holding `CI_CACHE_SANDBOX_KEY_<REPO>=sk_...` entries (never put `sk_` keys in sentinel.yaml). */
+  keysFile?: string;
+  /** Pinned `OmarAlex24/ci-cache` git tag or commit SHA for `scripts/install-sandbox.sh` (default `"v1.4.0"`). */
+  ref?: string;
+  /** Optional default sandbox key label (e.g. "instabox" on a multi-env entry -> `CI_CACHE_SANDBOX_KEY_<REPO>__INSTABOX`). */
+  label?: string;
+}
 
 export interface CiCacheConfig {
   /** Must be true to enable the integration; false (or an object without it) leaves bashEnv untouched. */
   enabled?: boolean;
   /** Absolute hook path inside the VM (same safety rules as `bashEnv`). */
   hookPath?: string;
+  /** Optional per-project ci-cache Worker URL override (`https://...`). */
+  url?: string;
+  /** Optional sandbox key label matching `mint-sandbox-key.sh` (e.g. "instabox" -> `CI_CACHE_SANDBOX_KEY_<REPO>__INSTABOX`). */
+  label?: string;
+  /** Optional explicit variable name in `ciCache.keysFile` or `process.env` (e.g. `CI_CACHE_SANDBOX_KEY_MY_APP`). */
+  keyEnv?: string;
+  /** Optional per-project pinned `OmarAlex24/ci-cache` tag or commit SHA override. */
+  ref?: string;
+}
+
+export interface ResolvedProjectCiCache {
+  hookPath: string;
+  ref: string;
+  keyEnv: string;
+  url?: string;
+  key?: string;
+}
+
+const CI_CACHE_GLOBAL_KEYS = ["url", "keysFile", "ref", "label"] as const;
+const CI_CACHE_PROJECT_KEYS = ["enabled", "hookPath", "url", "label", "keyEnv", "ref"] as const;
+const CI_CACHE_SECRET_KEYS = new Set(["key", "sandboxKey", "token", "secret", "apiKey"]);
+const CI_CACHE_SECRET_VALUE_RE = /(?:^|[^A-Za-z0-9])sk_/;
+const CI_CACHE_REF_RE = /^[A-Za-z0-9._/-]+$/;
+const CI_CACHE_LABEL_RE = /^[A-Za-z0-9._-]+$/;
+const CI_CACHE_KEY_ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const CI_CACHE_ENV_UNSAFE_RE = /[\s\x00-\x1f\x7f-\x9f"'\\$`;&|<>()#?*[\]{}]/;
+
+function rejectCiCacheSecretValue(value: string, label: string): void {
+  if (CI_CACHE_SECRET_VALUE_RE.test(value)) {
+    throw new Error(
+      `${label} must not contain an sk_ sandbox key; store ci-cache keys in ciCache.keysFile (0600) or environment variables instead of sentinel.yaml`,
+    );
+  }
+}
+
+function isValidCiCacheKey(value: string | undefined): value is string {
+  return typeof value === "string" && value.startsWith("sk_") && value.length > 3 && !CI_CACHE_ENV_UNSAFE_RE.test(value);
+}
+
+function isValidCiCacheRuntimeUrl(value: string | undefined): value is string {
+  if (typeof value !== "string" || value.length === 0 || CI_CACHE_ENV_UNSAFE_RE.test(value)) return false;
+  if (!value.startsWith("https://")) return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password && !parsed.search && !parsed.hash;
+  } catch {
+    return false;
+  }
+}
+
+function validateCiCacheUrl(value: unknown, label: string): string {
+  if (typeof value !== "string") {
+    throw new Error(`${label} must be an https:// URL without whitespace or control characters`);
+  }
+  rejectCiCacheSecretValue(value, label);
+  if (!isValidCiCacheRuntimeUrl(value)) {
+    throw new Error(`${label} must be an https:// URL without whitespace, control characters, credentials, or shell metacharacters`);
+  }
+  return value.replace(/\/+$/, "");
+}
+
+function validateCiCacheRef(value: unknown, label: string): string {
+  if (typeof value !== "string") {
+    throw new Error(`${label} must be a non-empty OmarAlex24/ci-cache git tag or commit SHA`);
+  }
+  rejectCiCacheSecretValue(value, label);
+  if (!CI_CACHE_REF_RE.test(value) || value.includes("..") || value.startsWith("/") || value.endsWith("/")) {
+    throw new Error(`${label} must match [A-Za-z0-9._/-]+ without ".." or leading/trailing "/"`);
+  }
+  return value;
+}
+
+function validateCiCacheLabel(value: unknown, label: string): string {
+  if (typeof value !== "string") {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  rejectCiCacheSecretValue(value, label);
+  if (!CI_CACHE_LABEL_RE.test(value)) {
+    throw new Error(`${label} must contain only letters, digits, ".", "_" and "-"`);
+  }
+  return value;
+}
+
+function validateCiCacheKeyEnv(value: unknown, label: string): string {
+  if (typeof value !== "string") {
+    throw new Error(`${label} must be an environment variable name`);
+  }
+  rejectCiCacheSecretValue(value, label);
+  if (!CI_CACHE_KEY_ENV_RE.test(value)) {
+    throw new Error(`${label} must be a valid environment variable name (e.g. CI_CACHE_SANDBOX_KEY_MY_APP)`);
+  }
+  return value;
+}
+
+function validateCiCacheKeysFile(value: unknown, label: string): string {
+  if (typeof value !== "string" || value.trim().length === 0 || /[\x00-\x1f\x7f]/.test(value)) {
+    throw new Error(`${label} must be a non-empty file path without control characters`);
+  }
+  rejectCiCacheSecretValue(value, label);
+  return resolve(expandLocalHome(value.trim()));
+}
+
+function parseCiCacheGlobalConfig(rawValue: unknown, pathPrefix: string): CiCacheGlobalConfig | undefined {
+  if (rawValue === undefined || rawValue === null) return undefined;
+  if (typeof rawValue !== "object" || Array.isArray(rawValue)) {
+    throw new Error(`Config "${pathPrefix}" must be an object with url, keysFile and/or ref`);
+  }
+  const raw = rawValue as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (CI_CACHE_SECRET_KEYS.has(key)) {
+      throw new Error(
+        `Config "${pathPrefix}.${key}" is not allowed: never store ci-cache sandbox keys in sentinel.yaml; use ${pathPrefix}.keysFile (0600) or environment variables`,
+      );
+    }
+    if (!(CI_CACHE_GLOBAL_KEYS as readonly string[]).includes(key)) {
+      throw new Error(`Config "${pathPrefix}.${key}" is not a known ciCache setting`);
+    }
+  }
+  const url = raw.url !== undefined ? validateCiCacheUrl(raw.url, `Config "${pathPrefix}.url"`) : undefined;
+  const keysFile = raw.keysFile !== undefined ? validateCiCacheKeysFile(raw.keysFile, `Config "${pathPrefix}.keysFile"`) : undefined;
+  const ref = raw.ref !== undefined ? validateCiCacheRef(raw.ref, `Config "${pathPrefix}.ref"`) : undefined;
+  const label = raw.label !== undefined ? validateCiCacheLabel(raw.label, `Config "${pathPrefix}.label"`) : undefined;
+  if (url === undefined && keysFile === undefined && ref === undefined && label === undefined) return undefined;
+  return {
+    ...(url !== undefined ? { url } : {}),
+    ...(keysFile !== undefined ? { keysFile } : {}),
+    ...(ref !== undefined ? { ref } : {}),
+    ...(label !== undefined ? { label } : {}),
+  };
+}
+
+function parseProjectCiCacheConfig(rawValue: unknown, projectKey: string): boolean | CiCacheConfig {
+  if (typeof rawValue === "boolean") return rawValue;
+  if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) {
+    throw new Error(`Project "${projectKey}": \`ciCache\` must be true, false, or an object with enabled and/or hookPath`);
+  }
+  const raw = rawValue as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (CI_CACHE_SECRET_KEYS.has(key)) {
+      throw new Error(
+        `Project "${projectKey}": \`ciCache.${key}\` is not allowed: never store ci-cache sandbox keys in sentinel.yaml; use ciCache.keysFile (0600) or environment variables`,
+      );
+    }
+    if (!(CI_CACHE_PROJECT_KEYS as readonly string[]).includes(key)) {
+      throw new Error(`Project "${projectKey}": \`ciCache.${key}\` is not a known ciCache setting`);
+    }
+  }
+  if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
+    throw new Error(`Project "${projectKey}": \`ciCache.enabled\` must be true or false`);
+  }
+  if (raw.hookPath !== undefined) {
+    if (typeof raw.hookPath === "string") rejectCiCacheSecretValue(raw.hookPath, `Project "${projectKey}": \`ciCache.hookPath\``);
+    validateBashEnvPath(raw.hookPath, `Project "${projectKey}": \`ciCache.hookPath\``);
+  }
+  const url = raw.url !== undefined ? validateCiCacheUrl(raw.url, `Project "${projectKey}": \`ciCache.url\``) : undefined;
+  const label = raw.label !== undefined ? validateCiCacheLabel(raw.label, `Project "${projectKey}": \`ciCache.label\``) : undefined;
+  const keyEnv = raw.keyEnv !== undefined ? validateCiCacheKeyEnv(raw.keyEnv, `Project "${projectKey}": \`ciCache.keyEnv\``) : undefined;
+  const ref = raw.ref !== undefined ? validateCiCacheRef(raw.ref, `Project "${projectKey}": \`ciCache.ref\``) : undefined;
+  return {
+    ...(raw.enabled !== undefined ? { enabled: raw.enabled } : {}),
+    ...(raw.hookPath !== undefined ? { hookPath: raw.hookPath } : {}),
+    ...(url !== undefined ? { url } : {}),
+    ...(label !== undefined ? { label } : {}),
+    ...(keyEnv !== undefined ? { keyEnv } : {}),
+    ...(ref !== undefined ? { ref } : {}),
+  };
+}
+
+function ciCacheUpperIdent(input: string): string {
+  return input.toUpperCase().replace(/[^A-Z0-9]/g, "_");
+}
+
+function deriveCiCacheRepoName(repo: string | undefined, projectKey: string): string {
+  const raw = repo?.trim();
+  if (raw) {
+    const trimmed = raw.replace(/\/+$/, "");
+    const lastSegment = trimmed.split(/[/:]/).pop() ?? "";
+    const withoutGit = lastSegment.replace(/\.git$/i, "");
+    if (withoutGit) return withoutGit;
+  }
+  return projectKey;
+}
+
+/** Matches OmarAlex24/ci-cache's `mint-sandbox-key.sh` / `connect-sandbox.sh` variable naming. */
+export function deriveCiCacheKeyEnv(repo: string | undefined, projectKey: string, label?: string): string {
+  const base = `CI_CACHE_SANDBOX_KEY_${ciCacheUpperIdent(deriveCiCacheRepoName(repo, projectKey))}`;
+  const normalizedLabel = label?.trim();
+  if (normalizedLabel && normalizedLabel !== "sandbox") {
+    return `${base}__${ciCacheUpperIdent(normalizedLabel)}`;
+  }
+  return base;
+}
+
+function readCiCacheKeyFromFile(keysFile: string, keyEnv: string): string | undefined {
+  if (!existsSync(keysFile)) return undefined;
+  let raw: string;
+  try {
+    raw = readFileSync(keysFile, "utf8");
+  } catch {
+    return undefined;
+  }
+  let found: string | undefined;
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const body = line.startsWith("export ") ? line.slice("export ".length).trimStart() : line;
+    const eq = body.indexOf("=");
+    if (eq <= 0) continue;
+    const name = body.slice(0, eq).trim();
+    if (name !== keyEnv) continue;
+    let value = body.slice(eq + 1).trim();
+    if (value.length >= 2 && ((value.startsWith("'") && value.endsWith("'")) || (value.startsWith('"') && value.endsWith('"')))) {
+      value = value.slice(1, -1);
+    }
+    found = value;
+  }
+  return isValidCiCacheKey(found) ? found : undefined;
+}
+
+export function isProjectCiCacheEnabled(project: Pick<ProjectConfig, "ciCache"> | undefined): boolean {
+  if (!project?.ciCache) return false;
+  if (project.ciCache === true) return true;
+  return typeof project.ciCache === "object" && !Array.isArray(project.ciCache) && project.ciCache.enabled === true;
+}
+
+/** Returns the pinned ci-cache ref to install during `bake base`, or undefined when unused. */
+export function resolveBaseBakeCiCacheRef(
+  config: Pick<SentinelConfig, "ciCache" | "projects">,
+  projects: Record<string, Pick<ProjectConfig, "ciCache">> = config.projects,
+): string | undefined {
+  if (config.ciCache?.ref) return config.ciCache.ref;
+  if (Object.values(projects).some((proj) => isProjectCiCacheEnabled(proj))) {
+    return DEFAULT_CI_CACHE_REF;
+  }
+  return undefined;
+}
+
+/**
+ * Resolves effective ci-cache settings for a project chat VM, or null when ciCache is disabled.
+ * Reads `sk_...` sandbox keys from `config.ciCache.keysFile` (0600) with fallback to `env[keyEnv]`,
+ * and never logs or echoes key values.
+ */
+export function resolveProjectCiCache(
+  config: Pick<SentinelConfig, "ciCache">,
+  project: Pick<ProjectConfig, "ciCache" | "repo"> | undefined,
+  projectKey: string,
+  env: Record<string, string | undefined> = process.env,
+): ResolvedProjectCiCache | null {
+  if (!isProjectCiCacheEnabled(project)) return null;
+  const projCfg = project!.ciCache && typeof project!.ciCache === "object" ? project!.ciCache : undefined;
+  const hookPath = projCfg?.hookPath ?? DEFAULT_CI_CACHE_HOOK_PATH;
+  const rawRef = projCfg?.ref ?? config.ciCache?.ref ?? DEFAULT_CI_CACHE_REF;
+  const ref =
+    typeof rawRef === "string" && CI_CACHE_REF_RE.test(rawRef) && !rawRef.includes("..") && !rawRef.startsWith("/") && !rawRef.endsWith("/")
+      ? rawRef
+      : DEFAULT_CI_CACHE_REF;
+  const keyEnv = projCfg?.keyEnv ?? deriveCiCacheKeyEnv(project?.repo, projectKey, projCfg?.label ?? config.ciCache?.label);
+  const rawUrl = (projCfg?.url ?? config.ciCache?.url ?? env.CI_CACHE_URL)?.trim();
+  const url = isValidCiCacheRuntimeUrl(rawUrl) ? rawUrl.replace(/\/+$/, "") : undefined;
+  const fileKey = config.ciCache?.keysFile ? readCiCacheKeyFromFile(config.ciCache.keysFile, keyEnv) : undefined;
+  const envKeyRaw = env[keyEnv]?.trim();
+  const key = fileKey ?? (isValidCiCacheKey(envKeyRaw) ? envKeyRaw : undefined);
+  return {
+    hookPath,
+    ref,
+    keyEnv,
+    ...(url ? { url } : {}),
+    ...(key ? { key } : {}),
+  };
+}
+
+/** Formats the 0600 tmpfs boot env file consumed by systemd EnvironmentFile= and POSIX shell sourcing. */
+export function formatCiCacheBootEnv(url: string, key: string): string {
+  if (!isValidCiCacheRuntimeUrl(url)) {
+    throw new Error("Invalid ci-cache URL for boot staging");
+  }
+  if (!isValidCiCacheKey(key)) {
+    throw new Error("Invalid ci-cache sandbox key for boot staging");
+  }
+  return `CI_CACHE_URL=${url.replace(/\/+$/, "")}\nCI_CACHE_SANDBOX_KEY=${key}\n`;
 }
 
 /** Effective BASH_ENV path of a project: explicit `bashEnv` wins; otherwise enabled ciCache supplies its hook. */
@@ -773,6 +1066,8 @@ export interface EnvironmentEntryConfig {
   /** Optional per-environment overrides for `boat` (e.g. baseSnapshot, defaultSize, hostVisibility) or `t3`. */
   boat?: Partial<BoatConfig>;
   t3?: Partial<T3Config>;
+  /** Optional per-environment overrides for `ciCache` (inherits top-level `ciCache` field by field). */
+  ciCache?: CiCacheGlobalConfig;
 }
 
 export interface ResolvedEnvironmentConfig {
@@ -828,6 +1123,8 @@ export interface SentinelConfig {
   wakePolicy: "manual" | "on-connect";
   /** Optional git author identity for every chat VM; `projects.<name>.git` overrides it. */
   git?: GitIdentityConfig;
+  /** Optional global OmarAlex24/ci-cache defaults (Worker URL, 0600 keys.env path, pinned installer ref). */
+  ciCache?: CiCacheGlobalConfig;
   slots: SlotConfig[];
   projects: Record<string, ProjectConfig>;
 }
@@ -1542,6 +1839,7 @@ function parseEnvironmentsConfig(
         githubGitProfiles[owner] = validateKlavProfileName(profile, `${field}.${owner}`);
       }
     }
+    const entryCiCache = parseCiCacheGlobalConfig(raw.ciCache, `${path}.ciCache`);
     const entry: EnvironmentEntryConfig = {
       ...(Object.keys(githubGitProfiles).length ? { githubGitProfiles } : {}),
       ...(projectGitProfiles ? { projectGitProfiles } : {}),
@@ -1558,6 +1856,7 @@ function parseEnvironmentsConfig(
       ...(raw.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(raw.vmHealth) } : {}),
       ...(raw.boat !== undefined ? { boat: parseBoatOverride(raw.boat, `${path}.boat`, ctx.rootBoat)! } : {}),
       ...(raw.t3 !== undefined ? { t3: parseT3Override(raw.t3, `${path}.t3`, ctx.rootT3)! } : {}),
+      ...(entryCiCache ? { ciCache: entryCiCache } : {}),
     };
 
     out[id] = entry;
@@ -1854,9 +2153,15 @@ export function resolveEnvironmentConfigs(config: SentinelConfig, opts: { initia
       projects[name] = { ...project, klav: { ...project.klav, gitProfile } };
     }
     if (entry.githubGitProfiles) validateKlavGitRemote(config.klav, "https://github.com/");
+    const ciCache = entry.ciCache
+      ? { ...(config.ciCache ?? {}), ...entry.ciCache }
+      : config.ciCache
+        ? { ...config.ciCache }
+        : undefined;
     const envConfig: SentinelConfig = {
       ...inherited,
       ...(entry.githubGitProfiles ? { githubGitProfiles: entry.githubGitProfiles } : {}),
+      ...(ciCache ? { ciCache } : {}),
       stateDir,
       t3: mergeDefined(rootT3, entry.t3),
       boat,
@@ -2153,6 +2458,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
 
   const wakePolicy = parsed.wakePolicy === "on-connect" ? "on-connect" : "manual";
   const git = parseGitIdentityConfig(parsed.git, "git");
+  const ciCache = parseCiCacheGlobalConfig((parsed as Record<string, unknown>).ciCache, "ciCache");
 
   const slots = Array.isArray(parsed.slots) ? parsed.slots : [];
   if (slots.length === 0 && !hub && !environments) {
@@ -2197,17 +2503,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       validateBashEnvPath(proj.bashEnv, `Project "${key}": \`bashEnv\``);
     }
     if (proj.ciCache !== undefined) {
-      if (typeof proj.ciCache !== "boolean" && (!proj.ciCache || typeof proj.ciCache !== "object" || Array.isArray(proj.ciCache))) {
-        throw new Error(`Project "${key}": \`ciCache\` must be true, false, or an object with enabled and/or hookPath`);
-      }
-      if (typeof proj.ciCache === "object" && proj.ciCache !== null && !Array.isArray(proj.ciCache)) {
-        if (proj.ciCache.enabled !== undefined && typeof proj.ciCache.enabled !== "boolean") {
-          throw new Error(`Project "${key}": \`ciCache.enabled\` must be true or false`);
-        }
-        if (proj.ciCache.hookPath !== undefined) {
-          validateBashEnvPath(proj.ciCache.hookPath, `Project "${key}": \`ciCache.hookPath\``);
-        }
-      }
+      proj.ciCache = parseProjectCiCacheConfig(proj.ciCache, key);
     }
     const resolvedBashEnv = resolveProjectBashEnv(proj);
     if (proj.bashEnv === undefined && resolvedBashEnv !== undefined) {
@@ -2272,6 +2568,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     security,
     wakePolicy,
     ...(git ? { git } : {}),
+    ...(ciCache ? { ciCache } : {}),
     slots,
     projects,
   };
