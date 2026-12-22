@@ -204,6 +204,24 @@ describe("work rescue store", () => {
     expect(rescue.list()).toHaveLength(1);
   });
 
+  test("a large copy gets download time in proportion to its size", async () => {
+    const timeouts: Array<number | undefined> = [];
+    const captureOf = async (bytes: number) => {
+      const provider = asSandboxProvider({
+        name: "fake",
+        capabilities: new Set(["pause"] as const),
+        exec: async () => ({ exitCode: 0, stdout: saved(bytes), stderr: "" }),
+        download: async (_id: string, _remote: string, _local: string, timeoutSecs?: number) => {
+          timeouts.push(timeoutSecs);
+        },
+      } as never);
+      await new WorkRescue(join(tempRoot(), "state"), provider).capture(sb, "/w");
+    };
+    await captureOf(400_000);
+    await captureOf(50 * 1024 * 1024);
+    expect(timeouts).toEqual([30, 210]);
+  });
+
   test("does nothing when it is off", async () => {
     let calls = 0;
     const rescue = store(async () => { calls++; }, () => {}, { enabled: false });
