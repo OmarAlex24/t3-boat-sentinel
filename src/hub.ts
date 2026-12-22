@@ -5405,10 +5405,12 @@ export class HubServer {
       await this.settingsReplayDone(sb.sandboxId);
     } catch (err) {
       this.heldTurnRunners.delete(threadId);
-      this.failHeldTurns(threadId, err);
+      // A stopped Hub closed the bridge itself: the messages stay queued for the next start
+      if (!this.stopped) this.failHeldTurns(threadId, err);
       return;
     }
     for (;;) {
+      if (this.stopped) break;
       const current = this.heldTurns.get(threadId);
       // Closed meanwhile (archive, delete, VM gone): nothing more to send
       if (!current) break;
@@ -5442,6 +5444,8 @@ export class HubServer {
       return;
     }
     this.heldTurnRunners.delete(threadId);
+    // What was not sent stays queued on disk; `restoreHeldTurns` resumes it on the next start
+    if (this.stopped) return;
     console.log(`[hub] chat ${threadId}: held messages sent to ${sb.sandboxId}; its streams move to the VM`);
     this.handOffLocalThreadSubs(threadId, sb);
   }
@@ -5450,7 +5454,7 @@ export class HubServer {
    * Sends one held message to the up VM. A transport failure (bridge down, dropped, timed out) is
    * retried with the same payload and `commandId` (T3 answers a `commandId` it already took from its
    * receipt, without running it again); a failure the VM sent is not. `closed`: the chat was closed
-   * (archive, delete, VM gone) while it waited to retry.
+   * (archive, delete, VM gone) while it waited to retry, or the Hub stopped.
    */
   private async sendHeldTurn(threadId: string, sb: HubSandboxRecord, bridge: HubVmBridge, turn: HeldTurn): Promise<HeldSendOutcome> {
     // Replayed once: a staged upload is gone from the Hub after it reached the VM
@@ -5481,13 +5485,17 @@ export class HubServer {
         }
         lastError = redactForLog(err);
       }
+      // `stop()` closed the bridge: a retry would open a new one, and giving up would fail the message
+      if (this.stopped) return { ok: false, closed: true, reason: "" };
       if (attempt >= this.heldTurnSendRetries) {
         console.warn(`[hub] held message for ${threadId} could not be sent to ${sb.sandboxId} after ${attempt + 1} tries: ${lastError}`);
         return { ok: false, closed: false, reason: `The chat's VM could not be reached: ${lastError}` };
       }
       console.warn(`[hub] held message for ${threadId} could not be sent to ${sb.sandboxId} (${lastError}); retrying`);
       await Bun.sleep(this.heldTurnRetryMs * 2 ** attempt);
-      if (!this.heldTurns.get(threadId)?.turns.some((t) => t.runId === turn.runId)) return { ok: false, closed: true, reason: "" };
+      if (this.stopped || !this.heldTurns.get(threadId)?.turns.some((t) => t.runId === turn.runId)) {
+        return { ok: false, closed: true, reason: "" };
+      }
     }
   }
 
