@@ -422,7 +422,7 @@ wakePolicy: manual
 # kontext:
 #   server: https://kontext.example.workers.dev
 #   tokensFile: /opt/t3-sentinel/secrets/kontext-tokens.env   # one `owner/repo=kxt1....` line per repository
-#   # version: v0.6.0                                         # pinned release tag
+#   # version: v0.8.0                                         # pinned release tag
 
 # Optional legacy fixed slots (leave empty `[]` when using Hub Mode above!)
 slots: []

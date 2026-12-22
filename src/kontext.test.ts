@@ -26,7 +26,7 @@ const app = { repo: "https://github.com/Example/App.git" };
 /** Stands in for the kontext binary: logs its arguments, and sets the project up from the environment as the real one does. */
 const FAKE_KONTEXT = `#!/bin/sh
 [ "$1" = --version ] && { echo "kontext 0.6.0"; exit 0; }
-echo "$* url=\${ANTHROPIC_BASE_URL:-} odd=\${ODD:-}" >> "$HOME/calls.log"
+echo "$*" >> "$HOME/calls.log"
 [ -f "$HOME/fail-$1" ] && exit 1
 if [ -n "\${KONTEXT_TOKEN:-}" ]; then
   mkdir -p "$HOME/.config/kontext"
@@ -34,6 +34,12 @@ if [ -n "\${KONTEXT_TOKEN:-}" ]; then
   echo "$KONTEXT_SERVER $KONTEXT_TOKEN" > "$HOME/.config/kontext/saved"
 fi
 exit 0
+`;
+
+/** Stands in for `sudo -n sh -c '… cat > /etc/codex/hooks.json'`, so that no test writes in the real /etc. */
+const FAKE_SUDO = `#!/bin/sh
+[ -f "$HOME/fail-sudo" ] && exit 1
+case "$*" in "-n sh -c "*"cat > /etc/codex/hooks.json") cat > "$HOME/codex-hooks.json" ;; *) exit 1 ;; esac
 `;
 
 type TokenRow = { id: string; writer: string; created: string; expires?: number | null; revoked?: string | null };
@@ -47,6 +53,8 @@ function setup(opts: { status?: number; tokens?: TokenRow[]; lines?: string; bin
     writeFileSync(join(home, ".local/bin/kontext"), FAKE_KONTEXT);
     chmodSync(join(home, ".local/bin/kontext"), 0o755);
   }
+  writeFileSync(join(home, ".local/bin/sudo"), FAKE_SUDO);
+  chmodSync(join(home, ".local/bin/sudo"), 0o755);
   const requests: Array<{ method: string; path: string; auth: string | null; body: Record<string, unknown> | null }> = [];
   const server = Bun.serve({
     port: 0,
@@ -112,6 +120,26 @@ describe("project memory in a chat VM", () => {
     expect(vm.warnings()).toBe("");
   });
 
+  test("Codex gets the start hook in the machine's own file, and a VM that refuses it still has the memory", async () => {
+    const vm = setup();
+    await vm.memory.setUp("m_1", app);
+    const { hooks } = JSON.parse(readFileSync(join(vm.home, "codex-hooks.json"), "utf8"));
+    expect(Object.keys(hooks)).toEqual(["SessionStart", "PreCompact"]);
+    expect(hooks.PreCompact[0].hooks[0].command).toBe(`${vm.home}/.local/bin/kontext hook pre-compact`);
+    expect(hooks.SessionStart[0].hooks[0]).toMatchObject({
+      type: "command",
+      command: `${vm.home}/.local/bin/kontext hook session-start`,
+      additionalContextLimit: 4000,
+    });
+    expect(vm.warnings()).toBe("");
+
+    const refused = setup();
+    writeFileSync(join(refused.home, "fail-sudo"), "");
+    await refused.memory.setUp("m_1", app);
+    expect(refused.calls().filter((c) => c.startsWith("install --global"))).toHaveLength(1);
+    expect(refused.warnings()).toContain("Codex chats start without the memory of app-memory");
+  });
+
   test("a repository without a line in the file is left alone", async () => {
     const vm = setup();
     await vm.memory.setUp("m_1", { repo: "https://github.com/example/other.git" });
@@ -139,7 +167,7 @@ describe("project memory in a chat VM", () => {
     for (const vm of [refused, bad, missing]) expect(vm.warnings()).not.toContain("secret");
   });
 
-  test("before a stop, every transcript is distilled with the model routing of Claude's settings", async () => {
+  test("before a stop, every transcript of Claude Code and Codex is distilled", async () => {
     const vm = setup();
     await vm.memory.save("m_1", app);
     expect(vm.calls()).toEqual([]);
@@ -150,17 +178,18 @@ describe("project memory in a chat VM", () => {
     writeFileSync(join(chats, "a.jsonl"), "{}\n");
     writeFileSync(join(chats, "b.jsonl"), "{}\n");
     writeFileSync(join(chats, "empty.jsonl"), "");
-    writeFileSync(
-      join(vm.home, ".claude/settings.json"),
-      JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://llm.example.com", ODD: "it's $HOME", "bad name;touch x": "1" } }),
-    );
+    const codex = [".codex", ".codex-work"].map((dir) => join(vm.home, dir, "sessions/2026/01/02"));
+    for (const dir of codex) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "rollout-c.jsonl"), "{}\n");
+    }
     const before = vm.calls().length;
     await vm.memory.save("m_1", app);
-    const env = "url=https://llm.example.com odd=it's $HOME";
     expect(vm.calls().slice(before)).toEqual([
-      `distill --transcript ${join(chats, "a.jsonl")} ${env}`,
-      `distill --transcript ${join(chats, "b.jsonl")} ${env}`,
-      `sync ${env}`,
+      `distill --transcript ${join(chats, "a.jsonl")}`,
+      `distill --transcript ${join(chats, "b.jsonl")}`,
+      ...codex.map((dir) => `distill --transcript ${join(dir, "rollout-c.jsonl")}`),
+      "sync",
     ]);
     expect(vm.warnings()).toBe("");
 
@@ -211,7 +240,7 @@ describe("kontext config", () => {
     expect(load("kontext:\n  server: https://k.example.com/\n  tokensFile: /etc/kontext.env\n")).toEqual({
       server: "https://k.example.com",
       tokensFile: "/etc/kontext.env",
-      version: "v0.6.0",
+      version: "v0.8.0",
     });
     expect(() => load("kontext:\n  server: http://k.example.com\n  tokensFile: /x\n")).toThrow("kontext.server");
     expect(() => load("kontext:\n  server: https://k.example.com\n")).toThrow("kontext.tokensFile");

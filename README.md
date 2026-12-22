@@ -274,14 +274,15 @@ Secret and snapshot hygiene matters as much as the hook:
 kontext:
   server: https://kontext.example.workers.dev
   tokensFile: /opt/t3-sentinel/secrets/kontext-tokens.env   # mode 0600
-  # version: v0.6.0                                         # pinned release tag
+  # version: v0.8.0                                         # pinned release tag
 ```
 
 `tokensFile` has one line per repository, `owner/repo=<owner token>`. Make each token with `kontext token create --role owner --writer sentinel@<host>` on a machine that has the project. The file is read each time, so adding a repository needs no restart.
 
 - **`bake base`** installs the pinned binary (its installer checks the SHA-256). It never receives a token. An older snapshot downloads the binary at boot.
 - **Every boot** runs `kontext install --global`. A fresh VM also gets its own token: only for that project, with an agent's role, valid for 30 days. It travels as a file in a private folder that is deleted once read, never in a command. The owner token never leaves this host.
-- **Before a Hub chat's VM stops** (sleep, park, or an archive from the app or from an agent), Sentinel saves the new messages of its chats, with the VM's own Claude routing. It waits up to 60 seconds.
+- **Claude Code and Codex** chats both start with the memory. Codex runs a hook of the user's folder only after a person approves it, so here kontext's hooks go in the VM's `/etc/codex/hooks.json`. Codex needs kontext v0.8.0 or later. Other agents can run `kontext` themselves.
+- **Before a Hub chat's VM stops** (sleep, park, or an archive from the app or from an agent), Sentinel saves the new messages of its Claude Code and Codex chats, with the VM's own Claude routing. It waits up to 60 seconds.
 - **After a VM is gone**, the reaper revokes its token. It compares the server's tokens with the live VMs, so a token left by a failed start is revoked too.
 
 A failure in any of these is one `[kontext]` log line; the chat starts or stops as usual. A VM keeps its token on its disk while it sleeps, so treat a snapshot you make of a chat VM by hand as holding that token.
