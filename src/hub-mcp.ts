@@ -51,6 +51,19 @@ export interface HubDelegatedFrom {
   title: string;
 }
 
+/** Providers read slash commands and skill mentions such as `$deploy` from the start of a prompt. */
+const LEADING_COMMAND = /^\s*(?:\/|\p{Sc}[a-zA-Z0-9:_-]*[a-zA-Z])/u;
+
+/**
+ * T3's own note (`withMessageSenderNote`) before a message that another chat's agent wrote. A VM's T3
+ * records everything the Hub sends as the user's, whatever `createdBy` says, so it never adds the note:
+ * the chat, and the project memory made from it, would take an agent's brief for the user's words.
+ */
+function withSenderNote(text: string, sender: HubDelegatedFrom | undefined): string {
+  if (!sender || LEADING_COMMAND.test(text)) return text;
+  return `[T3 Code: the agent in T3 thread ${JSON.stringify(sender.threadId)} on linked environment ${JSON.stringify(sender.environmentId)} sent this message, not the user.]\n\n${text}`;
+}
+
 export interface HubPendingLaunch {
   threadId: string;
   projectKey: string;
@@ -80,6 +93,8 @@ export interface HubPendingLaunch {
   destroyInitiated?: boolean;
   linkOrigin?: HubThreadLinkOriginRecord;
   delegatedFrom?: HubDelegatedFrom;
+  /** The chat whose agent wrote `message`. */
+  linkedSender?: HubDelegatedFrom;
   launchedRunId?: string | null;
 }
 
@@ -3264,6 +3279,7 @@ export class HubMcpHandler {
       queuedMessages: [],
       ...(linkOrigin ? { linkOrigin } : {}),
       ...(delegatedFrom ? { delegatedFrom } : {}),
+      linkedSender: delegatedFrom ?? caller.senderThread,
     };
 
     const placeholderPayload: Record<string, unknown> = {
@@ -3346,7 +3362,9 @@ export class HubMcpHandler {
         runtimeMode: pending.runtimeMode,
         interactionMode: pending.interactionMode,
         workspaceStrategy: strategy,
-        ...(pending.message ? { initialMessage: { text: pending.message, attachments: [] } } : {}),
+        ...(pending.message
+          ? { initialMessage: { text: withSenderNote(pending.message, pending.linkedSender), attachments: [] } }
+          : {}),
         modelSelection: pending.modelSelection,
       };
 
@@ -3495,7 +3513,7 @@ export class HubMcpHandler {
       commandId: cmdId,
       threadId,
       messageId,
-      text: message,
+      text: withSenderNote(message, linkedSender),
       attachments: [],
       deliveryIntent,
       dispatchMode: dm,

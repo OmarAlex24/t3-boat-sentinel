@@ -2122,7 +2122,7 @@ describe("Hub automatic disk growth (autoGrowDisk)", () => {
     const sent = vm.dispatches[0]!;
     expect(sent.dispatchMode).toEqual({ type: "start_immediately" });
     expect(String(sent.text)).toStartWith(
-      "This chat's sandbox disk (/data) was automatically expanded from 20 GiB to 40 GiB (/data 96% full, 0.8 GiB free). ",
+      "[t3-sentinel] This chat's sandbox disk (/data) was automatically expanded from 20 GiB to 40 GiB (/data 96% full, 0.8 GiB free). ",
     );
     expect(String(sent.text)).toContain("git status");
     expect(sent.commandId).toBe(`cmd_upsize_continue_sb-1_thread-live_${record.diskGrownAt}`);
@@ -2156,7 +2156,7 @@ describe("Hub automatic disk growth (autoGrowDisk)", () => {
     expect(handle.state.getHubSandbox("sb-1")).toMatchObject({ phase: "running" });
     expect(handle.state.getHubSandbox("sb-1")?.diskGiB ?? null).toBeNull();
     expect(String(vm.dispatches[0]?.text)).toStartWith(
-      "This chat's sandbox VM was restarted to expand its disk (/data) to 40 GiB (test), but the disk could not grow; it keeps its current size. ",
+      "[t3-sentinel] This chat's sandbox VM was restarted to expand its disk (/data) to 40 GiB (test), but the disk could not grow; it keeps its current size. ",
     );
     expect(handle.hub!.watchdogEventAck(diskPressure())).toEqual({ stopDiskGrow: true });
   });

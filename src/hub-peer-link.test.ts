@@ -1372,6 +1372,11 @@ describe("Hub Linked Environment (Native T3 Peer Link)", () => {
     releaseBoot();
     for (let i = 0; i < 60 && !vm.threads.has(tid); i++) await Bun.sleep(25);
     expect(vm.threads.has(tid)).toBe(true);
+    // The VM's T3 would show the brief as the user's: it says whose it is, in T3's own words
+    const note =
+      '[T3 Code: the agent in T3 thread "thread-coordinator-1" on linked environment "env-mac-local" sent this message, not the user.]\n\n';
+    const launched = vm.dispatches.find((d) => d.rpc === "launchThread" && d.threadId === tid)!;
+    expect((launched.initialMessage as { text: string }).text).toBe(`${note}Run tests and report`);
 
     // Complete the run with a >20k text payload to also test itemId + textOffset chunking
     const longAnswer = "A".repeat(25_000) + "-END-MARKER";
@@ -1413,11 +1418,16 @@ describe("Hub Linked Environment (Native T3 Peer Link)", () => {
     const lastDispatch = vm.dispatches.at(-1)!;
     expect(lastDispatch.type).toBe("message.dispatch");
     expect(lastDispatch.dispatchMode).toEqual({ type: "start_immediately" });
+    expect(lastDispatch.text).toBe(`${note}Check lint too`);
     expect(lastDispatch.linkedSender).toEqual({
       environmentId: "env-mac-local",
       threadId: "thread-coordinator-1",
       title: "Coordinator chat",
     });
+    // A slash command only works at the start of the prompt
+    vm.setThreadCompleted(tid, "ok");
+    await mcp.callTool("t3_thread_send", { threadId: tid, message: "/compact", mode: "queue" });
+    expect(vm.dispatches.at(-1)!.text).toBe("/compact");
 
     // 8. t3_thread_list, t3_thread_search, t3_thread_organize, t3_pending_request, t3_thread_interrupt
     const list = await mcp.callTool("t3_thread_list", { allProjects: true, titleContains: "Delegated" });
