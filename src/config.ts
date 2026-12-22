@@ -602,7 +602,7 @@ function parseProjectCiCacheConfig(rawValue: unknown, projectKey: string): boole
 }
 
 /** Default pinned OmarAlex24/kontext release tag. */
-export const DEFAULT_KONTEXT_VERSION = "v0.6.0";
+export const DEFAULT_KONTEXT_VERSION = "v0.8.0";
 
 /** Project memory (OmarAlex24/kontext) in the chat VMs of the repositories listed in `tokensFile`. */
 export interface KontextConfig {

@@ -39,7 +39,8 @@ interface Owner {
 
 /**
  * The commands a VM runs. The last line of output is `T3_KONTEXT <result>`:
- * `ready`, `needs-token` (this VM has no project yet), `off` (nothing to save here), or what failed.
+ * `ready`, `needs-token` (this VM has no project yet), `no-codex-hook` (ready, except for Codex chats),
+ * `off` (nothing to save here), or what failed.
  */
 export function buildKontextScript(step: Step, version: string): string {
   return `set -u
@@ -60,29 +61,42 @@ const INSTALL = `if ! has_binary; then
   has_binary || say no-binary
 fi`;
 
+/**
+ * Codex runs a hook from the user's folder only after a person approves it, and nobody does in a VM. The
+ * machine's own file is the one its administrator sets. `save` keeps what was said since the last
+ * compaction. A file that somebody else put there is left alone.
+ */
+const CODEX_HOOK = `codex_hook() {
+  file=/etc/codex/hooks.json
+  [ ! -e "$file" ] || grep -q 'kontext hook session-start' "$file" || return 1
+  hook="$HOME/.local/bin/kontext hook"
+  want='{"hooks":{"SessionStart":[{"matcher":"startup|resume|clear|compact","hooks":[{"type":"command","command":"'"$hook"' session-start","timeout":15,"additionalContextLimit":4000}]}],"PreCompact":[{"hooks":[{"type":"command","command":"'"$hook"' pre-compact","timeout":15}]}]}}'
+  [ "$(cat "$file" 2>/dev/null)" = "$want" ] ||
+    printf '%s\\n' "$want" | sudo -n sh -c 'umask 022; mkdir -p /etc/codex && cat > /etc/codex/hooks.json' 2>/dev/null
+}`;
+
 const SCRIPTS: Record<Step, string> = {
   install: `${INSTALL}
 say ready`,
   // `install --global` runs on every boot: Sentinel may have just rewritten ~/.claude/settings.json.
   // With the staged variables, that first command also sets the project up and saves its token.
+  // The machine's Codex hook goes first: kontext then adds none to the user's folder.
   setup: `${INSTALL}
+${CODEX_HOOK}
 if [ -f "$STAGED" ]; then set -a; . "$STAGED"; set +a; rm -f "$STAGED"; fi
 has_project || [ -n "\${KONTEXT_TOKEN:-}" ] || say needs-token
+codex=ready
+codex_hook || codex=no-codex-hook
 kontext install --global >/dev/null 2>&1 || say no-hooks
 has_project || say no-project
-say ready`,
-  // The distill loads no settings file, and here it does not run inside Claude Code: it needs the model
-  // routing that ~/.claude/settings.json carries. Only what is new since the last time is read.
-  save: `{ command -v kontext >/dev/null && has_project; } || say off
+say "$codex"`,
+  // Only what is new since the last time is read. A VM from before an update gets the new binary first.
+  save: `has_project || say off
+${INSTALL}
 command -v claude >/dev/null || PATH="$PATH:$(bash -lc 'printf %s "$PATH"' 2>/dev/null)"
 CLAUDE_DIR="\${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-eval "$(node -e '
-  const env = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).env ?? {};
-  for (const [k, v] of Object.entries(env))
-    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) console.log("export " + k + "=\\x27" + String(v).replaceAll("\\x27", "\\x27\\\\\\x27\\x27") + "\\x27");
-' "$CLAUDE_DIR/settings.json" 2>/dev/null)"
 failed=
-for t in "$CLAUDE_DIR"/projects/*/*.jsonl; do
+for t in "$CLAUDE_DIR"/projects/*/*.jsonl "$HOME"/.codex/sessions/*/*/*/*.jsonl "$HOME"/.codex-*/sessions/*/*/*/*.jsonl; do
   [ -s "$t" ] || continue
   kontext distill --transcript "$t" >/dev/null 2>&1 || failed=1
 done
@@ -185,7 +199,8 @@ export class KontextMemory {
         await this.stageToken(sandboxId, owner);
         result = await this.run(sandboxId, "setup", SETUP_TIMEOUT_SECS);
       }
-      if (result !== "ready") console.warn(`[kontext] ${sandboxId} starts without the memory of ${owner.project} (${result})`);
+      if (result === "no-codex-hook") console.warn(`[kontext] ${sandboxId}: Codex chats start without the memory of ${owner.project}`);
+      else if (result !== "ready") console.warn(`[kontext] ${sandboxId} starts without the memory of ${owner.project} (${result})`);
     } catch (err) {
       console.warn(`[kontext] ${sandboxId} starts without the memory of ${owner.project}: ${redactForLog(err)}`);
     }
