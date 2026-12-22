@@ -893,6 +893,53 @@ describe("a chat whose VM scales stays Working (served preparing, not interrupte
     expect(boat.resumed).toHaveLength(1);
   });
 
+  test("a Hub stopped while the VM takes a held message sends nothing more and leaves it queued; the next Hub delivers it", async () => {
+    const { dir, handle, boat, vm, cfg } = await setupHub();
+    seedThread(handle, "sb-1", threadRow("thread-live", handle.state.getHub()!.projectIds["my-app"], true));
+    const client = await connectHubClient(handle, cfg);
+    const resume = gate();
+    boat.resumeGate = resume.promise;
+    const dispatch = gate();
+    vm.ctl.dispatchGate = dispatch.promise;
+    const upsize = handle.hub!.upsizeHubSandbox("sb-1", "xlarge", { trigger: "test" });
+    await waitFor(() => handle.state.getHubSandbox("sb-1")?.phase === "sleeping");
+    client.request("send", "orchestration.dispatchCommand", {
+      type: "message.dispatch",
+      commandId: "cmd-held",
+      createdBy: "user",
+      creationSource: "web",
+      threadId: "thread-live",
+      messageId: "msg-held",
+      text: "Also check the logs",
+      attachments: [],
+      deliveryIntent: "steer",
+      dispatchMode: { type: "start_immediately" },
+    });
+    expect((await client.exitOf("send"))._tag).toBe("Success");
+    resume.open();
+    const heldSends = () => vm.dispatches.filter((d) => d.messageId === "msg-held");
+    await waitFor(() => heldSends().length === 1);
+
+    // The VM has not answered yet: stopping the Hub drops the send, which would be retried
+    handle.hub!.heldTurnRetryMs = 5;
+    handle.hub!.wakeBridgeTimeoutMs = 50;
+    handle.stop();
+    await upsize.catch(() => {});
+    await Bun.sleep(300);
+    expect(heldSends()).toHaveLength(1);
+    const held = new StateStore(dir, cfg).getHub()?.heldTurns?.["thread-live"];
+    expect(held?.turns.map((t) => t.status)).toEqual(["queued"]);
+    expect(held?.failedDelivery).toBeUndefined();
+
+    dispatch.open();
+    const next = createSentinelServer(cfg, boat, { startBackgroundLoops: false });
+    cleanups.push(() => next.stop());
+    await waitFor(() => heldSends().length === 2);
+    // Same command: T3 answers it from its receipt if the VM had already taken it
+    expect(heldSends().map((d) => d.commandId)).toEqual(["cmd-held", "cmd-held"]);
+    await waitFor(() => next.state.getHub()?.heldTurns?.["thread-live"] === undefined);
+  });
+
   test("Stop while the VM scales cancels that chat's continue: answered at once, shown interrupted, never continued", async () => {
     const { handle, boat, vm, cfg } = await setupHub();
     const projectId = handle.state.getHub()!.projectIds["my-app"];
