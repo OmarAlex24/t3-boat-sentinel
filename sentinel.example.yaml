@@ -416,6 +416,14 @@ wakePolicy: manual
 #   ref: v1.4.0                                            # pinned OmarAlex24/ci-cache tag or commit SHA
 #   # label: instabox                                      # optional default key label -> __INSTABOX suffix
 
+# Optional project memory (OmarAlex24/kontext): chats of the listed repositories start with what was said and
+# decided before, and what they say goes back. Never put a token here: `tokensFile` (0600) holds the owner
+# tokens, and each chat VM gets its own temporary one, revoked once the VM is gone.
+# kontext:
+#   server: https://kontext.example.workers.dev
+#   tokensFile: /opt/t3-sentinel/secrets/kontext-tokens.env   # one `owner/repo=kxt1....` line per repository
+#   # version: v0.6.0                                         # pinned release tag
+
 # Optional legacy fixed slots (leave empty `[]` when using Hub Mode above!)
 slots: []
 
