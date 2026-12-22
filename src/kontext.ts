@@ -25,6 +25,9 @@ const SWEEP_GRACE_MS = 10 * 60_000;
 const REQUEST_TIMEOUT_MS = 8_000;
 const SETUP_TIMEOUT_SECS = 40;
 const SAVE_TIMEOUT_SECS = 60;
+const RETRY_DELAY_MS = 5_000;
+/** A setup that took longer than this to fail is not repeated: the chat is waiting for it. */
+const RETRY_WITHIN_MS = 40_000;
 const RESULT_PREFIX = "T3_KONTEXT ";
 const WRITER_SUFFIX = "@sentinel";
 const STAGED_ENV = "~/.t3-sentinel/kontext.env";
@@ -40,12 +43,12 @@ interface Owner {
 /**
  * The commands a VM runs. The last line of output is `T3_KONTEXT <result>`:
  * `ready`, `needs-token` (this VM has no project yet), `no-codex-hook` (ready, except for Codex chats),
- * `off` (nothing to save here), or what failed.
+ * `off` (nothing to save here), or what failed, with the reason after a colon.
  */
 export function buildKontextScript(step: Step, version: string): string {
   return `set -u
 umask 077
-say() { printf '${RESULT_PREFIX}%s\\n' "$1"; exit 0; }
+say() { printf '${RESULT_PREFIX}%s\\n' "$(printf %s "$1" | tr '\\n' ' ')"; exit 0; }
 WANT=${shellQuote(version)}
 export PATH="$HOME/.local/bin:$PATH" KONTEXT_NO_PROMPT=1
 STAGED="$HOME/${STAGED_ENV.slice(2)}"
@@ -56,9 +59,9 @@ ${SCRIPTS[step]}`;
 
 /** Downloads the pinned release; its own installer checks the SHA-256. */
 const INSTALL = `if ! has_binary; then
-  curl -fsSL --max-time 25 "https://raw.githubusercontent.com/OmarAlex24/kontext/$WANT/install.sh" |
-    KONTEXT_VERSION="$WANT" KONTEXT_INSTALL_DIR="$HOME/.local/bin" sh >/dev/null 2>&1
-  has_binary || say no-binary
+  why=$({ curl -fsSL --max-time 25 "https://raw.githubusercontent.com/OmarAlex24/kontext/$WANT/install.sh" |
+    KONTEXT_VERSION="$WANT" KONTEXT_INSTALL_DIR="$HOME/.local/bin" sh; } 2>&1 >/dev/null)
+  has_binary || say "no-binary: $why"
 fi`;
 
 /**
@@ -80,6 +83,8 @@ const SCRIPTS: Record<Step, string> = {
 say ready`,
   // `install --global` runs on every boot: Sentinel may have just rewritten ~/.claude/settings.json.
   // With the staged variables, that first command also sets the project up and saves its token.
+  // It gives the server 2.5 s, then does nothing for 30 s and still exits 0. `clone` waits longer and says
+  // why it failed; the hooks are then installed again, now for that project.
   // The machine's Codex hook goes first: kontext then adds none to the user's folder.
   setup: `${INSTALL}
 ${CODEX_HOOK}
@@ -87,8 +92,13 @@ if [ -f "$STAGED" ]; then set -a; . "$STAGED"; set +a; rm -f "$STAGED"; fi
 has_project || [ -n "\${KONTEXT_TOKEN:-}" ] || say needs-token
 codex=ready
 codex_hook || codex=no-codex-hook
-kontext install --global >/dev/null 2>&1 || say no-hooks
-has_project || say no-project
+hooks() { why=$(kontext install --global 2>&1 >/dev/null) || say "no-hooks: $why"; }
+hooks
+if ! has_project; then
+  why=$(timeout 15 kontext clone --server "\${KONTEXT_SERVER:-}" "\${KONTEXT_PROJECT:-}" 2>&1 >/dev/null)
+  has_project || say "no-project: \${why:-no answer in 15 s}"
+  hooks
+fi
 say "$codex"`,
   // Only what is new since the last time is read. A VM from before an update gets the new binary first.
   save: `has_project || say off
@@ -135,6 +145,7 @@ export class KontextMemory {
   constructor(
     private readonly config: Pick<SentinelConfig, "kontext" | "boat">,
     private readonly provider: SandboxProvider,
+    private readonly retryDelayMs = RETRY_DELAY_MS,
   ) {}
 
   /** The owner tokens by repository. Read each time, so adding a project needs no restart. */
@@ -179,7 +190,7 @@ export class KontextMemory {
 
   private async run(sandboxId: string, step: Step, timeoutSecs: number): Promise<string> {
     const res = await this.provider.exec(sandboxId, buildKontextScript(step, this.config.kontext!.version), timeoutSecs);
-    return lastResult(res.stdout) ?? (res.timedOut ? "timed-out" : `exit ${res.exitCode}`);
+    return redactForLog(lastResult(res.stdout) ?? `${res.timedOut ? "timed-out" : `exit ${res.exitCode}`} ${res.stderr}`);
   }
 
   /** Base bakes: the binary goes in the snapshot, so chats do not download it. Never throws. */
@@ -189,20 +200,36 @@ export class KontextMemory {
     if (result !== "ready") console.warn(`[kontext] not in this base snapshot (${result}); each chat VM will download it`);
   }
 
-  /** Every boot of a chat VM, fresh or woken: hooks in place, and the project with its own token. Never throws. */
+  /**
+   * Every boot of a chat VM, fresh or woken: hooks in place, and the project with its own token. A failure
+   * is tried once more, because most are a network that is slow for a moment. Never throws.
+   */
   async setUp(sandboxId: string, project: Pick<ProjectConfig, "repo"> | undefined): Promise<void> {
     const owner = this.ownerOf(project);
     if (!owner) return;
+    const failed = (result: string) => result !== "ready" && result !== "no-codex-hook";
+    const startedAt = Date.now();
+    const first = await this.trySetUp(sandboxId, owner);
+    let result = first;
+    let reasons = first;
+    if (failed(first) && Date.now() - startedAt < RETRY_WITHIN_MS) {
+      await Bun.sleep(this.retryDelayMs);
+      result = await this.trySetUp(sandboxId, owner);
+      reasons = `${first}; second try: ${result}`;
+      if (!failed(result)) console.log(`[kontext] ${sandboxId}: the memory of ${owner.project} needed a second try (${first})`);
+    }
+    if (failed(result)) console.warn(`[kontext] ${sandboxId} starts without the memory of ${owner.project} (${reasons})`);
+    else if (result === "no-codex-hook") console.warn(`[kontext] ${sandboxId}: Codex chats start without the memory of ${owner.project}`);
+  }
+
+  private async trySetUp(sandboxId: string, owner: Owner): Promise<string> {
     try {
-      let result = await this.run(sandboxId, "setup", SETUP_TIMEOUT_SECS);
-      if (result === "needs-token") {
-        await this.stageToken(sandboxId, owner);
-        result = await this.run(sandboxId, "setup", SETUP_TIMEOUT_SECS);
-      }
-      if (result === "no-codex-hook") console.warn(`[kontext] ${sandboxId}: Codex chats start without the memory of ${owner.project}`);
-      else if (result !== "ready") console.warn(`[kontext] ${sandboxId} starts without the memory of ${owner.project} (${result})`);
+      const result = await this.run(sandboxId, "setup", SETUP_TIMEOUT_SECS);
+      if (result !== "needs-token") return result;
+      await this.stageToken(sandboxId, owner);
+      return await this.run(sandboxId, "setup", SETUP_TIMEOUT_SECS);
     } catch (err) {
-      console.warn(`[kontext] ${sandboxId} starts without the memory of ${owner.project}: ${redactForLog(err)}`);
+      return redactForLog(err);
     }
   }
 

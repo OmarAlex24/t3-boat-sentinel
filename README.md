@@ -285,7 +285,7 @@ kontext:
 - **Before a Hub chat's VM stops** (sleep, park, or an archive from the app or from an agent), Sentinel saves the new messages of its Claude Code and Codex chats, with the VM's own Claude routing. It waits up to 60 seconds.
 - **After a VM is gone**, the reaper revokes its token. It compares the server's tokens with the live VMs, so a token left by a failed start is revoked too.
 
-A failure in any of these is one `[kontext]` log line; the chat starts or stops as usual. A VM keeps its token on its disk while it sleeps, so treat a snapshot you make of a chat VM by hand as holding that token.
+A failure in any of these is one `[kontext]` log line with the reason; the chat starts or stops as usual. A failed setup is tried once more before the chat starts without the memory. A VM keeps its token on its disk while it sleeps, so treat a snapshot you make of a chat VM by hand as holding that token.
 
 ---
 

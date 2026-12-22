@@ -23,11 +23,21 @@ const OWNER = tokenOf("app-memory", "owner-secret");
 const VM_TOKEN = tokenOf("app-memory", "vm-secret");
 const app = { repo: "https://github.com/Example/App.git" };
 
-/** Stands in for the kontext binary: logs its arguments, and sets the project up from the environment as the real one does. */
+/**
+ * Stands in for the kontext binary: logs its arguments, and sets the project up from the environment as the
+ * real one does. With `slow-server`, `install` gives up on the project and still exits 0; `clone` waits, and
+ * fails once for each line of `clone-errors`.
+ */
 const FAKE_KONTEXT = `#!/bin/sh
 [ "$1" = --version ] && { echo "kontext 0.6.0"; exit 0; }
 echo "$*" >> "$HOME/calls.log"
 [ -f "$HOME/fail-$1" ] && exit 1
+[ "$1" = install ] && [ -f "$HOME/slow-server" ] && exit 0
+if [ "$1" = clone ] && [ -s "$HOME/clone-errors" ]; then
+  head -n 1 "$HOME/clone-errors" >&2
+  sed 1d "$HOME/clone-errors" > "$HOME/rest" && mv "$HOME/rest" "$HOME/clone-errors"
+  exit 1
+fi
 if [ -n "\${KONTEXT_TOKEN:-}" ]; then
   mkdir -p "$HOME/.config/kontext"
   printf '[projects.%s]\\n' "$KONTEXT_PROJECT" > "$HOME/.config/kontext/projects.toml"
@@ -95,7 +105,7 @@ function setup(opts: { status?: number; tokens?: TokenRow[]; lines?: string; bin
   const warn = spyOn(console, "warn").mockImplementation(() => {});
   cleanups.push(() => warn.mockRestore());
   const warnings = () => warn.mock.calls.map((c) => c.join(" ")).join("\n");
-  return { memory: new KontextMemory(config, provider), home, requests, scripts, calls, warnings, tokensFile };
+  return { memory: new KontextMemory(config, provider, 0), home, requests, scripts, calls, warnings, tokensFile };
 }
 
 describe("project memory in a chat VM", () => {
@@ -138,6 +148,48 @@ describe("project memory in a chat VM", () => {
     await refused.memory.setUp("m_1", app);
     expect(refused.calls().filter((c) => c.startsWith("install --global"))).toHaveLength(1);
     expect(refused.warnings()).toContain("Codex chats start without the memory of app-memory");
+  });
+
+  test("a server too slow for the first command is waited for, with the same token", async () => {
+    const vm = setup();
+    writeFileSync(join(vm.home, "slow-server"), "");
+    await vm.memory.setUp("m_1", app);
+    const clone = vm.calls().filter((c) => c.startsWith("clone"));
+    expect(clone).toEqual([expect.stringMatching(/^clone --server http:\/\/127\.0\.0\.1:\d+ app-memory$/)]);
+    expect(vm.calls().at(-1)).toBe("install --global");
+    expect(vm.requests).toHaveLength(1);
+    expect(vm.warnings()).toBe("");
+  });
+
+  test("a setup that fails is tried once more, and the log says why it failed", async () => {
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    cleanups.push(() => log.mockRestore());
+    const once = setup();
+    writeFileSync(join(once.home, "slow-server"), "");
+    writeFileSync(join(once.home, "clone-errors"), "kontext: connection refused\n");
+    await once.memory.setUp("m_1", app);
+    expect(existsSync(join(once.home, ".config/kontext/saved"))).toBe(true);
+    expect(once.warnings()).toBe("");
+    expect(log.mock.calls.join("\n")).toContain("needed a second try (no-project: kontext: connection refused)");
+
+    const twice = setup();
+    writeFileSync(join(twice.home, "slow-server"), "");
+    writeFileSync(join(twice.home, "clone-errors"), `kontext: connection refused\nkontext: not taken: ${VM_TOKEN}\nnever read\n`);
+    await twice.memory.setUp("m_1", app);
+    expect(twice.warnings()).toBe(
+      "[kontext] m_1 starts without the memory of app-memory " +
+        "(no-project: kontext: connection refused; second try: no-project: kontext: not taken: [redacted])",
+    );
+  });
+
+  test("a setup that took long to fail is not repeated: the chat is waiting", async () => {
+    const vm = setup({ status: 503 });
+    let now = Date.now();
+    const clock = spyOn(Date, "now").mockImplementation(() => (now += 41_000));
+    cleanups.push(() => clock.mockRestore());
+    await vm.memory.setUp("m_1", app);
+    expect(vm.requests).toHaveLength(1);
+    expect(vm.warnings()).toContain("503");
   });
 
   test("a repository without a line in the file is left alone", async () => {

@@ -40,7 +40,7 @@ export function wakeBackoffMs(attempts: number, baseMs: number, maxMs: number): 
   return Math.min(baseMs * 2 ** exp, maxMs);
 }
 
-const SECRET_PREFIXES = /\b(?:ksb1_|t3llm_|t3s_|tskey-|sk-|xox[a-z]-|gh[pousr]_|glpat-)[A-Za-z0-9_\-.]+/g;
+const SECRET_PREFIXES = /\b(?:ksb1_|kxt1\.|t3llm_|t3s_|tskey-|sk-|xox[a-z]-|gh[pousr]_|glpat-)[A-Za-z0-9_\-.]+/g;
 
 /**
  * One-line reason safe to log and show: drops URL paths and queries, known token shapes, `NAME=value`
