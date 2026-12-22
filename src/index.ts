@@ -607,6 +607,13 @@ async function main(): Promise<void> {
       break;
     }
 
+    case "rescues": {
+      if (cliArgs.length > 0) throw new Error(`Unknown arguments for rescues: ${cliArgs.join(" ")}`);
+      const res = await callControlApi(localBase, config.controlSecret, apiPath("/api/rescues"));
+      console.log(JSON.stringify(res, null, 2));
+      break;
+    }
+
     case "usage-backfill": {
       if (cliArgs.length > 0) throw new Error(`Unknown arguments for usage-backfill: ${cliArgs.join(" ")}`);
       const started = await callControlApi(localBase, config.controlSecret, apiPath("/api/usage/backfill"), { async: true });
@@ -662,7 +669,7 @@ async function main(): Promise<void> {
 
     default:
       console.error(
-        `Unknown command "${cmd}". Commands: init | serve | mcp | bake <target> | pair <slot> | boat-login | self-update | token <hub> [label] | revoke <slot> [clientId] | forget-session <instanceId> | spawn <project> [slot] | usage-backfill | wake <slot> | sleep <slot> | reset <slot> | status`,
+        `Unknown command "${cmd}". Commands: init | serve | mcp | bake <target> | pair <slot> | boat-login | self-update | token <hub> [label] | revoke <slot> [clientId] | forget-session <instanceId> | spawn <project> [slot] | rescues | usage-backfill | wake <slot> | sleep <slot> | reset <slot> | status`,
       );
       process.exit(1);
   }

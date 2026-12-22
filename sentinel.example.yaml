@@ -46,6 +46,9 @@ hub:
   # When true and launching a new chat hits hub.maxSandboxes, automatically archive the oldest
   # unpinned sleeping chat instead of failing with "Hub sandbox limit reached" (default false).
   # autoArchiveOnLimit: true
+  # Before a chat VM stops, copy the Git work it has not pushed (commits, stashes, uncommitted and new
+  # files; never ignored ones) to <stateDir>/rescues/, so deleting it later loses none of it (default true).
+  # rescueUnsavedWork: false
   # VM health log (observational only: `[vm-health]` lines and `sentinel_status.health`, never parks or stops).
   # Each live chat is classed advancing, waiting, long-command, quiet-command, saturated, ghost, stale or unknown.
   # vmHealth:

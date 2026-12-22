@@ -325,6 +325,7 @@ interface SelfUpdateRun {
 }
 import { ensureT3Project } from "./t3rpc.ts";
 import { compareT3Versions, normalizeT3Version, sameT3Version } from "./t3-release.ts";
+import { AT_RISK_KEEP_MS, WorkRescue, type UnsavedWork } from "./work-rescue.ts";
 
 export interface HubWsData {
   /** Owning environment id in a multi-environment Sentinel process. */
@@ -1353,6 +1354,8 @@ export class HubServer {
   autoArchiveAfterMs = 0;
   /** When true, auto-archive oldest unpinned sleeping sandbox(es) when hitting `hub.maxSandboxes` (`hub.autoArchiveOnLimit`). */
   autoArchiveOnLimit = false;
+  /** Copies of the unpushed Git work of chat VMs, taken before each stop (`hub.rescueUnsavedWork`). */
+  readonly workRescue: WorkRescue;
   /** After a parked VM wakes, `all-archived` does not park it again for this long (its watchdog's stale grace). */
   unparkHoldMs = 120_000;
   /** Parks that found a chat with no cached history; the park is retried this many times before going ahead. */
@@ -1570,6 +1573,7 @@ export class HubServer {
     this.maxParkedSandboxes = config.hub?.maxParkedSandboxes ?? DEFAULT_MAX_PARKED_SANDBOXES;
     this.autoArchiveAfterMs = (config.hub?.autoArchiveAfterHours ?? 0) * HOUR_MS;
     this.autoArchiveOnLimit = config.hub?.autoArchiveOnLimit === true;
+    this.workRescue = new WorkRescue(config.stateDir, this.boat, { enabled: config.hub?.rescueUnsavedWork !== false });
     const previewCfg = config.hub?.preview;
     if (previewCfg?.mode === "desktop-proxy") {
       this.portGateway = new HubPortGateway({
@@ -1915,6 +1919,11 @@ export class HubServer {
     const tick = () => {
       void this.expireParkedSandboxes().catch((e) => console.error("[hub] parked sweep failed:", e));
       void this.autoArchiveSleepingSandboxes().catch((e) => console.error("[hub] idle auto-archive sweep failed:", e));
+      try {
+        this.workRescue.prune();
+      } catch (e) {
+        console.error("[rescue] sweep failed:", e);
+      }
     };
     this.parkedSweepTimer = setInterval(tick, Math.max(60, this.config.boat.reaperIntervalSecs) * 1000);
     (this.parkedSweepTimer as { unref?: () => void }).unref?.();
@@ -4718,6 +4727,10 @@ export class HubServer {
     for (const sb of this.archivableSleepingSandboxes()) {
       const stoppedAt = Date.parse(sb.sleepingSince ?? sb.lastActiveAt ?? sb.createdAt);
       if (!Number.isFinite(stoppedAt) || now - stoppedAt < this.autoArchiveAfterMs) continue;
+      if (sb.unsavedWork?.state === "at-risk") {
+        if (now - stoppedAt < Math.max(this.autoArchiveAfterMs, AT_RISK_KEEP_MS)) continue;
+        console.warn(`[hub] ${sb.sandboxId} (${sb.project}) still holds unpushed work that could not be copied; deleting it now`);
+      }
       const ageHrs = Math.round(((now - stoppedAt) / HOUR_MS) * 10) / 10;
       console.log(`[hub] auto-archiving idle sandbox ${sb.sandboxId} (${sb.project}) after ${ageHrs}h asleep`);
       await this.destroyHubSandbox(sb.sandboxId, "auto-archived-idle", { pull: false });
@@ -4729,13 +4742,16 @@ export class HubServer {
   /**
    * Checks Hub sandbox capacity; when `hub.autoArchiveOnLimit` is enabled and the Hub is full,
    * automatically archives the oldest unpinned sleeping sandbox(es) to make room instead of failing.
+   * VMs whose Git work is pushed or copied go first. One whose work could not be copied is never
+   * deleted to make room: the launch fails instead.
    */
   async ensureHubCapacityForLaunch(excludeSandboxId?: string): Promise<string | null> {
     const initialErr = this.capacityError();
     if (!initialErr || !this.autoArchiveOnLimit) return initialErr;
     const max = this.config.hub?.maxSandboxes ?? 10;
     while (this.capacityError() !== null) {
-      const oldest = this.archivableSleepingSandboxes(excludeSandboxId)[0];
+      const candidates = this.archivableSleepingSandboxes(excludeSandboxId).filter((sb) => sb.unsavedWork?.state !== "at-risk");
+      const oldest = candidates.find((sb) => sb.unsavedWork?.state === "clean" || sb.unsavedWork?.state === "saved") ?? candidates[0];
       if (!oldest) break;
       const active = this.activeSandboxCount();
       console.log(
@@ -4743,7 +4759,18 @@ export class HubServer {
       );
       await this.destroyHubSandbox(oldest.sandboxId, "auto-archived-for-capacity", { pull: false });
     }
-    return this.capacityError();
+    const err = this.capacityError();
+    if (!err) return null;
+    const atRisk = this.archivableSleepingSandboxes(excludeSandboxId).filter((sb) => sb.unsavedWork?.state === "at-risk").length;
+    return atRisk > 0 ? `${err} ${atRisk} sleeping chat(s) were kept: they hold unpushed work that could not be copied.` : err;
+  }
+
+  /** Copies the unpushed Git work of a running VM to the Hub. Never throws; null when there is nothing to check. */
+  private async captureUnsavedWork(sb: HubSandboxRecord): Promise<UnsavedWork | null> {
+    const project = this.config.projects[sb.project];
+    if (!project) return null;
+    const { workdir } = effectiveProjectConfig(project, this.state.getHub()?.projectOverrides?.[sb.project]);
+    return this.workRescue.capture(sb, workdir);
   }
 
   /** Boots the chat's VM, creates the thread there, then hands the client's streams over to it. */
@@ -8400,6 +8427,7 @@ export class HubServer {
         s.lastHeartbeatAt = now;
         s.sleepingSince = null;
         s.wakeFailure = null;
+        s.unsavedWork = null; // the chat may change it from here on
       })!;
       // A woken VM has fresh processes: no CPU window or class from before it slept
       this.vmHealth.forget(sandboxId);
@@ -8724,6 +8752,9 @@ export class HubServer {
     await this.lifecycle.providerSessions.captureBeforeSleep(sandboxId).catch((err) => {
       console.warn(`[sessions] pre-sleep credential capture failed for ${sandboxId}: ${redactForLog(err)}`);
     });
+    // Last chance to read its Git work: a sleeping VM may be deleted to free a slot without waking it.
+    // An upsize wakes the VM again at once, so it needs no copy.
+    const unsavedWork = discardMemory ? null : await this.captureUnsavedWork(sb);
 
     // The scan and transfers already have their own deadlines. Cutting the scan
     // off at a shorter sleep timeout used to destroy the last chance to save it.
@@ -8772,6 +8803,7 @@ export class HubServer {
       s.mcpToken = null; // immediately revoke LLM token while sleeping
       if (captured) delete s.usageCaptureFailed;
       else s.usageCaptureFailed = true;
+      s.unsavedWork = unsavedWork;
       s.sleepingSince = restoreSleepState ? restoreSleepState.sleepingSince : now;
       s.sleepReason = resolvedReason;
       s.parkedAt = restoreSleepState ? restoreSleepState.parkedAt : park ? now : null;
@@ -8802,6 +8834,7 @@ export class HubServer {
     if (pull && sb.phase === "running") {
       await this.lifecycle.providerSessions.pullBeforeDestroy(sandboxId).catch(() => {});
     }
+    if (sb.phase === "running" && reason === "chat-settled-or-archived") await this.captureUnsavedWork(sb);
     await usageHarvested;
     const { klavAgent } = this.forgetHubSandboxLocally(sb, reason);
 

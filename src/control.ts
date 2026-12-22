@@ -419,6 +419,11 @@ export class ControlPlane {
         });
       }
 
+      if (req.method === "GET" && path === "/api/rescues") {
+        const rescue = hub?.workRescue;
+        return Response.json({ rescues: rescue ? rescue.list().map((r) => ({ ...r, bundle: rescue.bundlePath(r.sandboxId) })) : [] });
+      }
+
       if (req.method === "GET" && path === "/api/self-update") {
         return Response.json(this.selfUpdater ? this.selfUpdater.getStatus() : { enabled: false });
       }
