@@ -54,6 +54,9 @@ const REMOTE_DIR = ".t3-sentinel/rescue";
 const RESULT_PREFIX = "T3_RESCUE ";
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
+/** InstaBox serves VM files at about 350 KB/s; a copy gets the time it needs at a slower rate than that. */
+const MIN_DOWNLOAD_BYTES_PER_SEC = 250_000;
+
 /** How long the idle sweep keeps a sleeping VM whose work could not be copied. */
 export const AT_RISK_KEEP_MS = 7 * DAY_MS;
 
@@ -199,7 +202,8 @@ export class WorkRescue {
       );
       return result("saved");
     } catch (err) {
-      console.warn(`[rescue] saving unpushed work of ${sb.sandboxId} (${sb.project}) failed: ${redactForLog(err)}`);
+      const size = found?.state === "saved" ? ` (${found.bytes} bytes)` : "";
+      console.warn(`[rescue] saving unpushed work of ${sb.sandboxId} (${sb.project})${size} failed: ${redactForLog(err)}`);
       return result(found?.state === "saved" ? "at-risk" : "unknown");
     } finally {
       if (found?.state === "saved") {
@@ -218,7 +222,8 @@ export class WorkRescue {
     const tmp = join(this.dir, `.download-${randomBytes(6).toString("hex")}.tmp`);
     try {
       closeSync(openSync(tmp, "wx", 0o600));
-      await this.provider.download!(sb.sandboxId, `~/${REMOTE_DIR}/${fileName}`, tmp, this.timeoutSecs);
+      const downloadSecs = Math.max(this.timeoutSecs, Math.ceil(found.bytes / MIN_DOWNLOAD_BYTES_PER_SEC));
+      await this.provider.download!(sb.sandboxId, `~/${REMOTE_DIR}/${fileName}`, tmp, downloadSecs);
       chmodSync(tmp, 0o600);
       const size = statSync(tmp).size;
       if (size !== found.bytes) throw new Error(`the copy has ${size} bytes, expected ${found.bytes}`);
