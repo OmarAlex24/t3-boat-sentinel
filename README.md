@@ -266,6 +266,26 @@ Secret and snapshot hygiene matters as much as the hook:
 - `boatEnvironment` and `.ci-cache-boot.env` are used only for chat VMs. Bakes never receive sandbox keys, so keys are never frozen into golden snapshots.
 - `~/.ci-cache.env` and per-worktree state under `~/.ci-cache/envs/` and `~/.ci-cache/state/` contain short-lived session tokens (never the sandbox key). Before saving a bake, Sentinel wipes `~/.ci-cache.env*`, `~/.ci-cache/hook.log`, `~/.ci-cache/state`, `~/.ci-cache/envs`, `~/.ci-cache/parity.status`, `~/.ci-cache/s-*.sock`, `t3code.service.d/ci-cache-env.conf`, `/dev/shm/.t3-sentinel-auth`, and any supervisor/bashrc ci-cache env entries, and refuses the snapshot if any session artifact or credential survives. The zero-secret client scripts under `~/.ci-cache/` (and `.sentinel-ref`) remain; stale sessions and tokens never do.
 
+### Project memory with kontext
+
+[OmarAlex24/kontext](https://github.com/OmarAlex24/kontext) keeps what was said and decided in a project. With `kontext:` set, chats of the listed repositories start with that memory, and what they say goes back to it. It works the same on every provider and with both `secretsMode` values:
+
+```yaml
+kontext:
+  server: https://kontext.example.workers.dev
+  tokensFile: /opt/t3-sentinel/secrets/kontext-tokens.env   # mode 0600
+  # version: v0.6.0                                         # pinned release tag
+```
+
+`tokensFile` has one line per repository, `owner/repo=<owner token>`. Make each token with `kontext token create --role owner --writer sentinel@<host>` on a machine that has the project. The file is read each time, so adding a repository needs no restart.
+
+- **`bake base`** installs the pinned binary (its installer checks the SHA-256). It never receives a token. An older snapshot downloads the binary at boot.
+- **Every boot** runs `kontext install --global`. A fresh VM also gets its own token: only for that project, with an agent's role, valid for 30 days. It travels as a file in a private folder that is deleted once read, never in a command. The owner token never leaves this host.
+- **Before a Hub chat's VM stops** (sleep, park or archive), Sentinel saves the new messages of its chats, with the VM's own Claude routing. It waits up to 60 seconds.
+- **After a VM is gone**, the reaper revokes its token. It compares the server's tokens with the live VMs, so a token left by a failed start is revoked too.
+
+A failure in any of these is one `[kontext]` log line; the chat starts or stops as usual. A VM keeps its token on its disk while it sleeps, so treat a snapshot you make of a chat VM by hand as holding that token.
+
 ---
 
 ## Multi-environment Hub (Boat + InstaBox + more)

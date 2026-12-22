@@ -33,6 +33,7 @@ import { keepNewestProviderVersions, mergeProviderCatalogMetadata, serverConfigT
 import { applySettingsOverlay, isFullServerSettings } from "./hub-settings.ts";
 import { parseRunawayKilledDetail } from "./hub-vm-health.ts";
 import { KLAV_FORWARD_PORT, buildKlavGitProxyCleanupScript, klavGitScope, releaseVmForwarder, type KlavClient } from "./klav.ts";
+import { KontextMemory } from "./kontext.ts";
 import {
   ProviderSessionStore,
   STAGED_SESSIONS_DIR,
@@ -240,6 +241,8 @@ export class LifecycleManager {
   private readonly isExternalSandboxOwner?: (sandbox: { id: string; name?: string }) => boolean;
   /** Provider sign-ins synced across chat VMs (`t3.persistProviderSessions`). */
   readonly providerSessions: ProviderSessionStore;
+  /** Project memory in chat VMs (`kontext`). */
+  readonly kontext: KontextMemory;
   /** Exact T3 versions for providers without snapshots (`t3.version: latest`). */
   private readonly t3Releases: T3ReleaseResolver;
 
@@ -262,6 +265,7 @@ export class LifecycleManager {
       credentialsDir: opts.credentialsDir,
       sharedState: opts.sharedState,
     });
+    this.kontext = new KontextMemory(config, this.boat);
     this.t3Releases = opts.t3Releases ?? new T3ReleaseResolver();
   }
 
@@ -1162,6 +1166,8 @@ export class LifecycleManager {
         await execOk(klavInstalls.join(" && "), 60);
       }
 
+      if (isBase) await abortable(this.kontext.bakeBinary(tempId), signal);
+
       // Bake content-hashed syncDirs into the snapshot-safe ~/.t3-sentinel cache, then materialize them
       // into the agent config locations Boat may strip out of the snapshot itself.
       let bakedSyncManifest: SyncedFilesManifest | undefined;
@@ -1521,6 +1527,8 @@ export class LifecycleManager {
       }
     }
 
+    void this.kontext.revokeGone((id) => liveIds.has(id) || activeIds.has(id), listedAt);
+
     // 3. Kill orphan sandboxes matching our prefix (never touch in-flight bakes, in-flight Hub spawns, or active slots)
     for (const sb of liveList) {
       if (!sb.name?.startsWith(this.config.boat.sandboxPrefix)) continue;
@@ -1772,6 +1780,8 @@ export class LifecycleManager {
       }
     }
     const uploadMs = Date.now() - uploadStartedAt;
+    // Alongside the rest of the boot, once ~/.claude/settings.json is in place. Bounded, and it never rejects.
+    const kontextReady = this.kontext.setUp(sandboxId, project);
 
     // Klav (started by the caller alongside the upload) must be in place before anything runs with its env.
     // With a Git profile it must additionally be in place before `git fetch`/`git clone` in repo sync.
@@ -1929,6 +1939,7 @@ export class LifecycleManager {
     if (injected.size > 0) {
       console.log(`[sessions] copied stored ${[...injected].join(", ")} session(s) into ${sandboxId}`);
     }
+    await kontextReady;
     return {
       ...parsed,
       injectedProviderSessions: [...injected],

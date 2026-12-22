@@ -102,7 +102,7 @@ projects:
       pinnedAt: null,
     });
   };
-  return { cfg, hub, state: handle.state, deleted, events, add };
+  return { cfg, hub, lifecycle: handle.lifecycle, state: handle.state, deleted, events, add };
 }
 
 describe("Hub keeps unpushed work when it frees a slot", () => {
@@ -152,6 +152,17 @@ describe("Hub keeps unpushed work when it frees a slot", () => {
     expect(state.getHubSandbox("chat")?.phase).toBe("sleeping");
     expect(state.getHubSandbox("chat")?.unsavedWork?.state).toBe("saved");
     expect(hub.workRescue.list()).toMatchObject([{ sandboxId: "chat", threadIds: ["t_chat"], commits: 2 }]);
+  });
+
+  test("a repo added from T3 is checked too, and its chat is saved in the project memory before the VM stops", async () => {
+    const { cfg, hub, lifecycle, state, events, add } = setup();
+    state.addDynamicProject("app", cfg.projects.app!);
+    delete cfg.projects.app;
+    lifecycle.kontext.save = async (sandboxId, project) => void events.push(`memory ${sandboxId} ${project?.repo}`);
+    add("chat", "running", 0);
+    await hub.sleepHubSandbox("chat");
+    expect(events.slice(0, 2).sort()).toEqual(["check", "memory chat https://github.com/example/app.git"]);
+    expect(events[2]).toBe("pause");
   });
 
   test("hub.rescueUnsavedWork: false turns the check off", async () => {

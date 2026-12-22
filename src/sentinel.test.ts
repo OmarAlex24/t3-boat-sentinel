@@ -1134,6 +1134,28 @@ describe("LifecycleManager hardening", () => {
     for (const script of boat.execScripts) expect(script).not.toContain(secretKey);
   });
 
+  test("kontext: only the base bake carries its binary, and every chat VM is set up before it counts as running", async () => {
+    const config = makeTestConfig();
+    config.kontext = { server: "https://kontext.example.com", tokensFile: join(config.stateDir, "none.env"), version: "v0.6.0" };
+    const state = new StateStore(config.stateDir, config);
+    const boat = new MockBoat();
+    const lifecycle = new LifecycleManager(config, state, boat);
+    const installs = () => boat.execScripts.filter((s) => s.includes("OmarAlex24/kontext/$WANT/install.sh")).length;
+    await lifecycle.bake("base");
+    expect(installs()).toBe(1);
+    await lifecycle.bake("my-app");
+    expect(installs()).toBe(1);
+
+    let ready = false;
+    lifecycle.kontext.setUp = async (_id, project) => {
+      expect(project).toBe(config.projects["my-app"]);
+      await Bun.sleep(20);
+      ready = true;
+    };
+    await lifecycle.spawn("my-app", { slot: "boat-1" });
+    expect(ready).toBe(true);
+  });
+
   test("a bake from a snapshot waits for Boat to finish restoring the VM's home before writing to it, and syncs before the stop", async () => {
     const config = makeTestConfig();
     const state = new StateStore(config.stateDir, config);

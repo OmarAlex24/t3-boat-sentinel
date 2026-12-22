@@ -4765,12 +4765,16 @@ export class HubServer {
     return atRisk > 0 ? `${err} ${atRisk} sleeping chat(s) were kept: they hold unpushed work that could not be copied.` : err;
   }
 
-  /** Copies the unpushed Git work of a running VM to the Hub. Never throws; null when there is nothing to check. */
+  /** Before a VM stops: copies its unpushed Git work to the Hub and saves what its chat said in the project memory. Never throws. */
   private async captureUnsavedWork(sb: HubSandboxRecord): Promise<UnsavedWork | null> {
-    const project = this.config.projects[sb.project];
+    const project = this.state.getAllProjects(this.config)[sb.project];
     if (!project) return null;
-    const { workdir } = effectiveProjectConfig(project, this.state.getHub()?.projectOverrides?.[sb.project]);
-    return this.workRescue.capture(sb, workdir);
+    const effective = effectiveProjectConfig(project, this.state.getHub()?.projectOverrides?.[sb.project]);
+    const [unsavedWork] = await Promise.all([
+      this.workRescue.capture(sb, effective.workdir),
+      this.lifecycle.kontext.save(sb.sandboxId, effective),
+    ]);
+    return unsavedWork;
   }
 
   /** Boots the chat's VM, creates the thread there, then hands the client's streams over to it. */

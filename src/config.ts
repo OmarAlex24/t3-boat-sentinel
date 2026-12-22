@@ -601,6 +601,42 @@ function parseProjectCiCacheConfig(rawValue: unknown, projectKey: string): boole
   };
 }
 
+/** Default pinned OmarAlex24/kontext release tag. */
+export const DEFAULT_KONTEXT_VERSION = "v0.6.0";
+
+/** Project memory (OmarAlex24/kontext) in the chat VMs of the repositories listed in `tokensFile`. */
+export interface KontextConfig {
+  /** The kontext sync server (`https://...`). */
+  server: string;
+  /** Local 0600 file with one `owner/repo=kxt1....` line per repository: owner tokens, never in sentinel.yaml. */
+  tokensFile: string;
+  /** Pinned release tag (default `DEFAULT_KONTEXT_VERSION`). */
+  version: string;
+}
+
+function parseKontextConfig(rawValue: unknown): KontextConfig | undefined {
+  if (rawValue === undefined || rawValue === null) return undefined;
+  if (typeof rawValue !== "object" || Array.isArray(rawValue)) {
+    throw new Error('Config "kontext" must be an object with server and tokensFile');
+  }
+  const { server, tokensFile, version = DEFAULT_KONTEXT_VERSION, ...unknown } = rawValue as Record<string, unknown>;
+  if (JSON.stringify(rawValue).includes("kxt1.")) {
+    throw new Error('Config "kontext" must not contain a kontext token; store them in kontext.tokensFile (0600)');
+  }
+  const extra = Object.keys(unknown)[0];
+  if (extra !== undefined) throw new Error(`Config "kontext.${extra}" is not a known kontext setting`);
+  if (typeof server !== "string" || !isValidCiCacheRuntimeUrl(server)) {
+    throw new Error('Config "kontext.server" must be an https:// URL without credentials');
+  }
+  if (typeof tokensFile !== "string" || tokensFile.trim().length === 0 || /[\x00-\x1f\x7f]/.test(tokensFile)) {
+    throw new Error('Config "kontext.tokensFile" must be a non-empty file path without control characters');
+  }
+  if (typeof version !== "string" || !/^v\d+\.\d+\.\d+$/.test(version)) {
+    throw new Error('Config "kontext.version" must be a release tag such as v0.6.0');
+  }
+  return { server: server.replace(/\/+$/, ""), tokensFile: resolve(expandLocalHome(tokensFile.trim())), version };
+}
+
 function ciCacheUpperIdent(input: string): string {
   return input.toUpperCase().replace(/[^A-Z0-9]/g, "_");
 }
@@ -1131,6 +1167,8 @@ export interface SentinelConfig {
   git?: GitIdentityConfig;
   /** Optional global OmarAlex24/ci-cache defaults (Worker URL, 0600 keys.env path, pinned installer ref). */
   ciCache?: CiCacheGlobalConfig;
+  /** Optional project memory in chat VMs (OmarAlex24/kontext). */
+  kontext?: KontextConfig;
   slots: SlotConfig[];
   projects: Record<string, ProjectConfig>;
 }
@@ -2471,6 +2509,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
   const wakePolicy = parsed.wakePolicy === "on-connect" ? "on-connect" : "manual";
   const git = parseGitIdentityConfig(parsed.git, "git");
   const ciCache = parseCiCacheGlobalConfig((parsed as Record<string, unknown>).ciCache, "ciCache");
+  const kontext = parseKontextConfig((parsed as Record<string, unknown>).kontext);
 
   const slots = Array.isArray(parsed.slots) ? parsed.slots : [];
   if (slots.length === 0 && !hub && !environments) {
@@ -2581,6 +2620,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     wakePolicy,
     ...(git ? { git } : {}),
     ...(ciCache ? { ciCache } : {}),
+    ...(kontext ? { kontext } : {}),
     slots,
     projects,
   };
