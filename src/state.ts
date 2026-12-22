@@ -8,6 +8,7 @@ import { normalizeSettingsOverlay, type HubSettingsOverlay } from "./hub-setting
 import { isKlavSandboxId } from "./klav.ts";
 import { buildDefaultBranchFetchScript, sanitizeGitCheckoutOutcome, type GitCheckoutOutcome } from "./repo-sync.ts";
 import type { SyncedFilesManifest } from "./sync-dirs.ts";
+import type { UnsavedWork } from "./work-rescue.ts";
 
 export type SlotPhase = "empty" | "provisioning" | "running" | "waking" | "sleeping" | "destroying";
 
@@ -90,6 +91,8 @@ export interface HubSandboxRecord {
   sleepingSince: string | null;
   /** Retry a failed final usage read before automatic idle deletion. */
   usageCaptureFailed?: boolean;
+  /** What the check for unpushed Git work found right before this sleep (see `work-rescue.ts`); null while awake. */
+  unsavedWork?: UnsavedWork | null;
   /** Human-readable reason this VM entered `sleeping` (idle, parked, scaling, external stop...); cleared by the next successful wake. */
   sleepReason?: string | null;
   /** Last failed wake of this sleeping VM; cleared by the next successful wake. Holds no secrets. */
@@ -139,6 +142,7 @@ export function hubSandboxStatus(sb: HubSandboxRecord) {
     parkedAt: parkedAt ?? null,
     createdAt,
     lastHeartbeatAt,
+    ...(sb.unsavedWork ? { unsavedWork: sb.unsavedWork.state } : {}),
     // Only once known: the persistent disk the Hub grew (or learned the size of)
     ...(typeof sb.diskGiB === "number"
       ? {

@@ -840,6 +840,11 @@ export interface HubConfig {
    * automatically archive the oldest unpinned sleeping sandbox(es) to free a slot instead of failing.
    */
   autoArchiveOnLimit?: boolean;
+  /**
+   * Before a chat VM stops, copy the Git work it has not pushed to `<stateDir>/rescues/` (default `true`),
+   * so deleting that VM later loses none of it. See `work-rescue.ts`.
+   */
+  rescueUnsavedWork?: boolean;
   /** Optional preview routing and server-browser stream tuning. */
   preview?: HubPreviewConfig;
   /** Thresholds of the VM health log (observational only); each one falls back to its default. */
@@ -1061,6 +1066,7 @@ export interface EnvironmentEntryConfig {
   maxParkedSandboxes?: number;
   autoArchiveAfterHours?: number;
   autoArchiveOnLimit?: boolean;
+  rescueUnsavedWork?: boolean;
   preview?: HubPreviewConfig;
   vmHealth?: VmHealthConfig;
   /** Optional per-environment overrides for `boat` (e.g. baseSnapshot, defaultSize, hostVisibility) or `t3`. */
@@ -1821,6 +1827,9 @@ function parseEnvironmentsConfig(
     if (raw.autoArchiveOnLimit !== undefined && typeof raw.autoArchiveOnLimit !== "boolean") {
       throw new Error(`Config "${path}.autoArchiveOnLimit" must be true or false`);
     }
+    if (raw.rescueUnsavedWork !== undefined && typeof raw.rescueUnsavedWork !== "boolean") {
+      throw new Error(`Config "${path}.rescueUnsavedWork" must be true or false`);
+    }
 
     const projectGitProfiles = raw.projectGitProfiles === undefined ? undefined : Object.fromEntries(
       Object.entries(configObject(raw.projectGitProfiles, `${path}.projectGitProfiles`)).map(([name, profile]) =>
@@ -1852,6 +1861,7 @@ function parseEnvironmentsConfig(
       ...(maxParkedSandboxes !== undefined ? { maxParkedSandboxes } : {}),
       ...(autoArchiveAfterHours !== undefined ? { autoArchiveAfterHours } : {}),
       ...(raw.autoArchiveOnLimit !== undefined ? { autoArchiveOnLimit: raw.autoArchiveOnLimit === true } : {}),
+      ...(typeof raw.rescueUnsavedWork === "boolean" ? { rescueUnsavedWork: raw.rescueUnsavedWork } : {}),
       ...(raw.preview !== undefined ? { preview: parseHubPreviewConfig(raw.preview, `${path}.preview`)! } : {}),
       ...(raw.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(raw.vmHealth) } : {}),
       ...(raw.boat !== undefined ? { boat: parseBoatOverride(raw.boat, `${path}.boat`, ctx.rootBoat)! } : {}),
@@ -2121,6 +2131,7 @@ export function resolveEnvironmentConfigs(config: SentinelConfig, opts: { initia
       maxParkedSandboxes: entry.maxParkedSandboxes ?? rootHub?.maxParkedSandboxes ?? DEFAULT_MAX_PARKED_SANDBOXES,
       ...(autoArchiveAfterHours > 0 ? { autoArchiveAfterHours } : {}),
       ...(entry.autoArchiveOnLimit ?? rootHub?.autoArchiveOnLimit ? { autoArchiveOnLimit: true } : {}),
+      ...((entry.rescueUnsavedWork ?? rootHub?.rescueUnsavedWork) === false ? { rescueUnsavedWork: false } : {}),
       ...(entry.preview ?? rootHub?.preview ? { preview: entry.preview ?? rootHub!.preview! } : {}),
       ...(Object.keys(vmHealth).length > 0 ? { vmHealth } : {}),
     };
@@ -2346,6 +2357,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       ),
       ...(autoArchiveAfterHours > 0 ? { autoArchiveAfterHours } : {}),
       ...(parsed.hub.autoArchiveOnLimit === true ? { autoArchiveOnLimit: true } : {}),
+      ...(parsed.hub.rescueUnsavedWork === false ? { rescueUnsavedWork: false } : {}),
       ...(preview ? { preview } : {}),
       ...(parsed.hub.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(parsed.hub.vmHealth) } : {}),
     } as HubConfig;
