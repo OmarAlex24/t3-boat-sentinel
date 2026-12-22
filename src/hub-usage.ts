@@ -11,13 +11,18 @@ import { join } from "node:path";
  */
 
 export const USAGE_CONTRACT_VERSION = 6;
-const SCAN_CACHE_VERSIONS = [19, 18, 17, 16, 15];
+const SCAN_CACHE_VERSIONS = [21, 20, 19, 18, 17, 16, 15];
+/** Since v20, T3 saves recently changed files in `<cache>.changes` until it rewrites the base. */
+const SCAN_CACHE_CHANGES_SINCE_VERSION = 20;
 export const USAGE_MODEL_RATES_FILE_NAME = "usage-model-rates.json";
 export const USAGE_OPENCODE_CACHE_FILE_NAME = "usage-opencode-cache-v1.json";
 export const USAGE_CURSOR_CACHE_FILE_NAME = "usage-cursor-account-cache-v2.json";
 export const USAGE_ANTIGRAVITY_CACHE_FILE_NAME = "usage-antigravity-cache-v1.json";
 export const USAGE_HOST_ID_PATH = "/home/user/.t3/usage-host-id";
-export const VM_USAGE_SCAN_CACHE_PATHS = SCAN_CACHE_VERSIONS.map(version => `/home/user/.t3/userdata/usage-scan-cache-v${version}.json`);
+export const VM_USAGE_SCAN_CACHE_PATHS = SCAN_CACHE_VERSIONS.map(version => {
+  const base = `/home/user/.t3/userdata/usage-scan-cache-v${version}.json`;
+  return { base, changes: version >= SCAN_CACHE_CHANGES_SINCE_VERSION ? `${base}.changes` : null };
+});
 export const VM_USAGE_MODEL_RATES_PATH = `/home/user/.t3/userdata/${USAGE_MODEL_RATES_FILE_NAME}`;
 export const VM_USAGE_OPENCODE_CACHE_PATH = `/home/user/.t3/userdata/${USAGE_OPENCODE_CACHE_FILE_NAME}`;
 export const VM_USAGE_CURSOR_CACHE_PATH = `/home/user/.t3/userdata/${USAGE_CURSOR_CACHE_FILE_NAME}`;
@@ -323,6 +328,21 @@ export function decodeUsageScanCache(document: unknown): UsageScanData | null {
     }
   }
   return { files, sources };
+}
+
+/**
+ * Applies T3's `.changes` file, which replaces whole files of the base it was written against.
+ * Each document has its own model and session tables. Changes for another base are out of date.
+ */
+export function decodeUsageScanCacheWithChanges(base: unknown, changes: unknown): UsageScanData | null {
+  const decoded = decodeUsageScanCache(base);
+  if (!decoded) return null;
+  const baseId = (base as { baseId?: unknown }).baseId;
+  const patch = decodeUsageScanCache(changes);
+  if (!patch || typeof baseId !== "string" || (changes as { baseId?: unknown }).baseId !== baseId) return decoded;
+  const replaced = new Set(patch.files.map(file => file.path));
+  const merged = mergeUsageScanData([decoded, patch])!;
+  return { ...merged, files: [...decoded.files.filter(file => !replaced.has(file.path)), ...patch.files] };
 }
 
 /** A fallback for pre-harvest VMs. Context size is not usage and input already includes cache. */

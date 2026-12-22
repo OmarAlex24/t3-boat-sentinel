@@ -13,6 +13,7 @@ import {
   decodeCursorUsageCache,
   decodeOpenCodeUsageCache,
   decodeUsageScanCache,
+  decodeUsageScanCacheWithChanges,
   usageFromProjections,
   dedupeSharedAccountUsageParts,
   namespaceUsagePartForSandbox,
@@ -159,7 +160,7 @@ describe("harvested T3 usage records", () => {
     expect(usageSummaryRevision(first, [])).toBe(usageSummaryRevision(second, []));
   });
 
-  test.each([15, 16, 17, 18, 19])("decodes T3 compact scan cache v%i", (version) => {
+  test.each([15, 16, 17, 18, 19, 20, 21])("decodes T3 compact scan cache v%i", (version) => {
     const ts = Date.parse("2026-01-02T11:00:00.000Z");
     const decoded = decodeUsageScanCache({
       version,
@@ -189,14 +190,44 @@ describe("harvested T3 usage records", () => {
     expect(decoded?.sources[0]).toMatchObject({ dir: "/home/user/.claude/projects/chat", volumeId: "volume-a" });
   });
 
-  test("reads optional v19 tail fields and rejects unknown future layouts", () => {
+  test("reads optional tail fields and rejects unknown future layouts", () => {
     const ts = Date.parse("2026-01-02T11:00:00Z");
     const cache = {
-      version: 19, models: ["claude-test"], sessions: ["test-session"],
+      version: 21, models: ["claude-test"], sessions: ["test-session"],
       files: { "/claude/chat": { p: "claude", r: [], t: [[ts, 0, 0, 100, 10, 30, 50, 0, "message", null, 0, null, null, 20, 3]] } },
     };
     expect(decodeUsageScanCache(cache)?.files[0].records[0]).toMatchObject({ cacheCreation1hTokens: 20, modelCalls: 3 });
-    expect(decodeUsageScanCache({ ...cache, version: 20 })).toBeNull();
+    expect(decodeUsageScanCache({ ...cache, version: 22 })).toBeNull();
+  });
+
+  test("applies T3's changes file over the base it belongs to", () => {
+    const at = (time: string) => Date.parse(`2026-01-02T${time}:00Z`);
+    const file = (p: string, ...rows: unknown[][]) => ({ p, r: rows, t: [], mr: 0 });
+    const row = (time: string, model: number, output: number) => [at(time), model, 0, 0, 0, 0, output, 0, null, null, 0, null];
+    const base = {
+      version: 21, baseId: "base-a", models: ["claude-test", "other"], sessions: ["one"],
+      files: { "/claude/a.jsonl": file("claude", row("10:00", 0, 1)), "/claude/b.jsonl": file("claude", row("10:10", 0, 2)) },
+      sources: { "claude\0/claude": { dir: "/claude", volumeId: "disk" } },
+    };
+    // The changes file has its own model table: index 0 is a different model here.
+    const changes = {
+      version: 21, baseId: "base-a", models: ["other"], sessions: ["two"],
+      files: { "/claude/b.jsonl": file("claude", row("10:10", 0, 2), row("10:20", 0, 3)), "/claude/c.jsonl": file("claude", row("10:30", 0, 4)) },
+      sources: { "claude\0/claude": { dir: "/claude", volumeId: "disk" } },
+    };
+    const read = (patch: unknown) => decodeUsageScanCacheWithChanges(base, patch)!.files
+      .flatMap(f => f.records.map(r => [f.path, r.model, r.sessionId, r.totals.outputTokens]));
+    const alone = [["/claude/a.jsonl", "claude-test", "one", 1], ["/claude/b.jsonl", "claude-test", "one", 2]];
+    expect(read(changes)).toEqual([
+      ["/claude/a.jsonl", "claude-test", "one", 1],
+      ["/claude/b.jsonl", "other", "two", 2],
+      ["/claude/b.jsonl", "other", "two", 3],
+      ["/claude/c.jsonl", "other", "two", 4],
+    ]);
+    expect(decodeUsageScanCacheWithChanges(base, changes)!.sources).toHaveLength(1);
+    expect(read({ ...changes, baseId: "base-b" })).toEqual(alone);
+    expect(read(null)).toEqual(alone);
+    expect(decodeUsageScanCacheWithChanges(null, changes)).toBeNull();
   });
 
   test("reaggregates timestamped records into the client's exact rolling 24h window", () => {
@@ -1033,6 +1064,7 @@ describe("destroy-time usage harvesting", () => {
     const scanInputs: unknown[] = [];
     const vm = startUsageVm(scanInputs);
     const usageRecord = record(Date.parse("2026-01-02T11:00:00.000Z"), { dedupeKey: "dedupe-a" });
+    const latestRecord = record(Date.parse("2026-01-02T12:00:00.000Z"), { dedupeKey: "dedupe-b" });
     const deleted: string[] = [];
     const scans: string[] = [];
 
@@ -1040,7 +1072,9 @@ describe("destroy-time usage harvesting", () => {
       async download(_id: string, remotePath: string, localPath: string): Promise<void> {
         if (remotePath.includes("usage-scan-cache")) {
           scans.push(remotePath);
-          writeFileSync(localPath, JSON.stringify({ ...compactScanCache([usageRecord]), version: 19 }));
+          // T3 writes the latest turns to the changes file, which carries the whole transcript again.
+          const records = remotePath.endsWith(".changes") ? [usageRecord, latestRecord] : [usageRecord];
+          writeFileSync(localPath, JSON.stringify({ ...compactScanCache(records), version: 21, baseId: "base-a" }));
         } else if (remotePath.includes("usage-model-rates")) {
           writeFileSync(localPath, JSON.stringify({ fetchedAtMs: Date.parse("2026-01-02T12:00:00.000Z"), document: ratesDocument() }));
         } else {
@@ -1072,12 +1106,14 @@ describe("destroy-time usage harvesting", () => {
       resolution: "day",
     });
     expect(deleted).toEqual(["sb-1"]);
-    expect(scans).toEqual(["/home/user/.t3/userdata/usage-scan-cache-v19.json"]);
+    const cache = "/home/user/.t3/userdata/usage-scan-cache-v21.json";
+    expect(scans).toEqual([`${cache}.changes`, cache]);
     const store = new UsageHarvestStore(dir);
     const saved = store.load("sb-1")!;
     expect(saved.hostId).toBe("vm-host-id");
-    expect(saved.scan?.files[0]?.records).toHaveLength(1);
-    expect(saved.scan?.files[0]?.records[0]?.dedupeKey).toBe("dedupe-a");
+    expect(saved.scan?.files.flatMap(f => f.records.map(r => r.dedupeKey))).toEqual(["dedupe-a", "dedupe-b"]);
+    // The VM is gone, yet its hours still reach T3's rolling 24-hour view.
+    expect(usagePartFromHarvest(saved, hourlyInput(), {}).buckets.map(b => [b.hourStart, b.records])).toHaveLength(2);
     expect(saved.rates).toBeNull();
     expect(store.loadRates()).toMatchObject({
       fetchedAtMs: Date.parse("2026-01-02T12:00:00.000Z"),
@@ -1090,7 +1126,33 @@ describe("destroy-time usage harvesting", () => {
       timeZone: "UTC",
       resolution: "day",
     }, {});
-    expect(aggregated?.buckets[0]?.costUsd).toBeCloseTo(0.0015, 10);
+    expect(aggregated?.buckets[0]?.costUsd).toBeCloseTo(0.003, 10);
+  });
+
+  test("warns when only another provider's empty cache could be read", async () => {
+    const dir = tempDir();
+    const vm = startUsageVm([], { summaryBuckets: [summaryBucket(1000)] });
+    class NewerT3 extends StubBoatClient {
+      async download(_id: string, remotePath: string, localPath: string): Promise<void> {
+        if (!remotePath.includes("opencode")) throw new Error("not found");
+        writeFileSync(localPath, JSON.stringify({ version: 1, strings: [], databases: { "/home/user/opencode.db": { r: [] } } }));
+      }
+    }
+    const cfg = makeHubConfig(dir);
+    const handle = createSentinelServer(cfg, new NewerT3() as never, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    seedRunningSandbox(handle, cfg, vm.url);
+    handle.hub!.usageHarvestPersistWaitMs = 1;
+    const warnings: string[] = [];
+    const warn = console.warn;
+    console.warn = (...args: unknown[]) => { warnings.push(args.join(" ")); };
+    try {
+      await handle.hub!.harvestHubSandboxUsage("sb-1");
+    } finally {
+      console.warn = warn;
+    }
+    expect(warnings.filter(w => w.includes("no decodable usage cache"))).toHaveLength(1);
+    expect(new UsageHarvestStore(dir).load("sb-1")!.summary?.buckets).toHaveLength(1);
   });
 });
 
