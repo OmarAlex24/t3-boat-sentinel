@@ -168,9 +168,10 @@ import {
   decodeAntigravityUsageCache,
   decodeCursorUsageCache,
   decodeOpenCodeUsageCache,
-  decodeUsageScanCache,
+  decodeUsageScanCacheWithChanges,
   dedupeSharedAccountUsageParts,
   mergeUsageScanData,
+  type UsageScanData,
   namespaceUsagePartForSandbox,
   usagePartFromHarvest,
   withSavedUsage,
@@ -10918,18 +10919,22 @@ export class HubServer {
         .catch(() => null);
       // T3 writes scan-cache updates on a short debounce after the scan completes.
       if (summary && this.boat.download) await Bun.sleep(this.usageHarvestPersistWaitMs);
-      const readCache = async (remotePath: string, decode: typeof decodeUsageScanCache) => {
+      const readJson = async (remotePath: string): Promise<unknown> => {
         const data = await download(remotePath);
         if (!data) return null;
         try {
-          return decode(JSON.parse(data));
+          return JSON.parse(data);
         } catch {
           return null;
         }
       };
+      const readCache = async (remotePath: string, decode: (document: unknown) => UsageScanData | null) =>
+        decode(await readJson(remotePath));
       const scanPromise = (async () => {
-        for (const path of VM_USAGE_SCAN_CACHE_PATHS) {
-          const decoded = await readCache(path, decodeUsageScanCache);
+        for (const { base, changes } of VM_USAGE_SCAN_CACHE_PATHS) {
+          // Changes first: a base rewritten between both reads already contains them.
+          const patch = changes === null ? null : await readJson(changes);
+          const decoded = decodeUsageScanCacheWithChanges(await readJson(base), patch);
           if (decoded) return decoded;
         }
         return null;
@@ -10947,7 +10952,8 @@ export class HubServer {
       ]);
       const scan = mergeUsageScanData(caches);
       if (!summary && !scan?.files.some(f => f.records.length)) return false;
-      if (!scan) {
+      // An empty cache from another provider must not hide that the main one could not be read.
+      if (summary?.buckets.length ? !scan?.files.some(f => f.records.length) : !scan) {
         console.warn(`[hub] usage harvest of ${sandboxId} has no decodable usage cache; keeping only its broad summary fallback`);
       }
       let rates: UsageHarvest["rates"] = null;
