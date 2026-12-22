@@ -9229,6 +9229,7 @@ export class HubServer {
         threadId,
         messageId,
         text:
+          "[t3-sentinel] " +
           lead +
           "The same sandbox disk, worktree, files, and chat history are intact. " +
           "Please run `git status`, inspect what was in progress, and continue exactly where you left off.",
