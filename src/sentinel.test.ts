@@ -5872,6 +5872,15 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
           (m.payload as { threadId?: string }).threadId === threadId,
       );
 
+    /** What is saved from the VM (Git copy, project memory), each with the VMs deleted or stopped by then. */
+    const recordSaves = (handle: Awaited<ReturnType<typeof chatOnParkingHub>>["handle"], boat: { deleted: string[]; stopped: string[] }) => {
+      const saves: string[] = [];
+      const note = (what: string) => saves.push(`${what} gone=${[...boat.deleted, ...boat.stopped].length}`);
+      handle.hub!.workRescue.capture = async () => (note("git"), null);
+      handle.lifecycle.kontext.save = async () => void note("memory");
+      return saves;
+    };
+
     test("an MCP archive of a delegated chat while its parent runs archives only that chat; the VM is not deleted", async () => {
       const { vm, boat, handle, cfg, sandboxId } = await chatOnParkingHub("archive-mcp-child", { applyArchive: true });
       vm.pushThreadRow("thread-p", { status: "running", activeRunId: "run-22", activityRunStatus: "running", settledAt: null });
@@ -5907,9 +5916,12 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       test(`an MCP archive of the VM's last open chat with nothing running ${archiveAction === "delete" ? "deletes" : "stops"} it, and says who asked`, async () => {
         const { vm, boat, handle, cfg, sandboxId } = await chatOnParkingHub(`archive-mcp-last-${archiveAction}`, { applyArchive: true, archiveAction });
         vm.pushThreadRow("thread-p", { status: "idle", activeRunId: null, settledAt: null });
+        const saves = recordSaves(handle, boat);
         const logged = captureLogs();
         const { result } = await mcpTool(handle, cfg, "zumith", "t3_thread_organize", { threadId: "thread-p", action: "archive" });
         expect(result.structuredContent).toMatchObject({ ok: true, sandboxDestroyed: archiveAction === "delete" });
+        // Its unpushed work and what its chat said are saved while the VM still runs
+        expect(saves.sort()).toEqual(["git gone=0", "memory gone=0"]);
         const verb = archiveAction === "delete" ? "destroying" : "stopping";
         expect(logged.some((l) => l.includes(`[hub] ${verb} ${sandboxId} (my-app): no open or running chat left — trigger: MCP t3_thread_organize archive of thread-p by "zumith"`))).toBe(true);
         if (archiveAction === "delete") {
@@ -5951,9 +5963,11 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       vm.pushThreadRow("thread-p", { status: "idle", activeRunId: null, settledAt: null });
       const childId = "thread:delegated-task:still-running";
       vm.threads.set(childId, { ...delegatedChildRow(vm, childId, "thread-p"), status: "running", activeRunId: "run-c", settledAt: null });
+      const saves = recordSaves(handle, boat);
       const { result } = await mcpTool(handle, cfg, "zumith", "t3_thread_organize", { threadId: "thread-p", action: "archive" });
       expect(result.structuredContent).toMatchObject({ ok: true, sandboxDestroyed: false });
       expect(boat.deleted).toEqual([]);
+      expect(saves).toEqual([]);
       // The VM reports the archive on its shell stream, its child finishes, and its watchdog reports all-archived
       (handle.hub as unknown as { handleVmShellItems(id: string, items: unknown[]): void }).handleVmShellItems(sandboxId, [
         { kind: "thread.removed", sequence: 20, location: "active", threadId: "thread-p" },
@@ -5961,6 +5975,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       vm.threads.delete(childId);
       await handle.hub!.handleWatchdogEvent({ slot: `hub:${sandboxId}`, sandboxId, event: "all-archived" });
       expect(boat.deleted).toEqual([sandboxId]);
+      expect(saves.sort()).toEqual(["git gone=0", "memory gone=0"]);
     });
 
     // ── Settling or archiving a chat over MCP while its VM sleeps never wakes it ─────────────────

@@ -183,7 +183,8 @@ export interface HubMcpBridge {
   /** Next monotonic Hub orchestration sequence for `OrchestrationV2DispatchCommandResult`. */
   nextSequence?: () => number;
   wakeSandbox: (sandboxId: string) => Promise<HubSandboxRecord>;
-  destroySandbox: (sandboxId: string, reason: string) => Promise<void>;
+  /** `saveWork`: first saves the unpushed Git work and the project memory of a VM that runs. */
+  destroySandbox: (sandboxId: string, reason: string, opts?: { saveWork?: boolean }) => Promise<void>;
   sleepSandbox: (sandboxId: string, reason?: string) => Promise<void>;
   /** In-flight in-place resize metadata, while `t3_thread_wait` must keep waiting instead of reporting `interrupted`. */
   getUpsizeProgress?: (sandboxId: string) => { fromSize: string; toSize: string; trigger: string; kind?: "size" | "disk" } | undefined;
@@ -4174,7 +4175,7 @@ export class HubMcpHandler {
         log.outcome = "VM stopped";
       } else {
         console.log(`[hub] destroying ${sb.sandboxId} (${sb.project}): no open or running chat left — trigger: ${trigger}`);
-        await this.bridge.destroySandbox(sb.sandboxId, `mcp-${action}`);
+        await this.bridge.destroySandbox(sb.sandboxId, `mcp-${action}`, { saveWork: true });
         sandboxDestroyed = true;
         log.outcome = "VM destroyed";
       }
