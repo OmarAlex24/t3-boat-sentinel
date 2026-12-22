@@ -1797,7 +1797,7 @@ export class HubServer {
           return sbId ? this.state.getHubSandbox(sbId) : undefined;
         },
         wakeSandbox: (sandboxId) => this.wakeHubSandbox(sandboxId),
-        destroySandbox: (sandboxId, reason) => this.destroyHubSandbox(sandboxId, reason),
+        destroySandbox: (sandboxId, reason, opts) => this.destroyHubSandbox(sandboxId, reason, opts),
         sleepSandbox: (sandboxId, reason) => this.sleepHubSandbox(sandboxId, reason ? { reason } : {}),
         parkSandbox: (sandboxId, request) => this.parkHubSandbox(sandboxId, request),
         recordSleepingThreadCommand: (threadId, command) =>
@@ -8824,19 +8824,22 @@ export class HubServer {
     for (const tid of sb.threadIds) this.mcp.notifyThreadChanged(tid);
   }
 
-  /** `pull: false` skips the teardown read of provider sign-ins (a VM that cannot be reached). */
-  async destroyHubSandbox(sandboxId: string, reason: string, opts: { pull?: boolean } = {}): Promise<void> {
+  /**
+   * `pull: false` skips the teardown read of provider sign-ins (a VM that cannot be reached).
+   * `saveWork`: a chat was closed on it, so a running VM's work is saved first (`captureUnsavedWork`).
+   */
+  async destroyHubSandbox(sandboxId: string, reason: string, opts: { pull?: boolean; saveWork?: boolean } = {}): Promise<void> {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb || this.destroyingSandboxes.has(sandboxId)) return;
     this.destroyingSandboxes.add(sandboxId);
     try {
-      await this.doDestroyHubSandbox(sb, reason, opts.pull !== false);
+      await this.doDestroyHubSandbox(sb, reason, opts.pull !== false, opts.saveWork === true);
     } finally {
       this.destroyingSandboxes.delete(sandboxId);
     }
   }
 
-  private async doDestroyHubSandbox(sb: HubSandboxRecord, reason: string, pull: boolean): Promise<void> {
+  private async doDestroyHubSandbox(sb: HubSandboxRecord, reason: string, pull: boolean, saveWork: boolean): Promise<void> {
     const sandboxId = sb.sandboxId;
     console.log(`[hub] destroying sandbox ${sandboxId} (project=${sb.project}, reason=${reason})`);
 
@@ -8846,7 +8849,7 @@ export class HubServer {
     if (pull && sb.phase === "running") {
       await this.lifecycle.providerSessions.pullBeforeDestroy(sandboxId).catch(() => {});
     }
-    if (sb.phase === "running" && reason === "chat-settled-or-archived") await this.captureUnsavedWork(sb);
+    if (saveWork && sb.phase === "running") await this.captureUnsavedWork(sb);
     await usageHarvested;
     const { klavAgent } = this.forgetHubSandboxLocally(sb, reason);
 
@@ -9685,7 +9688,7 @@ export class HubServer {
         } else if (this.config.boat.archiveAction === "stop") {
           await this.sleepHubSandbox(sb.sandboxId, { reason: "Paused after all chats were archived" });
         } else {
-          await this.destroyHubSandbox(sb.sandboxId, "chat-settled-or-archived");
+          await this.destroyHubSandbox(sb.sandboxId, "chat-settled-or-archived", { saveWork: true });
         }
         break;
 
