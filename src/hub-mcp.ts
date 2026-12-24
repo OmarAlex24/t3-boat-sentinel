@@ -3782,7 +3782,7 @@ export class HubMcpHandler {
       });
       await this.agentSends.settle(send, this.bridge.sendAnswerMs?.() ?? DEFAULT_SEND_ANSWER_MS);
       if (send.error) {
-        this.agentSends.markTold(send);
+        this.agentSends.drop(send);
         throw new HubMcpToolError(send.error.code, send.error.message);
       }
       return { accepted: true, ...agentSendAnswer(send), link };

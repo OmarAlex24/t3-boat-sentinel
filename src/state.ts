@@ -299,6 +299,8 @@ export interface HubAgentSend {
   error?: { code: string; message: string };
   /** Its sender knows that it failed or was cancelled. */
   told?: boolean;
+  /** A newer message of its sender reached the chat. */
+  superseded?: boolean;
 }
 
 /** Peer-link provenance for a thread launched through a linked environment. Persisted across Hub restarts. */

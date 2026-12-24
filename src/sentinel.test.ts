@@ -5994,8 +5994,9 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
         const result = await refused.call("t3_thread_send", { message: "text 1" });
         expect(result.isError).toBe(true);
         expect(JSON.stringify(result.structuredContent)).toContain("capacity unavailable");
-        // Its sender knows: a wait is about the chat again
+        // Its sender knows: a wait is about the chat again, and nothing of it stays
         expect(await refused.wait()).not.toMatchObject({ status: "failed" });
+        expect(refused.sends()).toEqual([]);
       });
 
       test("fails with the reason when the VM cannot wake, once for a wait that names no run", async () => {
@@ -6166,6 +6167,10 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
           expect(page.items.map((i) => i.text)).toEqual([`text ${n}`, expect.stringContaining("capacity unavailable")]);
           at = page.nextPosition!;
         }
+        // Nothing told its sender about it yet: closing the chat does, once
+        const settled = await call("t3_thread_organize", { action: "settle" });
+        expect(JSON.stringify(settled.structuredContent)).toContain("capacity unavailable");
+        expect((await call("t3_thread_organize", { action: "settle" })).isError).toBeUndefined();
       });
 
       test("a steer right after a message goes into the run that message starts", async () => {

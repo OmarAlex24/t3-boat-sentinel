@@ -84,7 +84,7 @@ export class AgentSends {
 
   /** A sender's last message to a chat, if it is pending or it does not know yet that it was not delivered. */
   open(threadId: string, sender: string): HubAgentSend | undefined {
-    const last = this.of(threadId, sender).findLast((s) => !s.told);
+    const last = this.of(threadId, sender).findLast((s) => !s.told && !s.superseded);
     return last?.status === "sent" ? undefined : last;
   }
 
@@ -113,7 +113,16 @@ export class AgentSends {
 
   /** The sender's newer message reached the chat: a wait that names no run is about that one. */
   supersede(threadId: string, sender: string): void {
-    for (const send of this.of(threadId, sender)) if (send.status !== "pending") this.markTold(send);
+    const older = this.of(threadId, sender).filter((s) => s.status !== "pending" && !s.superseded);
+    if (older.length === 0) return;
+    for (const send of older) send.superseded = true;
+    this.trySave();
+  }
+
+  /** Its sender got the error as the answer of the send itself: nothing is left to follow. */
+  drop(send: HubAgentSend): void {
+    this.sends.delete(send.runId);
+    this.trySave();
   }
 
   /** The chats are gone: so is how their messages ended. */
