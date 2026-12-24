@@ -278,6 +278,8 @@ export interface HubAgentSend {
   runId: string;
   threadId: string;
   clientId: string;
+  /** The chat or agent that sent it: those of a linked T3 all share its `clientId`. */
+  sender: string;
   /** Names its message and command ids: sent again, the VM takes it once. */
   clientRequestId: string;
   /** What to send, gone once it ended. */
@@ -289,6 +291,8 @@ export interface HubAgentSend {
     linkedSender?: { environmentId: string; threadId: string; title: string };
   };
   status: "pending" | "sent" | "failed" | "cancelled";
+  /** It was handed to the VM, which may have it even if the Hub never heard: too late to cancel. */
+  given?: boolean;
   requestedAt: string;
   endedAt?: string;
   sent?: { messageId: string; runId: string; status: string; delivery: "started" | "queued" | "steered" | "restarted" };

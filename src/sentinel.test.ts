@@ -5886,6 +5886,35 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
           await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === n);
         };
         const sends = (on = hub.handle) => Object.values(on.state.getHub()?.agentSends ?? {});
+        /** The tools of a chat on a linked T3 machine: all its chats share the link's credential. */
+        const linkedChat = (chat: string) => async (name: string, args: Record<string, unknown> = {}) => {
+          hub.handle.state.updateHub((h) => {
+            for (const c of h.clients) if (c.label === "Coordinator") c.peerLink = true;
+          });
+          const res = await fetch(`http://127.0.0.1:${hub.handle.server.port}/mcp`, {
+            method: "POST",
+            headers: {
+              host: "boat.boat.example.com",
+              authorization: `Bearer ${token}`,
+              "content-type": "application/json",
+              "t3-sender-thread": `env-mac/${chat}/${chat}`,
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { threadId: "thread-p", timeoutMs: 1_000, ...args } } }),
+          });
+          return ((await res.json()) as { result: { structuredContent: Record<string, unknown> } }).result.structuredContent;
+        };
+        /** The next write of the Hub's state file that `when` holds for fails, as on a full disk. */
+        const failSaveOnce = (when: () => boolean) => {
+          const save = hub.handle.state.save.bind(hub.handle.state);
+          let failed = false;
+          hub.handle.state.save = () => {
+            if (!failed && when()) {
+              failed = true;
+              throw new Error("ENOSPC: no space left on device");
+            }
+            save();
+          };
+        };
         return {
           ...hub,
           run,
@@ -5897,6 +5926,8 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
           interrupt,
           appSends,
           sends,
+          linkedChat,
+          failSaveOnce,
           ended: () => until(() => sends().every((s) => s.status !== "pending")),
           taken: () => vm.acceptedMessages.map((m) => m.text),
           commands: (type: string) =>
@@ -6077,6 +6108,120 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
         expect(taken()).toEqual(["from the user"]);
       });
 
+      test("a stop while the VM takes the first message lets none behind it through", async () => {
+        const { vm, release, send, interrupt, taken, ended } = await asleep("agent-send-stop-all", { status: "running" });
+        const answer = slowToAnswer(vm);
+        for (const n of ["1", "2", "3"]) await send(n);
+        release();
+        await until(() => vmMessages(vm).length === 1);
+        const stopped = interrupt({ stop: true });
+        await Bun.sleep(50);
+        answer();
+        expect(await stopped).toMatchObject({ status: "interrupt_requested" });
+        await ended();
+        expect(taken()).toEqual(["text 1"]);
+      });
+
+      test("a wait on one ends when it is cancelled, and one that names no run goes back to the message still on its way", async () => {
+        const { send, interrupt, call } = await asleep("agent-send-wait-cancelled");
+        const first = await send("1");
+        const second = await send("2");
+        const start = Date.now();
+        const waiting = call("t3_thread_wait", { runId: second.runId, timeoutMs: 20_000 });
+        await interrupt({ runId: second.runId });
+        expect((await waiting).structuredContent).toMatchObject({ status: "cancelled", runId: second.runId });
+        expect(Date.now() - start).toBeLessThan(10_000);
+        expect((await call("t3_thread_wait", { timeoutMs: 50 })).structuredContent).toMatchObject({ status: "queued", runId: first.runId });
+      });
+
+      test("chats of one linked machine do not stop each other's messages or take each other's failures", async () => {
+        const { cannotWake, release, linkedChat, taken, ended } = await asleep("agent-send-linked");
+        const [a, b] = [linkedChat("chat-a"), linkedChat("chat-b")];
+        const { runId } = await a("t3_thread_send", { message: "from chat A" });
+        for (const args of [{}, { stop: true }]) expect(await b("t3_thread_interrupt", args)).toMatchObject({ status: "no_active_run" });
+        cannotWake();
+        release();
+        await ended();
+        expect(await b("t3_thread_wait")).not.toMatchObject({ status: "failed" });
+        // Not even when B waits on A's message by its id
+        expect(await b("t3_thread_wait", { runId })).toMatchObject({ status: "failed" });
+        expect(await a("t3_thread_wait")).toMatchObject({ status: "failed", runId });
+        expect(taken()).toEqual([]);
+      });
+
+      test("an old failure does not hide a newer message, nor shift what a reader follows by position", async () => {
+        const { handle, sandboxId, cannotWake, canWakeAgain, release, call, send, wait, ended } = await asleep("agent-send-old-failure");
+        await send("1");
+        cannotWake();
+        release();
+        await ended();
+        canWakeAgain();
+        await handle.hub!.wakeHubSandbox(sandboxId);
+        type Page = { items: Array<{ type: string; text: string }>; nextPosition: number | null };
+        let at = -1;
+        for (const n of ["2", "3"]) {
+          const { runId } = await send(n);
+          expect(await wait()).toMatchObject({ status: "completed", runId });
+          const page = (await call("t3_thread_read", { view: "activity", afterPosition: at })).structuredContent as unknown as Page;
+          expect(page.items.map((i) => i.text)).toEqual([`text ${n}`, expect.stringContaining("capacity unavailable")]);
+          at = page.nextPosition!;
+        }
+      });
+
+      test("a steer right after a message goes into the run that message starts", async () => {
+        const { release, call, send, taken } = await asleep("agent-send-then-steer", { status: "running" });
+        await send("1");
+        const steer = call("t3_thread_send", { message: "text 2", mode: "steer" });
+        await Bun.sleep(50);
+        release();
+        expect((await steer).structuredContent).toMatchObject({ accepted: true, delivery: "steered" });
+        expect(taken()).toEqual(["text 1", "text 2"]);
+      });
+
+      test("a full disk: a message that could not be kept is not accepted and its retry goes, and one that failed holds up no other", async () => {
+        const first = await asleep("agent-send-disk-accept");
+        first.failSaveOnce(() => first.sends().length > 0);
+        expect((await first.call("t3_thread_send", { message: "text 1", clientRequestId: "1" })).isError).toBe(true);
+        const { runId } = await first.send("1");
+        first.release();
+        expect(await first.wait(runId)).toMatchObject({ status: "completed" });
+        expect(first.taken()).toEqual(["text 1"]);
+
+        const second = await asleep("agent-send-disk-end");
+        second.vm.onMessage.does = (m) => (m.text === "text 1" ? "refuse" : "take");
+        const refused = await second.send("1");
+        const next = await second.send("2");
+        second.failSaveOnce(() => second.sends().some((s) => s.status === "failed"));
+        second.release();
+        expect(await second.wait(next.runId)).toMatchObject({ status: "completed" });
+        expect(await second.wait(refused.runId)).toMatchObject({ status: "failed" });
+      });
+
+      test("one the VM took another way just before the Hub stopped is not reported as failed", async () => {
+        const { vm, boat, release, send, wait, restart } = await asleep("agent-send-crash-queued", { status: "running", steersInto: "run-user" });
+        // The VM refuses to steer it, and again when asked again; it took it as a queued message, and the Hub never heard
+        let queued!: () => void;
+        const isQueued = new Promise<void>((r) => (queued = r));
+        vm.onMessage.does = (m) => {
+          if (!String(m.commandId).endsWith("_q")) return "refuse";
+          vm.acceptedMessages.push(m);
+          queued();
+          return new Promise<void>(() => {});
+        };
+        const { runId } = await send("1");
+        release();
+        await isQueued;
+        vm.readAnswers.set("orchestration.getThreadProjection", {
+          thread: { id: "thread-p", title: "Chat" },
+          runs: [{ id: "run-user", ordinal: 1, status: "completed" }, { id: "run-q", ordinal: 2, status: "completed", userMessageId: vm.acceptedMessages[0].messageId }],
+          messages: [],
+          turnItems: [],
+          visibleTurnItems: [],
+        });
+        boat.resumeGate = null;
+        expect(await wait(runId, restart())).toMatchObject({ status: "completed", runId: "run-q" });
+      });
+
       test("steered into the user's turn, an interrupt of it does not stop the user's whole chat", async () => {
         const { release, send, interrupt, ended, commands } = await asleep("agent-send-steered", { steersInto: "run-user" });
         const { runId } = await send("1");
@@ -6118,6 +6263,8 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
         const settled = after.call("t3_thread_organize", { action: "settle" });
         await Bun.sleep(50);
         expect(after.commands("thread.settle")).toEqual([]);
+        // Reading its model does not wait
+        expect((await after.call("t3_thread_configure")).isError).toBeUndefined();
         after.release();
         expect((await settled).isError).toBeUndefined();
         expect(after.taken()).toEqual(["text 1"]);
@@ -6126,8 +6273,12 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
         const { runId } = await failed.send("1");
         failed.cannotWake();
         failed.release();
-        await failed.wait(runId);
+        // Refused once, with the reason: its sender did not know that the message was lost
+        const refused = await failed.call("t3_thread_organize", { action: "settle" });
+        expect(refused.isError).toBe(true);
+        expect(JSON.stringify(refused.structuredContent)).toContain("capacity unavailable");
         expect((await failed.call("t3_thread_organize", { action: "settle" })).structuredContent).toMatchObject({ ok: true, sandboxParked: true });
+        expect(await failed.wait(runId)).toMatchObject({ status: "failed" });
       });
 
       test("a steer is not sent in the background: there is no turn to steer, and the agent is told so", async () => {
