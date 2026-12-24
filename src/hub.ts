@@ -56,6 +56,7 @@ import {
 } from "./config.ts";
 import {
   DEFAULT_DISPATCH_TIMEOUT_MS,
+  DEFAULT_SEND_ANSWER_MS,
   HubMcpHandler,
   formatRpcFailure,
   type HubAsleepRecordResult,
@@ -1369,6 +1370,8 @@ export class HubServer {
   private readonly queuedDeliveries = new Map<string, Promise<void>>();
   /** How long MCP `t3_thread_send` waits for a VM's `orchestration.dispatchCommand` before checking/retrying. */
   mcpDispatchTimeoutMs = DEFAULT_DISPATCH_TIMEOUT_MS;
+  /** How long an MCP send to a chat whose VM sleeps takes before it goes on in the background. */
+  mcpSendAnswerMs = DEFAULT_SEND_ANSWER_MS;
   private readonly parkCacheMisses = new Map<string, number>();
   /** When each parked VM last woke, by sandbox id (see `unparkHoldMs`). */
   private readonly unparkedAt = new Map<string, number>();
@@ -1842,6 +1845,8 @@ export class HubServer {
           });
         },
         dispatchTimeoutMs: () => this.mcpDispatchTimeoutMs,
+        sendAnswerMs: () => this.mcpSendAnswerMs,
+        stopping: () => this.stopped,
         providerName: () => this.boat.name,
         anyRunningSandbox: () => this.anyRunningSandbox(),
         getCachedProjection: (threadId) => this.readProjectionCache(threadId) ?? undefined,
@@ -1897,6 +1902,7 @@ export class HubServer {
       this.restoreStagedAttachments();
       this.restorePendingLaunches();
       this.restoreHeldTurns();
+      this.mcp.resumeAgentSends();
       this.restoreQueuedCommands();
       this.lifecycle.onParkedHubSandboxGone = (sandboxId) => this.expireParkedSandbox(sandboxId, "gone-remotely");
       this.lifecycle.onHubSandboxGone = (sandboxId) => this.forgetVanishedSandbox(sandboxId);

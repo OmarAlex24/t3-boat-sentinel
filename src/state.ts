@@ -269,6 +269,40 @@ export interface HubHeldTurnsRecord {
   createdAt: string;
 }
 
+/**
+ * An agent's message to a chat whose VM slept, sent in the background (see `AgentSends`). Kept until it
+ * ends, so a Hub restart goes on with it, and a day more, so its sender can learn how it ended.
+ */
+export interface HubAgentSend {
+  /** What the sender follows it by until the VM gives it a run (`sent.runId`). */
+  runId: string;
+  threadId: string;
+  clientId: string;
+  /** The chat or agent that sent it: those of a linked T3 all share its `clientId`. */
+  sender: string;
+  /** Names its message and command ids: sent again, the VM takes it once. */
+  clientRequestId: string;
+  /** What to send, gone once it ended. */
+  message?: {
+    text: string;
+    mode: string;
+    freshContext?: boolean;
+    outputSchema?: Record<string, unknown>;
+    linkedSender?: { environmentId: string; threadId: string; title: string };
+  };
+  status: "pending" | "sent" | "failed" | "cancelled";
+  /** It was handed to the VM, which may have it even if the Hub never heard: too late to cancel. */
+  given?: boolean;
+  requestedAt: string;
+  endedAt?: string;
+  sent?: { messageId: string; runId: string; status: string; delivery: "started" | "queued" | "steered" | "restarted" };
+  error?: { code: string; message: string };
+  /** Its sender knows that it failed or was cancelled. */
+  told?: boolean;
+  /** A newer message of its sender reached the chat. */
+  superseded?: boolean;
+}
+
 /** Peer-link provenance for a thread launched through a linked environment. Persisted across Hub restarts. */
 export interface HubThreadLinkOriginRecord {
   sessionId: string;
@@ -397,6 +431,8 @@ export interface HubStateRecord {
   expiredThreads?: Record<string, HubExpiredThreadRecord>;
   /** Messages held for chats whose VM is waking, by thread id (see `HubHeldTurnsRecord`). */
   heldTurns?: Record<string, HubHeldTurnsRecord>;
+  /** Agents' messages sent in the background, by the run id they are followed by. */
+  agentSends?: Record<string, HubAgentSend>;
   /** Terminals opened for draft/unbound chats, keyed by `hubDraftTerminalKey(threadId, terminalId)`. */
   draftTerminals?: Record<string, HubDraftTerminalRecord>;
   /** Peer links held by chat VMs (see `HubPeerOwnerRecord`); dropped with their VM. */
@@ -614,6 +650,7 @@ export class StateStore {
           ? { expiredThreads: prevHub.expiredThreads }
           : {}),
         ...(prevHub?.heldTurns && Object.keys(prevHub.heldTurns).length > 0 ? { heldTurns: prevHub.heldTurns } : {}),
+        ...(prevHub?.agentSends && Object.keys(prevHub.agentSends).length > 0 ? { agentSends: prevHub.agentSends } : {}),
         ...(Object.keys(draftTerminals).length > 0 ? { draftTerminals } : {}),
         ...(Array.isArray(prevHub?.peerOwners) && prevHub.peerOwners.length > 0
           ? { peerOwners: prevHub.peerOwners.filter((o) => sandboxes[o.source]) }

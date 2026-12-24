@@ -16,10 +16,12 @@ import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, effectiveSecret
 import { requestOrigin } from "./hub-mcp-oauth.ts";
 import { isChildThreadRow, parkBlocker, vmCloseBlocker, type ParkBlocker } from "./hub-park-guard.ts";
 import { withStoppedRunProjection } from "./hub-placeholder.ts";
+import { AgentSends } from "./hub-agent-sends.ts";
 import { compareSearchMatches, dedupeSearchMatches, normalizeSearchQuery, type SavedThreadSearch } from "./hub-search.ts";
 import { repositoryIdentityFor } from "./repository-identity.ts";
 import { clientIpFromRequest, rateLimitedResponse, type AuthRateLimiter } from "./security.ts";
 import {
+  type HubAgentSend,
   buildAutoProjectConfig,
   countsTowardHubLimit,
   hubSandboxStatus,
@@ -40,6 +42,10 @@ const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 const MAX_WAIT_TIMEOUT_MS = 45_000;
 export const DEFAULT_DISPATCH_TIMEOUT_MS = 45_000;
 const DISPATCH_CHECK_TIMEOUT_MS = 10_000;
+/** Enough for a refused wake to answer with its error, as it always did. */
+export const DEFAULT_SEND_ANSWER_MS = 1_000;
+/** How long a call that needs an agent's earlier message delivered waits for it. */
+const SEND_SETTLE_MS = 40_000;
 const DEFAULT_PROVIDER_INSTANCE_ID = "claudeAgent";
 const DEFAULT_MODEL_SLUG = "claude-sonnet-4-6";
 
@@ -245,6 +251,10 @@ export interface HubMcpBridge {
   startProjectBake: (projectKey: string) => void;
   /** Timeout for `orchestration.dispatchCommand` when sending a message (defaults to `DEFAULT_DISPATCH_TIMEOUT_MS`). */
   dispatchTimeoutMs?: () => number;
+  /** How long a send to a chat whose VM sleeps may take before it is answered and goes on in the background. */
+  sendAnswerMs?: () => number;
+  /** True once the Hub stops. */
+  stopping?: () => boolean;
   providerName: () => string;
   anyRunningSandbox: () => HubSandboxRecord | undefined;
 }
@@ -458,7 +468,7 @@ const MCP_TOOLS = [
   },
   {
     name: "t3_thread_send",
-    description: "Send a message to an active or booting thread (queues automatically if its VM is still starting).",
+    description: "Send a message to an active, booting or sleeping thread. If its VM is still starting or waking, it is answered `queued` and sent in the background: t3_thread_wait with the returned runId says how it ended, and t3_thread_read with view \"activity\" why it failed.",
     inputSchema: {
       type: "object",
       properties: {
@@ -751,13 +761,48 @@ export class HubMcpHandler {
   private readonly interruptByRequestId = new Map<string, { threadId: string; runId: string | null; status: string }>();
   private readonly destroyedThreads = new Map<string, { destroyedAt: number; reason: string }>();
   private readonly threadWaiters = new Map<string, Set<() => void>>();
+  private readonly agentSends: AgentSends;
 
   constructor(
     private readonly config: SentinelConfig,
     private readonly state: StateStore,
     private readonly bridge: HubMcpBridge,
     private readonly rateLimiter?: AuthRateLimiter,
-  ) {}
+  ) {
+    this.agentSends = new AgentSends({
+      load: () => this.state.getHub()?.agentSends ?? {},
+      save: (sends) =>
+        this.state.updateHub((h) => {
+          if (Object.keys(sends).length > 0) h.agentSends = sends;
+          else delete h.agentSends;
+        }),
+      deliver: async ({ threadId, clientRequestId, message, given }, dispatching) => {
+        const { sandboxId } = await this.awakeSandbox(threadId);
+        // `given` is from before this delivery: a Hub that stopped had handed it over
+        if (!message || !dispatching()) return null;
+        const { text, mode, freshContext, outputSchema, linkedSender } = message;
+        try {
+          return await this.dispatchMessageToVm(sandboxId, threadId, text, mode, clientRequestId, freshContext, outputSchema, linkedSender);
+        } catch (err) {
+          // The VM may have refused one way to deliver it and taken another just before the Hub stopped
+          const taken = given ? await this.takenMessage(sandboxId, threadId, sentMessageId(threadId, clientRequestId)) : null;
+          if (taken) return taken;
+          throw err;
+        }
+      },
+      stopping: () => this.bridge.stopping?.() === true,
+      onEnded: (send) => {
+        const how = send.error ? `failed: ${send.error.message}` : send.status;
+        console.log(`[hub-mcp] message sent in the background to ${send.threadId} (${send.runId}): ${how}`);
+        this.notifyThreadChanged(send.threadId);
+      },
+    });
+  }
+
+  /** After a Hub start: goes on with the agents' messages its stop cut off. */
+  resumeAgentSends(): void {
+    this.agentSends.resume();
+  }
 
   /** Wake any in-flight `t3_thread_wait` calls watching `threadId`. */
   notifyThreadChanged(threadId: string): void {
@@ -779,6 +824,7 @@ export class HubMcpHandler {
       }
       this.notifyThreadChanged(tid);
     }
+    this.agentSends.forget(threadIds);
     this.pruneExpiredState();
   }
 
@@ -1219,16 +1265,17 @@ export class HubMcpHandler {
       case "t3_thread_list":
         return this.toolThreadList(args);
       case "t3_thread_read":
-        return this.toolThreadRead(args);
+        return this.withFailedSends(args, await this.toolThreadRead(args));
       case "t3_thread_launch":
         return this.toolThreadLaunch(args, caller);
       case "t3_thread_send":
         return this.toolThreadSend(args, caller);
       case "t3_thread_wait":
-        return this.toolThreadWait(args);
+        return this.toolThreadWait(args, caller);
       case "t3_thread_interrupt":
         return this.toolThreadInterrupt(args, caller);
       case "t3_thread_organize":
+        await this.ownSendsSettled(args, caller, args.action === "settle" || args.action === "archive");
         return this.toolThreadOrganize(args, caller);
       case "t3_environment_read":
         return this.toolEnvironmentRead();
@@ -1245,6 +1292,7 @@ export class HubMcpHandler {
       case "t3_thread_update":
         return this.toolThreadUpdate(args, caller);
       case "t3_thread_configure":
+        if (args.modelSelection !== undefined) await this.ownSendsSettled(args, caller);
         return this.toolThreadConfigure(args, caller);
       case "t3_worktree_status":
         return this.toolWorktreeStatus(args);
@@ -3455,9 +3503,7 @@ export class HubMcpHandler {
     outputSchema?: Record<string, unknown>,
     linkedSender?: HubDelegatedFrom,
   ): Promise<{ messageId: string; runId: string; status: string; delivery: "started" | "queued" | "steered" | "restarted" }> {
-    const messageId = clientRequestId
-      ? `msg_${createHash("sha256").update(`${threadId}:${clientRequestId}`).digest("hex").slice(0, 32)}`
-      : `msg_${randomUUID().replace(/-/g, "")}`;
+    const messageId = clientRequestId ? sentMessageId(threadId, clientRequestId) : `msg_${randomUUID().replace(/-/g, "")}`;
     const deliveryIntent = mode === "steer" || mode === "restart" ? mode : "auto";
     const dispatchTimeoutMs = this.bridge.dispatchTimeoutMs?.() ?? DEFAULT_DISPATCH_TIMEOUT_MS;
     const checkTimeoutMs = Math.min(DISPATCH_CHECK_TIMEOUT_MS, Math.max(1_000, dispatchTimeoutMs));
@@ -3661,6 +3707,11 @@ export class HubMcpHandler {
     this.assertSameLink(caller, threadId);
     this.assertTargetWithinLimits(caller, threadId);
 
+    const earlier = clientRequestId ? this.agentSends.byRequest(threadId, caller.clientId, clientRequestId) : undefined;
+    // One that failed is sent again
+    if (earlier && earlier.status !== "failed") {
+      return { accepted: true, deduplicated: true, ...agentSendAnswer(earlier), link: this.threadLink(threadId) };
+    }
     if (scopedRequestKey) {
       const prev = this.sendByRequestId.get(scopedRequestKey);
       if (prev && prev.threadId === threadId) {
@@ -3715,25 +3766,29 @@ export class HubMcpHandler {
       }
     }
 
-    let sb = this.bridge.getSandboxForThread(threadId);
-    if (!sb) {
-      const destroyed = this.destroyedThreads.get(threadId);
-      if (destroyed) {
-        throw new HubMcpToolError(
-          "sandbox_destroyed",
-          `Sandbox for thread "${threadId}" was already destroyed (${destroyed.reason}).`,
-        );
+    // The wake of a sleeping VM can take most of a minute: the send goes on in the background, and later
+    // ones to the chat stay behind it. A steer needs a turn that runs now, which the same agent's message
+    // before it may be about to start, so it waits for both
+    if (mode === "steer") await this.ownSendsSettled(args, caller);
+    const link = this.threadLink(threadId);
+    const sleeps = this.sandboxOfThread(threadId).phase === "sleeping";
+    if (mode !== "steer" && (sleeps || earlier || this.agentSends.of(threadId).some((s) => s.status === "pending"))) {
+      const send = this.agentSends.start({
+        threadId,
+        clientId: caller.clientId,
+        sender: senderOf(caller),
+        clientRequestId,
+        message: { text: message, mode, freshContext, outputSchema, linkedSender: caller.senderThread },
+      });
+      await this.agentSends.settle(send, this.bridge.sendAnswerMs?.() ?? DEFAULT_SEND_ANSWER_MS);
+      if (send.error) {
+        this.agentSends.drop(send);
+        throw new HubMcpToolError(send.error.code, send.error.message);
       }
-      throw new HubMcpToolError("thread_not_found", `Thread "${threadId}" was not found.`);
+      return { accepted: true, ...agentSendAnswer(send), link };
     }
 
-    if (sb.phase === "sleeping") {
-      sb = await this.bridge.wakeSandbox(sb.sandboxId);
-    }
-    if (sb.phase !== "running") {
-      throw new HubMcpToolError("sandbox_destroyed", `Sandbox "${sb.sandboxId}" is ${sb.phase}.`);
-    }
-
+    const sb = await this.awakeSandbox(threadId);
     const sent = await this.dispatchMessageToVm(
       sb.sandboxId,
       threadId,
@@ -3744,6 +3799,7 @@ export class HubMcpHandler {
       outputSchema,
       caller.senderThread,
     );
+    this.agentSends.supersede(threadId, senderOf(caller));
     if (scopedRequestKey) {
       this.sendByRequestId.set(scopedRequestKey, {
         threadId,
@@ -3764,9 +3820,92 @@ export class HubMcpHandler {
     };
   }
 
-  private async toolThreadWait(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  /** The VM of a chat, running: woken if it sleeps. */
+  private async awakeSandbox(threadId: string): Promise<HubSandboxRecord> {
+    let sb = this.sandboxOfThread(threadId);
+    if (sb.phase === "sleeping") sb = await this.bridge.wakeSandbox(sb.sandboxId);
+    if (sb.phase !== "running") {
+      throw new HubMcpToolError("sandbox_destroyed", `Sandbox "${sb.sandboxId}" is ${sb.phase}.`);
+    }
+    return sb;
+  }
+
+  private sandboxOfThread(threadId: string): HubSandboxRecord {
+    const sb = this.bridge.getSandboxForThread(threadId);
+    if (sb) return sb;
+    const destroyed = this.destroyedThreads.get(threadId);
+    if (destroyed) {
+      throw new HubMcpToolError("sandbox_destroyed", `Sandbox for thread "${threadId}" was already destroyed (${destroyed.reason}).`);
+    }
+    throw new HubMcpToolError("thread_not_found", `Thread "${threadId}" was not found.`);
+  }
+
+  /**
+   * A change to a chat goes after the messages the same agent sent it before, as when each send was
+   * waited for. `closes`: it is refused once if one was not delivered and the agent does not know.
+   */
+  private async ownSendsSettled(args: Record<string, unknown>, caller: HubMcpCaller, closes = false): Promise<void> {
+    if (typeof args.threadId !== "string") return;
+    const deadline = Date.now() + SEND_SETTLE_MS;
+    const own = this.agentSends.of(args.threadId, senderOf(caller));
+    for (const send of own) {
+      if (send.status === "pending") await this.agentSends.settle(send, deadline - Date.now());
+      if (send.status === "pending") throw stillOnItsWay(args.threadId);
+    }
+    const lost = closes ? own.filter((s) => s.status === "failed" && !s.told) : [];
+    if (lost.length === 0) return;
+    for (const send of lost) this.agentSends.markTold(send);
+    throw new HubMcpToolError(
+      lost[0].error!.code,
+      `Nothing was changed: a message you sent to this thread was not delivered. ${lost[0].error!.message} Send it again, or repeat this call to go on without it.`,
+    );
+  }
+
+  /** The run of a message the VM has, or null. */
+  private async takenMessage(sandboxId: string, threadId: string, messageId: string): Promise<HubAgentSend["sent"] | null> {
+    const read = await this.bridge.callVmUnary(sandboxId, "orchestration.getThreadProjection", { threadId }, DISPATCH_CHECK_TIMEOUT_MS);
+    const { runs, turnItems } = ((read._tag === "Success" ? read.value : null) ?? {}) as {
+      runs?: Array<Record<string, unknown>>;
+      turnItems?: Array<Record<string, unknown>>;
+    };
+    const runId = turnItems?.find((i) => i.messageId === messageId)?.runId;
+    const run = runs?.find((r) => r.userMessageId === messageId) ?? runs?.find((r) => r.id === runId);
+    return run ? { messageId, runId: String(run.id), status: String(run.status), delivery: "queued" } : null;
+  }
+
+  /**
+   * A read of a chat's activity that reaches its end says which messages agents sent it in the background
+   * were not delivered, and why. They take the last item's position, so no later item's changes.
+   */
+  private withFailedSends(args: Record<string, unknown>, read: Record<string, unknown>): Record<string, unknown> {
+    const reachesEnd = typeof args.afterPosition === "number" ? read.hasMore !== true : typeof args.beforePosition !== "number";
+    if (args.view !== "activity" || !reachesEnd || (typeof args.itemId === "string" && args.itemId.trim())) return read;
+    const threadId = String(args.threadId);
+    const items = read.items as Array<Record<string, unknown>>;
+    const { itemCount } = read.thread as { itemCount?: number };
+    const notices = this.agentSends.of(threadId).filter((s) => s.status === "failed").map((s) => ({
+      position: Math.max(0, (itemCount ?? 0) - 1),
+      visibility: "local",
+      sourceThreadId: threadId,
+      itemId: `hub-send-failed:${s.runId}`,
+      runId: s.runId,
+      messageId: null,
+      createdBy: null,
+      creationSource: null,
+      type: "error",
+      status: "failed",
+      title: "Message not delivered",
+      text: `The message was not delivered: ${s.error?.message ?? "unknown error"}`,
+      updatedAt: s.endedAt ?? s.requestedAt,
+      textTruncated: false,
+      nextTextOffset: null,
+    }));
+    return notices.length > 0 ? { ...read, items: [...items, ...notices] } : read;
+  }
+
+  private async toolThreadWait(args: Record<string, unknown>, caller: HubMcpCaller): Promise<Record<string, unknown>> {
     const threadId = requireString(args.threadId, "threadId");
-    const requestedRunId = typeof args.runId === "string" && args.runId.trim() ? args.runId.trim() : null;
+    let requestedRunId = typeof args.runId === "string" && args.runId.trim() ? args.runId.trim() : null;
     const rawTimeout = typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs) ? args.timeoutMs : DEFAULT_WAIT_TIMEOUT_MS;
     const timeoutMs = Math.min(MAX_WAIT_TIMEOUT_MS, Math.max(1, Math.floor(rawTimeout)));
     const untilDelegated = args.untilDelegatedWorkSettled === true;
@@ -3774,6 +3913,29 @@ export class HubMcpHandler {
 
     const deadline = Date.now() + timeoutMs;
     const startedAt = Date.now();
+
+    // A message sent in the background: the one named, or else the caller's last one. The chat's latest run
+    // is an earlier one until the VM has it
+    const sender = senderOf(caller);
+    const send = requestedRunId ? this.agentSends.find(threadId, requestedRunId) : this.agentSends.open(threadId, sender);
+    if (send) {
+      await this.agentSends.settle(send, timeoutMs);
+      const { runId, status } = send;
+      if (status === "pending") return { threadId, runId, status: "queued", timedOut: true };
+      if (status !== "sent") {
+        if (send.sender === sender) this.agentSends.markTold(send);
+        return {
+          threadId,
+          runId,
+          status,
+          timedOut: false,
+          ...(send.error ? { error: send.error.message } : {}),
+          ...(untilDelegated ? { resultRun: { runId, status } } : {}),
+        };
+      }
+      requestedRunId = send.sent!.runId;
+    }
+
     let lastStatus = "preparing";
     let lastRunId: string | null = requestedRunId;
 
@@ -3939,7 +4101,7 @@ export class HubMcpHandler {
   ): Promise<Record<string, unknown>> {
     this.assertCanWrite(caller);
     const threadId = requireString(args.threadId, "threadId");
-    const requestedRunId = typeof args.runId === "string" && args.runId.trim() ? args.runId.trim() : null;
+    let requestedRunId = typeof args.runId === "string" && args.runId.trim() ? args.runId.trim() : null;
     const stop = args.stop === true;
     const rawReason = typeof args.reason === "string" && args.reason.trim() ? args.reason.trim() : undefined;
     const reason = rawReason ? `Stopped by an agent: ${rawReason}` : "Stopped by an agent";
@@ -3980,8 +4142,26 @@ export class HubMcpHandler {
       throw new HubMcpToolError("thread_not_found", `Thread "${threadId}" was not found.`);
     }
 
-    if (sb.phase !== "running") {
-      return remember({ threadId, runId: null, status: "no_active_run" });
+    // Messages sent in the background: the one named, or else the caller's own that wait for the VM (all of
+    // them for a stop). One the VM is taking right now is waited for, then handled as any run
+    const named = requestedRunId && !stop ? this.agentSends.find(threadId, requestedRunId) : undefined;
+    const sender = senderOf(caller);
+    const waiting = this.agentSends.of(threadId, sender).filter((s) => s.status === "pending");
+    const targets = named ? [named] : stop ? waiting : requestedRunId ? [] : waiting.slice(0, 1);
+    const ended = targets.filter((s) => this.agentSends.cancel(s));
+    for (const send of ended) if (send.sender === sender) this.agentSends.markTold(send);
+    const cancelled = ended[0]?.runId ?? null;
+    for (const send of targets) {
+      if (ended.includes(send)) continue;
+      await this.agentSends.settle(send, SEND_SETTLE_MS);
+      if (send.status === "pending") throw stillOnItsWay(threadId);
+      if (named && send.status !== "sent") return remember({ threadId, runId: send.runId, status: send.status });
+      if (named) requestedRunId = send.sent!.runId;
+    }
+    if (cancelled && !stop) return remember({ threadId, runId: cancelled, status: "interrupt_requested" });
+
+    if (this.bridge.getSandboxForThread(threadId)?.phase !== "running") {
+      return remember({ threadId, runId: cancelled, status: cancelled ? "interrupt_requested" : "no_active_run" });
     }
 
     // Read projection to know which run is active (or already terminal)
@@ -4026,10 +4206,11 @@ export class HubMcpHandler {
         await this.parkStoppedPeerDelegatedSandbox(sb, threadId, caller);
       }
       this.notifyThreadChanged(threadId);
+      const stoppedRunId = activeRunId ?? cancelled;
       return remember({
         threadId,
-        runId: activeRunId,
-        status: activeRunId ? "interrupt_requested" : "no_active_run",
+        runId: stoppedRunId,
+        status: stoppedRunId ? "interrupt_requested" : "no_active_run",
       });
     }
 
@@ -4551,6 +4732,29 @@ export class HubMcpHandler {
       projects: this.toolProjectList({}).projects,
     };
   }
+}
+
+/** Who sends: a chat of a linked T3 (they all share the link's client), or the client itself. */
+function senderOf(caller: HubMcpCaller): string {
+  const from = caller.senderThread;
+  return from ? `${caller.clientId}|${from.environmentId}/${from.threadId}` : caller.clientId;
+}
+
+/** What a send answers about a message sent in the background. */
+function agentSendAnswer(send: HubAgentSend): Record<string, unknown> {
+  if (send.sent) return { threadId: send.threadId, ...send.sent };
+  const messageId = sentMessageId(send.threadId, send.clientRequestId);
+  const status = send.status === "pending" ? "queued" : send.status;
+  return { queued: true, threadId: send.threadId, messageId, runId: send.runId, status, delivery: "queued" };
+}
+
+function stillOnItsWay(threadId: string): HubMcpToolError {
+  return new HubMcpToolError("orchestration_error", `A message to thread "${threadId}" is still on its way to its VM. Try again in a moment.`);
+}
+
+/** The message id a send uses; a retry with the same `clientRequestId` gets the same one. */
+function sentMessageId(threadId: string, clientRequestId: string): string {
+  return `msg_${createHash("sha256").update(`${threadId}:${clientRequestId}`).digest("hex").slice(0, 32)}`;
 }
 
 function evaluateProjectionWait(
