@@ -1897,7 +1897,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     while (cleanups.length) cleanups.pop()!();
   });
 
-  /** A `readAnswers` value: the VM fails that read. */
+  /** A `readAnswers` value: the VM fails that read. (A function is called for each read.) */
   const READ_FAILS = Symbol("read fails");
 
   function startFakeVmT3Server(
@@ -1997,6 +1997,11 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
      * sends its value as one chunk and stays open, like T3. Tests change them as the "repo" changes.
      */
     const readAnswers = new Map<string, unknown>();
+    /**
+     * What this VM does with a `message.dispatch`: take it (default), refuse it, take it and drop the
+     * socket before the answer, or take and answer it once the promise ends.
+     */
+    const onMessage: { does: (message: Record<string, unknown>) => "take" | "refuse" | "drop" | Promise<void> } = { does: () => "take" };
     const vcsStreams = new Map<string, { ws: { sendText(data: string): unknown }; tag: string }>();
     /** Attachment files this VM serves at `/api/assets/att-<id>/<name>`, by attachment id. */
     const assetFiles = new Map<string, { bytes: Uint8Array; mimeType: string }>();
@@ -2332,7 +2337,16 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
           }
           if (frame.tag === "orchestration.dispatchCommand" && frame.payload?.type === "message.dispatch") {
             const messageId = String(frame.payload.messageId);
-            if (opts.refuseMessages?.includes(messageId)) {
+            const does = onMessage.does(frame.payload);
+            if (does instanceof Promise) {
+              const { id, payload } = frame;
+              void does.then(() => {
+                if (!acceptedMessages.some((m) => m.commandId === payload.commandId)) acceptedMessages.push(payload);
+                ws.sendText(JSON.stringify({ _tag: "Exit", requestId: id, exit: { _tag: "Success", value: { sequence: 1 } } }));
+              });
+              return;
+            }
+            if (does === "refuse" || opts.refuseMessages?.includes(messageId)) {
               ws.sendText(
                 JSON.stringify({
                   _tag: "Exit",
@@ -2343,7 +2357,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
               return;
             }
             if (!acceptedMessages.some((m) => m.commandId === frame.payload!.commandId)) acceptedMessages.push(frame.payload);
-            if (opts.dropAfterAccept?.includes(messageId) && !dropped.has(messageId)) {
+            if (does === "drop" || (opts.dropAfterAccept?.includes(messageId) && !dropped.has(messageId))) {
               dropped.add(messageId);
               ws.close();
               return;
@@ -2379,7 +2393,8 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
             return;
           }
           if (readAnswers.has(frame.tag)) {
-            const answer = readAnswers.get(frame.tag);
+            const set = readAnswers.get(frame.tag);
+            const answer = typeof set === "function" ? set() : set;
             if (answer === READ_FAILS) {
               ws.sendText(
                 JSON.stringify({ _tag: "Exit", requestId: frame.id, exit: { _tag: "Failure", cause: [{ _tag: "Die", defect: "git broke" }] } }),
@@ -2550,6 +2565,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       pushPreviewEvent,
       pushDiscoveredServers,
       readAnswers,
+      onMessage,
       vcsStreams,
       pushVcs,
       assetFiles,
@@ -5820,6 +5836,308 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       await until(() => handle.state.getHub()?.heldTurns?.["thread-p"]?.turns.every((t) => t.status === "failed") === true);
       const after = await mcpTool(handle, cfg, "Coordinator", "t3_thread_wait", { threadId: "thread-p", timeoutMs: 5_000 });
       expect(after.result.structuredContent).toMatchObject({ timedOut: false, status: "idle" });
+    });
+
+    describe("an agent's message to a sleeping chat", () => {
+      /**
+       * A sleeping chat whose wake waits for `release`, on a VM that starts a run per message it takes
+       * (or steers it into `steersInto`), and one agent on another machine with its tools. `send(n)`
+       * sends the message `n`, with that request id.
+       */
+      async function asleep(prefix: string, opts: { status?: string; steersInto?: string } = {}) {
+        const hub = await sleepingChatOnParkingHub(prefix);
+        const { vm, boat, client, cfg, sandboxId } = hub;
+        const run = { status: opts.status ?? "completed" };
+        hub.handle.hub!.mcpSendAnswerMs = 40;
+        let release!: () => void;
+        boat.resumeGate = new Promise<void>((r) => (release = r));
+        cleanups.push(() => release());
+        vm.readAnswers.set("orchestration.getThreadProjection", () => {
+          const runIdOf = (i: number) => opts.steersInto ?? `run-${i + 2}`;
+          const own = vm.acceptedMessages.map((m, i) => ({ id: runIdOf(i), ordinal: i + 2, status: run.status, userMessageId: m.messageId }));
+          return {
+            thread: { id: "thread-p", title: "Chat", createdAt: "2026-11-01T00:00:00.000Z" },
+            runs: [
+              { id: "run-old", ordinal: 1, status: "completed", userMessageId: "m-old" },
+              ...(opts.steersInto ? [{ id: opts.steersInto, ordinal: 2, status: "running", userMessageId: "m-user" }] : own),
+            ],
+            messages: vm.acceptedMessages.map((m, i) => ({ id: m.messageId, role: "user", text: m.text, runId: runIdOf(i) })),
+            turnItems: vm.acceptedMessages.map((m, i) => ({ id: `item-${i}`, type: "user_message", messageId: m.messageId, runId: runIdOf(i) })),
+            visibleTurnItems: [],
+          };
+        });
+        // One agent, so that a repeated request id is a retry of its own
+        const { token } = await mcpTool(hub.handle, cfg, "Coordinator", "t3_environment_read", {});
+        const call = async (name: string, args: Record<string, unknown> = {}, on = hub.handle) =>
+          (await mcpTool(on, cfg, "Coordinator", name, { threadId: "thread-p", ...args }, token)).result;
+        const callAsOther = async (name: string, args: Record<string, unknown> = {}) =>
+          (await mcpTool(hub.handle, cfg, "Someone else", name, { threadId: "thread-p", ...args })).result.structuredContent;
+        const send = async (n: string, args: Record<string, unknown> = {}, on = hub.handle) =>
+          (await call("t3_thread_send", { message: `text ${n}`, clientRequestId: n, ...args }, on)).structuredContent as {
+            runId: string;
+            messageId: string;
+            status: string;
+          };
+        const wait = async (runId?: string, on = hub.handle) =>
+          (await call("t3_thread_wait", { ...(runId ? { runId } : {}), timeoutMs: 5_000 }, on)).structuredContent;
+        const interrupt = async (args: Record<string, unknown> = {}) => (await call("t3_thread_interrupt", args)).structuredContent;
+        const appSends = async (n: string, text: string) => {
+          client.request(n, "orchestration.dispatchCommand", appMessage("thread-p", n, text));
+          await client.waitForFrame((f) => f._tag === "Exit" && f.requestId === n);
+        };
+        const sends = (on = hub.handle) => Object.values(on.state.getHub()?.agentSends ?? {});
+        return {
+          ...hub,
+          run,
+          release,
+          call,
+          callAsOther,
+          send,
+          wait,
+          interrupt,
+          appSends,
+          sends,
+          ended: () => until(() => sends().every((s) => s.status !== "pending")),
+          taken: () => vm.acceptedMessages.map((m) => m.text),
+          commands: (type: string) =>
+            vm.seenMethods.map((m) => m.payload as Record<string, unknown> | undefined).filter((c) => c?.type === type),
+          /** The VM cannot wake, until `canWakeAgain()`. */
+          cannotWake: () => {
+            boat.resumeError = new Error("capacity unavailable");
+          },
+          canWakeAgain: () => {
+            boat.resumeError = null;
+            boat.resumeGate = null;
+            hub.handle.state.updateHubSandbox(sandboxId, (sb) => {
+              sb.wakeFailure = null;
+            });
+          },
+          /** The Hub restarts, with its files as they are now. */
+          restart: () => {
+            hub.handle.stop();
+            const next = createSentinelServer(cfg, boat, { startBackgroundLoops: false });
+            cleanups.push(() => next.stop());
+            return next;
+          },
+        };
+      }
+      /** The VM takes a message only after `answer()`. */
+      const slowToAnswer = (vm: ReturnType<typeof startFakeVmT3Server>) => {
+        let answer!: () => void;
+        const answered = new Promise<void>((r) => (answer = r));
+        cleanups.push(() => answer());
+        vm.onMessage.does = () => answered;
+        return answer;
+      };
+
+      test("is answered while the VM still wakes; a wait on it ends with the run the VM gave it", async () => {
+        const { vm, boat, sandboxId, release, call, send, wait, taken } = await asleep("agent-send-asleep");
+        const sent = await send("1");
+        expect(sent).toMatchObject({ accepted: true, queued: true, status: "queued", delivery: "queued" });
+        expect(taken()).toEqual([]);
+        // The chat's earlier run is never its answer, named or not
+        for (const args of [{ runId: sent.runId }, {}]) {
+          const waiting = (await call("t3_thread_wait", { ...args, timeoutMs: 100 })).structuredContent;
+          expect(waiting).toMatchObject({ timedOut: true, status: "queued", runId: sent.runId });
+        }
+        expect(await send("1")).toMatchObject({ deduplicated: true, runId: sent.runId, messageId: sent.messageId });
+
+        const waits = [wait(sent.runId), wait()];
+        release();
+        for (const done of await Promise.all(waits)) expect(done).toMatchObject({ timedOut: false, status: "completed", runId: "run-2" });
+        expect(await send("1")).toMatchObject({ deduplicated: true, runId: "run-2" });
+        expect(vm.acceptedMessages).toHaveLength(1);
+        expect(vm.acceptedMessages[0]).toMatchObject({ messageId: sent.messageId, commandId: "cmd_1", text: "text 1", createdBy: "agent" });
+        expect(boat.resumed).toEqual([sandboxId]);
+      });
+
+      test("a wake that ends at once is answered as it always was: with its run, or with its error", async () => {
+        const quick = await asleep("agent-send-quick");
+        quick.handle.hub!.mcpSendAnswerMs = 5_000;
+        quick.release();
+        expect(await quick.send("1")).toMatchObject({ accepted: true, runId: "run-2", status: "completed" });
+        const refused = await asleep("agent-send-quick-error");
+        refused.handle.hub!.mcpSendAnswerMs = 5_000;
+        refused.cannotWake();
+        refused.release();
+        const result = await refused.call("t3_thread_send", { message: "text 1" });
+        expect(result.isError).toBe(true);
+        expect(JSON.stringify(result.structuredContent)).toContain("capacity unavailable");
+        // Its sender knows: a wait is about the chat again
+        expect(await refused.wait()).not.toMatchObject({ status: "failed" });
+      });
+
+      test("fails with the reason when the VM cannot wake, once for a wait that names no run", async () => {
+        const { cannotWake, release, call, send, wait, taken } = await asleep("agent-send-wakefail");
+        const { runId } = await send("1");
+        cannotWake();
+        release();
+        const failed = { timedOut: false, status: "failed", runId, error: expect.stringContaining("capacity unavailable") };
+        expect(await wait()).toMatchObject(failed);
+        expect(await wait(runId)).toMatchObject(failed);
+        expect(await wait()).not.toMatchObject({ status: "failed" });
+        const read = (await call("t3_thread_read", { view: "activity" })).structuredContent as {
+          items: Array<{ type: string; runId: string; text: string }>;
+        };
+        expect(read.items.find((i) => i.type === "error" && i.runId === runId)?.text).toContain("capacity unavailable");
+        expect(taken()).toEqual([]);
+      });
+
+      test("the reason shows in a read also when the Hub has no copy of the chat", async () => {
+        const { handle, cannotWake, release, call, send, wait } = await asleep("agent-send-no-copy");
+        (handle.hub as unknown as { dropProjectionCache(id: string): void }).dropProjectionCache("thread-p");
+        const { runId } = await send("1");
+        cannotWake();
+        release();
+        await wait(runId);
+        const { items } = (await call("t3_thread_read", { view: "activity" })).structuredContent as { items: Array<{ runId: string; text: string }> };
+        expect(items.find((i) => i.runId === runId)?.text).toContain("capacity unavailable");
+      });
+
+      test("a retry with the same request id is sent if the first one failed, followed by the same run id", async () => {
+        const { cannotWake, canWakeAgain, release, send, wait, taken } = await asleep("agent-send-retry");
+        const { runId } = await send("1");
+        cannotWake();
+        release();
+        expect(await wait(runId)).toMatchObject({ status: "failed" });
+        canWakeAgain();
+        await send("1");
+        expect(await wait(runId)).toMatchObject({ status: "completed", runId: "run-2" });
+        expect(taken()).toEqual(["text 1"]);
+      });
+
+      test("one the VM refused fails alone: the messages behind it go, and the chat is as if it never was sent", async () => {
+        const { vm, handle, release, send, appSends, wait, taken, ended } = await asleep("agent-send-refused");
+        vm.onMessage.does = (m) => (m.text === "text 1" ? "refuse" : "take");
+        const refused = await send("1");
+        await appSends("u1", "from the user");
+        const next = await send("2");
+        release();
+        expect(await wait(refused.runId)).toMatchObject({ status: "failed" });
+        expect(await wait(next.runId)).toMatchObject({ status: "completed" });
+        await ended();
+        await until(() => taken().length === 2);
+        expect(taken().sort()).toEqual(["from the user", "text 2"]);
+        await until(() => !handle.state.getHub()?.heldTurns);
+      });
+
+      test("one the VM took is not reported as failed when its answers were lost", async () => {
+        const { vm, handle, release, send, wait, taken } = await asleep("agent-send-answers-lost");
+        handle.hub!.bridgeReconnectMs = 20;
+        vm.onMessage.does = () => (vm.acceptedMessages.length > 1 ? "take" : "drop");
+        const { runId } = await send("1");
+        release();
+        expect(await wait(runId)).toMatchObject({ status: "completed", runId: "run-2" });
+        expect(taken()).toEqual(["text 1"]);
+      });
+
+      test("interrupted at any moment of the wake, it is never sent or its run is interrupted", async () => {
+        for (let k = 0; k < 6; k++) {
+          const { release, send, interrupt, wait, taken, ended, commands } = await asleep(`agent-send-stop-${k}`, { status: "running" });
+          const { runId } = await send("1");
+          if (k > 0) setTimeout(release, (k - 1) * 4);
+          expect(await interrupt(k % 2 ? { runId } : {})).toMatchObject({ status: "interrupt_requested" });
+          release();
+          await ended();
+          expect(commands("run.interrupt")).toHaveLength(taken().length);
+          if (taken().length === 0) expect(await wait(runId)).toMatchObject({ status: "cancelled", runId });
+        }
+      });
+
+      test("interrupted while the VM is taking it, its run is interrupted once it has one", async () => {
+        const { vm, release, send, interrupt, commands } = await asleep("agent-send-stop-midway", { status: "running" });
+        const answer = slowToAnswer(vm);
+        const { runId } = await send("1");
+        release();
+        await until(() => vmMessages(vm).length === 1);
+        const interrupted = interrupt({ runId });
+        await Bun.sleep(50);
+        answer();
+        expect(await interrupted).toMatchObject({ status: "interrupt_requested", runId: "run-2" });
+        expect(commands("run.interrupt")).toMatchObject([{ runId: "run-2" }]);
+        expect(commands("thread.stop")).toEqual([]);
+      });
+
+      test("an interrupt or a stop that names no run ends only the caller's own waiting messages", async () => {
+        const { release, send, callAsOther, interrupt, appSends, wait, taken, ended } = await asleep("agent-send-stop-own");
+        const first = await send("1");
+        const second = await send("2");
+        await appSends("u1", "from the user");
+        const others = (await callAsOther("t3_thread_send", { message: "from someone else" })) as { runId: string };
+        expect(await callAsOther("t3_thread_interrupt", { runId: others.runId })).toMatchObject({ status: "interrupt_requested" });
+        expect(await callAsOther("t3_thread_interrupt", {})).toMatchObject({ status: "no_active_run", runId: null });
+        expect(await callAsOther("t3_thread_interrupt", { stop: true })).toMatchObject({ status: "no_active_run", runId: null });
+        expect(await interrupt()).toMatchObject({ status: "interrupt_requested", runId: first.runId });
+        const third = await send("3");
+        expect(await interrupt({ stop: true })).toMatchObject({ status: "interrupt_requested", runId: second.runId });
+        for (const { runId } of [first, second, third]) expect(await wait(runId)).toMatchObject({ status: "cancelled", runId });
+        release();
+        await ended();
+        await until(() => taken().length > 0);
+        expect(taken()).toEqual(["from the user"]);
+      });
+
+      test("steered into the user's turn, an interrupt of it does not stop the user's whole chat", async () => {
+        const { release, send, interrupt, ended, commands } = await asleep("agent-send-steered", { steersInto: "run-user" });
+        const { runId } = await send("1");
+        release();
+        await ended();
+        await interrupt({ runId });
+        expect(commands("run.interrupt")).toMatchObject([{ runId: "run-user" }]);
+        expect(commands("thread.stop")).toEqual([]);
+      });
+
+      test("a Hub restart during the wake goes on with it, once, and keeps what was cancelled cancelled", async () => {
+        const { boat, release, send, interrupt, wait, taken, restart, sends } = await asleep("agent-send-restart");
+        const { runId } = await send("1");
+        const dropped = await send("2");
+        await interrupt({ runId: dropped.runId });
+        boat.resumeGate = null;
+        const next = restart();
+        release();
+        expect(await wait(runId, next)).toMatchObject({ timedOut: false, status: "completed", runId: "run-2" });
+        expect(await send("2", {}, next)).toMatchObject({ deduplicated: true, status: "cancelled" });
+        expect(taken()).toEqual(["text 1"]);
+        expect(JSON.stringify(sends(next))).not.toContain("text 1");
+      });
+
+      test("several go in order, however often each is retried, and a restart keeps its meaning", async () => {
+        const { vm, release, send, ended, taken } = await asleep("agent-send-order");
+        for (const n of ["1", "2", "3"]) await Promise.all([1, 2, 3].map(() => send(n, { mode: "restart" })));
+        release();
+        // One sent while the others are on their way stays behind them
+        await send("4");
+        await ended();
+        expect(taken()).toEqual(["text 1", "text 2", "text 3", "text 4"]);
+        expect(vm.acceptedMessages[0]).toMatchObject({ deliveryIntent: "restart" });
+      });
+
+      test("a settle by its sender waits for it, and after it failed the sleeping chat can be settled", async () => {
+        const after = await asleep("agent-send-then-settle");
+        await after.send("1");
+        const settled = after.call("t3_thread_organize", { action: "settle" });
+        await Bun.sleep(50);
+        expect(after.commands("thread.settle")).toEqual([]);
+        after.release();
+        expect((await settled).isError).toBeUndefined();
+        expect(after.taken()).toEqual(["text 1"]);
+
+        const failed = await asleep("agent-send-failed-settle");
+        const { runId } = await failed.send("1");
+        failed.cannotWake();
+        failed.release();
+        await failed.wait(runId);
+        expect((await failed.call("t3_thread_organize", { action: "settle" })).structuredContent).toMatchObject({ ok: true, sandboxParked: true });
+      });
+
+      test("a steer is not sent in the background: there is no turn to steer, and the agent is told so", async () => {
+        const { release, call, taken } = await asleep("agent-send-steer");
+        release();
+        const result = await call("t3_thread_send", { message: "Left", mode: "steer" });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({ code: "thread_not_sendable" });
+        expect(taken()).toEqual([]);
+      });
     });
 
     test("watchdog all-archived parks a VM whose only background tasks are orphans on cancelled chats (2026-11-30)", async () => {
