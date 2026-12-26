@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AgentConfigSync } from "./agent-config-sync.ts";
@@ -16,6 +16,13 @@ import { ControlPlane } from "./control.ts";
 import { DashboardAuth } from "./dashboard-auth.ts";
 import type { EnvironmentRuntime } from "./environment.ts";
 import { HubServer, type HubSocketData } from "./hub.ts";
+import {
+  WrappedHarvestStore,
+  extractParentDelegationsBackfill,
+  isValidWrappedBackfillId,
+  sanitizeWrappedBackfillId,
+  validateWrappedHistory,
+} from "./hub-wrapped.ts";
 import type { PortGatewayWsData } from "./hub-port-gateway.ts";
 import { JobManager } from "./jobs.ts";
 import { KlavCliProvider, type KlavClient } from "./klav.ts";
@@ -437,6 +444,151 @@ export function controlPathWithEnv(path: string, env?: string): string {
   return `${path}${path.includes("?") ? "&" : "?"}env=${encodeURIComponent(env)}`;
 }
 
+export function parseWrappedExportParentArgs(argv: string[]): {
+  dbPath: string;
+  environmentId: string;
+  outPath?: string;
+} {
+  let dbPath = "";
+  let environmentId = "";
+  let outPath: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--db") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("--")) throw new Error("Missing value after --db");
+      dbPath = value;
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--db=")) {
+      dbPath = arg.slice("--db=".length).trim();
+      if (!dbPath) throw new Error("Missing value after --db=");
+      continue;
+    }
+    if (arg === "--environment-id") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("--")) throw new Error("Missing value after --environment-id");
+      environmentId = value;
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--environment-id=")) {
+      environmentId = arg.slice("--environment-id=".length).trim();
+      if (!environmentId) throw new Error("Missing value after --environment-id=");
+      continue;
+    }
+    if (arg === "--out") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("--")) throw new Error("Missing value after --out");
+      outPath = value;
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--out=")) {
+      outPath = arg.slice("--out=".length).trim();
+      if (!outPath) throw new Error("Missing value after --out=");
+      continue;
+    }
+    throw new Error(
+      `Unknown argument "${arg}" for wrapped-export-parent. Usage: sentinel wrapped-export-parent --db <path> --environment-id <envId> [--out <file.json>]`,
+    );
+  }
+  if (!dbPath || !environmentId) {
+    throw new Error(
+      "Usage: sentinel wrapped-export-parent --db <path> --environment-id <envId> [--out <file.json>]",
+    );
+  }
+  return { dbPath, environmentId, ...(outPath ? { outPath } : {}) };
+}
+
+export function parseWrappedImportArgs(argv: string[]): {
+  filePath: string;
+  id: string;
+  hub?: string;
+  stateDir?: string;
+} {
+  let filePath = "";
+  let id: string | undefined;
+  let hub: string | undefined;
+  let stateDir: string | undefined;
+  const setHub = (value: string) => {
+    if (hub && hub !== value) {
+      throw new Error(`Conflicting hub environment values "${hub}" and "${value}"`);
+    }
+    hub = value;
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--id") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("--")) throw new Error("Missing value after --id");
+      id = value.trim();
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--id=")) {
+      id = arg.slice("--id=".length).trim();
+      if (!id) throw new Error("Missing value after --id=");
+      continue;
+    }
+    if (arg === "--hub" || arg === "--env") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("--")) throw new Error(`Missing value after ${arg}`);
+      setHub(value.trim());
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--hub=")) {
+      const value = arg.slice("--hub=".length).trim();
+      if (!value) throw new Error("Missing value after --hub=");
+      setHub(value);
+      continue;
+    }
+    if (arg.startsWith("--env=")) {
+      const value = arg.slice("--env=".length).trim();
+      if (!value) throw new Error("Missing value after --env=");
+      setHub(value);
+      continue;
+    }
+    if (arg === "--state-dir") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("--")) throw new Error("Missing value after --state-dir");
+      stateDir = value;
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--state-dir=")) {
+      stateDir = arg.slice("--state-dir=".length).trim();
+      if (!stateDir) throw new Error("Missing value after --state-dir=");
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      throw new Error(`Unknown flag "${arg}" for command "wrapped-import"`);
+    }
+    if (filePath) {
+      throw new Error(`Unexpected extra argument "${arg}" for command "wrapped-import"`);
+    }
+    filePath = arg;
+  }
+  if (!filePath) {
+    throw new Error("Usage: sentinel wrapped-import <file.json> [--id <name>] [--hub <env>] [--state-dir <dir>]");
+  }
+  if (stateDir && hub) {
+    throw new Error("--state-dir writes directly to disk and cannot be combined with --hub/--env");
+  }
+  const resolvedId = id ?? sanitizeWrappedBackfillId(filePath);
+  if (!isValidWrappedBackfillId(resolvedId)) {
+    throw new Error(`Invalid backfill id "${resolvedId}" (must be a safe non-empty slug)`);
+  }
+  return {
+    filePath,
+    id: resolvedId,
+    ...(hub ? { hub } : {}),
+    ...(stateDir ? { stateDir } : {}),
+  };
+}
+
 async function callControlApi(
   baseUrl: string,
   secret: string,
@@ -476,6 +628,78 @@ async function main(): Promise<void> {
 
   if (cmd === "init") {
     initConfigFile(rest[0]);
+    return;
+  }
+
+  if (cmd === "wrapped-export-parent") {
+    const parsed = parseWrappedExportParentArgs(rest);
+    const history = extractParentDelegationsBackfill(resolve(parsed.dbPath), parsed.environmentId);
+    const json = `${JSON.stringify(history, null, 2)}\n`;
+    if (parsed.outPath) {
+      const outAbs = resolve(parsed.outPath);
+      mkdirSync(dirname(outAbs), { recursive: true, mode: 0o700 });
+      writeFileSync(outAbs, json, { mode: 0o600 });
+      console.error(
+        `Exported parent Wrapped backfill for environment "${parsed.environmentId}": ${history.threads.length} thread(s), ${history.turns.length} turn(s), ${history.models.length} model(s) -> ${outAbs}`,
+      );
+    } else {
+      process.stdout.write(json);
+      console.error(
+        `Exported parent Wrapped backfill for environment "${parsed.environmentId}": ${history.threads.length} thread(s), ${history.turns.length} turn(s), ${history.models.length} model(s)`,
+      );
+    }
+    return;
+  }
+
+  if (cmd === "wrapped-import") {
+    const parsed = parseWrappedImportArgs(rest);
+    const absFile = resolve(parsed.filePath);
+    let raw: unknown;
+    try {
+      raw = JSON.parse(readFileSync(absFile, "utf8"));
+    } catch (err) {
+      throw new Error(`Could not parse JSON from ${absFile}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const history = validateWrappedHistory(raw);
+    if (!history) {
+      throw new Error(`${absFile} does not contain a valid WrappedHistory payload`);
+    }
+    if (parsed.stateDir) {
+      const stateDirAbs = resolve(parsed.stateDir);
+      const store = new WrappedHarvestStore(stateDirAbs);
+      const saved = store.saveBackfill(parsed.id, history);
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            id: saved.id,
+            stateDir: stateDirAbs,
+            counts: {
+              threads: saved.history.threads.length,
+              prompts: saved.history.prompts.length,
+              turns: saved.history.turns.length,
+              tasks: saved.history.tasks.length,
+              spendItems: saved.history.spend?.items.length ?? 0,
+            },
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    let baseUrl = process.env.SENTINEL_URL;
+    let secret = process.env.CONTROL_SECRET;
+    if (!baseUrl || !secret) {
+      const cfg = loadConfig();
+      baseUrl ??= `http://${cfg.listenHost}:${cfg.listenPort}`;
+      secret ??= cfg.controlSecret;
+    }
+    const res = await callControlApi(baseUrl, secret, controlPathWithEnv("/api/wrapped/backfill", parsed.hub), {
+      id: parsed.id,
+      history,
+    });
+    console.log(JSON.stringify(res, null, 2));
     return;
   }
 
@@ -669,7 +893,7 @@ async function main(): Promise<void> {
 
     default:
       console.error(
-        `Unknown command "${cmd}". Commands: init | serve | mcp | bake <target> | pair <slot> | boat-login | self-update | token <hub> [label] | revoke <slot> [clientId] | forget-session <instanceId> | spawn <project> [slot] | rescues | usage-backfill | wake <slot> | sleep <slot> | reset <slot> | status`,
+        `Unknown command "${cmd}". Commands: init | serve | mcp | bake <target> | pair <slot> | boat-login | self-update | token <hub> [label] | revoke <slot> [clientId] | forget-session <instanceId> | spawn <project> [slot] | rescues | usage-backfill | wrapped-export-parent --db <path> --environment-id <envId> [--out <file.json>] | wrapped-import <file.json> [--id <name>] [--hub <env>] [--state-dir <dir>] | wake <slot> | sleep <slot> | reset <slot> | status`,
       );
       process.exit(1);
   }

@@ -5,6 +5,7 @@ import { DEFAULT_MAX_PARKED_SANDBOXES, DEFAULT_PARKED_TTL_HOURS, isKlavGitRemote
 import type { DashboardAuth } from "./dashboard-auth.ts";
 import type { EnvironmentRuntime } from "./environment.ts";
 import type { HubServer } from "./hub.ts";
+import { isValidWrappedBackfillId, validateWrappedHistory } from "./hub-wrapped.ts";
 import type { JobManager } from "./jobs.ts";
 import type { LifecycleManager, WatchdogEventPayload } from "./lifecycle.ts";
 import { PROVIDER_INSTANCE_ID_RE } from "./provider-sessions.ts";
@@ -36,6 +37,7 @@ const ENV_BODY_EXACT_ENDPOINTS = new Set([
   "/api/revoke",
   "/api/forget-session",
   "/api/usage/backfill",
+  "/api/wrapped/backfill",
   "/api/boat/oauth/start",
   "/api/boat/oauth/org",
   "/api/boat/oauth/disconnect",
@@ -557,6 +559,28 @@ export class ControlPlane {
           return Response.json({ ok: true, jobId: job.id, status: job.status }, { status: 202 });
         }
         return Response.json(await run());
+      }
+
+      if (req.method === "POST" && path === "/api/wrapped/backfill") {
+        if (!hub) return Response.json({ ok: false, error: "Hub is not enabled in sentinel.yaml" }, { status: 400 });
+        let body: { id?: unknown; history?: unknown };
+        try {
+          body = (await req.json()) as { id?: unknown; history?: unknown };
+        } catch {
+          return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
+        }
+        const id = typeof body?.id === "string" ? body.id.trim() : "";
+        if (!isValidWrappedBackfillId(id)) {
+          return Response.json(
+            { ok: false, error: 'Missing or invalid "id" (must be a safe non-empty slug)' },
+            { status: 400 },
+          );
+        }
+        const history = validateWrappedHistory(body?.history);
+        if (!history) {
+          return Response.json({ ok: false, error: 'Missing or invalid "history" WrappedHistory payload' }, { status: 400 });
+        }
+        return Response.json(hub.importWrappedBackfill(id, history));
       }
 
       if (req.method === "POST" && path === "/api/pair") {

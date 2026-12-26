@@ -1117,7 +1117,7 @@ interface ModelRate extends SpeedRates {
   contextTiers: ContextTier[];
 }
 
-type RateTable = ReadonlyMap<string, ModelRate>;
+export type RateTable = ReadonlyMap<string, ModelRate>;
 
 function readTokenRates(
   entry: Readonly<Record<string, unknown>>,
@@ -1304,7 +1304,7 @@ function lookupRate(table: RateTable, model: string): ModelRate | null {
   return table.get(key) ?? null;
 }
 
-function providerRateModel(provider: string, model: string): string | undefined {
+export function providerRateModel(provider: string, model: string): string | undefined {
   if (provider === "pi") return model.slice(model.indexOf("/") + 1);
   if (provider === "cursor") {
     const base = model.replace(/^cursor-/, "").replace(/(?:-thinking)?(?:-(?:none|minimal|low|medium|high|xhigh|max))?(?:-fast)?$/, "");
@@ -1362,7 +1362,7 @@ function sumCategories(cost: UsageCategoryCost): number {
   return cost.input + cost.cacheRead + cost.cacheWrite + cost.output;
 }
 
-interface PricedUsage {
+export interface PricedUsage {
   costUsd: number;
   costSource: UsageCostSource;
   categoryCostUsd: UsageCategoryCost | null;
@@ -1370,7 +1370,7 @@ interface PricedUsage {
   cacheSavingsUsd: number;
 }
 
-function priceUsageWithCacheSavings(table: RateTable, record: UsageRecord, overrides?: RateTable): PricedUsage {
+export function priceUsageWithCacheSavings(table: RateTable, record: UsageRecord, overrides?: RateTable): PricedUsage {
   const override = overrides?.get(record.model.trim());
   const reported =
     override === undefined && record.reportedCostUsd !== null && Number.isFinite(record.reportedCostUsd)
@@ -1410,7 +1410,7 @@ function priceUsageWithCacheSavings(table: RateTable, record: UsageRecord, overr
   };
 }
 
-function createOverrideRateTable(overrides: unknown): RateTable {
+export function createOverrideRateTable(overrides: unknown): RateTable {
   const table = new Map<string, ModelRate>();
   if (typeof overrides !== "object" || overrides === null) return table;
   for (const [model, raw] of Object.entries(overrides as Record<string, unknown>)) {
@@ -1434,7 +1434,7 @@ function createOverrideRateTable(overrides: unknown): RateTable {
   return table;
 }
 
-function resolveModelAliases(aliases: unknown): ReadonlyMap<string, string> {
+export function resolveModelAliases(aliases: unknown): ReadonlyMap<string, string> {
   if (typeof aliases !== "object" || aliases === null) return new Map();
   const raw = aliases as Record<string, unknown>;
   const models = Object.keys(raw).filter((key) => typeof raw[key] === "string");

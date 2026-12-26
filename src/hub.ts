@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { ServerWebSocket } from "bun";
@@ -166,12 +166,15 @@ import {
   buildMergedUsageSummary,
   canonicalUsageSummaryInput,
   chooseUsagePricing,
+  createOverrideRateTable,
   decodeAntigravityUsageCache,
   decodeCursorUsageCache,
   decodeOpenCodeUsageCache,
   decodeUsageScanCacheWithChanges,
   dedupeSharedAccountUsageParts,
   mergeUsageScanData,
+  parseUsageRateTable,
+  resolveModelAliases,
   type UsageScanData,
   namespaceUsagePartForSandbox,
   usagePartFromHarvest,
@@ -183,6 +186,20 @@ import {
   type UsageSummary,
   type UsageSummaryInput,
 } from "./hub-usage.ts";
+import {
+  WRAPPED_USAGE_WINDOW,
+  WrappedHarvestStore,
+  buildWrappedModelCatalog,
+  extractSpendFromUsageBuckets,
+  extractWrappedFromProjection,
+  hasWrappedData,
+  hasWrappedSpend,
+  isValidWrappedBackfillId,
+  mergeWrappedHistories,
+  validateWrappedHistory,
+  type WrappedHistory,
+  type WrappedHistoryPart,
+} from "./hub-wrapped.ts";
 import {
   SavedThreadFind,
   SavedThreadSearch,
@@ -1468,13 +1485,18 @@ export class HubServer {
   private readonly usageHarvests = new Map<string, Promise<boolean>>();
   private readonly usageForcedHarvests = new WeakSet<Promise<boolean>>();
   private usageBackfillPromise: Promise<HubUsageBackfillResult> | null = null;
-  /** Bounds one slow VM without letting it hold the Usage panel hostage. */
+  /** Durable per-sandbox Wrapped histories and imported historical backfills. */
+  private readonly wrappedStore: WrappedHarvestStore;
+  private readonly wrappedHarvests = new Map<string, Promise<boolean>>();
+  /** Bounds one slow VM without letting it hold the Usage or Wrapped views hostage. */
   usageLiveQueryTimeoutMs = 25_000;
   usageRefreshTimeoutMs = 15_000;
   usageHarvestScanTimeoutMs = 45_000;
   usageHarvestTransferTimeoutSecs = 30;
   /** T3 persists scan-cache updates about two seconds after a scan; tests can shorten this. */
   usageHarvestPersistWaitMs = 2_500;
+  wrappedLiveQueryTimeoutMs = 25_000;
+  wrappedHarvestTimeoutMs = 15_000;
   /** Attachment ids a VM issued when the Hub replayed a staged upload into it -> that VM. */
   private readonly attachmentToSandbox = new Map<string, string>();
   private readonly worktreeSetupSnapshots = new Map<string, WorktreeSetupSnapshotState>();
@@ -1599,6 +1621,7 @@ export class HubServer {
     this.readStore = new ThreadReadStore(config.stateDir);
     this.stagedStore = new HubStagedAttachmentStore(config.stateDir);
     this.usageStore = new UsageHarvestStore(config.stateDir);
+    this.wrappedStore = new WrappedHarvestStore(config.stateDir);
     const wakeSandboxForRpc = async (sandboxId: string): Promise<HubSandboxRecord> => {
       await this.inFlightSleeps.get(sandboxId)?.catch(() => {});
       const current = this.state.getHubSandbox(sandboxId);
@@ -2735,6 +2758,7 @@ export class HubServer {
       linkThreadStream: true,
       linkClientPairing: true,
       linkPairingForLink: true,
+      wrappedHistory: true,
     };
     delete caps.accessTokenRenewal;
     // Strip capabilities harvested from VM templates that the Hub HTTP layer does not serve directly.
@@ -4039,6 +4063,10 @@ export class HubServer {
     }
     if (tag === "server.refreshUsageRates") {
       await this.handleRefreshUsageRates(ws, reqId, payload);
+      return;
+    }
+    if (tag === "server.getWrappedHistory") {
+      await this.handleGetWrappedHistory(ws, reqId);
       return;
     }
 
@@ -6406,7 +6434,11 @@ export class HubServer {
             sleepReason: current.sleepReason ?? null,
           };
           await this.wakeHubSandbox(sandboxId);
-          harvested = await this.harvestHubSandboxUsage(sandboxId);
+          const [usageOk] = await Promise.all([
+            this.harvestHubSandboxUsage(sandboxId),
+            this.harvestHubSandboxWrapped(sandboxId).catch(() => false),
+          ]);
+          harvested = usageOk;
           if (harvested) this.state.updateHubSandbox(sandboxId, s => { delete s.usageCaptureFailed; });
           const afterHarvest = this.state.getHubSandbox(sandboxId);
           if (afterHarvest && (afterHarvest.phase === "running" || afterHarvest.phase === "sleeping")) {
@@ -8746,6 +8778,9 @@ export class HubServer {
             console.warn(`[hub] usage cache read of ${sandboxId} failed: ${redactForLog(err)}`);
             return false;
           });
+    const wrappedHarvest = !restoreSleepState && this.bridges.get(sandboxId)?.isOpen()
+      ? this.harvestHubSandboxWrapped(sandboxId, { existingBridgeOnly: true })
+      : null;
     await this.cacheThreadProjections(sb).catch(() => {});
     if (park) {
       // ...and again last before the stop: a chat may have started meanwhile
@@ -8780,6 +8815,7 @@ export class HubServer {
     const unused = !canScan && !sb.threadIds.length && !sb.usageCaptureFailed && !this.usageStore.load(sandboxId);
     const captured = harvest ? (await harvest || unused) : !sb.usageCaptureFailed;
     if (!captured) console.warn(`[hub] final usage read failed for ${sandboxId}; retry with usage-backfill before idle auto-archive`);
+    if (wrappedHarvest) await wrappedHarvest.catch(() => false);
 
     this.terminals.handleBridgeLost(sandboxId);
     this.bridges.get(sandboxId)?.stop();
@@ -8850,14 +8886,15 @@ export class HubServer {
     const sandboxId = sb.sandboxId;
     console.log(`[hub] destroying sandbox ${sandboxId} (project=${sb.project}, reason=${reason})`);
 
-    // Best effort and bounded: usage disappears with the VM, while the CLI may have refreshed a
-    // provider token since it was captured. Run both teardown reads in parallel.
+    // Best effort and bounded: usage and Wrapped history disappear with the VM, while the CLI may have
+    // refreshed a provider token since it was captured. Run teardown reads in parallel.
     const usageHarvested = pull && sb.phase === "running" ? this.harvestHubSandboxUsage(sandboxId, { force: true }) : Promise.resolve(false);
+    const wrappedHarvested = pull && sb.phase === "running" ? this.harvestHubSandboxWrapped(sandboxId) : Promise.resolve(false);
     if (pull && sb.phase === "running") {
       await this.lifecycle.providerSessions.pullBeforeDestroy(sandboxId).catch(() => {});
     }
     if (saveWork && sb.phase === "running") await this.captureUnsavedWork(sb);
-    await usageHarvested;
+    await Promise.all([usageHarvested, wrappedHarvested]);
     const { klavAgent } = this.forgetHubSandboxLocally(sb, reason);
 
     if (klavAgent && this.klav) {
@@ -8913,6 +8950,7 @@ export class HubServer {
     const klavAgent = current.klavAgentName ?? null;
 
     this.recoverCachedUsage(sandboxId, threadIds);
+    this.recoverCachedWrapped(sandboxId, threadIds);
     this.state.removeHubSandbox(sandboxId);
     this.mcp.recordThreadsDestroyed(threadIds, reason);
     for (const tid of threadIds) {
@@ -10819,6 +10857,9 @@ export class HubServer {
       }
       if (!ok) console.warn(`[hub] opportunistic usage harvest of ${sandboxId} did not complete (${reason})`);
     }).catch(err => console.warn(`[hub] usage harvest of ${sandboxId} failed (${reason}): ${redactForLog(err)}`));
+    if (this.bridges.get(sandboxId)?.isOpen()) {
+      void this.harvestHubSandboxWrapped(sandboxId, { existingBridgeOnly: true }).catch(() => {});
+    }
   }
 
   /** At most one scan and one queued final read per VM. */
@@ -11008,6 +11049,298 @@ export class HubServer {
       clearTimeout(timer!);
       rmSync(tmp, { recursive: true, force: true });
     }
+  }
+
+  // ── Environment-wide Wrapped history aggregation & harvesting ──────────────────────────────────
+
+  /** Imports a validated Wrapped backfill JSON payload (used by Control API `POST /api/wrapped/backfill`). */
+  importWrappedBackfill(
+    id: string,
+    rawHistory: unknown,
+  ): {
+    ok: true;
+    id: string;
+    counts: {
+      threads: number;
+      prompts: number;
+      turns: number;
+      tasks: number;
+      spendItems: number;
+    };
+  } {
+    const cleanId = id.trim();
+    if (!isValidWrappedBackfillId(cleanId)) {
+      throw new Error(`Invalid backfill id "${id}"`);
+    }
+    const validated = validateWrappedHistory(rawHistory);
+    if (!validated) {
+      throw new Error("Invalid WrappedHistory payload");
+    }
+    const saved = this.wrappedStore.saveBackfill(cleanId, validated);
+    return {
+      ok: true,
+      id: saved.id,
+      counts: {
+        threads: saved.history.threads.length,
+        prompts: saved.history.prompts.length,
+        turns: saved.history.turns.length,
+        tasks: saved.history.tasks.length,
+        spendItems: saved.history.spend?.items.length ?? 0,
+      },
+    };
+  }
+
+  private resolveEffectiveSharedRates(): UsageHarvest["rates"] {
+    let rates = this.usageStore.loadRates();
+    if (!rates) {
+      for (const harvest of this.usageStore.list()) {
+        if (harvest.rates && (!rates || harvest.rates.fetchedAtMs > rates.fetchedAtMs)) {
+          rates = harvest.rates;
+        }
+      }
+    }
+    return rates;
+  }
+
+  private listCachedProjectionThreadIds(): string[] {
+    const ids = new Set<string>(this.projectionCache.keys());
+    const cacheDir = join(this.config.stateDir, "hub-thread-cache");
+    if (existsSync(cacheDir)) {
+      try {
+        for (const name of readdirSync(cacheDir)) {
+          if (!name.endsWith(".json")) continue;
+          try {
+            ids.add(decodeURIComponent(name.slice(0, -".json".length)));
+          } catch {
+            // ignore malformed filenames
+          }
+        }
+      } catch {
+        // ignore directory read failures
+      }
+    }
+    return [...ids].sort();
+  }
+
+  /** Salvages Wrapped history from cached thread projections before they are dropped on sandbox deletion. */
+  private recoverCachedWrapped(sandboxId: string, threadIds: string[]): void {
+    if (threadIds.length === 0) return;
+    try {
+      const existing = this.wrappedStore.loadVmHarvest(sandboxId);
+      const coveredThreads = new Set(existing?.history.threads ?? []);
+      const missingIds = threadIds.filter((tid) => !coveredThreads.has(tid));
+      if (missingIds.length === 0) return;
+
+      const serverConfig = this.buildHubServerConfig();
+      const settingsObj =
+        serverConfig.settings && typeof serverConfig.settings === "object"
+          ? (serverConfig.settings as Record<string, unknown>)
+          : {};
+      const sharedRates = this.resolveEffectiveSharedRates();
+      const rateTable = parseUsageRateTable(sharedRates?.document);
+      const priceOverrides = createOverrideRateTable(settingsObj.usagePriceOverrides);
+      const modelAliases = resolveModelAliases(settingsObj.usageModelAliases);
+      const modelCatalog = buildWrappedModelCatalog(serverConfig.providers);
+
+      const parts: WrappedHistoryPart[] = [];
+      for (const tid of missingIds) {
+        const projection = this.readProjectionCache(tid, false);
+        if (!projection) continue;
+        const extracted = extractWrappedFromProjection(projection, {
+          threadId: tid,
+          delegatedFrom: this.delegatedFromOf(tid),
+          rates: rateTable,
+          priceOverrides,
+          modelAliases,
+          modelCatalog,
+        });
+        if (extracted && hasWrappedData(extracted)) {
+          parts.push({ source: "projection", history: extracted });
+        }
+      }
+      if (parts.length === 0) return;
+      const merged = mergeWrappedHistories(parts);
+      if (hasWrappedData(merged)) this.wrappedStore.saveVmHarvest(sandboxId, merged);
+    } catch (err) {
+      console.warn(`[hub] wrapped projection recovery of ${sandboxId} failed: ${redactForLog(err)}`);
+    }
+  }
+
+  /** Best-effort, bounded, in-flight-deduped Wrapped harvest for one running sandbox. Never throws. */
+  harvestHubSandboxWrapped(sandboxId: string, opts: { existingBridgeOnly?: boolean } = {}): Promise<boolean> {
+    const running = this.wrappedHarvests.get(sandboxId);
+    if (running !== undefined) return running;
+    const task = this.performWrappedHarvest(sandboxId, opts);
+    this.wrappedHarvests.set(sandboxId, task);
+    void task.finally(() => {
+      if (this.wrappedHarvests.get(sandboxId) === task) this.wrappedHarvests.delete(sandboxId);
+    });
+    return task;
+  }
+
+  private async performWrappedHarvest(sandboxId: string, opts: { existingBridgeOnly?: boolean } = {}): Promise<boolean> {
+    const sb = this.state.getHubSandbox(sandboxId);
+    if (!sb || sb.phase !== "running") return false;
+    const deadlineAt = Date.now() + this.wrappedHarvestTimeoutMs;
+    const remaining = () => Math.max(1, deadlineAt - Date.now());
+    try {
+      const open = this.bridges.get(sandboxId);
+      let bridge = open?.isOpen() === true ? open : undefined;
+      if (!bridge) {
+        if (opts.existingBridgeOnly) return false;
+        bridge = await this.ensureBridgeOpen(sb, Math.min(5_000, remaining()));
+      }
+      const exit = await bridge.callUnary("server.getWrappedHistory", {}, remaining());
+      if (exit._tag !== "Success") return false;
+      const history = validateWrappedHistory(exit.value);
+      if (!history) return false;
+      if (hasWrappedData(history)) {
+        this.wrappedStore.saveVmHarvest(sandboxId, history);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Queries `server.getWrappedHistory` on every running VM in parallel with per-VM isolation. */
+  private async readLiveWrappedHistories(): Promise<Array<{ sandboxId: string; history: WrappedHistory }>> {
+    const sandboxes = this.state
+      .listHubSandboxes()
+      .filter((sandbox) => sandbox.phase === "running" && !this.destroyingSandboxes.has(sandbox.sandboxId))
+      .sort((a, b) => a.sandboxId.localeCompare(b.sandboxId));
+    if (sandboxes.length === 0) return [];
+    const rows = await Promise.all(
+      sandboxes.map(async (sandbox) => {
+        const deadlineAt = Date.now() + this.wrappedLiveQueryTimeoutMs;
+        const remaining = () => Math.max(1, deadlineAt - Date.now());
+        try {
+          const open = this.bridges.get(sandbox.sandboxId);
+          const bridge = open?.isOpen() === true ? open : await this.ensureBridgeOpen(sandbox, remaining());
+          const exit = await bridge.callUnary("server.getWrappedHistory", {}, remaining());
+          if (exit._tag !== "Success") {
+            console.warn(`[hub] wrapped history read from ${bridge.sandbox.sandboxId} failed: ${formatRpcFailure(exit.cause)}`);
+            return null;
+          }
+          const history = validateWrappedHistory(exit.value);
+          if (!history) {
+            console.warn(`[hub] wrapped history read from ${bridge.sandbox.sandboxId} returned an unrecognized payload`);
+            return null;
+          }
+          if (hasWrappedData(history)) {
+            try {
+              this.wrappedStore.saveVmHarvest(bridge.sandbox.sandboxId, history);
+            } catch (err) {
+              console.warn(`[hub] could not persist wrapped harvest for ${bridge.sandbox.sandboxId}: ${redactForLog(err)}`);
+            }
+          }
+          return { sandboxId: bridge.sandbox.sandboxId, history };
+        } catch (err) {
+          console.warn(`[hub] wrapped history read from ${sandbox.sandboxId} failed: ${redactForLog(err)}`);
+          return null;
+        }
+      }),
+    );
+    return rows.filter((row): row is { sandboxId: string; history: WrappedHistory } => row !== null);
+  }
+
+  /** Answers `server.getWrappedHistory` across all live VMs, durable harvests, cached projections, backfills, and usage spend. */
+  private async handleGetWrappedHistory(ws: ServerWebSocket<HubWsData>, reqId: string | number): Promise<void> {
+    const liveRows = await this.readLiveWrappedHistories();
+    const parts: WrappedHistoryPart[] = [];
+    const spendCoveredSandboxIds = new Set<string>();
+    const vmCoveredThreadIds = new Set<string>();
+
+    // 1. Live VM histories
+    for (const row of liveRows) {
+      parts.push({ source: "live", history: row.history });
+      for (const threadId of row.history.threads) vmCoveredThreadIds.add(threadId);
+      if (hasWrappedSpend(row.history)) spendCoveredSandboxIds.add(row.sandboxId);
+    }
+
+    // 2. Saved durable VM harvests
+    for (const harvest of this.wrappedStore.listVmHarvests()) {
+      parts.push({ source: "vm", history: harvest.history });
+      for (const threadId of harvest.history.threads) vmCoveredThreadIds.add(threadId);
+      if (hasWrappedSpend(harvest.history)) spendCoveredSandboxIds.add(harvest.sandboxId);
+    }
+
+    const serverConfig = this.buildHubServerConfig();
+    const settings = serverConfig.settings;
+    const settingsObj = settings && typeof settings === "object" ? (settings as Record<string, unknown>) : {};
+    const sharedRates = this.resolveEffectiveSharedRates();
+    const rateTable = parseUsageRateTable(sharedRates?.document);
+    const priceOverrides = createOverrideRateTable(settingsObj.usagePriceOverrides);
+    const modelAliases = resolveModelAliases(settingsObj.usageModelAliases);
+    const modelCatalog = buildWrappedModelCatalog(serverConfig.providers);
+    const expiredThreads = this.state.getHub()?.expiredThreads ?? {};
+
+    // 3. Cached thread projections for threads not already covered by live/"vm" harvests
+    for (const threadId of this.listCachedProjectionThreadIds()) {
+      if (vmCoveredThreadIds.has(threadId)) continue;
+      const projection = this.readProjectionCache(threadId, false);
+      if (!projection) continue;
+      try {
+        const extracted = extractWrappedFromProjection(projection, {
+          threadId,
+          delegatedFrom: this.delegatedFromOf(threadId),
+          rates: rateTable,
+          priceOverrides,
+          modelAliases,
+          modelCatalog,
+        });
+        if (!extracted || !hasWrappedData(extracted)) continue;
+        parts.push({ source: "projection", history: extracted });
+        if (hasWrappedSpend(extracted)) {
+          const ownerSandboxId = this.threadToSandbox.get(threadId) ?? expiredThreads[threadId]?.sandboxId;
+          if (ownerSandboxId) spendCoveredSandboxIds.add(ownerSandboxId);
+        }
+      } catch (err) {
+        console.warn(`[hub] wrapped projection recovery for ${threadId} failed: ${redactForLog(err)}`);
+      }
+    }
+
+    // 4. Imported historical backfills
+    for (const backfill of this.wrappedStore.listBackfills()) {
+      parts.push({ source: "backfill", history: backfill.history });
+    }
+
+    // 5. Usage-store spend fallback for sandboxes not already covered with spend
+    const uncoveredUsage: Array<{
+      sandboxId: string;
+      part: ReturnType<typeof usagePartFromHarvest> & { sharedAccountPriority: number; harvestedAt: string };
+    }> = [];
+    for (const harvest of this.usageStore.list()) {
+      if (spendCoveredSandboxIds.has(harvest.sandboxId)) continue;
+      try {
+        const effectiveHarvest =
+          sharedRates !== null &&
+          (harvest.rates === null || sharedRates.fetchedAtMs >= harvest.rates.fetchedAtMs)
+            ? { ...harvest, rates: sharedRates }
+            : harvest;
+        const part = usagePartFromHarvest(effectiveHarvest, WRAPPED_USAGE_WINDOW, settings, sharedRates);
+        uncoveredUsage.push({
+          sandboxId: harvest.sandboxId,
+          part: { ...part, sharedAccountPriority: 0, harvestedAt: harvest.harvestedAt },
+        });
+      } catch (err) {
+        console.warn(`[hub] wrapped usage spend recovery for ${harvest.sandboxId} failed: ${redactForLog(err)}`);
+      }
+    }
+    if (uncoveredUsage.length > 0) {
+      const dedupedParts = dedupeSharedAccountUsageParts(uncoveredUsage.map((entry) => entry.part));
+      for (let i = 0; i < uncoveredUsage.length; i++) {
+        const spendHistory = extractSpendFromUsageBuckets(
+          uncoveredUsage[i]!.sandboxId,
+          dedupedParts[i]!.buckets,
+          { modelCatalog },
+        );
+        if (spendHistory) parts.push({ source: "usage", history: spendHistory });
+      }
+    }
+
+    const merged = mergeWrappedHistories(parts);
+    sendRpcExitSuccess(ws, reqId, merged);
   }
 
   /** Retrying a failed secondary once through the normal overlay replay resynchronizes what it missed. */
