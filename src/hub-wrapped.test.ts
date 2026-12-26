@@ -166,7 +166,11 @@ describe("validateWrappedHistory", () => {
       tasks: [{ t: 0, at: 1767225650000.2, from: 0, to: 0 }],
       spend: {
         since: 1767225600000.5,
-        items: [{ t: 0, m: 0, d: "claudeAgent", usd: 1.25 }],
+        items: [
+          { t: 0, m: 0, d: "claudeAgent", usd: 1.25 },
+          { t: 0, m: 0, d: "", usd: 0.5 },
+          { t: 0, m: 0, usd: 0.25 },
+        ],
         byDay: [[0, 1767225600000.9, 1.25]],
       },
       fromThreads: 1,
@@ -177,6 +181,8 @@ describe("validateWrappedHistory", () => {
     expect(validated!.settled[0]).toEqual([0, 1767225700000]);
     expect(validated!.turns[0]).toEqual([0, 1767225600000, 1767225660000]);
     expect(validated!.spend?.since).toBe(1767225600000);
+    expect(validated!.spend?.items.map((item) => item.d)).toEqual(["claudeAgent", "", ""]);
+    expect(validated!.spend?.items.every(({ d }) => d !== undefined)).toBe(true);
     expect("fromThreads" in (validated as unknown as Record<string, unknown>)).toBe(false);
   });
 
@@ -288,16 +294,6 @@ describe("extractWrappedFromProjection", () => {
           text: "Nightly check",
           runId: "r6",
           createdAt: "2026-12-01T10:50:00.000Z",
-        },
-        // Import with no run -> excluded
-        {
-          id: "thread:import:old",
-          role: "user",
-          createdBy: "user",
-          creationSource: "web",
-          text: "Imported message",
-          runId: null,
-          createdAt: "2026-12-01T11:00:00.000Z",
         },
         // Assistant message -> excluded
         {
@@ -439,7 +435,7 @@ describe("extractWrappedFromProjection", () => {
     ]);
   });
 
-  test("excludes turns when thread.deletedAt is set and respects Hub-side options.delegatedFrom", () => {
+  test("excludes turns AND spend when thread.deletedAt is set and respects Hub-side options.delegatedFrom", () => {
     const projection = {
       thread: {
         id: "thread-deleted",
@@ -463,18 +459,143 @@ describe("extractWrappedFromProjection", () => {
         {
           id: "t1",
           providerThreadId: "pt-1",
+          model: "claude-opus-5-5",
           startedAt: "2026-12-01T10:00:00.000Z",
           completedAt: "2026-12-01T10:05:00.000Z",
+          turnTokenUsage: {
+            usageStatus: "complete",
+            inputTokens: 100_000,
+            outputTokens: 20_000,
+          },
         },
       ],
     };
 
     const extracted = extractWrappedFromProjection(projection, {
       delegatedFrom: { environmentId: "env-parent", threadId: "p1", title: "P" },
+      rates: ratesDocument(),
     })!;
     expect(extracted.prompts).toEqual([]);
     expect(extracted.turns).toEqual([]);
+    expect(extracted.spend).toBeUndefined();
     expect(extracted.threads).toEqual([]);
+  });
+
+  test("filters imported threads by threadId (not msgId) and links messages via run.userMessageId", () => {
+    // 1. Imported thread: message with no run excluded; message linked via run.userMessageId counted!
+    const importedProjection = {
+      thread: {
+        id: "thread:import:legacy-1",
+        providerInstanceId: "claudeAgent",
+        modelSelection: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
+        deletedAt: null,
+      },
+      messages: [
+        {
+          id: "m-imported-no-run",
+          role: "user",
+          createdBy: "user",
+          creationSource: "web",
+          text: "Imported historical prompt without a run",
+          createdAt: "2026-11-25T10:00:00.000Z",
+        },
+        {
+          id: "m-imported-with-run",
+          role: "user",
+          createdBy: "user",
+          creationSource: "server",
+          text: "Follow-up linked via run.userMessageId",
+          createdAt: "2026-11-25T10:05:00.000Z",
+        },
+        {
+          id: "m-scheduled-via-run",
+          role: "user",
+          createdBy: "user",
+          creationSource: "server",
+          text: "Scheduled via run.userMessageId",
+          createdAt: "2026-11-25T10:10:00.000Z",
+        },
+      ],
+      runs: [
+        {
+          id: "run-follow-up",
+          userMessageId: "m-imported-with-run",
+          modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+        },
+        {
+          id: "run-sched",
+          userMessageId: "m-scheduled-via-run",
+          scheduledTaskId: "task-1",
+        },
+      ],
+      providerThreads: [],
+      providerTurns: [],
+      subagents: [],
+    };
+    const importedRes = extractWrappedFromProjection(importedProjection)!;
+    expect(importedRes.prompts).toEqual([
+      { t: 0, at: Date.parse("2026-11-25T10:05:00.000Z"), f: "gemini", m: 0, untyped: 1 },
+    ]);
+    expect(importedRes.models).toEqual([{ name: "Gemini 4 Neon", family: "gemini" }]);
+
+    // 2. Also exclude `import:` thread prefix with no run
+    const importShort = extractWrappedFromProjection({
+      thread: { id: "import:abc", deletedAt: null },
+      messages: [
+        { id: "m1", role: "user", createdBy: "user", creationSource: "web", text: "old", createdAt: "2026-11-25T10:00:00.000Z" },
+      ],
+    })!;
+    expect(importShort.prompts).toEqual([]);
+
+    // 3. Normal thread with a message whose id starts with `import:` is still counted
+    const normalThread = extractWrappedFromProjection({
+      thread: { id: "normal-thread", providerInstanceId: "claudeAgent", deletedAt: null },
+      messages: [
+        { id: "import:user-msg", role: "user", createdBy: "user", creationSource: "web", text: "real", createdAt: "2026-11-25T10:00:00.000Z" },
+      ],
+    })!;
+    expect(normalThread.prompts).toHaveLength(1);
+  });
+
+  test("prices turns with multi-model turnTokenUsage.models[0], clamped cache tokens, missing outputTokens, and empty-string driver d", () => {
+    const projection = {
+      thread: {
+        id: "thread-spend-edge",
+        deletedAt: null,
+      },
+      messages: [],
+      runs: [],
+      providerThreads: [{ id: "pt-nodriver" }],
+      providerTurns: [
+        // Multi-model list -> uses models[0] (gpt-6.3-astra); missing outputTokens -> 0;
+        // cached + cacheCreate exceeds inputTokens -> clamped so uncached=0, cached=80k, cacheCreate=20k!
+        // No driver -> emits d: "" (never undefined)
+        {
+          id: "turn-clamped",
+          providerThreadId: "pt-nodriver",
+          startedAt: "2026-12-01T10:00:00.000Z",
+          completedAt: "2026-12-01T10:01:00.000Z",
+          turnTokenUsage: {
+            usageStatus: "complete",
+            models: ["gpt-6.3-astra", "claude-opus-5-5"],
+            inputTokens: 100_000,
+            cachedInputTokens: 80_000,
+            cacheCreationTokens: 50_000,
+          },
+        },
+      ],
+      subagents: [],
+    };
+    const extracted = extractWrappedFromProjection(projection, { rates: ratesDocument() })!;
+    // gpt-6.3-astra: cached 80k * 1e-6 ($0.08) + cacheCreate 20k * 1e-5 ($0.20) = $0.28
+    expect(extracted.models).toEqual([{ name: "GPT-6.3 Astra", family: "codex" }]);
+    expect(extracted.spend?.items).toEqual([{ t: 0, m: 0, d: "", usd: 0.28 }]);
+    expect(extracted.spend?.items.every(({ d }) => d !== undefined)).toBe(true);
+
+    // Merged result also keeps d: "" (never undefined)
+    const merged = mergeWrappedHistories([{ source: "projection", history: extracted }]);
+    expect(merged.spend?.items).toEqual([{ t: 0, m: 0, d: "", usd: 0.28 }]);
+    expect(merged.spend?.items.every(({ d }) => d !== undefined)).toBe(true);
   });
 });
 

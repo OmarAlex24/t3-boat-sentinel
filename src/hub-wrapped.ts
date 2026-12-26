@@ -505,17 +505,20 @@ export function validateWrappedHistory(raw: unknown): WrappedHistory | null {
         if (!isValidIndex(item.m, models.length)) return null;
         m = item.m;
       }
-      let d: string | undefined;
-      if (item.d !== undefined) {
-        if (typeof item.d !== "string") return null;
-        if (item.d.trim().length > 0) d = item.d.trim();
+      let d: string;
+      if (item.d === undefined) {
+        d = "";
+      } else if (typeof item.d === "string") {
+        d = item.d.trim();
+      } else {
+        return null;
       }
       const usd = toFiniteNonNegNumber(item.usd);
       if (usd === null) return null;
       items.push({
         t: item.t,
         ...(m !== undefined ? { m } : {}),
-        ...(d !== undefined ? { d } : {}),
+        d,
         usd,
       });
     }
@@ -611,7 +614,7 @@ export function mergeWrappedHistories(parts: readonly WrappedHistoryPart[]): Wra
   interface MergedSpendItem {
     threadId: string;
     model?: WrappedModel;
-    driver?: string;
+    driver: string;
     usd: number;
   }
 
@@ -705,14 +708,14 @@ export function mergeWrappedHistories(parts: readonly WrappedHistoryPart[]): Wra
         partKeptRecord = true;
         partKeptSpend = true;
         const model = modelAt(item.m);
-        const driver = typeof item.d === "string" && item.d.trim().length > 0 ? item.d.trim() : undefined;
-        const key = `${threadId}\0${model?.name ?? ""}\0${driver ?? ""}`;
+        const driver = typeof item.d === "string" ? item.d.trim() : "";
+        const key = `${threadId}\0${model?.name ?? ""}\0${driver}`;
         const existing = spendItemMap.get(key);
         if (!existing) {
           spendItemMap.set(key, {
             threadId,
             ...(model ? { model } : {}),
-            ...(driver ? { driver } : {}),
+            driver,
             usd,
           });
         } else if (usd > existing.usd) {
@@ -816,14 +819,14 @@ export function mergeWrappedHistories(parts: readonly WrappedHistoryPart[]): Wra
     (a, b) =>
       a.threadId.localeCompare(b.threadId) ||
       (a.model?.name ?? "").localeCompare(b.model?.name ?? "") ||
-      (a.driver ?? "").localeCompare(b.driver ?? ""),
+      a.driver.localeCompare(b.driver),
   )) {
     const usd = roundSpendUsd(entry.usd);
     if (usd <= 0) continue;
     spendItems.push({
       t: internThread(entry.threadId),
       ...(entry.model ? { m: internModel(entry.model) } : {}),
-      ...(entry.driver ? { d: entry.driver } : {}),
+      d: entry.driver,
       usd,
     });
   }
@@ -1192,7 +1195,8 @@ export function extractWrappedFromProjection(
     const runId = nonEmptyString(run.id) ?? nonEmptyString(run.runId);
     if (!runId) continue;
     runById.set(runId, run);
-    const inputMsgId = nonEmptyString(run.inputMessageId) ?? nonEmptyString(run.messageId);
+    const inputMsgId =
+      nonEmptyString(run.userMessageId) ?? nonEmptyString(run.inputMessageId) ?? nonEmptyString(run.messageId);
     if (inputMsgId && !runIdByMessageId.has(inputMsgId)) runIdByMessageId.set(inputMsgId, runId);
   }
 
@@ -1235,13 +1239,14 @@ export function extractWrappedFromProjection(
   // 2. Prompts
   const prompts: WrappedPrompt[] = [];
   const seenPromptAt = new Set<number>();
+  const isImportedThread = threadId.startsWith("import:") || threadId.startsWith("thread:import:");
   for (const msg of rawMessages) {
     if (msg.role !== "user" || msg.createdBy !== "user") continue;
     const msgId = nonEmptyString(msg.id) ?? nonEmptyString(msg.messageId) ?? "";
     const runId = nonEmptyString(msg.runId) ?? (msgId ? runIdByMessageId.get(msgId) ?? null : null);
     const run = runId ? runById.get(runId) : undefined;
     if (msg.scheduledTaskId != null || run?.scheduledTaskId != null) continue;
-    if (runId === null && (msgId.startsWith("import:") || msgId.startsWith("thread:import:"))) continue;
+    if (runId === null && isImportedThread) continue;
     // Pre-PR-#165 safeguard: delegated MCP turns were recorded with createdBy="user", creationSource="mcp".
     if (isDelegatedThread && msg.creationSource === "mcp") continue;
 
@@ -1285,112 +1290,118 @@ export function extractWrappedFromProjection(
   }
   prompts.sort((a, b) => a.at - b.at);
 
-  // 3. Turns & 4. Spend from providerTurns
+  // 3. Turns & 4. Spend from providerTurns (both match T3's `WHERE thread.deleted_at IS NULL`)
   const turns: Array<[number, number, number]> = [];
   const seenTurnSpan = new Set<string>();
   const seenSpendTurnId = new Set<string>();
-  const spendItemTotals = new Map<string, { m?: number; d?: string; usd: number }>();
+  const spendItemTotals = new Map<string, { m?: number; d: string; usd: number }>();
   const spendByDayTotals = new Map<number, number>();
   let minSpendAtMs = Number.POSITIVE_INFINITY;
   const threadNotDeleted = thread?.deletedAt == null;
 
-  for (const turn of rawProviderTurns) {
-    const startedAt = parseEpochMs(turn.startedAt);
-    const completedAt = parseEpochMs(turn.completedAt);
+  if (threadNotDeleted) {
+    for (const turn of rawProviderTurns) {
+      const startedAt = parseEpochMs(turn.startedAt);
+      const completedAt = parseEpochMs(turn.completedAt);
 
-    if (
-      threadNotDeleted &&
-      startedAt !== null &&
-      completedAt !== null &&
-      completedAt >= turnsStartMs &&
-      completedAt < endMs &&
-      completedAt >= startedAt
-    ) {
-      const spanKey = `${startedAt}\0${completedAt}`;
-      if (!seenTurnSpan.has(spanKey)) {
-        seenTurnSpan.add(spanKey);
-        turns.push([0, startedAt, completedAt]);
+      if (
+        startedAt !== null &&
+        completedAt !== null &&
+        completedAt >= turnsStartMs &&
+        completedAt < endMs &&
+        completedAt >= startedAt
+      ) {
+        const spanKey = `${startedAt}\0${completedAt}`;
+        if (!seenTurnSpan.has(spanKey)) {
+          seenTurnSpan.add(spanKey);
+          turns.push([0, startedAt, completedAt]);
+        }
       }
+
+      const u = isRecord(turn.turnTokenUsage) ? turn.turnTokenUsage : null;
+      if (!u || u.usageStatus !== "complete" || u.localCommand) continue;
+      const spendAt = completedAt ?? startedAt;
+      if (!inYear(spendAt)) continue;
+      const turnId = nonEmptyString(turn.id);
+      if (turnId) {
+        if (seenSpendTurnId.has(turnId)) continue;
+        seenSpendTurnId.add(turnId);
+      }
+
+      const cachedRaw = toFiniteNonNegNumber(u.cachedInputTokens) ?? 0;
+      const cacheCreateRaw = toFiniteNonNegNumber(u.cacheCreationTokens) ?? 0;
+      const cacheCreation1hTokens = toFiniteNonNegNumber(u.cacheCreation1hTokens) ?? 0;
+      const outputTokens = toFiniteNonNegNumber(u.outputTokens) ?? 0;
+      const reasoningTokens = toFiniteNonNegNumber(u.reasoningTokens) ?? 0;
+      const inputTokens = toFiniteNonNegNumber(u.inputTokens);
+      const explicitUncached = toFiniteNonNegNumber(u.uncachedInputTokens);
+      const cachedInputTokens = inputTokens !== null ? Math.min(inputTokens, cachedRaw) : cachedRaw;
+      const cacheCreationTokens =
+        inputTokens !== null ? Math.min(Math.max(0, inputTokens - cachedInputTokens), cacheCreateRaw) : cacheCreateRaw;
+      const uncachedInputTokens =
+        inputTokens !== null
+          ? Math.max(0, inputTokens - cachedInputTokens - cacheCreationTokens)
+          : (explicitUncached ?? 0);
+      const reportedCostUsd = toFiniteNonNegNumber(u.reportedCostUsd ?? u.costUsd);
+
+      const totalTokens = uncachedInputTokens + cachedInputTokens + cacheCreationTokens + outputTokens;
+      if (totalTokens === 0 && (reportedCostUsd === null || reportedCostUsd <= 0)) continue;
+
+      const pt =
+        typeof turn.providerThreadId === "string" ? providerThreadById.get(turn.providerThreadId) : undefined;
+      const rawDriver = nonEmptyString(pt?.driver) ?? nonEmptyString(pt?.providerInstanceId) ?? defaultDriver;
+      const driverStr = rawDriver ?? "";
+      const usageProvider = usageProviderForDriver(rawDriver);
+      const rawModel =
+        (Array.isArray(u.models) ? nonEmptyString(u.models[0]) : null) ??
+        nonEmptyString(turn.model) ??
+        nonEmptyString(pt?.model) ??
+        defaultModel;
+
+      const aliasedModel = rawModel ? (modelAliases.get(rawModel) ?? rawModel) : null;
+      const rateModel = aliasedModel ? providerRateModel(usageProvider, aliasedModel) : undefined;
+      const speed: UsageSpeed =
+        u.speed === "fast" || u.speed === "ultrafast" ? u.speed : "standard";
+
+      const usageRecord: UsageRecord = {
+        provider: usageProvider,
+        timestampMs: spendAt,
+        model: aliasedModel ?? "unknown",
+        ...(rateModel && rateModel !== aliasedModel ? { rateModel } : {}),
+        sessionId: typeof turn.providerThreadId === "string" ? turn.providerThreadId : threadId,
+        totals: {
+          uncachedInputTokens,
+          cachedInputTokens,
+          cacheCreationTokens,
+          outputTokens,
+          reasoningTokens,
+        },
+        ...(cacheCreation1hTokens > 0 ? { cacheCreation1hTokens } : {}),
+        reportedCostUsd,
+        speed,
+        dedupeKey: turnId,
+      };
+
+      const priced = priceUsageWithCacheSavings(rates, usageRecord, priceOverrides);
+      if (!Number.isFinite(priced.costUsd) || priced.costUsd <= 0) continue;
+
+      const { index: mIdx } = registerModel(rawDriver, aliasedModel);
+      const itemKey = `${mIdx ?? -1}\0${driverStr}`;
+      const existingItem = spendItemTotals.get(itemKey);
+      if (existingItem) {
+        existingItem.usd += priced.costUsd;
+      } else {
+        spendItemTotals.set(itemKey, {
+          ...(mIdx !== undefined ? { m: mIdx } : {}),
+          d: driverStr,
+          usd: priced.costUsd,
+        });
+      }
+
+      const dayMs = utcDayStartMs(spendAt);
+      spendByDayTotals.set(dayMs, (spendByDayTotals.get(dayMs) ?? 0) + priced.costUsd);
+      if (spendAt < minSpendAtMs) minSpendAtMs = spendAt;
     }
-
-    const u = isRecord(turn.turnTokenUsage) ? turn.turnTokenUsage : null;
-    if (!u || u.usageStatus !== "complete" || u.localCommand) continue;
-    const spendAt = completedAt ?? startedAt;
-    if (!inYear(spendAt)) continue;
-    const turnId = nonEmptyString(turn.id);
-    if (turnId) {
-      if (seenSpendTurnId.has(turnId)) continue;
-      seenSpendTurnId.add(turnId);
-    }
-
-    const cachedInputTokens = toFiniteNonNegNumber(u.cachedInputTokens) ?? 0;
-    const cacheCreationTokens = toFiniteNonNegNumber(u.cacheCreationTokens) ?? 0;
-    const cacheCreation1hTokens = toFiniteNonNegNumber(u.cacheCreation1hTokens) ?? 0;
-    const outputTokens = toFiniteNonNegNumber(u.outputTokens);
-    const reasoningTokens = toFiniteNonNegNumber(u.reasoningTokens) ?? 0;
-    const inputTokens = toFiniteNonNegNumber(u.inputTokens);
-    const explicitUncached = toFiniteNonNegNumber(u.uncachedInputTokens);
-    const uncachedInputTokens =
-      inputTokens !== null ? inputTokens - cachedInputTokens - cacheCreationTokens : explicitUncached;
-    const reportedCostUsd = toFiniteNonNegNumber(u.reportedCostUsd ?? u.costUsd);
-
-    if (uncachedInputTokens === null || uncachedInputTokens < 0 || outputTokens === null) continue;
-    const totalTokens = uncachedInputTokens + cachedInputTokens + cacheCreationTokens + outputTokens;
-    if (totalTokens === 0 && (reportedCostUsd === null || reportedCostUsd <= 0)) continue;
-
-    const pt =
-      typeof turn.providerThreadId === "string" ? providerThreadById.get(turn.providerThreadId) : undefined;
-    const rawDriver = nonEmptyString(pt?.driver) ?? nonEmptyString(pt?.providerInstanceId) ?? defaultDriver;
-    const usageProvider = usageProviderForDriver(rawDriver);
-    const rawModel =
-      (Array.isArray(u.models) && u.models.length === 1 ? nonEmptyString(u.models[0]) : null) ??
-      nonEmptyString(turn.model) ??
-      nonEmptyString(pt?.model) ??
-      defaultModel;
-
-    const aliasedModel = rawModel ? (modelAliases.get(rawModel) ?? rawModel) : null;
-    const rateModel = aliasedModel ? providerRateModel(usageProvider, aliasedModel) : undefined;
-    const speed: UsageSpeed =
-      u.speed === "fast" || u.speed === "ultrafast" ? u.speed : "standard";
-
-    const usageRecord: UsageRecord = {
-      provider: usageProvider,
-      timestampMs: spendAt,
-      model: aliasedModel ?? "unknown",
-      ...(rateModel && rateModel !== aliasedModel ? { rateModel } : {}),
-      sessionId: typeof turn.providerThreadId === "string" ? turn.providerThreadId : threadId,
-      totals: {
-        uncachedInputTokens,
-        cachedInputTokens,
-        cacheCreationTokens,
-        outputTokens,
-        reasoningTokens,
-      },
-      ...(cacheCreation1hTokens > 0 ? { cacheCreation1hTokens } : {}),
-      reportedCostUsd,
-      speed,
-      dedupeKey: turnId,
-    };
-
-    const priced = priceUsageWithCacheSavings(rates, usageRecord, priceOverrides);
-    if (!Number.isFinite(priced.costUsd) || priced.costUsd <= 0) continue;
-
-    const { index: mIdx } = registerModel(rawDriver, aliasedModel);
-    const itemKey = `${mIdx ?? -1}\0${rawDriver ?? ""}`;
-    const existingItem = spendItemTotals.get(itemKey);
-    if (existingItem) {
-      existingItem.usd += priced.costUsd;
-    } else {
-      spendItemTotals.set(itemKey, {
-        ...(mIdx !== undefined ? { m: mIdx } : {}),
-        ...(rawDriver ? { d: rawDriver } : {}),
-        usd: priced.costUsd,
-      });
-    }
-
-    const dayMs = utcDayStartMs(spendAt);
-    spendByDayTotals.set(dayMs, (spendByDayTotals.get(dayMs) ?? 0) + priced.costUsd);
-    if (spendAt < minSpendAtMs) minSpendAtMs = spendAt;
   }
 
   // 5. Tasks (app-owned subagents completed in year window)
@@ -1437,7 +1448,7 @@ export function extractWrappedFromProjection(
     spendItems.push({
       t: 0,
       ...(item.m !== undefined ? { m: item.m } : {}),
-      ...(item.d !== undefined ? { d: item.d } : {}),
+      d: item.d,
       usd,
     });
   }
