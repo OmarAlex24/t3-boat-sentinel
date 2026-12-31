@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -167,6 +168,68 @@ describe.skipIf(process.platform !== "linux")("work rescue script", () => {
     git(repo, "push", "-q");
     expect((await rescue.capture(sb, repo))?.state).toBe("clean");
     expect(existsSync(rescue.bundlePath("m_1"))).toBe(false);
+  });
+
+  // Chat VMs are cloned like this: pushing or fetching another branch leaves no remote-tracking ref for it
+  const trackOnlyMain = (repo: string) => git(repo, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main");
+  const commitFile = (repo: string, name: string, content: string | Buffer) => {
+    writeFileSync(join(repo, name), content);
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", name);
+  };
+
+  test("a branch pushed from a clone that only tracks main leaves no copy", async () => {
+    const { repo, rescue } = fakeVm({ maxBundleBytes: 10 });
+    trackOnlyMain(repo);
+    git(repo, "checkout", "-q", "-b", "feature");
+    commitFile(repo, "b.txt", "two\n");
+    git(repo, "push", "-q", "origin", "feature");
+    expect(git(repo, "for-each-ref", "refs/remotes/origin/feature")).toBe("");
+    const refs = git(repo, "for-each-ref");
+    expect((await rescue.capture(sb, repo))?.state).toBe("clean");
+    expect(git(repo, "for-each-ref")).toBe(refs);
+  });
+
+  test("a reviewed commit whose branch moved on leaves no copy", async () => {
+    const { home, repo, rescue } = fakeVm({ maxBundleBytes: 10 });
+    trackOnlyMain(repo);
+    const author = join(home, "author");
+    git(home, "clone", "-q", git(repo, "remote", "get-url", "origin"), author);
+    git(author, "checkout", "-q", "-b", "feature");
+    commitFile(author, "b.txt", "two\n");
+    git(author, "push", "-q", "origin", "feature");
+    git(repo, "fetch", "-q", "origin", "feature");
+    git(repo, "checkout", "-q", "--detach", "FETCH_HEAD");
+    commitFile(author, "c.txt", "three\n");
+    git(author, "push", "-q", "origin", "feature");
+    expect((await rescue.capture(sb, repo))?.state).toBe("clean");
+  });
+
+  test("on top of a pushed branch only the new work is copied", async () => {
+    const { repo, rescue, recover } = fakeVm({ maxBundleBytes: 100_000 });
+    trackOnlyMain(repo);
+    git(repo, "checkout", "-q", "-b", "feature");
+    commitFile(repo, "pushed.bin", randomBytes(300_000));
+    git(repo, "push", "-q", "origin", "feature");
+    commitFile(repo, "b.txt", "two\n");
+    writeFileSync(join(repo, "loose.txt"), "loose\n");
+    expect((await rescue.capture(sb, repo))?.state).toBe("saved");
+    expect(rescue.list()[0]).toMatchObject({ commits: 2, dirtyWorktrees: 1 });
+    const clone = recover();
+    expect(git(clone, "show", "refs/rescue/heads/feature:b.txt")).toBe("two");
+    expect(git(clone, "show", "refs/rescue/uncommitted-1:loose.txt")).toBe("loose");
+  });
+
+  test("when the remote does not answer, everything it might lack is copied", async () => {
+    const { repo, rescue, recover } = fakeVm();
+    trackOnlyMain(repo);
+    git(repo, "checkout", "-q", "-b", "feature");
+    commitFile(repo, "b.txt", "two\n");
+    git(repo, "push", "-q", "origin", "feature");
+    git(repo, "remote", "set-url", "origin", join(repo, "missing.git"));
+    expect((await rescue.capture(sb, repo))?.state).toBe("saved");
+    expect(rescue.list()[0]).toMatchObject({ commits: 1 });
+    expect(git(recover(), "show", "refs/rescue/heads/feature:b.txt")).toBe("two");
   });
 });
 

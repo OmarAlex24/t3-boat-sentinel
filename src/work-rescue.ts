@@ -54,6 +54,9 @@ const REMOTE_DIR = ".t3-sentinel/rescue";
 const RESULT_PREFIX = "T3_RESCUE ";
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
+/** How long the VM waits for its Git remote to say which commits it has; part of the script's `timeoutSecs`. */
+const REMOTE_CHECK_SECS = 10;
+
 /** InstaBox serves VM files at about 350 KB/s; a copy gets the time it needs at a slower rate than that. */
 const MIN_DOWNLOAD_BYTES_PER_SEC = 250_000;
 
@@ -110,9 +113,23 @@ while IFS= read -r stash; do
   s=$((s + 1)); git -C "$W" update-ref "refs/t3-rescue/stash-$s" "$stash" || exit 1
 done < "$TMP/stashes"
 commits=$(git -C "$W" rev-list --count --branches --glob='refs/t3-rescue/*' --not --remotes) || exit 1
+# A clone that only tracks main has no remote-tracking ref for another branch it pushed or fetched, so its
+# commits still count here. Ask the remote which ones it already has; what it does not answer for is copied.
+: > "$TMP/known"
+if [ "$commits" -gt 0 ]; then
+  deadline=$(($(date +%s) + ${REMOTE_CHECK_SECS}))
+  # One tip per request: Git fails the whole answer when one tip is an ancestor of another
+  for tip in $(git -C "$W" merge-base --independent $(git -C "$W" for-each-ref --format='%(objectname)' refs/heads refs/t3-rescue)); do
+    left=$((deadline - $(date +%s)))
+    [ "$left" -gt 0 ] || break
+    GIT_TERMINAL_PROMPT=0 timeout "$left" git -C "$W" fetch --negotiate-only --negotiation-tip="$tip" origin > "$TMP/acked" 2>/dev/null || continue
+    sed -n 's/^[0-9a-f][0-9a-f]*$/^&/p' "$TMP/acked" >> "$TMP/known"
+  done
+  commits=$(git -C "$W" rev-list --count --branches --glob='refs/t3-rescue/*' --not --remotes --stdin < "$TMP/known") || exit 1
+fi
 if [ "$commits" -eq 0 ]; then say '{"state":"clean"}'; exit 0; fi
 (umask 077 && mkdir -p "$HOME/${REMOTE_DIR}") && chmod 700 "$HOME/${REMOTE_DIR}" || exit 1
-(umask 077 && git -C "$W" bundle create "$OUT" --branches --glob='refs/t3-rescue/*' --not --remotes >/dev/null 2>&1) || { rm -f "$OUT"; exit 1; }
+(umask 077 && git -C "$W" bundle create "$OUT" --branches --glob='refs/t3-rescue/*' --not --remotes --stdin < "$TMP/known" >/dev/null 2>&1) || { rm -f "$OUT"; exit 1; }
 bytes=$(stat -c %s "$OUT") || exit 1
 if [ "$bytes" -gt ${opts.maxBundleBytes} ]; then rm -f "$OUT"; say '{"state":"too-large"}'; exit 0; fi
 say "{\\"state\\":\\"saved\\",\\"commits\\":$commits,\\"dirtyWorktrees\\":$dirty,\\"untrackedOmitted\\":$omitted,\\"bytes\\":$bytes}"
