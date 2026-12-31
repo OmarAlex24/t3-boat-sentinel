@@ -612,6 +612,8 @@ git switch -c recovered refs/rescue/uncommitted-1
 ```
 
 - `uncommitted-N` is one commit on top of worktree N's `HEAD` with its uncommitted and new files.
+- Only what `origin` lacks is copied: the VM asks it which commits it already has, because a clone that only tracks `main` cannot tell that another branch was pushed. What `origin` does not answer for within 10 seconds is copied.
+- If the fetch reports missing prerequisite commits (their branch was deleted since), get them first with `git fetch origin <commit>`.
 - A copy is deleted when its VM is found with nothing left to push, after 14 days, or when all copies together pass 512 MiB (oldest first).
 - New files over 25 MiB in total: only those under 1 MiB are copied, and the record says `untrackedOmitted`. A bundle over 50 MiB is not copied; that VM is kept up to 7 days instead of being deleted to free a slot.
 - Only the project's repository and its worktrees are checked, not other folders of the VM. Bundles hold source code: they are stored with mode 0600.
