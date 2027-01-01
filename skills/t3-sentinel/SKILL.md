@@ -51,7 +51,14 @@ Long operations (`sentinel_add_project` with `bake: true`, `sentinel_bake`, `sen
 2. Poll `sentinel_job({ jobId, env: "<id>" })` until `status === "completed"` and report `{ snapshot, t3Version }`.
 3. Existing active chats are unaffected; future chats spawn from the refreshed snapshot.
 
-### 4. CLI fallback (on the sentinel host — all commands talk to the running daemon)
+### 4. Sign a CLI in to Klav in every sandbox
+Use this when a CLI (Northflank, Infisical or any other) asks for a login inside chats and `klav.mode` is `proxy`. Never paste a real token into a VM.
+1. Install the CLI in `boat.baseBakeCmd` (set `boat.baseBakeHourUtc` to keep it updated).
+2. Add it to `klav.cliBindings` in `sentinel.yaml`, e.g. `northflank: { preset: northflank }`, or a custom entry with `profile`, `env`, `initCmd` and `whenBin`. The Klav issuer must be allowed to grant that profile. Override or disable it per project in `projects.<name>.klav.cliBindings`.
+3. Restart Sentinel, then bake `base` and each project. New chats, and existing ones on their next wake, get the binding. An existing chat's VM keeps the CLIs it was created with.
+4. If the CLI still asks for a login, look for `CLI binding for Boat` warnings in the Sentinel log.
+
+### 5. CLI fallback (on the sentinel host — all commands talk to the running daemon)
 ```bash
 bun run sentinel status
 bun run sentinel pair hub
@@ -65,15 +72,15 @@ bun run sentinel revoke hub
 bun run sentinel status --env instabox
 ```
 
-### 5. Sign in with Boat, Skills Sync & MCP Proxy
+### 6. Sign in with Boat, Skills Sync & MCP Proxy
 - **Sign in with Boat (`provider.type: boat-api`):** Dashboard login (`https://<controlHost>/`) uses **Better Auth + SQLite** (`<stateDir>/auth.sqlite`) with a single-owner lock. Clicking **Sign in with Boat** authenticates the dashboard session AND connects `BoatApiProvider` (OAuth 2 + PKCE, rotating refresh tokens, `sandbox.delete-own`) in 1 click. This is Boat-specific; InstaBox, Celesto, and sandbox-sdk providers use their own API keys.
 - **Content-hashed skills (`boat.syncDirs`):** Skills baked into `base-t3` upload 0 bytes at chat boot when unchanged; local edits upload only the delta automatically.
 - **Zero-trust MCP proxy (`mcpProxy`):** Remote Streamable HTTP MCPs (e.g. Composio Connect `https://connect.composio.dev/mcp`) are proxied through Sentinel with per-VM ephemeral tokens and auto-registered into Claude Code, Codex, and OpenCode.
 
-### 6. Turn on Devin and Antigravity
+### 7. Turn on Devin and Antigravity
 Follow "Devin and Antigravity" in the repo's `README.md` and start the settings file from `t3-settings.example.json`. After changing `t3.settingsFile`, `t3.prepareAcpAgents` or `t3.installProviders`, bake `base` first and then every project (`sentinel_bake`) on snapshot-capable providers, or chats show the providers as "Not found". Provider sign-in needs a running chat VM. `bun run sentinel forget-session antigravity` deletes the stored Antigravity sign-in.
 
-### 7. Deploy or reconfigure a user's Sentinel
+### 8. Deploy or reconfigure a user's Sentinel
 Follow `docs/AGENT-DEPLOY.md` in this repo. Steps agents tend to miss:
 - **Provider and environment choice:** confirm whether the user wants Boat, InstaBox, Celesto, or an `@opencoredev/sandbox-sdk` adapter such as E2B. For multiple backends, use `environments:` and give each environment a distinct host and non-overlapping sandbox/snapshot namespace. To share the load of one environment between backends, use `provider.type: pool`; a new compute node is one more `backends:` entry. Never rename or remove a backend that still has chats, and never switch an environment with chats to or from a pool: read "Provider pool" in `README.md` first.
 - **Git identity:** ask the user for the name and email to commit with (suggest their GitHub noreply address) and set `git: { userName, userEmail }` in `sentinel.yaml`. Without it, agents in every chat VM ask the user who they are. New chat VMs pick it up at boot; no re-bake is needed.

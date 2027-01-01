@@ -687,6 +687,7 @@ export class ControlPlane {
           klavAnthropicProfile?: string;
           klavOpenaiProfile?: string;
           klavGitProfile?: string;
+          klavCliBindings?: unknown;
           git?: { userName?: string; userEmail?: string };
           defaultProvider?: string;
           defaultModel?: string;

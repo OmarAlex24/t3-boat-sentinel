@@ -336,6 +336,156 @@ function parseKlavGitHosts(raw: unknown, name: string): string[] {
   return [...new Set(raw.map((host, i) => validateKlavGitHost(host, `${name}[${i}]`)))];
 }
 
+/** Non-secret token CLIs send to `klav-forward`, which swaps in the real credential outside the VM. */
+export const KLAV_PLACEHOLDER_TOKEN = "klav-placeholder";
+
+/** Wires one CLI installed in the VM to its local `http://127.0.0.1:8790/<profile>` URL (proxy mode only). */
+export interface KlavCliBinding {
+  /** Built-in defaults for a known CLI; every other field here overrides them. */
+  preset?: KlavCliPreset;
+  /** `false` turns the binding off, e.g. a project opting out of a global one (default true). */
+  enabled?: boolean;
+  /** Klav profile the CLI uses (default: the binding's own name). Granted to the sandbox automatically. */
+  profile?: string;
+  /** Non-secret variables for shells and agents; `{{url}}` and `{{placeholder}}` are filled in. */
+  env?: Record<string, string>;
+  /** Shell command run on each boot and wake with `KLAV_PROFILE_URL`, `KLAV_PLACEHOLDER` and `env` exported. */
+  initCmd?: string;
+  /** Binary the CLI needs; when it is not installed `initCmd` is not run. */
+  whenBin?: string;
+  /** `true` (default) warns when the binary is missing or `initCmd` fails; `false` fails the boot. */
+  optional?: boolean;
+}
+
+/** Bindings by name. A project's entry overrides the global one of the same name field by field. */
+export type KlavCliBindings = Record<string, KlavCliBinding>;
+
+export interface ResolvedKlavCliBinding {
+  name: string;
+  profile: string;
+  env: Record<string, string>;
+  initCmd?: string;
+  whenBin?: string;
+  optional: boolean;
+}
+
+const KLAV_CLI_PRESETS = {
+  northflank: {
+    whenBin: "northflank",
+    env: { KLAV_NORTHFLANK_URL: "{{url}}" },
+    // `northflank login` exits 0 even when the login is refused, so its output decides.
+    initCmd: [
+      'out="$(northflank login --name klav --host "$KLAV_PROFILE_URL" --token "$KLAV_PLACEHOLDER" --override 2>&1)"; code=$?',
+      `printf '%s\\n' "$out"`,
+      'case "$out" in *Failed:*) exit 1 ;; esac',
+      'exit "$code"',
+    ].join("\n"),
+  },
+  infisical: {
+    env: { INFISICAL_API_URL: "{{url}}", INFISICAL_TOKEN: "{{placeholder}}" },
+  },
+} satisfies Record<string, Pick<KlavCliBinding, "env" | "initCmd" | "whenBin">>;
+export type KlavCliPreset = keyof typeof KLAV_CLI_PRESETS;
+
+const KLAV_CLI_BINDING_KEYS = ["preset", "enabled", "profile", "env", "initCmd", "whenBin", "optional"];
+const KLAV_CLI_BIN_RE = /^[A-Za-z0-9._-]+$/;
+const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function parseKlavCliBinding(rawValue: unknown, name: string): KlavCliBinding {
+  if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) {
+    throw new Error(`Config "${name}" must be an object (e.g. { preset: northflank } or { enabled: false })`);
+  }
+  const raw = rawValue as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (!KLAV_CLI_BINDING_KEYS.includes(key)) {
+      throw new Error(`Config "${name}.${key}" is not a known setting (expected ${KLAV_CLI_BINDING_KEYS.join(", ")})`);
+    }
+  }
+  const binding: KlavCliBinding = {};
+  if (raw.preset !== undefined) {
+    if (typeof raw.preset !== "string" || !Object.hasOwn(KLAV_CLI_PRESETS, raw.preset)) {
+      throw new Error(`Config "${name}.preset" must be one of: ${Object.keys(KLAV_CLI_PRESETS).join(", ")}`);
+    }
+    binding.preset = raw.preset as KlavCliPreset;
+  }
+  for (const key of ["enabled", "optional"] as const) {
+    const value = raw[key];
+    if (value === undefined) continue;
+    if (typeof value !== "boolean") throw new Error(`Config "${name}.${key}" must be true or false`);
+    binding[key] = value;
+  }
+  if (raw.profile !== undefined) binding.profile = validateKlavProfileName(raw.profile, `${name}.profile`);
+  if (raw.whenBin !== undefined) {
+    if (typeof raw.whenBin !== "string" || !KLAV_CLI_BIN_RE.test(raw.whenBin)) {
+      throw new Error(`Config "${name}.whenBin" must be a bare binary name (letters, digits, ".", "_" and "-" only)`);
+    }
+    binding.whenBin = raw.whenBin;
+  }
+  if (raw.initCmd !== undefined) {
+    binding.initCmd = requireString(raw.initCmd, `${name}.initCmd`);
+    if (binding.initCmd.includes("\0")) throw new Error(`Config "${name}.initCmd" must not contain NUL characters`);
+  }
+  if (raw.env !== undefined) {
+    if (!raw.env || typeof raw.env !== "object" || Array.isArray(raw.env)) {
+      throw new Error(`Config "${name}.env" must be a map of variable names to strings`);
+    }
+    for (const [key, value] of Object.entries(raw.env)) {
+      if (!ENV_VAR_NAME_RE.test(key)) {
+        throw new Error(`Config "${name}.env" has an invalid variable name ${JSON.stringify(key)} (letters, digits and "_", not starting with a digit)`);
+      }
+      // Values are literal, so "/opt/bin:$PATH" would leave every agent without its tools.
+      if (key === "PATH") throw new Error(`Config "${name}.env.PATH" is not allowed: values are literal and would replace the VM's PATH`);
+      if (typeof value !== "string") throw new Error(`Config "${name}.env.${key}" must be a string`);
+      if (/[\x00-\x1f\x7f]/.test(value)) {
+        throw new Error(`Config "${name}.env.${key}" must not contain newlines or control characters`);
+      }
+    }
+    binding.env = { ...(raw.env as Record<string, string>) };
+  }
+  return binding;
+}
+
+/** Validates a `cliBindings` map (top-level `klav`, per project, or from the projects API); empty is `undefined`. */
+export function parseKlavCliBindings(
+  raw: unknown,
+  name: string,
+  mode: KlavGlobalConfig["mode"] | undefined,
+): KlavCliBindings | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Config "${name}" must be a map keyed by binding name`);
+  }
+  const entries = Object.entries(raw);
+  if (entries.length === 0) return undefined;
+  if (mode !== "proxy") throw new Error(`Config "${name}" requires klav.mode: "proxy"`);
+  return Object.fromEntries(
+    entries.map(([key, value]) => [validateKlavProfileName(key, `${name}.${key}`), parseKlavCliBinding(value, `${name}.${key}`)]),
+  );
+}
+
+/** Enabled bindings with the project's fields over the global ones and both over the preset's. */
+function resolveKlavCliBindings(global: KlavCliBindings | undefined, project: KlavCliBindings | undefined): ResolvedKlavCliBinding[] {
+  const merged = new Map<string, KlavCliBinding>(Object.entries(global ?? {}));
+  for (const [name, own] of Object.entries(project ?? {})) {
+    const base = merged.get(name);
+    merged.set(name, { ...base, ...own, env: { ...base?.env, ...own.env } });
+  }
+  return [...merged].flatMap(([name, binding]) => {
+    if (binding.enabled === false) return [];
+    const preset: Pick<KlavCliBinding, "env" | "initCmd" | "whenBin"> = binding.preset ? KLAV_CLI_PRESETS[binding.preset] : {};
+    const initCmd = binding.initCmd ?? preset.initCmd;
+    const whenBin = binding.whenBin ?? preset.whenBin;
+    return [{
+      name,
+      profile: binding.profile ?? name,
+      env: { ...preset.env, ...binding.env },
+      ...(initCmd ? { initCmd } : {}),
+      ...(whenBin ? { whenBin } : {}),
+      optional: binding.optional ?? true,
+    }];
+  });
+}
+
 export interface ProjectKlavConfig {
   /** For `klav.mode: "proxy"` (ADR 0036 §4): proxy profiles granted to the sandbox (e.g. ["northflank", "github"]). */
   profiles?: string[];
@@ -347,6 +497,8 @@ export interface ProjectKlavConfig {
   openaiProfile?: string;
   /** Proxy mode: profile whose credential Git HTTPS uses through the VM's local klav-forward. */
   gitProfile?: string;
+  /** Proxy mode: CLI bindings merged over the global ones by name; `enabled: false` drops one. */
+  cliBindings?: KlavCliBindings;
   /** For `klav.mode: "agent"`: Klav project path (e.g. "Work/my-app"). */
   project?: string;
   allow?: string[];
@@ -391,6 +543,8 @@ export interface KlavGlobalConfig {
   gitProfile?: string;
   /** Proxy mode: Git HTTPS hosts rewritten to the VM's local klav-forward (default `["github.com"]`). */
   gitHosts?: string[];
+  /** Proxy mode: installed CLIs wired to their local klav-forward profile in every project sandbox. */
+  cliBindings?: KlavCliBindings;
   /** Proxy mode: path on sentinel host to `klav-tailnet-up` script installed to `/usr/local/sbin/klav-tailnet-up` during bake. */
   tailnetUpScriptPath?: string;
   /**
@@ -2401,6 +2555,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
   let klav: KlavGlobalConfig | undefined;
   if (parsed.klav) {
     const mode = parsed.klav.mode === "agent" ? "agent" : "proxy";
+    const cliBindings = parseKlavCliBindings(parsed.klav.cliBindings, "klav.cliBindings", mode);
     if (mode === "proxy") {
       let profiles: string[] | undefined;
       if (parsed.klav.profiles !== undefined) {
@@ -2431,6 +2586,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
           ? { gitProfile: validateKlavProfileName(parsed.klav.gitProfile, "klav.gitProfile") }
           : {}),
         gitHosts: parsed.klav.gitHosts !== undefined ? parseKlavGitHosts(parsed.klav.gitHosts, "klav.gitHosts") : [...KLAV_DEFAULT_GIT_HOSTS],
+        ...(cliBindings ? { cliBindings } : {}),
         tailnetUpScriptPath: parsed.klav.tailnetUpScriptPath ? resolve(parsed.klav.tailnetUpScriptPath) : undefined,
         tailscaleOauthFile: parsed.klav.tailscaleOauthFile ? resolve(parsed.klav.tailscaleOauthFile) : undefined,
         tailnetName: parsed.klav.tailnetName ? String(parsed.klav.tailnetName).trim() : "-",
@@ -2701,6 +2857,11 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     }
     if (proj.klav && !klav) {
       throw new Error(`Project "${key}" configures \`klav\`, but top-level \`klav\` config is missing`);
+    }
+    if (proj.klav && proj.klav.cliBindings !== undefined) {
+      const cliBindings = parseKlavCliBindings(proj.klav.cliBindings, `projects.${key}.klav.cliBindings`, klav?.mode);
+      if (cliBindings) proj.klav.cliBindings = cliBindings;
+      else delete proj.klav.cliBindings;
     }
   }
 
@@ -3004,49 +3165,56 @@ export interface ResolvedKlavRouting {
   anthropicProfile?: string;
   openaiProfile?: string;
   gitProfile?: string;
-  /** Proxy profiles for `klav sandbox start`; effective LLM and Git profiles are auto-included. */
+  /** Proxy profiles for `klav sandbox start`; effective LLM, Git and CLI binding profiles are auto-included. */
   profiles: string[];
+  /** Enabled CLI bindings; omitted when there are none. */
+  cliBindings?: ResolvedKlavCliBinding[];
 }
 
 /**
  * Klav settings a project's VMs are provisioned with, or `null` for no Klav. A project without its own
  * `klav` block (including dynamic Hub projects and projects no longer configured) still gets a proxy
- * sandbox in proxy mode when top-level `klav.profiles` or `klav.anthropicProfile`/`openaiProfile` give it routing.
+ * sandbox in proxy mode when top-level `klav.profiles`, `klav.anthropicProfile`/`openaiProfile` or an enabled
+ * `klav.cliBindings` entry give it routing.
  */
 export function effectiveProjectKlav(
-  globalKlav: Pick<KlavGlobalConfig, "mode" | "profiles" | "anthropicProfile" | "openaiProfile" | "gitProfile"> | undefined,
+  globalKlav: Pick<KlavGlobalConfig, "mode" | "profiles" | "anthropicProfile" | "openaiProfile" | "gitProfile" | "cliBindings"> | undefined,
   project: Pick<ProjectConfig, "klav"> | undefined,
 ): ProjectKlavConfig | null {
   if (project?.klav) return project.klav;
   if (
     globalKlav?.mode === "proxy" &&
-    (globalKlav.anthropicProfile || globalKlav.openaiProfile || globalKlav.gitProfile || (globalKlav.profiles?.length ?? 0) > 0)
+    (globalKlav.anthropicProfile || globalKlav.openaiProfile || globalKlav.gitProfile || (globalKlav.profiles?.length ?? 0) > 0 ||
+      resolveKlavCliBindings(globalKlav.cliBindings, undefined).length > 0)
   ) {
     return {};
   }
   return null;
 }
 
-/** Project Klav routing with top-level proxy, LLM and Git profile defaults applied. */
+/** Project Klav routing with top-level proxy, LLM, Git and CLI binding defaults applied. */
 export function resolveKlavRouting(
-  globalKlav: Pick<KlavGlobalConfig, "profiles" | "anthropicProfile" | "openaiProfile" | "gitProfile"> | undefined,
-  projectKlav: Pick<ProjectKlavConfig, "profiles" | "anthropicProfile" | "openaiProfile" | "gitProfile"> | undefined,
+  globalKlav: Pick<KlavGlobalConfig, "profiles" | "anthropicProfile" | "openaiProfile" | "gitProfile" | "cliBindings"> | undefined,
+  projectKlav: Pick<ProjectKlavConfig, "profiles" | "anthropicProfile" | "openaiProfile" | "gitProfile" | "cliBindings"> | undefined,
 ): ResolvedKlavRouting {
   const anthropicProfile = projectKlav?.anthropicProfile ?? globalKlav?.anthropicProfile;
   const openaiProfile = projectKlav?.openaiProfile ?? globalKlav?.openaiProfile;
   const gitProfile = projectKlav?.gitProfile ?? globalKlav?.gitProfile;
+  const cliBindings = resolveKlavCliBindings(globalKlav?.cliBindings, projectKlav?.cliBindings);
   const profiles = [...new Set([
     ...(globalKlav?.profiles ?? []),
     ...(projectKlav?.profiles ?? []),
     ...(anthropicProfile ? [anthropicProfile] : []),
     ...(openaiProfile ? [openaiProfile] : []),
     ...(gitProfile ? [gitProfile] : []),
+    ...cliBindings.map((binding) => binding.profile),
   ])];
   return {
     ...(anthropicProfile ? { anthropicProfile } : {}),
     ...(openaiProfile ? { openaiProfile } : {}),
     ...(gitProfile ? { gitProfile } : {}),
     profiles,
+    ...(cliBindings.length > 0 ? { cliBindings } : {}),
   };
 }
 

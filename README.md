@@ -396,11 +396,63 @@ Operational notes:
 - Effective LLM profile names are automatically included in the `--profile` list of `klav sandbox start`; they do not also need to be listed in `profiles`. Names must use Klav's safe alphabet: lowercase letters, digits and hyphens.
 - **Boundary:** `secretsMode: klav` rejects `llmProxy`, `mcpProxy`, and project `envFile` at config load. In standalone mode the legacy precedence is unchanged: an active `llmProxy` still wins for Anthropic routing and sentinel logs one warning if `klav.anthropicProfile` is also set. `t3.persistProviderSessions` remains allowed in both modes because those CLI OAuth session files are local runtime state, not application secrets.
 - During `bake base`, `klav.forwarderUrl` + `klav.forwarderSha256` download `klav-forward`, verify it with `sha256sum`, and install it as `/usr/local/bin/klav-forward` mode `0755`. Both fields must be set together. `klav.forwardBinaryPath` remains supported for a locally built binary. With `klav.mode: proxy`, the bake fails clearly if no `klav-forward` is available.
+- `klav.cliBindings` signs CLIs such as Northflank or Infisical in to their Klav profile on every boot. See [CLI bindings](#cli-bindings).
 - `klav.proxyPort` is now optional. Keep it for a self-hosted `klav-proxy serve` when you need a non-default port; omit it for Klav Cloud so the `klav` CLI follows the issuer grant's hosted route. Self-hosted Tailscale settings (`tailscaleOauthFile`, `tailnetUpScriptPath`) remain backwards compatible but are unnecessary for Klav Cloud.
 - `klav sandbox start/stop --json` errors are surfaced with their structured `error`, `message` and `next` fields. Sandbox package material (`ksb1_...`) is redacted before errors are logged or stored. A hosted-proxy reset generally means re-linking/re-approving the issuer and re-baking `base-t3` with a current `klav-forward`.
 - **Checkout evidence boundary:** in proxy mode, sentinel binds each fresh Hub checkout result internally to the exact Klav sandbox created for that same boot, not to a project name or whichever VM is newest. After `klav-forward` starts, the VM must answer a live `klav-forward status` exact-match challenge using a per-attempt salted digest; the challenge prints only a fixed marker and never the sandbox id. The checkout outcome and its attribution decision are then written to `state.json` in one record. Agent-mode `boat-<sandbox>` names are not Klav sandbox ids and are never accepted as proof. Missing, mismatched, invalid or conflicting proof is discarded as no attribution (`klavSandboxId: null` internally); it does not hide or rewrite the checkout outcome, and pre-binding records reload unbound. The binding is not a public API or log field: authenticated status still exposes only `status`, `reason`, `at` and optional `sha`.
 
 ---
+
+### CLI bindings
+
+Optional, `klav.mode: proxy` only. `klav.cliBindings` points CLIs installed in the VM at their local Klav profile URL (`http://127.0.0.1:8790/<profile>`) with the placeholder token `klav-placeholder`, so nobody has to log in inside a chat and no real token enters the VM. Without it nothing changes.
+
+```yaml
+boat:
+  baseBakeHourUtc: 3                   # re-bake base-t3 daily, which also updates the CLIs
+  baseBakeCmd: |
+    set -e
+    npm install -g @northflank/cli @infisical/cli
+
+klav:
+  mode: proxy
+  # ...issuer settings as above
+  cliBindings:
+    northflank:
+      preset: northflank               # uses the Klav profile "northflank"
+    infisical:
+      preset: infisical
+      profile: infisical-dev           # only when the profile is not named like the entry
+    my-cli:
+      profile: my-service
+      whenBin: my-cli
+      env:
+        MY_CLI_API_URL: "{{url}}"
+        MY_CLI_TOKEN: "{{placeholder}}"
+      initCmd: 'my-cli config set-url "$KLAV_PROFILE_URL"'
+
+projects:
+  my-app:
+    # ...
+    klav:
+      cliBindings:
+        northflank: { enabled: false } # this project does not get it
+        infisical: { profile: infisical-my-app }
+```
+
+Sentinel does not install the CLIs. Do that in `boat.baseBakeCmd`, and set `boat.baseBakeHourUtc` to keep them up to date.
+
+| Field | Meaning |
+|---|---|
+| `preset` | `northflank` runs `northflank login` and exports `KLAV_NORTHFLANK_URL`. `infisical` exports `INFISICAL_API_URL` and `INFISICAL_TOKEN`. Other fields override the preset. |
+| `profile` | Klav profile to use. Defaults to the entry's name. It is added to `klav sandbox start` automatically, and the issuer must be allowed to grant it. |
+| `env` | Variables for shells and agents. `{{url}}` and `{{placeholder}}` are filled in and everything else is literal. Never put real secrets here. `PATH` is not allowed. |
+| `initCmd` | Shell command run on every boot and wake, once `klav-forward` is up. It gets `KLAV_PROFILE_URL`, `KLAV_PLACEHOLDER` and the entry's `env`, no stdin, and 20 seconds. |
+| `whenBin` | Binary the CLI needs. When it is not installed, `initCmd` is skipped. |
+| `optional` | `true` (default) logs a warning on the Sentinel host when the binary is missing or `initCmd` fails. `false` fails the boot. |
+| `enabled` | `false` turns the entry off. |
+
+Entry names use the same alphabet as profiles: lowercase letters, digits and hyphens. A project's entry overrides the global one of the same name field by field. `POST /api/projects` takes the same map as `klavCliBindings`.
 
 ## Devin, Antigravity, and Codex
 
