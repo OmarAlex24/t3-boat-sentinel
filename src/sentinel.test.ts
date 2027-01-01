@@ -45,6 +45,7 @@ import {
 import { handleMcpRequest } from "./mcp.ts";
 import { CelestoProvider, SandboxSdkProvider, createSandboxProvider, defaultPreviewAllowedHosts, type ExternalSdkProviderLike } from "./providers/index.ts";
 import { asSandboxProvider, type CreateSandboxOptions, type ProviderCapability, type SandboxProvider } from "./providers/types.ts";
+import { PREPARE_TMPFS_STAGE_SCRIPT } from "./provision-bundle.ts";
 import { PROVIDER_SESSION_TMPFS_ROOT, ProviderSessionStore, providerSessionTmpfsAuthId } from "./provider-sessions.ts";
 import {
   ProviderSetupRouter,
@@ -174,6 +175,10 @@ class MockBoat implements BoatClient {
     this.execCalls.push({ id, script, timeout });
     const hooked = this.execHook?.(id, script);
     if (hooked) return hooked;
+    if (this.vmShm && (script === PREPARE_TMPFS_STAGE_SCRIPT || script === `rm -rf ${this.vmShm}/.t3-sentinel-stage`)) {
+      const proc = Bun.spawnSync(["bash", "-c", script], { env: { ...process.env, T3_SENTINEL_SHM_DIR: this.vmShm } });
+      return { exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
+    }
     if (script.includes("t3s_place()")) {
       if (!this.vmHome) return { exitCode: 0, stdout: "", stderr: "" };
       // The real place script, run by bash against the fake VM's home
@@ -263,6 +268,8 @@ class MockBoat implements BoatClient {
   uploads: Array<{ id: string; local: string; remote: string; bytes: Uint8Array }> = [];
   /** When set, uploads land under this dir as the VM's home and the bundle's place scripts run there in bash. */
   vmHome: string | null = null;
+  /** When set, the VM has a tmpfs, and this dir stands in for its `/dev/shm`. */
+  vmShm: string | null = null;
   /** Artificial latency of each upload (a `boat scp` takes ~4s in production). */
   uploadDelayMs = 0;
   /** When set, `upload` fails with it. */
@@ -273,7 +280,7 @@ class MockBoat implements BoatClient {
     const home = this.vmHome!;
     if (remote.startsWith("~/")) return join(home, remote.slice(2));
     if (remote.startsWith("/")) {
-      if (!remote.startsWith(home)) throw new Error(`fake VM path outside its home: ${remote}`);
+      if (!remote.startsWith(home) && !(this.vmShm && remote.startsWith(this.vmShm))) throw new Error(`fake VM path outside its home: ${remote}`);
       return remote;
     }
     return join(home, remote);
@@ -11391,7 +11398,7 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
     }
 
     /** A Hub whose project uses every kind of provisioning file, each carrying a recognizable fake secret. */
-    async function startFullHub(prefix: string, opts: { klav?: KlavClient } = {}) {
+    async function startFullHub(prefix: string, opts: { klav?: KlavClient; ciCacheKey?: string } = {}) {
       const vm = startFakeVmT3Server(prefix);
       cleanups.push(() => vm.server.stop(true));
       const vmHome = fakeVmHome();
@@ -11403,6 +11410,8 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       writeFileSync(envFile, CANARY.env, { mode: 0o600 });
       const settingsFile = join(local, "t3-settings.json");
       writeFileSync(settingsFile, CANARY.settings, { mode: 0o600 });
+      const keysFile = join(local, "ci-cache-keys.env");
+      if (opts.ciCacheKey) writeFileSync(keysFile, `CI_CACHE_SANDBOX_KEY_MY_APP=${opts.ciCacheKey}\n`, { mode: 0o600 });
       const envTarget = join(vmHome, "my-app", ".env");
       const started = await startHubWithVm(vm, `t3-sentinel-${prefix}-`, {
         persistProviderSessions: ["antigravity"],
@@ -11419,9 +11428,16 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
           ...(opts.klav
             ? { klav: { mode: "proxy" as const, proxyPort: 18790, defaultTtl: "8h", defaultAllow: [], defaultDeny: [], defaultExpires: "8h" } }
             : {}),
+          ...(opts.ciCacheKey ? { ciCache: { url: "https://cache.example.workers.dev", keysFile, ref: "v1.4.0" } } : {}),
           projects: {
             ...c.projects,
-            "my-app": { ...c.projects["my-app"]!, envFile, envTarget, ...(opts.klav ? { klav: { profiles: ["dev"] } } : {}) },
+            "my-app": {
+              ...c.projects["my-app"]!,
+              envFile,
+              envTarget,
+              ...(opts.klav ? { klav: { profiles: ["dev"] } } : {}),
+              ...(opts.ciCacheKey ? { ciCache: true } : {}),
+            },
           },
         }),
       });
@@ -11502,6 +11518,121 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       const provisionCmd = boat.execScripts.find((s) => s.includes("bash ~/.t3-sentinel/provision-base.sh")) ?? "";
       expect(provisionCmd).toContain("T3_BASH_ENV='/home/user/.ci-cache/ci-cache-hook.sh'");
       expect(provisionCmd).toContain("T3_CI_CACHE_REF='v1.4.0'");
+    });
+
+    describe("secrets staged in the VM's tmpfs", () => {
+      const KEY = "sk_CANARY-CICACHE-3d90";
+      const TOKEN_SUFFIX = "/antigravity-acp/antigravity-oauth-token";
+
+      async function startTmpfsHub(prefix: string) {
+        const started = await startFullHub(prefix, { ciCacheKey: KEY });
+        const shm = mkdtempSync(join(tmpdir(), "t3-sentinel-vmshm-"));
+        tempDirs.push(shm);
+        started.boat.vmShm = shm;
+        const warnings: string[] = [];
+        const warn = console.warn;
+        console.warn = (...args: unknown[]) => void warnings.push(args.map(String).join(" "));
+        cleanups.push(() => (console.warn = warn));
+        const injected: string[][] = [];
+        const sessions = started.handle.lifecycle.providerSessions;
+        const markInjected = sessions.markInjected.bind(sessions);
+        sessions.markInjected = (id, ids) => {
+          injected.push([...ids]);
+          markInjected(id, ids);
+        };
+        return { ...started, shm, stage: join(shm, ".t3-sentinel-stage"), warnings, injected };
+      }
+
+      const text = (upload: { bytes: Uint8Array }) => Buffer.from(upload.bytes).toString("latin1");
+
+      test("sign-ins and the ci-cache key only go to tmpfs, never to the bundle on disk", async () => {
+        const { cfg, handle, boat, vmHome, stage, warnings, injected } = await startTmpfsHub("stage-tmpfs");
+        // What an interrupted boot left behind does not survive
+        mkdirSync(stage, { mode: 0o755 });
+        writeFileSync(join(stage, "bundle-old.tar"), "stale");
+        const client = await connectHubClient(handle, cfg);
+        await launchThreadOnHub(client, "thread-stage-tmpfs");
+
+        expect(boat.uploads).toHaveLength(2);
+        const [secret, main] = boat.uploads;
+        expect(secret!.remote).toMatch(new RegExp(`^${stage}/bundle-[0-9a-f]{12}\\.tar$`));
+        expect(main!.remote).toMatch(/^~\/\.t3-sentinel\/bundle-[0-9a-f]{12}\.tar$/);
+        for (const value of [CANARY.signIn, KEY]) {
+          expect(text(secret!)).toContain(value);
+          expect(text(main!)).not.toContain(value);
+          for (const script of boat.execScripts) expect(script).not.toContain(value);
+          for (const file of filesUnder(vmHome)) expect(readFileSync(join(vmHome, file), "latin1")).not.toContain(value);
+        }
+        // The rest of the files did not move
+        for (const value of [CANARY.injected, CANARY.env, CANARY.settings, '"watchdogSecret"']) {
+          expect(text(main!)).toContain(value);
+          expect(text(secret!)).not.toContain(value);
+        }
+        expect(existsSync(join(vmHome, ".t3-sentinel", "provider-sessions"))).toBe(false);
+        expect(existsSync(join(vmHome, ".t3-sentinel", "boot-secrets.json"))).toBe(true);
+
+        // Only the files provision-base.sh installs are left: no archive, no extraction dir, nothing stale
+        const staged = filesUnder(stage);
+        expect(staged).toHaveLength(2);
+        expect(staged[0]).toBe("provider-sessions/.ci-cache-boot.env");
+        expect(staged[1]).toEndWith(TOKEN_SUFFIX);
+        for (const file of staged) expect(statSync(join(stage, file)).mode & 0o777).toBe(0o600);
+        expect(statSync(stage).mode & 0o777).toBe(0o700);
+        expect(readdirSync(stage)).toEqual(["provider-sessions"]);
+        const placedAt = boat.execScripts.findIndex((sc) => sc.includes("t3s_place()") && sc.includes(stage));
+        expect(placedAt).toBeGreaterThanOrEqual(0);
+        expect(placedAt).toBeLessThan(boat.execScripts.findIndex((sc) => sc.includes(RUN_PROVISION)));
+        expect(injected).toEqual([["antigravity"]]);
+        expect(warnings.filter((w) => w.includes("tmpfs"))).toEqual([]);
+      });
+
+      for (const failure of ["upload", "place"] as const) {
+        test(`a failed ${failure} to tmpfs leaves nothing there and stages on disk, with a warning`, async () => {
+          const { cfg, handle, boat, vmHome, shm, stage, warnings, injected } = await startTmpfsHub(`stage-${failure}-fails`);
+          const upload = boat.upload.bind(boat);
+          boat.upload = async (id: string, local: string, remote: string) => {
+            await upload(id, local, remote);
+            // The bytes arrived, then the transfer broke
+            if (failure === "upload" && remote.startsWith(shm)) throw new Error(`connection reset ${KEY}`);
+          };
+          boat.execHook = (_id, script) =>
+            failure === "place" && script.includes("t3s_place()") && script.includes(stage)
+              ? Promise.resolve({ exitCode: 1, stdout: "", stderr: `tar: no space left ${KEY}` })
+              : undefined;
+          const client = await connectHubClient(handle, cfg);
+          await launchThreadOnHub(client, `thread-stage-${failure}-fails`);
+
+          expect(handle.state.listHubSandboxes()[0]?.phase).toBe("running");
+          expect(existsSync(stage)).toBe(false);
+          const main = boat.uploads.at(-1)!;
+          expect(main.remote).toStartWith("~/.t3-sentinel/bundle-");
+          const staged = filesUnder(join(vmHome, ".t3-sentinel", "provider-sessions"));
+          expect(staged).toHaveLength(2);
+          expect(staged[0]).toBe(".ci-cache-boot.env");
+          expect(staged[1]).toEndWith(TOKEN_SUFFIX);
+          for (const value of [CANARY.signIn, KEY]) {
+            expect(text(main)).toContain(value);
+            for (const script of boat.execScripts) expect(script).not.toContain(value);
+          }
+          expect(injected).toEqual([["antigravity"]]);
+          expect(warnings.filter((w) => w.includes("staging secrets in tmpfs failed; using ~/.t3-sentinel"))).toHaveLength(1);
+          expect(warnings.join("\n")).not.toContain(KEY);
+        });
+      }
+
+      test("a VM without a tmpfs gets the single bundle on disk, with a warning", async () => {
+        const { cfg, handle, boat, vmHome, shm, warnings, injected } = await startTmpfsHub("stage-none");
+        boat.vmShm = join(shm, "missing");
+        const client = await connectHubClient(handle, cfg);
+        await launchThreadOnHub(client, "thread-stage-none");
+
+        expect(boat.uploads).toHaveLength(1);
+        expect(boat.uploads[0]!.remote).toStartWith("~/.t3-sentinel/bundle-");
+        expect(filesUnder(join(vmHome, ".t3-sentinel", "provider-sessions"))).toHaveLength(2);
+        expect(existsSync(boat.vmShm)).toBe(false);
+        expect(injected).toEqual([["antigravity"]]);
+        expect(warnings.filter((w) => w.includes("no writable tmpfs for staging secrets; using ~/.t3-sentinel"))).toHaveLength(1);
+      });
     });
 
     test("every file lands at its path with its mode; the .env after the repo sync; no staging is left", async () => {

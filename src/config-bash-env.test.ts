@@ -17,6 +17,7 @@ import {
 } from "./config.ts";
 import { LifecycleManager } from "./lifecycle.ts";
 import type { ExecResult, LegacyBoatClient, SandboxInfo } from "./providers/types.ts";
+import { PREPARE_TMPFS_STAGE_SCRIPT } from "./provision-bundle.ts";
 import { StateStore } from "./state.ts";
 
 const dirs: string[] = [];
@@ -396,6 +397,10 @@ projects:
 class RecordingBoat implements LegacyBoatClient {
   execScripts: string[] = [];
   uploads: Array<{ remote: string; content: string }> = [];
+  /** Whether the VM has a writable `/dev/shm`. */
+  tmpfs = false;
+  /** When set, uploads whose remote path contains it fail. */
+  failUploadsTo: string | null = null;
 
   async create(): Promise<string> {
     return "sb-1";
@@ -429,6 +434,9 @@ class RecordingBoat implements LegacyBoatClient {
 
   async exec(_id: string, script: string): Promise<ExecResult> {
     this.execScripts.push(script);
+    if (this.tmpfs && script === PREPARE_TMPFS_STAGE_SCRIPT) {
+      return { exitCode: 0, stdout: "T3S_TMPFS_STAGE /dev/shm/.t3-sentinel-stage\n", stderr: "" };
+    }
     if (script.includes("bash ~/.t3-sentinel/provision-base.sh")) {
       return { exitCode: 0, stdout: "{}", stderr: "" };
     }
@@ -443,6 +451,7 @@ class RecordingBoat implements LegacyBoatClient {
 
   async upload(_id: string, localPath: string, remotePath: string): Promise<void> {
     this.uploads.push({ remote: remotePath, content: readFileSync(localPath, "utf8") });
+    if (this.failUploadsTo && remotePath.includes(this.failUploadsTo)) throw new Error("upload refused");
   }
 }
 
@@ -481,9 +490,11 @@ async function provisionCommand(
   bashEnv?: string,
   ciCache?: boolean | CiCacheConfig,
   globalCiCache?: CiCacheGlobalConfig,
+  vm: Partial<Pick<RecordingBoat, "tmpfs" | "failUploadsTo">> = {},
 ): Promise<{ command: string; boat: RecordingBoat }> {
   const dir = tempDir("t3-bash-env-provision-");
   const { lifecycle, boat } = makeLifecycle(dir, globalCiCache);
+  Object.assign(boat, vm);
   await lifecycle.provisionStandaloneVm({
     sandboxId: "sb-1",
     watchdogSlotKey: "hub:sb-1",
@@ -543,5 +554,23 @@ describe("project bashEnv provisioning command", () => {
     }
     const stagedUpload = boat.uploads.find((u) => u.remote === "~/.t3-sentinel/provider-sessions/.ci-cache-boot.env");
     expect(stagedUpload?.content).toBe(`CI_CACHE_URL=https://cache.example.workers.dev\nCI_CACHE_SANDBOX_KEY=${secretKey}\n`);
+  });
+
+  test("a provider without file download also stages .ci-cache-boot.env in tmpfs, and on disk only when that fails", async () => {
+    const keysFile = join(tempDir("t3-ci-cache-tmpfs-"), "keys.env");
+    const secretKey = "sk_tmpfs_secret_token_13579";
+    writeFileSync(keysFile, `CI_CACHE_SANDBOX_KEY_MY_APP=${secretKey}\n`, { mode: 0o600 });
+    const ciCache = { url: "https://cache.example.workers.dev", keysFile, ref: "v1.4.0" };
+    const carriers = (boat: RecordingBoat) => boat.uploads.filter((u) => u.content.includes(secretKey)).map((u) => u.remote);
+
+    const ok = await provisionCommand(undefined, true, ciCache, { tmpfs: true });
+    expect(carriers(ok.boat)).toEqual([expect.stringMatching(/^\/dev\/shm\/\.t3-sentinel-stage\/bundle-[0-9a-f]{12}\.tar$/)]);
+    const place = ok.boat.execScripts.find((s) => s.includes("t3s_place()"))!;
+    expect(place).toContain("'/dev/shm/.t3-sentinel-stage/provider-sessions/.ci-cache-boot.env' 600 600");
+
+    const refused = await provisionCommand(undefined, true, ciCache, { tmpfs: true, failUploadsTo: "/dev/shm/" });
+    expect(carriers(refused.boat).at(-1)).toBe("~/.t3-sentinel/provider-sessions/.ci-cache-boot.env");
+    expect(refused.boat.execScripts).toContain("rm -rf /dev/shm/.t3-sentinel-stage");
+    for (const script of [...ok.boat.execScripts, ...refused.boat.execScripts]) expect(script).not.toContain(secretKey);
   });
 });

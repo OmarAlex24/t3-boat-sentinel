@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync, symlinkSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
+import { buildProvisionBundle, parseTmpfsStageDir, PREPARE_TMPFS_STAGE_SCRIPT } from "./provision-bundle.ts";
 
 const SCRIPT = readFileSync(join(import.meta.dir, "..", "scripts", "provision-base.sh"), "utf8");
 
@@ -1428,6 +1429,9 @@ describe("provision-base.sh ci-cache v1.4.0 bake wipe & leak guard", () => {
     mkdirSync(join(ciCacheDir, "state"), { recursive: true });
     mkdirSync(join(ciCacheDir, "envs"), { recursive: true });
     mkdirSync(join(shm, ".t3-sentinel-auth"), { recursive: true });
+    mkdirSync(join(shm, ".t3-sentinel-stage", "provider-sessions", ".codex"), { recursive: true });
+    writeFileSync(join(shm, ".t3-sentinel-stage", "provider-sessions", ".codex", "auth.json"), "sk-STAGED");
+    writeFileSync(join(shm, ".t3-sentinel-stage", "bundle-0123456789ab.tar"), "sk-STAGED");
     mkdirSync(sentinelDir, { recursive: true });
 
     writeFileSync(join(ciCacheDir, "ci-cache-hook.sh"), "# keep hook\n");
@@ -1468,7 +1472,7 @@ describe("provision-base.sh ci-cache v1.4.0 bake wipe & leak guard", () => {
     expect(existsSync(join(ciCacheDir, "parity.status"))).toBe(false);
     expect(existsSync(join(ciCacheDir, "s-1234abcd.sock"))).toBe(false);
     expect(existsSync(join(unitsDir, "ci-cache-env.conf"))).toBe(false);
-    expect(existsSync(join(shm, ".t3-sentinel-auth"))).toBe(false);
+    expect(readdirSync(shm)).toEqual([]);
     expect(existsSync(join(sentinelDir, "ci-cache.env"))).toBe(false);
     expect(readFileSync(join(ciCacheDir, "ci-cache-hook.sh"), "utf8")).toBe("# keep hook\n");
     expect(readFileSync(join(ciCacheDir, ".sentinel-ref"), "utf8")).toBe("v1.4.0\n");
@@ -1511,6 +1515,14 @@ describe("provision-base.sh ci-cache v1.4.0 bake wipe & leak guard", () => {
           writeFileSync(join(shm, ".t3-sentinel-auth", "ci-cache.env"), "CI_CACHE_SANDBOX_KEY=sk_leaked\n");
         },
         expectMatch: "ci-cache.env",
+      },
+      {
+        label: "tmpfs staging",
+        create: (_home, shm) => {
+          mkdirSync(join(shm, ".t3-sentinel-stage"), { recursive: true });
+          writeFileSync(join(shm, ".t3-sentinel-stage", "bundle-0123456789ab.tar"), "sk-LEAKED");
+        },
+        expectMatch: ".t3-sentinel-stage/bundle-0123456789ab.tar",
       },
     ];
 
@@ -1614,6 +1626,88 @@ echo "ci_cache_env_file=$ci_cache_env_file"
     });
     expect(second.exitCode).toBe(0);
     expect(second.stdout).toContain("restart=0");
+  });
+
+  const DEVIN = ".local/share/devin/credentials.toml";
+  const CODEX = ".codex/auth.json";
+  const ANTIGRAVITY = `.t3/userdata/providers/antigravity/${"a".repeat(64)}/antigravity-acp/antigravity-oauth-token`;
+  const MARKER = ".t3/caches/acp-auth-0123.json";
+  const tmpfsCopy = (shm: string, rel: string) =>
+    join(shm, ".t3-sentinel-auth", createHash("sha256").update(rel).digest("hex"), rel.split("/").pop()!);
+  /** Regular files under `dir` (links are not followed) that contain `needle`. */
+  const filesWith = (dir: string, needle: string) =>
+    readdirSync(dir, { recursive: true, withFileTypes: true })
+      .filter((e) => e.isFile() && readFileSync(join(e.parentPath, e.name), "latin1").includes(needle))
+      .map((e) => join(e.parentPath, e.name));
+
+  test("secrets staged in tmpfs are installed without ever being a file under $HOME, and the staging dir goes away", () => {
+    const home = fakeHome();
+    const shm = fakeShm();
+    const env = { ...process.env, HOME: home, T3_SENTINEL_SHM_DIR: shm };
+    const secrets = { [DEVIN]: "cog_SECRET-devin", [CODEX]: "sk-SECRET-codex", [ANTIGRAVITY]: "ya29.SECRET-ag" };
+    const ciCache = "CI_CACHE_URL=https://cache.example.workers.dev\nCI_CACHE_SANDBOX_KEY=sk_SECRET_cicache\n";
+
+    // The same scripts a boot runs in the VM: prepare the dir, upload the archive there, place its files
+    const prepared = Bun.spawnSync(["bash", "-c", PREPARE_TMPFS_STAGE_SCRIPT], { env });
+    const stage = parseTmpfsStageDir(prepared.stdout.toString())!;
+    expect(stage).toBe(join(shm, ".t3-sentinel-stage"));
+    const bundle = buildProvisionBundle(
+      Object.entries({ ...secrets, [MARKER]: "{}", ".ci-cache-boot.env": ciCache }).map(([rel, content]) => ({
+        source: new TextEncoder().encode(content),
+        dest: `${stage}/provider-sessions/${rel}`,
+        mode: "600",
+      })),
+      { stageDir: stage },
+    );
+    writeFileSync(bundle.remoteArchive, bundle.archive, { mode: 0o600 });
+    const placed = Bun.spawnSync(["bash", "-c", bundle.placeScript], { env });
+    expect(placed.stderr.toString()).toBe("");
+    expect(placed.exitCode).toBe(0);
+    expect(readdirSync(stage)).toEqual(["provider-sessions"]);
+    expect(filesWith(home, "SECRET")).toEqual([]);
+
+    const r = runBootHydration(home, shm);
+    expect(r.exitCode).toBe(0);
+    expect(r.stderr).toBe("");
+    expect(r.stdout).toContain("restart=1");
+    for (const [rel, content] of Object.entries(secrets)) {
+      const tmpfs = tmpfsCopy(shm, rel);
+      expect(lstatSync(join(home, rel)).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(join(home, rel))).toBe(tmpfs);
+      expect(readFileSync(join(home, rel), "utf8")).toBe(content);
+      expect(statSync(tmpfs).mode & 0o777).toBe(0o600);
+      expect(statSync(dirname(tmpfs)).mode & 0o777).toBe(0o700);
+    }
+    const ciCacheFile = join(shm, ".t3-sentinel-auth", "ci-cache.env");
+    expect(readFileSync(ciCacheFile, "utf8")).toBe(ciCache);
+    expect(statSync(ciCacheFile).mode & 0o777).toBe(0o600);
+    // The non-secret marker stays a regular file
+    expect(lstatSync(join(home, MARKER)).isFile()).toBe(true);
+    expect(readdirSync(shm)).toEqual([".t3-sentinel-auth"]);
+    expect(filesWith(home, "SECRET")).toEqual([]);
+  });
+
+  test("sign-ins staged on disk by an older sentinel are still installed; the tmpfs copy of the same file wins", () => {
+    const home = fakeHome();
+    const shm = fakeShm();
+    const stage = (root: string, rel: string, content: string) => {
+      mkdirSync(dirname(join(root, rel)), { recursive: true });
+      writeFileSync(join(root, rel), content, { mode: 0o600 });
+    };
+    const onDisk = join(home, ".t3-sentinel", "provider-sessions");
+    stage(onDisk, DEVIN, "cog_SECRET-disk");
+    stage(onDisk, CODEX, "sk-SECRET-disk");
+    stage(join(shm, ".t3-sentinel-stage", "provider-sessions"), CODEX, "sk-SECRET-tmpfs");
+
+    const r = runBootHydration(home, shm);
+    expect(r.exitCode).toBe(0);
+    expect(r.stderr).toBe("");
+    expect(readFileSync(tmpfsCopy(shm, DEVIN), "utf8")).toBe("cog_SECRET-disk");
+    expect(readlinkSync(join(home, DEVIN))).toBe(tmpfsCopy(shm, DEVIN));
+    expect(readFileSync(join(home, CODEX), "utf8")).toBe("sk-SECRET-tmpfs");
+    expect(existsSync(onDisk)).toBe(false);
+    expect(readdirSync(shm)).toEqual([".t3-sentinel-auth"]);
+    expect(filesWith(home, "SECRET")).toEqual([]);
   });
 
   test("falls back to 0600 ~/.t3-sentinel/ci-cache.env when shm dir is unavailable", () => {

@@ -782,6 +782,12 @@ describe("InstaBoxProvider", () => {
     expect(upload.query.get("mode")).toBe("0600");
     expect(Buffer.from(upload.rawBody!).equals(bytes)).toBe(true);
 
+    // An absolute path outside the home (secrets staged in tmpfs) goes as is, 0600
+    await provider.upload("m_files", local, "/dev/shm/.t3-sentinel-stage/bundle-1.tar");
+    const shmUpload = fake.calls.filter((c) => c.method === "PUT" && c.path === "/machines/m_files/files").at(-1)!;
+    expect(shmUpload.query.get("path")).toBe("/dev/shm/.t3-sentinel-stage/bundle-1.tar");
+    expect(shmUpload.query.get("mode")).toBe("0600");
+
     const out = join(dir, "nested", "out.bin");
     await provider.download("m_files", "~/data/in.bin", out, 10);
     expect(Buffer.from(readFileSync(out)).equals(bytes)).toBe(true);

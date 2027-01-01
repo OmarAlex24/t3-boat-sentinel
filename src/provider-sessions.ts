@@ -28,8 +28,9 @@ import { sandboxTraits, type SandboxProvider } from "./providers/types.ts";
  *   with the provider's `download` (`boat scp`), and it is stored on the sentinel host under
  *   `<stateDir>/credentials/<instanceId>/<name>` (dir 0700, file 0600, atomic rename). Contents never
  *   travel through `exec` output: Boat keeps every command's stdout/stderr in `boat history`.
- * - Inject: fresh VMs get the stored files staged into `~/.t3-sentinel/provider-sessions/` before
- *   `provision-base.sh` runs; the script installs them (0600) at the same path under `$HOME` before t3 starts.
+ * - Inject: fresh VMs get the stored files staged into `/dev/shm/.t3-sentinel-stage/provider-sessions/`
+ *   (`~/.t3-sentinel/provider-sessions/` when the VM has no usable `/dev/shm`) before `provision-base.sh`
+ *   runs; the script installs them (0600) at the same path under `$HOME` before t3 starts.
  * - Forget: sign-out through the Hub or `sentinel forget-session` deletes the stored copy.
  *
  * Credential contents never reach state.json, logs, errors or API responses.
@@ -38,7 +39,10 @@ import { sandboxTraits, type SandboxProvider } from "./providers/types.ts";
 /** Instance IDs become directory names and shell arguments. */
 export const PROVIDER_INSTANCE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
-/** Remote root for staged credentials inside a VM; mirrors the layout under the VM user's `$HOME`. */
+/**
+ * Remote root for staged credentials inside a VM; mirrors the layout under the VM user's `$HOME`. A boot
+ * stages the same layout in the VM's tmpfs instead when it can (`LifecycleManager.stageSecretsInTmpfs`).
+ */
 export const STAGED_SESSIONS_DIR = "~/.t3-sentinel/provider-sessions";
 
 const MAX_CREDENTIAL_BYTES = 64 * 1024;

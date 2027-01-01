@@ -10,7 +10,8 @@
 #                  `installed: true` (also for T3_VERIFY_ACP_AGENTS / T3_VERIFY_PROVIDERS, verify-only),
 #                  then stop t3 and wipe ALL of `~/.t3/userdata` so the golden snapshot is spotless
 #                  (provider sign-in tokens included; `providers/` runtimes are kept).
-#   (default)      Install provider sign-ins staged by sentinel in `~/.t3-sentinel/provider-sessions/`
+#   (default)      Install provider sign-ins staged by sentinel in `/dev/shm/.t3-sentinel-stage/provider-sessions/`
+#                  (`~/.t3-sentinel/provider-sessions/` on VMs without a writable `/dev/shm`)
 #                  (`t3.persistProviderSessions`, secrets as 0600 tmpfs files symlinked at their expected `$HOME` paths) and
 #                  write slot's permanent `environment-id` BEFORE t3 starts, start `t3code.service`
 #                  and `t3-sentinel-watchdog.service`, optionally register `PROJECT_WORKDIR` via
@@ -47,6 +48,7 @@ sentinel_dir="$HOME/.t3-sentinel"
 # Tests and minimal containers can isolate the tmpfs location; production VMs use /dev/shm.
 shm_dir="${T3_SENTINEL_SHM_DIR:-/dev/shm}"
 tmpfs_auth_root="$shm_dir/.t3-sentinel-auth"
+tmpfs_stage_dir="$shm_dir/.t3-sentinel-stage"
 userdata_dir="$HOME/.t3/userdata"
 units="$HOME/.config/systemd/user"
 # InstaBox's temp dir on the persistent data disk (its /tmp is a 2 GiB tmpfs); tests isolate it.
@@ -1102,6 +1104,7 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       "$HOME/.ci-cache.env" "$HOME/.ci-cache.env.lock" "$HOME/.ci-cache.env.hook-backoff" "$HOME/.ci-cache/hook.log" "$HOME/.ci-cache/state" "$HOME/.ci-cache/envs" "$HOME/.ci-cache/parity.status" "$HOME/.ci-cache"/s-*.sock \
       "$sentinel_dir/provider-sessions" \
       "$tmpfs_auth_root" \
+      "$tmpfs_stage_dir" \
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/antigravity-oauth-token \
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/acp_token.json \
       "$HOME/.local/share/devin/credentials.toml" \
@@ -1167,6 +1170,7 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       [ ! -e "$units/t3code.service.d/ci-cache-env.conf" ] || printf '%s\n' "$units/t3code.service.d/ci-cache-env.conf"
       [ ! -e "$sentinel_dir/ci-cache.env" ] || printf '%s\n' "$sentinel_dir/ci-cache.env"
       [ ! -e "$tmpfs_auth_root" ] || find "$tmpfs_auth_root" -mindepth 1 -print
+      [ ! -e "$tmpfs_stage_dir" ] || find "$tmpfs_stage_dir" -mindepth 1 -print
     } 2>/dev/null || true)"
     if [ -n "$leaked" ]; then
       echo "[bake] provider credential or ci-cache session files survived the wipe; refusing to snapshot:" >&2
@@ -1479,10 +1483,11 @@ shred_tree_files() {
   find "$1" -type f -exec shred -u -- {} + 2>/dev/null || true
 }
 
-# Install provider sign-ins and optional ci-cache credentials staged by sentinel (fresh VMs only), then drop the staging copies
+# Install provider sign-ins and optional ci-cache credentials staged by sentinel (fresh VMs only), then drop the staging copies.
+# Sentinel stages them in tmpfs; the copy on disk comes from VMs without one and from older sentinels. tmpfs goes last, so it wins.
 ci_cache_env_file=""
-staged_sessions="$sentinel_dir/provider-sessions"
-if [ -d "$staged_sessions" ]; then
+for staged_sessions in "$sentinel_dir/provider-sessions" "$tmpfs_stage_dir/provider-sessions"; do
+  [ -d "$staged_sessions" ] || continue
   staged_ci_cache="$staged_sessions/.ci-cache-boot.env"
   if [ -f "$staged_ci_cache" ]; then
     if [ -d "$shm_dir" ] && [ -w "$shm_dir" ]; then
@@ -1543,7 +1548,8 @@ if [ -d "$staged_sessions" ]; then
   done < <(find "$staged_sessions" -type f -print0)
   shred_tree_files "$staged_sessions"
   rm -rf "$staged_sessions"
-fi
+done
+rm -rf "$tmpfs_stage_dir" || echo "[provision] warning: could not remove $tmpfs_stage_dir" >&2
 if [ -z "$ci_cache_env_file" ]; then
   if [ -f "$tmpfs_auth_root/ci-cache.env" ]; then
     ci_cache_env_file="$tmpfs_auth_root/ci-cache.env"

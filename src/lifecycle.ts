@@ -46,9 +46,12 @@ import {
   type StagedCredential,
 } from "./provider-sessions.ts";
 import {
+  BUNDLE_DIR,
   buildProvisionBundle,
   parseFailedGroups,
+  parseTmpfsStageDir,
   placeDeferredScript,
+  PREPARE_TMPFS_STAGE_SCRIPT,
   type BundleFile,
   type ProvisionBundle,
 } from "./provision-bundle.ts";
@@ -89,6 +92,13 @@ const WATCHDOG_SCRIPT = join(SCRIPTS_DIR, "watchdog.mjs");
 const DEVIN_AUTH_OPENER_SCRIPT = join(SCRIPTS_DIR, "devin-auth-xdg-open.mjs");
 /** Bundle group of the staged provider sign-ins: all or none land in the VM. */
 const SESSIONS_GROUP = "provider-sessions";
+/** The project's ci-cache key, staged next to the sign-ins for `provision-base.sh`. */
+const ciCacheBootFile = (content: string): BundleFile => ({
+  source: new TextEncoder().encode(content),
+  dest: `${STAGED_SESSIONS_DIR}/.ci-cache-boot.env`,
+  mode: "600",
+  forceMode: "600",
+});
 /** A project bake may clone a large repository and install its dependencies; boot reuse of that path gets the same budget. */
 const BAKE_CMD_TIMEOUT_SECS = 900;
 /** Ordinary bootCmds are small warm-start hooks and stay deliberately short. */
@@ -2169,25 +2179,7 @@ export class LifecycleManager {
   ): Promise<void> {
     const cacheFiles = buildSyncCacheFiles(scan, LifecycleManager.changedSyncEntries(scan, changed));
     const bundle = buildProvisionBundle([...changed, ...cacheFiles]);
-    const localDir = mkdtempSync(join(tmpdir(), "t3-sentinel-sync-"));
-    try {
-      chmodSync(localDir, 0o700);
-      const localArchive = join(localDir, "sync.tar");
-      writeFileSync(localArchive, bundle.archive, { mode: 0o600 });
-      try {
-        try {
-          await this.boat.upload(sandboxId, localArchive, bundle.remoteArchive);
-        } catch {
-          await this.boat.execOk(sandboxId, "mkdir -p ~/.t3-sentinel && chmod 700 ~/.t3-sentinel", 30);
-          await this.boat.upload(sandboxId, localArchive, bundle.remoteArchive);
-        }
-      } catch (err) {
-        await this.boat.exec(sandboxId, `rm -f ${bundle.remoteArchive}`, 30).catch(() => {});
-        throw err;
-      }
-    } finally {
-      rmSync(localDir, { recursive: true, force: true });
-    }
+    await this.uploadBundleArchive(sandboxId, bundle);
 
     const removeScripts = [buildRemoveSyncedFilesScript(removed), buildRemoveSyncCacheFilesScript(removed)].filter(Boolean);
     const scriptToRun = [
@@ -2198,12 +2190,69 @@ export class LifecycleManager {
     await this.boat.execOk(sandboxId, scriptToRun, 60);
   }
 
+  /** Uploads a bundle's archive from a 0600 file in a fresh 0700 local dir, removed afterwards. */
+  private async uploadBundleArchive(sandboxId: string, bundle: ProvisionBundle): Promise<void> {
+    const localDir = mkdtempSync(join(tmpdir(), "t3-sentinel-bundle-"));
+    try {
+      chmodSync(localDir, 0o700);
+      const localArchive = join(localDir, "bundle.tar");
+      writeFileSync(localArchive, bundle.archive, { mode: 0o600 });
+      // Snapshot VMs already have ~/.t3-sentinel (0700): upload directly to save a round-trip exec,
+      // and only fall back to mkdir + retry on a fresh image that lacks the directory.
+      try {
+        try {
+          await this.boat.upload(sandboxId, localArchive, bundle.remoteArchive);
+        } catch {
+          await this.boat.execOk(sandboxId, `mkdir -p ${bundle.stageDir} && chmod 700 ${bundle.stageDir}`, 30);
+          await this.boat.upload(sandboxId, localArchive, bundle.remoteArchive);
+        }
+      } catch (err) {
+        // A partial archive must not stay behind (a failed wake keeps its VM)
+        await this.boat.exec(sandboxId, `rm -f ${bundle.remoteArchive}`, 30).catch(() => {});
+        throw err;
+      }
+    } finally {
+      rmSync(localDir, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Stages secrets in the VM's tmpfs, so they never reach its persistent disk: on thin-provisioned,
+   * copy-on-write or SSD-backed volumes `shred` cannot promise to erase the blocks it freed. Returns false,
+   * with nothing left behind, when the VM has no usable tmpfs or the transfer failed; the caller then stages
+   * them under `~/.t3-sentinel`, as for every VM before. Contents only ever travel through `upload`.
+   */
+  private async stageSecretsInTmpfs(sandboxId: string, files: BundleFile[]): Promise<boolean> {
+    let stageDir: string | null = null;
+    try {
+      stageDir = parseTmpfsStageDir((await this.boat.exec(sandboxId, PREPARE_TMPFS_STAGE_SCRIPT, 30)).stdout);
+      if (stageDir) {
+        const dir = stageDir;
+        const bundle = buildProvisionBundle(
+          files.map((f) => ({ ...f, dest: `${dir}${f.dest.slice(BUNDLE_DIR.length)}` })),
+          { stageDir },
+        );
+        await this.uploadBundleArchive(sandboxId, bundle);
+        await this.boat.execOk(sandboxId, bundle.placeScript, 30);
+        return true;
+      }
+    } catch {
+      // Never log the provider's message. All or nothing: a partial copy must not stay in the VM's memory
+      if (stageDir) await this.boat.exec(sandboxId, `rm -rf ${stageDir}`, 30).catch(() => {});
+    }
+    console.warn(
+      `[provision] ${sandboxId}: ${stageDir ? "staging secrets in tmpfs failed" : "no writable tmpfs for staging secrets"}; using ~/.t3-sentinel on its disk`,
+    );
+    return false;
+  }
+
   /**
    * Sends every provisioning file in one tar archive: one `upload` (a file transfer, so no secret ever
    * travels in an exec body or output), then one exec that extracts it and places each file. The exec
    * script holds paths and modes only. Local staging is a fresh 0700 dir with the 0600 archive, removed
    * afterwards; the remote archive and extraction dir live under the 0700 `~/.t3-sentinel` and are
-   * removed by the place script.
+   * removed by the place script. Stored sign-ins and the ci-cache key go first, in an archive of their own
+   * that only touches tmpfs (`stageSecretsInTmpfs`); they join this one when the VM has no usable tmpfs.
    */
   private async uploadProvisionBundle(
     sandboxId: string,
@@ -2244,16 +2293,9 @@ export class LifecycleManager {
       console.warn(`[sessions] could not read a stored session for ${sandboxId}; continuing signed out`);
       credFiles.length = 0;
     }
-    files.push(...credFiles);
-
-    if (input.ciCacheBootEnv !== null) {
-      files.push({
-        source: encode(input.ciCacheBootEnv),
-        dest: `${STAGED_SESSIONS_DIR}/.ci-cache-boot.env`,
-        mode: "600",
-        forceMode: "600",
-      });
-    }
+    const secretFiles = [...credFiles];
+    if (input.ciCacheBootEnv !== null) secretFiles.push(ciCacheBootFile(input.ciCacheBootEnv));
+    if (secretFiles.length > 0 && !(await this.stageSecretsInTmpfs(sandboxId, secretFiles))) files.push(...secretFiles);
     files.push({ source: encode(input.bootSecrets), dest: "~/.t3-sentinel/boot-secrets.json", mode: "600" });
     if (input.claudeSettings !== null) {
       files.push({ source: encode(input.claudeSettings), dest: "~/.claude/settings.json", mode: "600", forceMode: "600" });
@@ -2279,28 +2321,7 @@ export class LifecycleManager {
       groups: credFiles.length > 0 ? { [SESSIONS_GROUP]: { cleanupDir: STAGED_SESSIONS_DIR } } : {},
     });
 
-    const localDir = mkdtempSync(join(tmpdir(), "t3-sentinel-bundle-"));
-    try {
-      chmodSync(localDir, 0o700);
-      const localArchive = join(localDir, "bundle.tar");
-      writeFileSync(localArchive, bundle.archive, { mode: 0o600 });
-      // Snapshot VMs already have ~/.t3-sentinel (0700): upload directly to save a round-trip exec,
-      // and only fall back to mkdir + retry on a fresh image that lacks the directory.
-      try {
-        try {
-          await this.boat.upload(sandboxId, localArchive, bundle.remoteArchive);
-        } catch {
-          await this.boat.execOk(sandboxId, "mkdir -p ~/.t3-sentinel && chmod 700 ~/.t3-sentinel", 30);
-          await this.boat.upload(sandboxId, localArchive, bundle.remoteArchive);
-        }
-      } catch (err) {
-        // A partial archive must not stay behind (a failed wake keeps its VM)
-        await this.boat.exec(sandboxId, `rm -f ${bundle.remoteArchive}`, 30).catch(() => {});
-        throw err;
-      }
-    } finally {
-      rmSync(localDir, { recursive: true, force: true });
-    }
+    await this.uploadBundleArchive(sandboxId, bundle);
 
     const removeScripts = [buildRemoveSyncedFilesScript(input.removedFiles), buildRemoveSyncCacheFilesScript(input.removedFiles)].filter(Boolean);
     const scriptToRun = [
@@ -2368,7 +2389,10 @@ export class LifecycleManager {
       writeFileSync(bootSecretsPath, input.bootSecrets, { mode: 0o600 });
       await this.boat.upload(sandboxId, bootSecretsPath, "~/.t3-sentinel/boot-secrets.json");
 
-      if (input.ciCacheBootEnv !== null) {
+      if (
+        input.ciCacheBootEnv !== null &&
+        !(await this.stageSecretsInTmpfs(sandboxId, [ciCacheBootFile(input.ciCacheBootEnv)]))
+      ) {
         const ciCachePath = join(tmpDir, "ci-cache-boot.env");
         writeFileSync(ciCachePath, input.ciCacheBootEnv, { mode: 0o600 });
         await this.boat.execOk(sandboxId, `mkdir -p ${STAGED_SESSIONS_DIR} && chmod 700 ${STAGED_SESSIONS_DIR}`, 30);
