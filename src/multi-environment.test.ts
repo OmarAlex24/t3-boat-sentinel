@@ -6,7 +6,8 @@ import { loadConfig, namespacedProjectSnapshotName, resolveEnvironmentConfigs, t
 import { createSentinelServer, controlPathWithEnv, hubT3VersionWarning, parseControlCliArgs, type SentinelServerHandle } from "./index.ts";
 import { INSTABOX_MISSING_KEY_MESSAGE } from "./providers/instabox.ts";
 import { PoolProvider } from "./providers/pool.ts";
-import type { CreateSandboxOptions, ExecResult, SandboxInfo, SandboxProvider } from "./providers/types.ts";
+import type { CreateSandboxOptions, ExecResult, ProviderCapability, SandboxInfo, SandboxProvider } from "./providers/types.ts";
+import type { KlavClient, KlavProvisionOptions } from "./klav.ts";
 import { REPO_SYNC_MARKER } from "./repo-sync.ts";
 import { multiConfig } from "./testing/multi-env-config.ts";
 import { HubPortGateway } from "./hub-port-gateway.ts";
@@ -84,7 +85,7 @@ function authSession() {
 }
 
 class MiniProvider implements SandboxProvider {
-  readonly capabilities = new Set(["pause", "snapshots"] as const);
+  readonly capabilities = new Set<ProviderCapability>(["pause", "snapshots"]);
   readonly creates: CreateSandboxOptions[] = [];
   readonly deleted: string[] = [];
   readonly savedSnapshots: Array<{ id: string; name: string }> = [];
@@ -1204,6 +1205,13 @@ describe("adversarial review regression coverage", () => {
     expect(parseControlCliArgs("token", ["hub", "--env", "instabox"])).toMatchObject({ args: ["hub"], env: "instabox" });
     expect(parseControlCliArgs("token", ["hub", "--env=instabox"])).toMatchObject({ args: ["hub"], env: "instabox" });
     expect(() => parseControlCliArgs("token", ["--env"])).toThrow(/Missing value/);
+    expect(parseControlCliArgs("bake", ["my-app"])).toEqual({ args: ["my-app"], force: false });
+    expect(parseControlCliArgs("bake", ["base", "--backend", "vps", "--env", "boat"])).toEqual({ args: ["base"], env: "boat", backend: "vps", force: false });
+    expect(parseControlCliArgs("bake", ["--backend=vps", "base"])).toMatchObject({ args: ["base"], backend: "vps" });
+    for (const argv of [["base", "--backend"], ["base", "--backend", "--env"], ["--backend="]]) {
+      expect(() => parseControlCliArgs("bake", argv)).toThrow(/Missing value after --backend/);
+    }
+    expect(() => parseControlCliArgs("status", ["--backend", "vps"])).toThrow(/Unknown flag/);
     expect(() => parseControlCliArgs("token", ["--bogus"])).toThrow(/Unknown flag/);
     expect(() => parseControlCliArgs("serve", ["--env", "instabox"])).toThrow(/--env is not supported/);
     expect(() => parseControlCliArgs("self-update", ["--env=instabox"])).toThrow(/--env is not supported/);
@@ -1656,7 +1664,7 @@ describe("multi-environment runtime adversarial regressions", () => {
 });
 
 describe("one environment over a pool of backends", () => {
-  function poolSetup() {
+  function poolSetup(klav?: KlavClient) {
     const vm = startFakeVm("pool");
     const primary = new MiniProvider("primary-mock", vm.url);
     const burst = new MiniProvider("burst-mock", vm.url);
@@ -1673,9 +1681,13 @@ describe("one environment over a pool of backends", () => {
     cfg.hub = { host: "hub.test.local", label: "Pool", maxSandboxes: 5 } as SentinelConfig["hub"];
     cfg.t3.installProviders = ["antigravity"];
     cfg.projects["my-app"]!.bakeCmd = "echo cold-setup";
-    const handle = createSentinelServer(cfg, pool, { startBackgroundLoops: false });
+    if (klav) {
+      cfg.klav = { mode: "proxy", defaultTtl: "1h", defaultAllow: [], defaultDeny: [], defaultExpires: "1h", profiles: ["github"] };
+      cfg.slots = [{ name: "slot-1", label: "Slot 1" }] as SentinelConfig["slots"];
+    }
+    const handle = createSentinelServer(cfg, pool, { startBackgroundLoops: false, ...(klav ? { klav } : {}) });
     cleanups.push(() => handle.stop());
-    return { primary, burst, handle, hub: handle.hub!, lifecycle: handle.lifecycle, state: handle.state };
+    return { primary, burst, cfg, handle, hub: handle.hub!, lifecycle: handle.lifecycle, state: handle.state };
   }
   const down = async (): Promise<never> => {
     throw new Error("ECONNREFUSED");
@@ -1720,7 +1732,82 @@ describe("one environment over a pool of backends", () => {
     expect(state.getHubSandbox("primary-mock-sb-1")).toBeDefined();
   });
 
-  test("bakes run on the backend that has the base snapshot", async () => {
+  test("chats and slots bring klav-forward only to a VM that did not boot from a snapshot", async () => {
+    const calls: Array<{ sandboxId: string; opts?: KlavProvisionOptions }> = [];
+    const { primary, burst, hub, lifecycle } = poolSetup({
+      async provisionForSandbox(_boat, sandboxId, _project, _home, opts) {
+        calls.push({ sandboxId, opts });
+        return { agentName: `klav-${sandboxId}`, project: "" };
+      },
+      async revokeForSandbox() {},
+    });
+    const ensured = () => calls.splice(0).map((c) => [c.sandboxId, c.opts?.ensureForwarder]);
+
+    const warm = await hub.spawnSandboxForThread("my-app", "thread-warm");
+    await lifecycle.spawn("my-app", { slot: "slot-1" });
+    expect(ensured()).toEqual([["vps__primary-mock-sb-1", undefined], ["vps__primary-mock-sb-2", undefined]]);
+
+    primary.create = down;
+    await hub.spawnSandboxForThread("my-app", "thread-cold");
+    await lifecycle.spawn("my-app", { slot: "slot-1", replace: true });
+    expect(ensured()).toEqual([["cloud__burst-mock-sb-1", true], ["cloud__burst-mock-sb-2", true]]);
+
+    // Without snapshots anywhere every boot is a cold one
+    primary.capabilities.delete("snapshots");
+    burst.capabilities.delete("snapshots");
+    await hub.spawnSandboxForThread("my-app", "thread-plain");
+    await lifecycle.spawn("my-app", { slot: "slot-1", replace: true });
+    expect(ensured().map(([, ensure]) => ensure)).toEqual([true, true]);
+    expect(warm.klavAgentName).toBe("klav-vps__primary-mock-sb-1");
+  });
+
+  test("POST /api/bake takes an optional pool backend and refuses a wrong one before starting a job", async () => {
+    const { primary, burst, cfg, handle } = poolSetup();
+    const post = async (body: Record<string, unknown>) => {
+      const res = await fetch(`http://127.0.0.1:${handle.server.port}/api/bake`, {
+        method: "POST",
+        headers: { host: cfg.controlHost, authorization: "Bearer ctrl-secret", "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+    };
+    for (const backend of ["", "  ", 7, null, ["cloud"]]) {
+      expect(await post({ target: "base", backend, async: true })).toEqual({
+        status: 400,
+        body: { ok: false, error: '"backend" must be a non-empty string' },
+      });
+    }
+    const unknown = await post({ target: "base", backend: "nope", async: true });
+    expect(unknown.status).toBe(400);
+    expect(unknown.body.error).toContain("available: vps, cloud");
+    expect([...primary.creates, ...burst.creates]).toEqual([]);
+
+    const one = await post({ target: "base", backend: " cloud " });
+    expect(one.status).toBe(200);
+    expect(one.body).toMatchObject({ ok: true, target: "base", snapshot: "base-t3", backends: [{ id: "cloud", ok: true }] });
+    expect(primary.creates).toEqual([]);
+    const all = await post({ target: "base" });
+    expect((all.body.backends as Array<{ id: string }>).map((b) => b.id)).toEqual(["vps", "cloud"]);
+  });
+
+  test("POST /api/bake refuses a backend when the provider is not a pool", async () => {
+    const vm = startFakeVm("no-pool");
+    const provider = new MiniProvider("single", vm.url);
+    const cfg = multiConfig(tempDir());
+    delete cfg.environments;
+    const handle = createSentinelServer(cfg, provider, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    const res = await fetch(`http://127.0.0.1:${handle.server.port}/api/bake`, {
+      method: "POST",
+      headers: { host: cfg.controlHost, authorization: "Bearer ctrl-secret", "content-type": "application/json" },
+      body: JSON.stringify({ target: "base", backend: "vps", async: true }),
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain('provider "single" is not a pool');
+    expect(provider.creates).toEqual([]);
+  });
+
+  test("bakes skip a backend without the base snapshot while another has it", async () => {
     const { primary, burst, lifecycle } = poolSetup();
     await lifecycle.bake("my-app");
     expect(primary.savedSnapshots).toEqual([{ id: "primary-mock-sb-1", name: "env-my-app" }]);

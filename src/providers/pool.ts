@@ -99,6 +99,13 @@ export class PoolProvider implements SandboxProvider {
     listWithCoverage: () => this.listWithCoverage(),
     bootedWithoutSnapshot: (id) => this.withoutSnapshot.has(id),
     rawIdOf: (id) => parsePooledId(id)?.rawId,
+    snapshotBackendIds: () => this.enabled().filter(canSnapshot).map((b) => b.id),
+    listBackendSnapshots: async (backendId) => {
+      const backend = this.snapshotBackend(backendId);
+      // A bake decides what to build from on this list: one from before another bake would mislead it
+      invalidateSnapshots(backend.provider);
+      return this.listBackendSnapshots(backend);
+    },
   };
   readonly download?: SandboxProvider["download"];
 
@@ -138,16 +145,28 @@ export class PoolProvider implements SandboxProvider {
     return this.backends.filter((b) => b.enabled !== false);
   }
 
+  /** The backend a bake named. Throws, saying why, when it cannot take one. */
+  private snapshotBackend(backendId: string): BackendState {
+    const backend = this.backends.find((b) => b.id === backendId);
+    if (!backend) {
+      throw new Error(`Unknown pool backend "${backendId}" (configured: ${this.backends.map((b) => b.id).join(", ")})`);
+    }
+    if (backend.enabled === false) throw new Error(`Pool backend "${backendId}" is disabled`);
+    if (!canSnapshot(backend)) throw this.unsupported(backend, "snapshots");
+    return backend;
+  }
+
   // ---------------------------------------------------------- Scheduling
 
   async create(opts: CreateSandboxOptions): Promise<string> {
     const role = opts.labels?.[POOL_ROLE_LABEL]?.trim() || "primary";
     const reasons: string[] = [];
     let cause: unknown;
-    for (const tier of opts.forBake ? [this.enabled()] : this.tiersFor(role)) {
+    const only = opts.forBakeBackend === undefined ? null : this.snapshotBackend(opts.forBakeBackend);
+    for (const tier of only ? [[only]] : opts.forBake ? [this.enabled()] : this.tiersFor(role)) {
       const untried = new Set(tier);
       while (untried.size > 0) {
-        const backend = this.takeNext(untried, opts.forBake ? "priority-fill" : this.strategy);
+        const backend = this.takeNext(untried, isBake(opts) ? "priority-fill" : this.strategy);
         try {
           const refusal = await this.reserve(backend, opts);
           if (refusal) {
@@ -168,6 +187,7 @@ export class PoolProvider implements SandboxProvider {
         }
       }
     }
+    if (only) throw new Error(`Pool backend could not create ${opts.name}: ${reasons.join("; ")}`, { cause });
     if (reasons.length === 0) throw new Error(`No pool backend accepts role "${role}"`);
     throw new Error(`No pool backend could create ${opts.name}: ${reasons.join("; ")}`, { cause });
   }
@@ -196,10 +216,11 @@ export class PoolProvider implements SandboxProvider {
 
   /** Holds a place on `backend`, or says why it cannot take the sandbox. Throws when it is unreachable. */
   private async reserve(backend: BackendState, opts: CreateSandboxOptions): Promise<string | null> {
-    if (opts.forBake && !hasCapability(backend.provider, "snapshots")) return "does not support snapshots";
-    const waitMs = backend.cooldownUntil - Date.now();
+    if (isBake(opts) && !hasCapability(backend.provider, "snapshots")) return "does not support snapshots";
+    // A cooldown sends creates elsewhere; a bake for this very backend has nowhere else to go
+    const waitMs = opts.forBakeBackend === undefined ? backend.cooldownUntil - Date.now() : 0;
     if (waitMs > 0) return `skipped for another ${Math.ceil(waitMs / 1000)}s after: ${backend.lastError}`;
-    if (opts.forBake) {
+    if (isBake(opts)) {
       // A project snapshot built without the base one would miss what only base bakes install
       if (opts.fromSnapshot !== undefined && !(await this.hasSnapshot(backend, opts.fromSnapshot))) {
         return `has no snapshot "${opts.fromSnapshot}"`;
@@ -229,7 +250,7 @@ export class PoolProvider implements SandboxProvider {
   }
 
   private async createOn(backend: BackendState, opts: CreateSandboxOptions): Promise<string> {
-    const { forBake: _forBake, ...rest } = opts;
+    const { forBake: _forBake, forBakeBackend: _forBakeBackend, ...rest } = opts;
     const hasSnapshot = opts.fromSnapshot !== undefined && (await this.hasSnapshot(backend, opts.fromSnapshot));
     const rawId = await backend.provider.create({ ...rest, fromSnapshot: hasSnapshot ? opts.fromSnapshot : undefined });
     const id = pooledId(backend.id, rawId);
@@ -432,6 +453,14 @@ export class PoolProvider implements SandboxProvider {
       if (result.status === "rejected") console.warn(`[pool] could not shut down backend "${this.backends[i].id}": ${errorText(result.reason)}`);
     });
   }
+}
+
+function isBake(opts: CreateSandboxOptions): boolean {
+  return opts.forBake === true || opts.forBakeBackend !== undefined;
+}
+
+function canSnapshot({ provider }: PoolBackend): boolean {
+  return hasCapability(provider, "snapshots") && !!provider.saveSnapshot && !!provider.listSnapshots;
 }
 
 /** Drops a provider's cached snapshot list; false when it keeps none. */

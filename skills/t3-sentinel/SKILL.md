@@ -10,7 +10,7 @@ Use this skill to orchestrate isolated, disposable sandbox VMs managed by `t3-se
 ## Core Model
 - **Hub Mode:** T3 Desktop & Mobile pair to a Sentinel-hosted T3 environment. Every new chat automatically spawns one fresh isolated sandbox VM from that project's immutable golden snapshot (`env-<project>`) when the provider supports snapshots.
 - **Multi-environment:** one Sentinel process can host several isolated environments (for example `boat` and `instabox`), each with its own provider, host, label, capacity, state namespace, and projects. The default environment preserves existing single-environment Boat deployments.
-- **Provider pool (`provider.type: pool`):** one environment can spread chats over ordered backends, for example a VPS first and a cloud provider when it is full or down. Pooled sandbox IDs look like `<backendId>__<id>`; pass them whole to every tool. Snapshots live only on the backend that baked them, so chats elsewhere start from the base image and take longer.
+- **Provider pool (`provider.type: pool`):** one environment can spread chats over ordered backends, for example a VPS first and a cloud provider when it is full or down. Pooled sandbox IDs look like `<backendId>__<id>`; pass them whole to every tool. Snapshots are not shared between backends: a bake runs on every backend with snapshots in turn, succeeds if at least one worked, and lists each one under `backends` in the job result. Chats on a backend without the project's snapshot start from its base image and take longer.
 - **Strictly immutable golden snapshots (`base-t3`, `env-<project>`):** chats never mutate snapshots. Only `sentinel_bake` (or `sentinel_add_project` with `bake: true`) updates them inside a throwaway VM. Providers without snapshots (notably Celesto) install at boot instead.
 - **Auto-cleanup ($0 idle):** settling or archiving a chat destroys or parks only that chat's sandbox according to policy, invalidates its per-VM tokens, and revokes its ephemeral Klav sandbox after `archiveGraceSecs` (default 20s).
 
@@ -65,6 +65,7 @@ bun run sentinel pair hub
 bun run sentinel boat-login     # prints Sign in with Boat OAuth 2 + PKCE link (when provider.type: boat-api)
 bun run sentinel bake base
 bun run sentinel bake <project>
+bun run sentinel bake <target> --backend <backendId>   # provider pool: one backend, e.g. a new one or one that failed
 bun run sentinel reset hub:<sandboxId>
 bun run sentinel revoke hub
 

@@ -1028,6 +1028,176 @@ describe("KlavCliProvider proxy sandbox delivery", () => {
   });
 });
 
+describe("klav-forward on VMs without a baked snapshot", () => {
+  const FORWARDER = "#!/bin/sh\n[ \"$1\" = env ] && echo \"export KLAV_FORWARD_URL='http://127.0.0.1:8790'\"\nexit 0\n";
+  const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+
+  /**
+   * Runs the provisioning script for real, with the VM's `/usr/local` under `dir` and `id`, `sudo`, `install` and
+   * `curl` replaced: each logs its call, and `install` copies without changing the owner.
+   */
+  function fakeVm(dir: string, opts: { uid?: number; sudoNeedsTty?: boolean; served?: string; preinstalled?: boolean } = {}) {
+    const vm = join(dir, "vm");
+    const shims = join(dir, "shims");
+    const log = join(dir, "log");
+    for (const path of [join(vm, "shm"), join(vm, "local/bin"), join(vm, "home"), shims]) mkdirSync(path, { recursive: true });
+    writeFileSync(log, "");
+    writeFileSync(join(dir, "served"), opts.served ?? "");
+    const shim = (name: string, body: string) => writeFileSync(join(shims, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+    shim("id", `echo ${opts.uid ?? 1000}`);
+    shim("sudo", `echo "sudo $1" >> ${log}\nif [ "$1" = -n ]; then ${opts.sudoNeedsTty ? "exit 1" : "shift"}; fi\nexec "$@"`);
+    shim("install", `echo "install $*" >> ${log}\nsrc="\${@: -2:1}"; dest="\${@: -1}"\nmkdir -p "$(dirname "$dest")" && cp "$src" "$dest" && chmod 755 "$dest"`);
+    shim("curl", `echo "curl $*" >> ${log}\nwhile [ "$1" != -o ]; do shift; done\ncp ${join(dir, "served")} "$2"`);
+    // This machine may have its own klav-forward next to these
+    for (const tool of ["node", "git", "sha256sum"]) writeFileSync(join(shims, tool), `#!/bin/sh\nexec ${Bun.which(tool)} "$@"\n`, { mode: 0o755 });
+    if (opts.preinstalled) writeFileSync(join(vm, "local/bin/klav-forward"), FORWARDER, { mode: 0o755 });
+
+    const uploads: string[] = [];
+    const scripts: string[] = [];
+    const timeouts: Array<number | undefined> = [];
+    const boat = {
+      async upload(_id: string, localPath: string, remotePath: string) {
+        uploads.push(remotePath);
+        copyFileSync(localPath, remotePath.replace("/dev/shm/", `${vm}/shm/`));
+      },
+      async execOk(_id: string, script: string, timeoutSecs?: number) {
+        scripts.push(script);
+        timeouts.push(timeoutSecs);
+        const local = script.replaceAll("/dev/shm/", `${vm}/shm/`).replaceAll("/usr/local/", `${vm}/local/`);
+        const proc = Bun.spawnSync(["bash", "-c", local], {
+          env: { HOME: join(vm, "home"), PATH: `${shims}:${vm}/local/bin:/usr/bin:/bin`, GIT_CONFIG_NOSYSTEM: "1" },
+        });
+        if (proc.exitCode !== 0) throw new Error(`exit ${proc.exitCode}: ${proc.stderr}`);
+        return proc.stdout.toString();
+      },
+    };
+    const installed = (path: string) => (existsSync(join(vm, "local", path)) ? readFileSync(join(vm, "local", path), "utf8") : null);
+    const leftovers = () => uploads.concat(scripts.join("\n").match(/\/tmp\/klav-[a-z-]+[0-9a-f-]{36}/g) ?? []).filter((path) => path.startsWith("/tmp/") && existsSync(path));
+    return { boat: boat as KlavSandboxTransport, home: join(vm, "home"), uploads, scripts, timeouts, installed, leftovers, log: () => readFileSync(log, "utf8") };
+  }
+
+  async function withDir(run: (dir: string, bin: string, binary: string) => Promise<void>) {
+    const dir = tempDir("t3-klav-cold-");
+    try {
+      const binary = join(dir, "klav-forward-linux");
+      writeFileSync(binary, FORWARDER);
+      await run(dir, writeFakeKlav(dir).bin, binary);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const project: ProjectKlavConfig = { profiles: ["github"] };
+
+  test("uploads and installs the missing binary before using it, then removes the upload", () =>
+    withDir(async (dir, bin, forwardBinaryPath) => {
+      const vm = fakeVm(dir);
+      const provider = new KlavCliProvider({ ...globalKlav, bin, forwardBinaryPath, tailnetUpScriptPath: forwardBinaryPath });
+      const result = await provider.provisionForSandbox(vm.boat, "vm1", project, vm.home, { ensureForwarder: true });
+
+      expect(result.agentName).toBe("sb-test");
+      expect(vm.installed("bin/klav-forward")).toBe(FORWARDER);
+      expect(vm.log()).toMatch(/^sudo -n\ninstall -D -m 0755 -o root -g root \/tmp\/klav-forward-[0-9a-f-]{36} \S+\/local\/bin\/klav-forward\n$/);
+      // Without tailscaleOauthFile nothing runs klav-tailnet-up, so it stays home
+      expect(vm.uploads).toEqual([expect.stringMatching(/^\/tmp\/klav-forward-[0-9a-f-]{36}$/), "/dev/shm/klav-sandbox.pkg"]);
+      expect(vm.scripts[0].indexOf("klav_install /tmp/")).toBeLessThan(vm.scripts[0].indexOf("klav-forward down"));
+      expect(vm.leftovers()).toEqual([]);
+      expect(vm.timeouts).toEqual([90]);
+    }));
+
+  test("root installs directly, and sudo -n falls back to plain sudo", () =>
+    withDir(async (dir, bin, forwardBinaryPath) => {
+      const provider = new KlavCliProvider({ ...globalKlav, bin, forwardBinaryPath });
+      const root = fakeVm(join(dir, "root"), { uid: 0 });
+      await provider.provisionForSandbox(root.boat, "vm1", project, root.home, { ensureForwarder: true });
+      expect(root.log()).not.toContain("sudo");
+      expect(root.installed("bin/klav-forward")).toBe(FORWARDER);
+
+      const user = fakeVm(join(dir, "user"), { sudoNeedsTty: true });
+      await provider.provisionForSandbox(user.boat, "vm1", project, user.home, { ensureForwarder: true });
+      expect(user.log()).toMatch(/^sudo -n\nsudo install\ninstall /);
+      expect(user.installed("bin/klav-forward")).toBe(FORWARDER);
+    }));
+
+  test("a VM that already has klav-forward keeps it, and the upload is still removed", () =>
+    withDir(async (dir, bin, forwardBinaryPath) => {
+      writeFileSync(forwardBinaryPath, "#!/bin/sh\necho newer\n");
+      const vm = fakeVm(dir, { preinstalled: true });
+      await new KlavCliProvider({ ...globalKlav, bin, forwardBinaryPath }).provisionForSandbox(vm.boat, "vm1", project, vm.home, { ensureForwarder: true });
+      expect(vm.log()).toBe("");
+      expect(vm.installed("bin/klav-forward")).toBe(FORWARDER);
+      expect(vm.leftovers()).toEqual([]);
+    }));
+
+  test("without a local binary, downloads the configured one, and installs it only if its SHA-256 matches", () =>
+    withDir(async (dir, bin) => {
+      const forwarderUrl = "https://example.com/klav-forward";
+      const provider = new KlavCliProvider({
+        ...globalKlav,
+        bin,
+        forwardBinaryPath: join(dir, "gone"),
+        forwarderUrl,
+        forwarderSha256: sha(FORWARDER).toUpperCase(),
+      });
+      const good = fakeVm(join(dir, "good"), { served: FORWARDER });
+      await provider.provisionForSandbox(good.boat, "vm1", project, good.home, { ensureForwarder: true });
+      expect(good.log()).toContain(`${forwarderUrl}\n`);
+      expect(good.installed("bin/klav-forward")).toBe(FORWARDER);
+      expect(good.uploads).toEqual(["/dev/shm/klav-sandbox.pkg"]);
+      expect(good.leftovers()).toEqual([]);
+      expect(good.timeouts).toEqual([330]);
+
+      const tampered = fakeVm(join(dir, "tampered"), { served: `${FORWARDER}# tampered` });
+      await expect(provider.provisionForSandbox(tampered.boat, "vm1", project, tampered.home, { ensureForwarder: true })).rejects.toThrow(
+        /SHA-256 mismatch/,
+      );
+      expect(tampered.installed("bin/klav-forward")).toBeNull();
+      expect(tampered.leftovers()).toEqual([]);
+
+      const present = fakeVm(join(dir, "present"), { preinstalled: true });
+      await provider.provisionForSandbox(present.boat, "vm1", project, present.home, { ensureForwarder: true });
+      expect(present.log()).toBe("");
+    }));
+
+  test("with nothing to install it from, the error names the settings", () =>
+    withDir(async (dir, bin) => {
+      const vm = fakeVm(dir);
+      await expect(
+        new KlavCliProvider({ ...globalKlav, bin }).provisionForSandbox(vm.boat, "vm1", project, vm.home, { ensureForwarder: true }),
+      ).rejects.toThrow(/configure klav\.forwardBinaryPath or klav\.forwarderUrl \+ klav\.forwarderSha256/);
+    }));
+
+  test("with Tailscale, klav-tailnet-up is installed before it runs", () =>
+    withDir(async (dir, bin, forwardBinaryPath) => {
+      const tailnetUpScriptPath = join(dir, "tailnet-up");
+      writeFileSync(tailnetUpScriptPath, "#!/bin/sh\ncat >/dev/null\n");
+      const vm = fakeVm(dir);
+      const provider = new KlavCliProvider({ ...globalKlav, bin, forwardBinaryPath, tailnetUpScriptPath, tailscaleOauthFile: join(dir, "oauth") });
+      Object.assign(provider, { mintTailscaleSandboxKey: async () => "test-key" });
+      await provider.provisionForSandbox(vm.boat, "vm1", project, vm.home, { ensureForwarder: true });
+      expect(vm.installed("sbin/klav-tailnet-up")).toBe(readFileSync(tailnetUpScriptPath, "utf8"));
+      expect(vm.leftovers()).toEqual([]);
+
+      const installs = () => vm.log().split("\n").filter((line) => line.startsWith("install ")).length;
+      expect(installs()).toBe(2);
+      await provider.provisionForSandbox(vm.boat, "vm1", project, vm.home, { ensureForwarder: true });
+      expect(installs()).toBe(2);
+    }));
+
+  test("a snapshot boot uploads and runs nothing extra", () =>
+    withDir(async (dir, bin, forwardBinaryPath) => {
+      const configured = { ...globalKlav, bin, forwardBinaryPath, forwarderUrl: "https://example.com/klav-forward", forwarderSha256: sha("x") };
+      for (const opts of [undefined, { ensureForwarder: false }]) {
+        const boat = new RecordingTransport() as RecordingTransport & KlavSandboxTransport;
+        await new KlavCliProvider(configured).provisionForSandbox(boat, "vm1", project, undefined, opts);
+        expect(boat.uploads.map((u) => u.remote)).toEqual(["/dev/shm/klav-sandbox.pkg"]);
+        expect(boat.scripts[0]).toStartWith(
+          "set -euo pipefail\ntrap 'rm -f /dev/shm/klav-sandbox.pkg /dev/shm/klav-tailnet.key' EXIT\nchmod 600 /dev/shm/klav-sandbox.pkg\n",
+        );
+        expect(boat.scripts[0]).not.toMatch(/klav_install|\/tmp\//);
+      }
+    }));
+});
+
 describe("klav.cliBindings", () => {
   const url = (profile: string) => `http://127.0.0.1:8790/${profile}`;
 

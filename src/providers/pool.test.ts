@@ -239,6 +239,59 @@ describe("pool snapshots", () => {
     await expect(create({ forBake: true, fromSnapshot: "gone" })).rejects.toThrow(/b: has no snapshot "gone"/);
   });
 
+  test("a bake for one backend goes there or nowhere, and its flags never reach the backend", async () => {
+    const { a, b, create } = setup({ a: {}, b: { maxActive: 0, roles: ["fallback"] } }, { strategy: "round-robin" });
+    b.snapshots = ["base-t3"];
+    expect(await create({ forBake: true, forBakeBackend: "b" })).toBe("b__b-1");
+    expect(await create({ forBake: true, forBakeBackend: "b", fromSnapshot: "base-t3" })).toBe("b__b-2");
+    expect(b.creates).toEqual([
+      { name: "t3s-1", size: "default", fromSnapshot: undefined },
+      { name: "t3s-2", size: "default", fromSnapshot: "base-t3" },
+    ]);
+
+    b.createError = "HTTP 503";
+    await expect(create({ forBake: true, forBakeBackend: "b" })).rejects.toThrow("Pool backend could not create t3s-3: b: HTTP 503");
+    // The cooldown that failure started keeps chats away, not the next bake
+    b.createError = null;
+    expect(await create({ forBake: true, forBakeBackend: "b" })).toBe("b__b-4");
+    expect(a.creates).toEqual([]);
+  });
+
+  test("a bake is refused on a backend that is unknown, disabled, without snapshots or without the source snapshot", async () => {
+    const { a, b, c, create } = setup({ b: { enabled: false }, c: {} });
+    c.capabilities.delete("snapshots");
+    const bakeOn = (forBakeBackend: string, fromSnapshot?: string) => create({ forBake: true, forBakeBackend, fromSnapshot });
+    await expect(bakeOn("nope")).rejects.toThrow('Unknown pool backend "nope" (configured: a, b, c)');
+    await expect(bakeOn("b")).rejects.toThrow('Pool backend "b" is disabled');
+    await expect(bakeOn("c")).rejects.toThrow('Pool backend "c" (c) does not support snapshots');
+    await expect(bakeOn("a", "base-t3")).rejects.toThrow('a: has no snapshot "base-t3"');
+    expect([...a.creates, ...b.creates, ...c.creates]).toEqual([]);
+  });
+
+  test("snapshotBackendIds lists the enabled backends that can save and list snapshots, in order", () => {
+    const { a, b, c, pool } = setup({ c: {} });
+    expect(pool.pool.snapshotBackendIds()).toEqual(["a", "b", "c"]);
+    a.capabilities.delete("snapshots");
+    Object.assign(b, { saveSnapshot: undefined });
+    expect(pool.pool.snapshotBackendIds()).toEqual(["c"]);
+    Object.assign(c, { listSnapshots: undefined });
+    expect(pool.pool.snapshotBackendIds()).toEqual([]);
+    expect(setup({ a: { enabled: false } }).pool.pool.snapshotBackendIds()).toEqual(["b"]);
+  });
+
+  test("listBackendSnapshots answers for one backend alone, past its cache", async () => {
+    const { a, b, pool } = setup({ c: { enabled: false } });
+    a.snapshots = ["base-t3"];
+    let cached: string[] | null = ["old"];
+    Object.assign(b, { listSnapshots: async () => cached ?? ["new"], invalidateSnapshotCache: () => void (cached = null) });
+    expect(await pool.pool.listBackendSnapshots("a")).toEqual(["base-t3"]);
+    expect(await pool.pool.listBackendSnapshots("b")).toEqual(["new"]);
+    a.listError = "down";
+    await expect(pool.pool.listBackendSnapshots("a")).rejects.toThrow("down");
+    await expect(pool.pool.listBackendSnapshots("c")).rejects.toThrow("disabled");
+    await expect(pool.pool.listBackendSnapshots("nope")).rejects.toThrow("Unknown pool backend");
+  });
+
   test("listSnapshots joins what the reachable backends have", async () => {
     const { a, b, c, pool } = setup({ c: {} });
     a.snapshots = ["base-t3", "env-a"];
