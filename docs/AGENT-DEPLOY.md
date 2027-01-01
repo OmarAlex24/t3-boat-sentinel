@@ -32,7 +32,7 @@ Execute these steps in order. **Never print or commit secrets.**
 Ask the user for:
 1. Target host (`ssh <host>` or local Docker).
 2. Domain managed in Cloudflare (e.g. `example.com` → `boat.example.com`, `boat-ctrl.example.com`, optional `boat-llm.example.com`).
-3. Sandbox provider: **Boat** (default), **InstaBox**, **Celesto**, or an `@opencoredev/sandbox-sdk` adapter (`daytona`, `e2b`, `docker`, `freestyle`, `boxd`, `upstash`, `railway`). For several backends at once, ask for each `environments:` entry's id, host, label, provider, and capacity.
+3. Sandbox provider: **Boat** (default), **InstaBox**, **Celesto**, **Docker** on a Linux host the user owns (local or over SSH), or an `@opencoredev/sandbox-sdk` adapter (`daytona`, `e2b`, `docker`, `freestyle`, `boxd`, `upstash`, `railway`). For several backends at once, ask for each `environments:` entry's id, host, label, provider, and capacity.
 4. First GitHub repo(s) to pre-bake (e.g. `owner/repo`) and desired default VM size (`default`, `medium`, `large`).
 5. Optional: secrets mode — standalone LLM gateway URL/key (`llmProxy`) or Klav issuer/profile details (`secretsMode: klav` + `klav.mode: proxy`) — plus Cloudflare API token (to automate Tunnel + Access), and email for Cloudflare Access.
 6. Git identity for commits made inside chat VMs: name and email (`git.userName`, `git.userEmail`). Suggest their GitHub noreply address (`<id>+<login>@users.noreply.github.com`, listed at github.com/settings/emails) so their real email stays private. Without it, agents in every chat ask the user who they are or cannot commit.
@@ -53,6 +53,12 @@ Fresh installs use `/opt/t3-sentinel` and `t3-sentinel.service`. When `scripts/i
 - If using `@opencoredev/sandbox-sdk`, run `bun add @opencoredev/sandbox-sdk` and set `provider: { type: sandbox-sdk, adapter: <name>, options: {} }` in `sentinel.yaml`.
 - If using Celesto, set `provider: { type: celesto }` and `CELESTO_API_KEY` in sentinel's environment, use a paid plan (`standard` or larger), and read the limits in [Celesto](../README.md#celesto) (no snapshots, uploads inside exec requests, public URLs, no sign-in persistence).
 - If using InstaBox, set `provider: { type: instabox }` and `INSTABOX_API_KEY` in sentinel's environment. InstaBox supports snapshots, memory-preserving suspend/resume, and private token-gated preview ports.
+- If using the user's own Docker host, set `provider: { type: docker }`, and read [Docker](../README.md#docker) first.
+  - Local daemon: the Sentinel service user must be able to run `docker`. In Docker Compose, use the SSH form instead, since the image has no Docker CLI.
+  - Remote host or VPS: add `ssh: { host, port, user, identityFile }`. Ask for the host, port, user and key path, never for the key itself. As the Sentinel service user, check `ssh -p <port> -i <key> <user>@<host> docker info` before the first bake.
+  - Ask what else runs on that host. Choose `sizeMap` and `maxSandboxes` so that all chats together leave CPU and memory for it, and create a separate `network`. Disk is not limited per chat: report free space (`df -h` on Docker's data directory) to the user.
+  - Set `boat.baseBakeHourUtc` to a quiet hour. Sentinel removes replaced snapshots itself. Look for cron jobs running `docker system prune` or `docker container prune`: they delete paused chats, so ask the user to add `--filter 'label!=t3.sentinel=true'`.
+  - Verify with a real chat: boot it, let it pause, wake it, archive it, then confirm `docker ps -a --filter label=t3.sentinel=true` no longer lists it.
 - If hosting multiple backends, use `environments:` from `sentinel.example.yaml`; give every entry a unique host and let Sentinel create isolated per-environment state and sandbox prefixes unless explicit overrides are required.
 - Recommended `sentinel.yaml` defaults:
   - Single environment: `hub: { host: boat.<domain>, label: Boat, maxSandboxes: 20 }`; with `environments:`, put `host`, `label`, and capacity on each entry instead

@@ -1,11 +1,11 @@
 ---
 name: t3-sentinel
-description: Manage disposable T3 Code sandbox VMs via t3-sentinel across Boat, InstaBox, E2B/sandbox-sdk, Celesto, and other providers. Use when asked to inspect sandboxes or multi-environment Hubs, add a repo, bake snapshots, spawn/wake/reset a sandbox, or target one environment with the MCP `env` parameter or CLI `--env` flag.
+description: Manage disposable T3 Code sandbox VMs via t3-sentinel across Boat, InstaBox, E2B/sandbox-sdk, Celesto, self-hosted Docker, and other providers. Use when asked to inspect sandboxes or multi-environment Hubs, add a repo, bake snapshots, spawn/wake/reset a sandbox, or target one environment with the MCP `env` parameter or CLI `--env` flag.
 ---
 
 # t3-sentinel Skill
 
-Use this skill to orchestrate isolated, disposable sandbox VMs managed by `t3-sentinel`. Sentinel is provider-agnostic: Boat (`boat.dev`) is the default/native provider, and InstaBox, Celesto, E2B, Daytona, Docker, and other `@opencoredev/sandbox-sdk` adapters can be configured per environment.
+Use this skill to orchestrate isolated, disposable sandbox VMs managed by `t3-sentinel`. Sentinel is provider-agnostic: Boat (`boat.dev`) is the default/native provider, and InstaBox, Celesto, self-hosted Docker (`provider.type: docker`, local or over SSH), E2B, Daytona, and other `@opencoredev/sandbox-sdk` adapters can be configured per environment.
 
 ## Core Model
 - **Hub Mode:** T3 Desktop & Mobile pair to a Sentinel-hosted T3 environment. Every new chat automatically spawns one fresh isolated sandbox VM from that project's immutable golden snapshot (`env-<project>`) when the provider supports snapshots.
@@ -81,7 +81,8 @@ Follow "Devin and Antigravity" in the repo's `README.md` and start the settings 
 
 ### 8. Deploy or reconfigure a user's Sentinel
 Follow `docs/AGENT-DEPLOY.md` in this repo. Steps agents tend to miss:
-- **Provider and environment choice:** confirm whether the user wants Boat, InstaBox, Celesto, or an `@opencoredev/sandbox-sdk` adapter such as E2B. For multiple backends, use `environments:` and give each environment a distinct host and non-overlapping sandbox/snapshot namespace.
+- **Provider and environment choice:** confirm whether the user wants Boat, InstaBox, Celesto, their own Docker host, or an `@opencoredev/sandbox-sdk` adapter such as E2B. For multiple backends, use `environments:` and give each environment a distinct host and non-overlapping sandbox/snapshot namespace.
+- **Docker (`provider.type: docker`):** chats are containers labelled `t3.sentinel=true` on the user's host. Never run `docker system prune` or `docker container prune` there without `--filter 'label!=t3.sentinel=true'`: a paused chat is a stopped container. Delete chats through Sentinel, not with `docker rm`. Size `sizeMap` and `maxSandboxes` so the host's other apps keep enough CPU and memory; disk is not limited per chat.
 - **Git identity:** ask the user for the name and email to commit with (suggest their GitHub noreply address) and set `git: { userName, userEmail }` in `sentinel.yaml`. Without it, agents in every chat VM ask the user who they are. New chat VMs pick it up at boot; no re-bake is needed.
 - **Switching from the Boat CLI to Sign in with Boat (`provider.type: boat-api`):** follow step 6 of the runbook. Wait for no boot, wake or bake in flight before each restart, run `scripts/boat-api-smoke.ts` right after signing in, and count the switch as done only after one real chat boot and one real wake. Keep the Boat CLI signed in until the VMs it created are gone, since the OAuth app cannot delete them.
 - **Updates:** self-update is on by default and deploys `origin/main` within the hour, so merging to `main` is the deploy. Don't `git pull` on the host.

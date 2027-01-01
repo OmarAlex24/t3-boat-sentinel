@@ -2,7 +2,7 @@
 
 ![t3-sentinel — 1 T3 Code chat = 1 disposable sandbox VM](docs/banner-boat.png)
 
-**1 chat = 1 disposable cloud sandbox behind one or more [T3 Code](https://t3.codes) Environments (Desktop & Mobile) — zero T3 forks, zero T3 Connect tunnels consumed, immutable golden snapshots, and zero-trust proxies. Boat is the native default; InstaBox, Celesto, E2B, Daytona, Docker, and other sandbox providers can run side by side.**
+**1 chat = 1 disposable cloud sandbox behind one or more [T3 Code](https://t3.codes) Environments (Desktop & Mobile) — zero T3 forks, zero T3 Connect tunnels consumed, immutable golden snapshots, and zero-trust proxies. Boat is the native default; InstaBox, Celesto, your own [Docker host](#docker), E2B, Daytona, and other sandbox providers can run side by side.**
 
 `t3-sentinel` runs as a tiny always-on sentinel daemon (Proxmox LXC, Raspberry Pi, or any $4 VPS — **none of your project code runs on the sentinel**) behind a single wildcard Cloudflare Tunnel.
 
@@ -89,7 +89,7 @@ Disposable Boat VMs (`boat new --type large --from env-<project>`)
 - **Auto-Delete on Settle or Archive:** Configure `deleteWhen: archived-or-settled` (or `archived`) and `archiveAction: delete` (or `stop`). After `archiveGraceSecs` (default 20s), the VM is permanently deleted ($0/hr idle, no standby pool required). In the Hub, `settleAction: park` (default) keeps a VM whose chats are all settled (none archived or deleted) stopped instead. Before stopping it the Hub reads what the VM lists now and refuses the park (logged as `not parking <id>: chat <tid> is running` / `is not settled`) while any chat on it, delegated children included, still runs, or an open top-level chat is not settled; settling a delegated chat (e.g. through the MCP `t3_thread_organize` tool) never parks its parent's VM. Each park is logged with who asked (`— trigger: watchdog all-archived` or `— trigger: MCP t3_thread_organize settle of <thread> by "<client>"`). The same holds when the MCP `t3_thread_organize` tool archives (or, with `settleAction: delete`, settles) a chat: it deletes or stops the chat's VM only when the chat is one of the VM's top-level chats, the VM took the command, and afterwards the VM lists no open top-level chat and nothing running (otherwise only that chat is archived, logged as `not destroying <id>: …`, and the watchdog's `all-archived` closes the VM once its chats are done). If the VM's chats cannot be read, nothing is deleted. For a chat whose VM is asleep (idle or parked, or still going to sleep) the tool settles or archives it without a wake, as the app does (see below), and applies the policy at once: a settle parks the VM when `settleAction: park` (refused, logged as `not parking <id>: …`, while another open chat on it is not settled), and once no open or running chat is left an archive deletes the sleeping VM immediately (`archiveAction: stop` keeps it stopped; settled chats still on it are parked instead). A chat T3 could refuse to close while asleep (a live run, a pending request, background work, a delegated chat, or a message waiting for its VM) fails with `sandbox_not_running` and leaves the chat and its VM as they are; so do the other organize actions (pin, unsettle, unarchive…) on a VM that is not running. A parked VM: reading the chat never wakes it, it does not count toward `hub.maxSandboxes`, and once `boat.parkedTtlHours` (default `48` hours / 2 days) or `hub.maxParkedSandboxes` (default `8`, oldest first; `0` disables the cap) is exceeded, its Boat sandbox is deleted to free its snapshot and the chat stays listed read only. Hub MCP clients can read that retained history with `t3_thread_read` only by passing `includeExpired: true`; the result is marked `readOnly` with `sandbox: null`. Omitting the option or passing any value other than `true` keeps the existing `thread_not_found`/`sandbox_destroyed` error; `true` also falls back to that error when the expired record or its matching non-empty cache is missing. `settleAction: delete` deletes it as before.
 - **Unpushed Work Survives a Deleted VM (`hub.rescueUnsavedWork`, default `true`):** Right before a chat VM stops, or is deleted because its chat was closed, sentinel copies the Git work it has not pushed to `<stateDir>/rescues/` as one Git bundle: commits on any local branch, detached worktrees, stashes, and uncommitted or new files (ignored files such as `.env` are never copied). The checkout is left as it was. When the Hub needs a slot, VMs whose work is pushed or copied go first, and one whose work could not be copied is never deleted to make room. See [Recover unpushed work](#recover-unpushed-work).
 - **Archiving or Settling a Sleeping Chat Never Wakes Its VM:** When the app archives or settles a chat whose VM is asleep (idle or parked) and the chat has no live run, pending request or background work, the Hub updates the chat in every client at once, answers the app, and queues the command on the sandbox record (kept across Sentinel restarts). The VM gets the queued commands in order, before anything else, on its next wake; if every chat on it is then done, the same `deleteWhen` / `archiveAction` / `settleAction` policy applies without a wake (a delete waits `archiveGraceSecs`, and the queue goes with the VM). Logged as `[hub] chat <id> archived while <sandbox> sleeps: recorded without waking (N commands queued)`. The MCP `t3_thread_organize` settle and archive go through the same recording. Unarchive, unsettle and messages wake the VM as before.
-- **Multi-Environment, Modular Sandbox Providers (`src/providers/`):** Built around a capability-gated `SandboxProvider` contract inspired by [`@opencoredev/sandbox-sdk`](https://sandbox-sdk.app/docs) (`pause`, `snapshots`, `private-preview` with `{ url, headers }`). Ships with native Boat and InstaBox providers, Celesto support, and a drop-in `SandboxSdkProvider` adapter so E2B, Daytona, Docker, Vercel Sandbox, Upstash Box, Railway, Freestyle, or `boxd` can plug in via `provider:` in `sentinel.yaml`. With `environments:`, one Sentinel can host isolated Boat, InstaBox, and other provider-backed T3 environments side by side behind one control plane.
+- **Multi-Environment, Modular Sandbox Providers (`src/providers/`):** Built around a capability-gated `SandboxProvider` contract inspired by [`@opencoredev/sandbox-sdk`](https://sandbox-sdk.app/docs) (`pause`, `snapshots`, `private-preview` with `{ url, headers }`). Ships with native Boat and InstaBox providers, Celesto support, [self-hosted Docker](#docker) (local or over SSH), and a drop-in `SandboxSdkProvider` adapter so E2B, Daytona, Vercel Sandbox, Upstash Box, Railway, Freestyle, or `boxd` can plug in via `provider:` in `sentinel.yaml`. With `environments:`, one Sentinel can host isolated Boat, InstaBox, and other provider-backed T3 environments side by side behind one control plane.
 - **Link Security Hardening (`src/security.ts`):** Built-in sliding-window auth rate limiting (`429` on `/oauth/token` and API brute force), optional zero-dependency origin-side **Cloudflare Access RS256 JWT verification** (`security.cloudflareAccess`), `robots.txt` + `X-Robots-Tag: noindex`, strict CSP & `X-Frame-Options: DENY` on the Dashboard, and `boat.hostVisibility: private` support for cookie/token-gated upstream VM URLs.
 - **Built-in stdio MCP Server + Agent Skill:** Run `bun run sentinel mcp` and install [`skills/t3-sentinel/SKILL.md`](skills/t3-sentinel/SKILL.md) so personal assistants and coding agents can check status, add repos, bake snapshots, and manage sandboxes.
 
@@ -589,6 +589,55 @@ boat:
 ```
 
 InstaBox sizes are explicit `{ vcpus, memMiB }` machine specs; `provider.sizeMap` can add aliases or override the built-in mappings. Boat's size names keep Boat's specs (`default` 4 vCPU / 8 GiB, `large` 8 / 16, `xlarge` 16 / 32). InstaBox creates a size-locked snapshot restore at its source machine's spec; when that differs from the requested size, Sentinel stops the new machine once and starts it at the requested spec before first use (a spec the plan refuses keeps the snapshot's spec). Project bakes run at the project's size, so their snapshots, and the chats restored from them, already have it. Set `INSTABOX_API_KEY` in Sentinel's environment (or `provider.apiKey`) before starting the daemon.
+
+---
+
+## Docker
+
+Hub chats can run as containers on a Linux host you already have: the machine Sentinel runs on, or another one (a spare VPS, for example) over SSH. The host needs Docker and nothing else, not even `/dev/kvm`. Snapshots, pause/resume and resizing work.
+
+```yaml
+provider:
+  type: docker
+  baseImage: ubuntu:24.04      # Debian or Ubuntu based; used until the base snapshot exists
+  sizeMap:                     # optional; these are the defaults (with large 6 / 16g and xlarge 8 / 24g)
+    default: { cpus: 2, memory: 4g }
+    medium: { cpus: 4, memory: 8g }
+  ssh:                         # omit this block to use the local Docker daemon
+    host: 198.51.100.10
+    port: 22022                # default 22
+    user: root                 # default root
+    identityFile: /root/.ssh/id_ed25519
+```
+
+Then run `bun run sentinel bake base` and bake each project. A chat without a snapshot still works, but it installs its packages and T3 at boot. Every option is in [`sentinel.example.yaml`](sentinel.example.yaml).
+
+**Remote host over SSH**
+- Sentinel needs the `ssh` client and a key that logs in without a passphrase prompt. It does not need Docker installed locally. The remote user must be able to run `docker`, which amounts to root on that host.
+- The host key is pinned on first contact (`strictHostKeyChecking: accept-new`). To pin it beforehand, add it to `knownHostsFile` and use `"yes"`.
+- No port is opened on the remote host. Sentinel reaches each chat through an SSH tunnel from its own loopback, reopens it if it drops, and closes it when the chat pauses. The SSH server must allow TCP forwarding (the OpenSSH default).
+- On a private network such as Tailscale, `portForwardMode: direct` with `publishHost: <private IPv4 of the host>` skips the tunnel for T3 itself. Preview ports still use a tunnel. Docker publishes ports past most host firewalls, so never use a public address there.
+
+**Protecting other apps on the same host**
+- Each chat has hard limits: CPU, memory (without extra swap), processes (`pidsLimit`) and `/dev/shm`. The limits are per chat, so the host needs room for `hub.maxSandboxes` times the chat size. Docker refuses a size with more CPUs than the host has.
+- **Disk is not limited.** Chats share the host's disk, so watch free space or put Docker's data directory on its own volume.
+- Sentinel only lists, stops and deletes containers with its own labels. It refuses any other container. Two Sentinels on one Docker host need different `boat.sandboxPrefix` (or `containerPrefix`) and `snapshotPrefix` values.
+- Containers never run with `--privileged` and never get the Docker socket, but they share the host's kernel, and agents have `sudo` inside them. That isolates less than a VM: do not run code you distrust next to sensitive services.
+- Containers on one Docker network can reach each other. To separate chats from other containers and from each other, create a network and set `network: t3-chats`:
+  `docker network create -o com.docker.network.bridge.enable_icc=false t3-chats`
+
+**Disk hygiene**
+- Deleting a chat deletes its container and everything it wrote. Re-baking a snapshot removes the image it replaced, except while a chat still uses it (the next bake removes it then). Snapshots are squashed from time to time so daily bakes do not pile up layers.
+- Schedule bakes with `boat.baseBakeHourUtc` and each project's `bakeHourUtc`.
+- **Do not put `docker system prune` or `docker container prune` in a cron job without a filter:** a paused chat is a stopped container, and they would delete it. Use `docker container prune --filter 'label!=t3.sentinel=true'`. `docker image prune -a` would delete snapshots no chat is using; plain `docker image prune` is safe.
+
+**Differences from Boat**
+- T3 and the watchdog run under small restart loops instead of systemd (`~/.t3-sentinel/*-supervisor.sh`). Pausing stops the container: files stay, processes end, and T3 starts again on resume.
+- Inside a container, `/proc` shows the whole host's memory and load, so `boat.autoUpsize` and VM health react to the host, not to the chat's own limits.
+- If Sentinel is down, idle containers keep running until it is back.
+- The image must be Debian or Ubuntu based, or already include the tools Sentinel needs. On ARM hosts, use a `baseImage` with Node 22 or newer.
+- The preview [edge Worker](docs/PREVIEW.md) cannot reach these chats. Leave `edgeWorkerHost` unset; Sentinel's own preview gateway works.
+- Sentinel in Docker Compose: use the `ssh` block, also for the same host. The Sentinel image has the SSH client but no Docker CLI.
 
 ---
 
