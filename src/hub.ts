@@ -7986,7 +7986,10 @@ export class HubServer {
         notifyProgress("booting", `VM ${sandboxId} created — attaching zero-trust Klav proxy...`);
         // Runs alongside the file upload and repo sync; provisioning waits for it before T3 starts
         const klavStartedAt = Date.now();
-        const scope = klavGitScope(this.config, effectiveProject);
+        const scope = {
+          ...klavGitScope(this.config, effectiveProject),
+          ...(!supportsSnapshots || coldPoolBoot ? { ensureForwarder: true } : {}),
+        };
         klavTask = this.klav.provisionForSandbox(this.boat, sandboxId, klavProject, undefined, scope).then(
           (prov) => {
             klavAgentName = prov.agentName;

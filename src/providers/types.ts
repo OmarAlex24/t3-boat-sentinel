@@ -72,6 +72,8 @@ export interface CreateSandboxOptions {
    * backend that supports them and has `fromSnapshot`, whatever its role or `maxActive`.
    */
   forBake?: boolean;
+  /** Only read by providers with a `pool`: like `forBake`, but on this backend ID or not at all. */
+  forBakeBackend?: string;
 }
 
 /** What the backend behind one sandbox can do. */
@@ -98,6 +100,10 @@ export interface SandboxPool {
   bootedWithoutSnapshot(id: string): boolean;
   /** The backend's own ID for `id`: how state saved before the pool was configured names the same sandbox. */
   rawIdOf(id: string): string | undefined;
+  /** IDs of the enabled backends that can save and list snapshots, in configured order. */
+  snapshotBackendIds(): string[];
+  /** Snapshot names on one backend, read anew. Rejects when it is unknown, disabled, unreachable or has no snapshots. */
+  listBackendSnapshots(backendId: string): Promise<string[]>;
 }
 
 /**

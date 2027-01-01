@@ -47,6 +47,11 @@ export function klavGitScope(config: SentinelConfig, project: ProjectConfig | un
 export interface KlavProvisionOptions extends KlavGitScope {
   /** Starts the proxy sandbox with exactly these profiles instead of merging the configured global/project set. */
   exclusiveProfiles?: string[];
+  /**
+   * Proxy mode: this VM did not boot from a baked snapshot, so install `klav-forward` (and `klav-tailnet-up`
+   * when Tailscale is used) if it lacks them. Unset, nothing extra is uploaded or run.
+   */
+  ensureForwarder?: boolean;
 }
 
 export interface KlavClient {
@@ -373,6 +378,24 @@ writeAtomic(statePath, { version: 1, keys: serverKeys });
   return `KLAV_T3_MCP_SERVERS=${shellQuote(JSON.stringify(input.servers))} node -e ${shellQuote(nodeScript)} ${shellQuote(input.settingsPath)} ${shellQuote(input.statePath)}`;
 }
 
+/** Extra time for {@link KlavCliProvider}'s provisioning script when it downloads `klav-forward` itself. */
+const KLAV_FORWARDER_DOWNLOAD_TIMEOUT_SECS = 240;
+
+const KLAV_INSTALL_FUNCTION = `klav_install() {
+  if [ "$(id -u)" = "0" ]; then install -D -m 0755 -o root -g root "$1" "$2"; return; fi
+  sudo -n install -D -m 0755 -o root -g root "$1" "$2" 2>/dev/null || sudo install -D -m 0755 -o root -g root "$1" "$2" </dev/null
+}`;
+
+/** Downloads `klav-forward` to `tmpPath` and checks its SHA-256, like `bake base` does in provision-base.sh. */
+function klavForwarderDownloadLines(url: string, sha256: string, tmpPath: string): string[] {
+  return [
+    `for klav_tool in curl sha256sum; do command -v "$klav_tool" >/dev/null 2>&1 || { echo "$klav_tool is required to install klav-forward" >&2; exit 1; }; done`,
+    `curl -fsSL --retry 3 --connect-timeout 15 --max-time 110 --retry-max-time 110 -o ${tmpPath} ${shellQuote(url)}`,
+    `klav_actual_sha="$(sha256sum ${tmpPath} | awk '{print $1}')"`,
+    `if [ "$klav_actual_sha" != ${shellQuote(sha256.toLowerCase())} ]; then echo "klav-forward SHA-256 mismatch: expected ${sha256.toLowerCase()}, got $klav_actual_sha; refusing to install" >&2; exit 1; fi`,
+  ];
+}
+
 export function redactKlavSecrets(text: string): string {
   return text.replace(/ksb1_[A-Za-z0-9._~-]+/g, "ksb1_[redacted]");
 }
@@ -618,6 +641,47 @@ export class KlavCliProvider implements KlavClient {
     return keyJson.key;
   }
 
+  /**
+   * Puts the configured binaries in the VM's /tmp and returns the shell lines that install the missing ones.
+   * The caller removes `tmpPaths` when its script exits.
+   */
+  private async stageForwarder(
+    boat: KlavSandboxTransport,
+    sandboxId: string,
+  ): Promise<{ lines: string[]; tmpPaths: string[]; extraTimeoutSecs: number }> {
+    const { forwardBinaryPath, forwarderUrl, forwarderSha256, tailnetUpScriptPath, tailscaleOauthFile } = this.cfg;
+    const id = randomUUID();
+    const forwarderTmp = `/tmp/klav-forward-${id}`;
+    const tailnetTmp = `/tmp/klav-tailnet-up-${id}`;
+    const lines = [KLAV_INSTALL_FUNCTION];
+    const tmpPaths: string[] = [];
+    const uploads: Promise<void>[] = [];
+    let extraTimeoutSecs = 0;
+
+    const hasBinary = !!forwardBinaryPath && existsSync(forwardBinaryPath);
+    if (hasBinary || (forwarderUrl && forwarderSha256)) {
+      tmpPaths.push(forwarderTmp);
+      if (hasBinary) uploads.push(boat.upload(sandboxId, forwardBinaryPath, forwarderTmp));
+      else extraTimeoutSecs = KLAV_FORWARDER_DOWNLOAD_TIMEOUT_SECS;
+      lines.push(
+        `if ! command -v klav-forward >/dev/null 2>&1; then`,
+        ...(hasBinary ? [] : klavForwarderDownloadLines(forwarderUrl!, forwarderSha256!, forwarderTmp)),
+        `klav_install ${forwarderTmp} /usr/local/bin/klav-forward`,
+        `fi`,
+      );
+    }
+    lines.push(
+      `command -v klav-forward >/dev/null 2>&1 || { echo "klav.mode=proxy requires klav-forward, but this VM did not boot from a baked snapshot and has none in PATH; configure klav.forwardBinaryPath or klav.forwarderUrl + klav.forwarderSha256" >&2; exit 1; }`,
+    );
+    if (tailscaleOauthFile && tailnetUpScriptPath && existsSync(tailnetUpScriptPath)) {
+      tmpPaths.push(tailnetTmp);
+      uploads.push(boat.upload(sandboxId, tailnetUpScriptPath, tailnetTmp));
+      lines.push(`[ -e /usr/local/sbin/klav-tailnet-up ] || klav_install ${tailnetTmp} /usr/local/sbin/klav-tailnet-up`);
+    }
+    await Promise.all(uploads);
+    return { lines, tmpPaths, extraTimeoutSecs };
+  }
+
   private async provisionProxySandbox(
     boat: KlavSandboxTransport,
     sandboxId: string,
@@ -640,6 +704,8 @@ export class KlavCliProvider implements KlavClient {
     let klavSandboxId: string | null = null;
 
     try {
+      // Before the sandbox starts: a failed upload leaves nothing to revoke, and a slow one no package waiting
+      const forwarder = opts.ensureForwarder ? await this.stageForwarder(boat, sandboxId) : null;
       const args = [
         "sandbox",
         "start",
@@ -701,7 +767,8 @@ export class KlavCliProvider implements KlavClient {
         sandboxId,
         [
           `set -euo pipefail`,
-          `trap 'rm -f /dev/shm/klav-sandbox.pkg /dev/shm/klav-tailnet.key' EXIT`,
+          `trap 'rm -f ${["/dev/shm/klav-sandbox.pkg", "/dev/shm/klav-tailnet.key", ...(forwarder?.tmpPaths ?? [])].join(" ")}' EXIT`,
+          ...(forwarder?.lines ?? []),
           ...tailnetSteps,
           `chmod 600 /dev/shm/klav-sandbox.pkg`,
           `KLAV_SANDBOX="$(cat /dev/shm/klav-sandbox.pkg)"`,
@@ -725,7 +792,7 @@ export class KlavCliProvider implements KlavClient {
           `grep -q 'klav-forward/env.sh' ${remoteHome}/.bashrc 2>/dev/null || echo '[ -f "$HOME/.klav-forward/env.sh" ] && source "$HOME/.klav-forward/env.sh"' >> ${remoteHome}/.bashrc`,
           ...buildKlavCliInitCommands(cliBindings),
         ].join("\n"),
-        90 + cliBindings.filter((binding) => binding.initCmd).length * (KLAV_CLI_INIT_TIMEOUT_SECS + KLAV_CLI_KILL_GRACE_SECS),
+        90 + (forwarder?.extraTimeoutSecs ?? 0) + cliBindings.filter((binding) => binding.initCmd).length * (KLAV_CLI_INIT_TIMEOUT_SECS + KLAV_CLI_KILL_GRACE_SECS),
       );
       for (const warning of klavCliBindingWarnings(cliBindings, typeof provisionOutput === "string" ? provisionOutput : "")) {
         console.warn(`[klav-proxy] CLI binding for Boat ${sandboxId}: ${warning}`);

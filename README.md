@@ -396,6 +396,7 @@ Operational notes:
 - Effective LLM profile names are automatically included in the `--profile` list of `klav sandbox start`; they do not also need to be listed in `profiles`. Names must use Klav's safe alphabet: lowercase letters, digits and hyphens.
 - **Boundary:** `secretsMode: klav` rejects `llmProxy`, `mcpProxy`, and project `envFile` at config load. In standalone mode the legacy precedence is unchanged: an active `llmProxy` still wins for Anthropic routing and sentinel logs one warning if `klav.anthropicProfile` is also set. `t3.persistProviderSessions` remains allowed in both modes because those CLI OAuth session files are local runtime state, not application secrets.
 - During `bake base`, `klav.forwarderUrl` + `klav.forwarderSha256` download `klav-forward`, verify it with `sha256sum`, and install it as `/usr/local/bin/klav-forward` mode `0755`. Both fields must be set together. `klav.forwardBinaryPath` remains supported for a locally built binary. With `klav.mode: proxy`, the bake fails clearly if no `klav-forward` is available.
+- A VM that does not boot from a baked snapshot (a provider without snapshots, or a pool backend that lacks the project's) gets `klav-forward` from the same settings at boot when it has none, and `klav-tailnet-up` if you use Tailscale. Snapshot boots upload nothing extra. Without either setting, the boot fails and names them.
 - `klav.cliBindings` signs CLIs such as Northflank or Infisical in to their Klav profile on every boot. See [CLI bindings](#cli-bindings).
 - `klav.proxyPort` is now optional. Keep it for a self-hosted `klav-proxy serve` when you need a non-default port; omit it for Klav Cloud so the `klav` CLI follows the issuer grant's hosted route. Self-hosted Tailscale settings (`tailscaleOauthFile`, `tailnetUpScriptPath`) remain backwards compatible but are unnecessary for Klav Cloud.
 - `klav sandbox start/stop --json` errors are surfaced with their structured `error`, `message` and `next` fields. Sandbox package material (`ksb1_...`) is redacted before errors are logged or stored. A hosted-proxy reset generally means re-linking/re-approving the issuer and re-baking `base-t3` with a current `klav-forward`.
@@ -681,7 +682,9 @@ To add a compute node, add one `backends:` entry and restart Sentinel. Each back
 
 - **A VM stays on its backend.** Its ID is `<backend id>__<provider's ID>`. Sleep, wake, resize and delete go to that backend, with that backend's features.
 - **If a backend goes down**, its chats stay in the sidebar and cannot be used until it is back. Sentinel never takes an unreachable backend's VMs for deleted ones.
-- **Snapshots are not copied between backends.** A bake runs on the first backend that has `base-t3` (or, for the first bake, the first that supports snapshots). On a backend without the project's snapshot, a chat starts from the base image: it clones the repo, runs `bakeCmd` and installs T3, so it takes longer.
+- **Snapshots are not copied between backends, so bakes run on each one.** `sentinel bake <target>` bakes on every enabled backend that supports snapshots, one after the other, so it takes about that many times longer. If one fails, the others still bake, the job succeeds and `backends` in its result says what went wrong. It fails only when none could be baked. Projects build from each backend's own `base-t3`, and a backend without one is skipped while another has it.
+- **Bake one backend** with `bun run sentinel bake base --backend vps`, for example after adding a compute node or after one failed. Bake `base` there first, then each project.
+- **A backend without the project's snapshot still takes chats.** They start from its base image: the chat clones the repo, runs `bakeCmd` and installs T3, so it takes longer.
 - **Keep IDs stable.** To remove a backend, set `enabled: false`, archive its chats, and then delete the entry. Renaming or removing it earlier leaves its VMs running with nothing managing them.
 - **Switching an existing environment to a pool, or back:** archive its chats first. Chats created before the pool cannot be opened while it is configured. Going back to a single provider while pooled chats exist deletes their VMs. To keep current chats, add the pool as a new entry under `environments:` instead, on other accounts or with its own `boat.sandboxPrefix`.
 
@@ -742,6 +745,7 @@ bun run sentinel rescues                # unpushed Git work saved from chat VMs
 bun run sentinel pair hub               # pairing link for T3 Desktop / Mobile
 bun run sentinel bake base              # refresh base-t3 golden snapshot
 bun run sentinel bake my-app            # refresh env-my-app from base-t3
+bun run sentinel bake base --backend vps  # provider pool: only on that backend (default: all with snapshots)
 bun run sentinel reset hub:<sandboxId>  # destroy one Hub VM immediately
 bun run sentinel reset hub              # destroy all live Hub VMs
 bun run sentinel revoke hub             # revoke paired device tokens

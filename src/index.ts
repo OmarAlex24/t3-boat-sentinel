@@ -408,9 +408,13 @@ function initConfigFile(targetPath = "./sentinel.yaml"): void {
   console.log("Edit `domain`, `controlHost`, and `projects`, then run `bun run start`.");
 }
 
-export function parseControlCliArgs(command: string, argv: string[]): { args: string[]; env?: string; force: boolean } {
+export function parseControlCliArgs(
+  command: string,
+  argv: string[],
+): { args: string[]; env?: string; backend?: string; force: boolean } {
   const args: string[] = [];
   let env: string | undefined;
+  let backend: string | undefined;
   let force = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -427,6 +431,12 @@ export function parseControlCliArgs(command: string, argv: string[]): { args: st
       env = value;
       continue;
     }
+    if (command === "bake" && (arg === "--backend" || arg.startsWith("--backend="))) {
+      const value = arg === "--backend" ? argv[++i] : arg.slice("--backend=".length);
+      if (!value?.trim() || value.startsWith("--")) throw new Error(`Missing value after --backend for command "${command}"`);
+      backend = value.trim();
+      continue;
+    }
     if (arg === "--force" && command === "self-update") {
       force = true;
       continue;
@@ -437,7 +447,7 @@ export function parseControlCliArgs(command: string, argv: string[]): { args: st
   if (env && (command === "serve" || command === "self-update")) {
     throw new Error(`--env is not supported for command "${command}" because it operates on the whole Sentinel process`);
   }
-  return { args, ...(env ? { env } : {}), force };
+  return { args, ...(env ? { env } : {}), ...(backend ? { backend } : {}), force };
 }
 
 export function controlPathWithEnv(path: string, env?: string): string {
@@ -773,8 +783,12 @@ async function main(): Promise<void> {
     // All CLI commands talk to the running daemon (single writer of state.json!)
     case "bake": {
       const target = cliArgs[0] ?? "base";
-      const started = await callControlApi(localBase, config.controlSecret, apiPath("/api/bake"), { target, async: true });
-      console.log(`Baking "${target}" (job ${started.jobId})...`);
+      const started = await callControlApi(localBase, config.controlSecret, apiPath("/api/bake"), {
+        target,
+        async: true,
+        ...(parsedCli.backend ? { backend: parsedCli.backend } : {}),
+      });
+      console.log(`Baking "${target}"${parsedCli.backend ? ` on backend "${parsedCli.backend}"` : ""} (job ${started.jobId})...`);
       const res = await pollControlJob(localBase, config.controlSecret, String(started.jobId));
       console.log(JSON.stringify(res, null, 2));
       break;
@@ -894,7 +908,7 @@ async function main(): Promise<void> {
 
     default:
       console.error(
-        `Unknown command "${cmd}". Commands: init | serve | mcp | bake <target> | pair <slot> | boat-login | self-update | token <hub> [label] | revoke <slot> [clientId] | forget-session <instanceId> | spawn <project> [slot] | rescues | usage-backfill | wrapped-export-parent --db <path> --environment-id <envId> [--out <file.json>] | wrapped-import <file.json> [--id <name>] [--hub <env>] [--state-dir <dir>] | wake <slot> | sleep <slot> | reset <slot> | status`,
+        `Unknown command "${cmd}". Commands: init | serve | mcp | bake <target> [--backend <id>] | pair <slot> | boat-login | self-update | token <hub> [label] | revoke <slot> [clientId] | forget-session <instanceId> | spawn <project> [slot] | rescues | usage-backfill | wrapped-export-parent --db <path> --environment-id <envId> [--out <file.json>] | wrapped-import <file.json> [--id <name>] [--hub <env>] [--state-dir <dir>] | wake <slot> | sleep <slot> | reset <slot> | status`,
       );
       process.exit(1);
   }

@@ -499,13 +499,22 @@ export class ControlPlane {
       }
 
       if (req.method === "POST" && path === "/api/bake") {
-        const body = (await req.json()) as { target: string; async?: boolean; idempotencyKey?: string };
+        const body = (await req.json()) as { target: string; backend?: unknown; async?: boolean; idempotencyKey?: string };
+        let bakeOptions: { backend: string } | undefined;
+        if (body.backend !== undefined) {
+          if (typeof body.backend !== "string" || !body.backend.trim()) {
+            return Response.json({ ok: false, error: '"backend" must be a non-empty string' }, { status: 400 });
+          }
+          bakeOptions = { backend: body.backend.trim() };
+          // Refused here rather than in a job that fails later
+          lifecycle.assertBakeBackend(bakeOptions.backend);
+        }
         const isAsync = body.async === true || url.searchParams.get("async") === "1";
         if (isAsync) {
-          const job = this.jobs.start("bake", () => lifecycle.bake(body.target), body.idempotencyKey, env.id);
+          const job = this.jobs.start("bake", () => lifecycle.bake(body.target, bakeOptions), body.idempotencyKey, env.id);
           return Response.json({ ok: true, jobId: job.id, status: job.status }, { status: 202 });
         }
-        const result = await lifecycle.bake(body.target);
+        const result = await lifecycle.bake(body.target, bakeOptions);
         return Response.json({ ok: true, target: body.target, ...result });
       }
 

@@ -62,6 +62,8 @@ export interface BakeRecord {
   bakedAt: string;
   /** Content-hash manifest of `boat.syncDirs` baked into this snapshot (enables delta-only boot uploads). */
   syncManifest?: SyncedFilesManifest;
+  /** Base bakes on a provider pool: the manifest in each backend's own snapshot, which may be older than `syncManifest`. */
+  backendSyncManifests?: Record<string, SyncedFilesManifest>;
 }
 
 export interface HubSandboxRecord {

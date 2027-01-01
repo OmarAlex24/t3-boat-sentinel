@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomToken } from "./auth.ts";
 import { defaultPreviewAllowedHosts } from "./providers/index.ts";
+import { parsePooledId } from "./providers/pool.ts";
 import {
   asSandboxProvider,
   hasCapability,
@@ -12,6 +13,7 @@ import {
   type CreateSandboxOptions,
   type LegacyBoatClient,
   type SandboxListing,
+  type SandboxPool,
   type SandboxProvider,
 } from "./providers/types.ts";
 import {
@@ -75,7 +77,7 @@ import {
   type SyncDiff,
   type SyncedFilesManifest,
 } from "./sync-dirs.ts";
-import { projectBakeCommand, projectBootCommand, type SlotRecord, type StateStore } from "./state.ts";
+import { projectBakeCommand, projectBootCommand, type BakeRecord, type SlotRecord, type StateStore } from "./state.ts";
 import { T3ReleaseResolver, compareT3Versions, normalizeT3Version, sameT3Version } from "./t3-release.ts";
 import { ensureT3Project, launchT3Thread, type LaunchThreadOptions } from "./t3rpc.ts";
 import { templateVcsRefs } from "./vcs-refs.ts";
@@ -215,9 +217,30 @@ export type BakeOptions = {
    * provider, a list names instances/drivers to update, and `false` leaves the baked CLIs untouched.
    */
   updateProviders?: string[] | "all" | false;
+  /** Provider pools only: bake on this backend ID alone. Omitted, every backend with snapshots is baked in turn. */
+  backend?: string;
 };
 
-type BakeResult = { snapshot: string; t3Version: string; descriptor?: Record<string, unknown>; authSession?: Record<string, unknown> };
+type BackendBakeResult = { id: string; ok: boolean; snapshot?: string; durationSecs?: number; error?: string };
+
+type BakeResult = {
+  snapshot: string;
+  t3Version: string;
+  descriptor?: Record<string, unknown>;
+  authSession?: Record<string, unknown>;
+  /** Provider pools only: how the bake went on each backend it was tried on. */
+  backends?: BackendBakeResult[];
+};
+
+/** The pool backend one bake runs on. */
+interface BakeBackend {
+  id: string;
+  pool: SandboxPool;
+  /** The base bake recorded before this round: what this backend's `base` holds when it has no manifest of its own. */
+  previousBase: BakeRecord | null;
+  /** Build a project from the plain image when the backend has no base snapshot. */
+  allowWithoutBase: boolean;
+}
 
 export class LifecycleManager {
   /** Single-flight per-slot locks for state transitions. */
@@ -228,6 +251,8 @@ export class LifecycleManager {
   private reservedSlots = new Set<string>();
   /** Temporary VM ids owned by active bakes or in-flight Hub spawns so reaperTick() never kills a booting VM. */
   private inFlightBakes = new Set<string>();
+  /** Bakes going through the backends of a pool: still active between one backend's VM and the next. */
+  private activePoolBakes = 0;
   private inFlightSpawns = new Set<string>();
   private reaperTimer: ReturnType<typeof setInterval> | null = null;
   private warnedNoSessionInject = false;
@@ -300,7 +325,8 @@ export class LifecycleManager {
 
   /** Returns true while a snapshot bake or VM spawn is actively running (used to defer automatic self-updates). */
   hasActiveWork(): string | null {
-    if (this.inFlightBakes.size > 0) return `${this.inFlightBakes.size} active bake(s)`;
+    const bakes = Math.max(this.inFlightBakes.size, this.activePoolBakes);
+    if (bakes > 0) return `${bakes} active bake(s)`;
     if (this.inFlightSpawns.size > 0) return `${this.inFlightSpawns.size} in-flight spawn(s)`;
     return null;
   }
@@ -352,6 +378,13 @@ export class LifecycleManager {
     if ((this.config.boat.syncDirs?.length ?? 0) === 0) return false;
     const res = await this.boat.exec(sandboxId, buildSyncCacheMaterializeCommand(), 30).catch(() => null);
     return res?.exitCode === 0;
+  }
+
+  /** The `syncDirs` manifest in the base snapshot `sandboxId` can have booted from: on a pool, its backend's own. */
+  private bakedSyncManifest(sandboxId: string): SyncedFilesManifest | undefined {
+    const bake = this.state.getBake("base");
+    const backendId = this.boat.pool && parsePooledId(sandboxId)?.backendId;
+    return (backendId && bake?.backendSyncManifests?.[backendId]) || bake?.syncManifest;
   }
 
   /** Runs the snapshot cache restorer only when its root hash matches the manifest the VM is expected to carry. */
@@ -521,7 +554,10 @@ export class LifecycleManager {
           const klavProject = effectiveProjectKlav(this.config.klav, effectiveProject);
           if (klavProject && this.klav) {
             // Runs alongside the file upload; provisioning waits for it before T3 starts
-            const scope = klavGitScope(this.config, effectiveProject);
+            const scope = {
+              ...klavGitScope(this.config, effectiveProject),
+              ...(!supportsSnapshots || coldPoolBoot ? { ensureForwarder: true } : {}),
+            };
             klavTask = this.klav.provisionForSandbox(this.boat, sandboxId, klavProject, undefined, scope).then((prov) => {
               klavAgentName = prov.agentName;
               return prov;
@@ -1032,16 +1068,20 @@ export class LifecycleManager {
    * - Always builds `env-*` from `base-t3` so base tooling & T3 updates always propagate cleanly.
    * - Keeps temp VM out of `pendingDeletes` until `finally` so the reaper never kills a live bake.
    * - Runs a live T3 smoke check & captures real descriptor/session templates before wiping `~/.t3/userdata`.
+   * - On a provider pool, bakes on every backend with snapshots, one after the other (see `bakeOnPool`).
    */
   async bake(
     target: string,
     opts?: BakeOptions,
   ): Promise<BakeResult> {
+    if (opts?.backend !== undefined) this.assertBakeBackend(opts.backend);
+    const pool = this.boat.pool;
+    const start = () => (pool ? this.bakeOnPool(pool, target, opts) : this.bakeTarget(target, opts));
     const isBase = target === "base" || target === this.config.boat.baseSnapshot;
-    if (!isBase) return this.bakeTarget(target, opts);
+    if (!isBase) return start();
     const run = this.baseBakeQueue.then(() => {
       throwIfBakeCancelled(opts?.signal);
-      return this.bakeTarget(target, opts);
+      return start();
     });
     this.baseBakeQueue = run.then(
       () => undefined,
@@ -1050,28 +1090,101 @@ export class LifecycleManager {
     return run;
   }
 
+  /** Throws unless `backend` names a pool backend that can be baked on. */
+  assertBakeBackend(backend: string): void {
+    const ids = this.boat.pool?.snapshotBackendIds();
+    if (!ids) throw new Error(`Cannot bake on backend "${backend}": provider "${this.boat.name}" is not a pool.`);
+    if (!ids.includes(backend)) {
+      throw new Error(`Cannot bake on backend "${backend}": not an enabled pool backend with snapshots (available: ${ids.join(", ") || "none"}).`);
+    }
+  }
+
+  private snapshotsUnsupported(): Error {
+    return new Error(`Provider "${this.boat.name}" does not support named snapshots (bake is unavailable).`);
+  }
+
+  /** The project `target` names; undefined for the base snapshot. */
+  private bakeProject(target: string): ProjectConfig | undefined {
+    if (target === "base" || target === this.config.boat.baseSnapshot) return undefined;
+    const allProjects = this.state.getAllProjects(this.config);
+    if (!allProjects[target]) {
+      throw new Error(`Unknown bake target "${target}". Use "base" or one of: ${Object.keys(allProjects).join(", ")}`);
+    }
+    return allProjects[target];
+  }
+
+  /**
+   * Bakes `target` on each snapshot backend of the pool (or on `opts.backend` alone), one at a time: backends do
+   * not share snapshots, only their names. One that fails is reported in `backends`; only all failing is an error.
+   */
+  private async bakeOnPool(pool: SandboxPool, target: string, opts?: BakeOptions): Promise<BakeResult> {
+    const available = pool.snapshotBackendIds();
+    if (available.length === 0) throw this.snapshotsUnsupported();
+    const project = this.bakeProject(target);
+    const previousBase = this.state.getBake("base");
+    const backends: BackendBakeResult[] = [];
+    const failures: unknown[] = [];
+    let result: BakeResult | null = null;
+    this.activePoolBakes += 1;
+    try {
+      // Without a base anywhere, projects build from the plain image, as on a single provider
+      const allowWithoutBase = project !== undefined && !(await this.anyBackendCanBuildOnSnapshots(pool, available, project));
+      for (const id of opts?.backend !== undefined ? [opts.backend] : available) {
+        throwIfBakeCancelled(opts?.signal);
+        const startedAt = Date.now();
+        const durationSecs = () => Math.round((Date.now() - startedAt) / 1000);
+        try {
+          const baked = await this.bakeTarget(target, opts, { id, pool, previousBase, allowWithoutBase });
+          backends.push({ id, ok: true, snapshot: baked.snapshot, durationSecs: durationSecs() });
+          result ??= baked;
+        } catch (err) {
+          if (err instanceof BakeCancelledError) throw err;
+          const error = err instanceof Error ? err.message : String(err);
+          console.warn(`[bake] ${target}: backend "${id}" was not baked: ${error}`);
+          backends.push({ id, ok: false, durationSecs: durationSecs(), error });
+          failures.push(err);
+        }
+      }
+    } finally {
+      this.activePoolBakes -= 1;
+    }
+    if (result) return { ...result, backends };
+    if (failures.length === 1) throw failures[0];
+    throw new Error(`Bake of "${target}" failed on every pool backend: ${backends.map((b) => `${b.id}: ${b.error}`).join("; ")}`, {
+      cause: failures[0],
+    });
+  }
+
+  /** False only when every backend answered and none has the base snapshot or the project's own. */
+  private async anyBackendCanBuildOnSnapshots(pool: SandboxPool, backendIds: string[], project: ProjectConfig): Promise<boolean> {
+    const lists = await Promise.allSettled(backendIds.map((id) => pool.listBackendSnapshots(id)));
+    return lists.some(
+      (list) => list.status === "rejected" || list.value.includes(this.config.boat.baseSnapshot) || list.value.includes(project.snapshot),
+    );
+  }
+
   private async bakeTarget(
     target: string,
     opts?: BakeOptions,
+    backend?: BakeBackend,
   ): Promise<BakeResult> {
     if (!hasCapability(this.boat, "snapshots") || !this.boat.saveSnapshot || !this.boat.listSnapshots) {
-      throw new Error(`Provider "${this.boat.name}" does not support named snapshots (bake is unavailable).`);
+      throw this.snapshotsUnsupported();
     }
+    const label = backend ? `${target} on ${backend.id}` : target;
     const effectiveT3Version = opts?.t3Version?.trim() || this.config.t3.version;
     const effectiveT3Channel = opts?.t3Channel ?? this.config.t3.channel;
     const allProjects = this.state.getAllProjects(this.config);
-    const isBase = target === "base" || target === this.config.boat.baseSnapshot;
-    const project = isBase ? undefined : allProjects[target];
-    if (!isBase && !project) {
-      throw new Error(`Unknown bake target "${target}". Use "base" or one of: ${Object.keys(allProjects).join(", ")}`);
-    }
+    const project = this.bakeProject(target);
+    const isBase = project === undefined;
     const bakeKlavProject = !isBase && this.config.klav?.mode === "proxy" && this.klav
       ? effectiveProjectKlav(this.config.klav, project)
       : null;
     const bakeGitProfile = bakeKlavProject ? resolveKlavRouting(this.config.klav, bakeKlavProject).gitProfile : undefined;
 
     const signal = opts?.signal;
-    const existingSnapshots = await this.boat.listSnapshots();
+    // Of this backend alone: the pool's joined list would name snapshots it does not have
+    const existingSnapshots = backend ? await backend.pool.listBackendSnapshots(backend.id) : await this.boat.listSnapshots();
     const snapshotName = isBase ? this.config.boat.baseSnapshot : project!.snapshot;
     const size = project?.size ?? this.config.boat.defaultSize;
 
@@ -1085,6 +1198,10 @@ export class LifecycleManager {
       }
     } else if (existingSnapshots.includes(this.config.boat.baseSnapshot)) {
       fromSnapshot = this.config.boat.baseSnapshot;
+    } else if (backend && !existingSnapshots.includes(snapshotName) && !backend.allowWithoutBase) {
+      throw new Error(
+        `it has no "${this.config.boat.baseSnapshot}" snapshot to build "${target}" from; run \`sentinel bake base --backend ${backend.id}\` first`,
+      );
     }
 
     // One `[bake]` line per finished step, with its duration and the bake's total so far
@@ -1094,7 +1211,7 @@ export class LifecycleManager {
       if (!current) return;
       const now = Date.now();
       console.log(
-        `[bake] ${target}: ${current.step} (${BAKE_STEPS[current.step].label}) ${outcome} in ${formatElapsed(now - current.at)}` +
+        `[bake] ${label}: ${current.step} (${BAKE_STEPS[current.step].label}) ${outcome} in ${formatElapsed(now - current.at)}` +
           ` · total ${formatElapsed(now - bakeStartedAt)}`,
       );
       current = null;
@@ -1105,23 +1222,33 @@ export class LifecycleManager {
       try {
         opts?.onProgress?.(step);
       } catch (err) {
-        console.warn(`[bake] ${target}: progress listener failed:`, err);
+        console.warn(`[bake] ${label}: progress listener failed:`, err);
       }
     };
 
     const tempName = `${this.config.boat.sandboxPrefix}bake-${target}-${Date.now().toString(36)}`;
-    console.log(`[bake] creating temp VM ${tempName} (from=${fromSnapshot ?? "fresh-ubuntu"}) -> target snapshot "${snapshotName}"`);
+    console.log(`[bake] creating temp VM ${tempName}${backend ? ` on backend "${backend.id}"` : ""} (from=${fromSnapshot ?? "fresh-ubuntu"}) -> target snapshot "${snapshotName}"`);
     throwIfBakeCancelled(signal);
     beginStep("create");
     let tempId: string;
+    // The reaper deletes prefixed VMs it doesn't know; hold it off until create() returns the ID
+    const pendingCreate = `pending-create:${tempName}`;
+    this.trackInFlightSandbox(pendingCreate);
     try {
       // Never raced against the signal: losing the id would leak the VM. A cancel lands right after.
-      tempId = await this.boat.create({ name: tempName, size, fromSnapshot, ...(this.boat.pool ? { forBake: true } : {}) });
+      tempId = await this.boat.create({
+        name: tempName,
+        size,
+        fromSnapshot,
+        ...(backend ? { forBake: true, forBakeBackend: backend.id } : {}),
+      });
+      this.inFlightBakes.add(tempId);
     } catch (err) {
       endStep("failed");
       throw err;
+    } finally {
+      this.untrackInFlightSandbox(pendingCreate);
     }
-    this.inFlightBakes.add(tempId);
     let saving = false;
     const execOk = (script: string, timeoutSecs: number) =>
       abortable(this.boat.execOk(tempId, script, timeoutSecs, { signal }), signal);
@@ -1134,10 +1261,10 @@ export class LifecycleManager {
       if (fromSnapshot) {
         const waitSecs = this.snapshotRestoreWaitSecs;
         const [outcome, secs] = (await execOk(snapshotRestoreWaitScript(waitSecs), waitSecs + 30)).trim().split(" ");
-        if (outcome === "restored") console.log(`[bake] ${target}: Boat finished restoring the home of ${tempId} (waited ${secs}s)`);
+        if (outcome === "restored") console.log(`[bake] ${label}: Boat finished restoring the home of ${tempId} (waited ${secs}s)`);
         else if (outcome === "timeout") {
           console.warn(
-            `[bake] ${target}: Boat is still restoring the home of ${tempId} after ${waitSecs}s (no /var/lib/ascii-lazy/hydration-done, or /home/user still on FUSE); baking anyway, the snapshot may miss what is written now`,
+            `[bake] ${label}: Boat is still restoring the home of ${tempId} after ${waitSecs}s (no /var/lib/ascii-lazy/hydration-done, or /home/user still on FUSE); baking anyway, the snapshot may miss what is written now`,
           );
         }
       }
@@ -1190,7 +1317,8 @@ export class LifecycleManager {
       let bakedSyncManifest: SyncedFilesManifest | undefined;
       if (isBase && (this.config.boat.syncDirs?.length ?? 0) > 0) {
         const scanned = scanSyncDirs(this.config.boat.syncDirs!);
-        const prevManifest = this.state.getBake("base")?.syncManifest;
+        const prevBake = backend ? backend.previousBase : this.state.getBake("base");
+        const prevManifest = (backend && prevBake?.backendSyncManifests?.[backend.id]) ?? prevBake?.syncManifest;
         const syncDiff = diffSyncDirs(scanned, prevManifest);
         const cacheState = await this.validateAndMaterializeSyncCache(tempId, scanned.manifest.rootHash);
         if (cacheState !== "ok") {
@@ -1237,7 +1365,11 @@ export class LifecycleManager {
               gitProfile: bakeGitProfile,
             },
             undefined,
-            { ...klavGitScope(this.config, project), exclusiveProfiles: [bakeGitProfile] },
+            {
+              ...klavGitScope(this.config, project),
+              exclusiveProfiles: [bakeGitProfile],
+              ...(fromSnapshot ? {} : { ensureForwarder: true }),
+            },
           );
           bakeKlavSandbox = prov.agentName;
         }
@@ -1272,7 +1404,7 @@ export class LifecycleManager {
             await cleanupBakeKlav(bakeKlavSandbox);
           } catch (cleanupErr) {
             if (!bakeFailed) throw cleanupErr;
-            console.warn(`[bake] ${target}: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
+            console.warn(`[bake] ${label}: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
           }
         }
         if (bakeFailed) throw bakeFailure;
@@ -1408,8 +1540,11 @@ export class LifecycleManager {
         t3Version,
         bakedAt: new Date().toISOString(),
         ...(bakedSyncManifest ? { syncManifest: bakedSyncManifest } : {}),
+        ...(bakedSyncManifest && backend
+          ? { backendSyncManifests: { ...this.state.getBake(target)?.backendSyncManifests, [backend.id]: bakedSyncManifest } }
+          : {}),
       });
-      console.log(`[bake] snapshot "${snapshotName}" ready (${t3Version})`);
+      console.log(`[bake] snapshot "${snapshotName}" ready${backend ? ` on backend "${backend.id}"` : ""} (${t3Version})`);
       return { snapshot: snapshotName, t3Version, descriptor: parsed.descriptor, authSession: parsed.authSession };
     } finally {
       endStep(signal?.aborted && !saving ? "cancelled" : "failed");
@@ -1735,7 +1870,7 @@ export class LifecycleManager {
     let syncCacheFiles: BundleFile[] = [];
     let resetSyncCache = false;
     if (syncScan) {
-      const bakedManifest = this.state.getBake("base")?.syncManifest;
+      const bakedManifest = this.bakedSyncManifest(sandboxId);
       const bakedDiff = diffSyncDirs(syncScan, bakedManifest);
       const cacheState = bakedManifest?.rootHash ? await this.validateAndMaterializeSyncCache(sandboxId, bakedManifest.rootHash) : "missing";
       if (cacheState !== "ok" && (syncScan.entries.size > 0 || bakedDiff.removed.length > 0)) {
@@ -1992,7 +2127,7 @@ export class LifecycleManager {
     const slot = this.state.listSlots().find((s) => s.sandboxId === sandboxId);
     const sandboxManifest = slot?.syncManifest ?? this.state.getHubSandbox(sandboxId)?.syncManifest;
     const scan = scanSyncDirs(syncDirs);
-    const baselineManifest = baseline ?? sandboxManifest ?? this.state.getBake("base")?.syncManifest;
+    const baselineManifest = baseline ?? sandboxManifest ?? this.bakedSyncManifest(sandboxId);
     const baselineDiff = diffSyncDirs(scan, baselineManifest);
     const cacheState = baselineManifest?.rootHash ? await this.validateAndMaterializeSyncCache(sandboxId, baselineManifest.rootHash) : "missing";
     let diff = baselineDiff;
