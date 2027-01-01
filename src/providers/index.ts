@@ -1,10 +1,12 @@
 import { accessSync, constants, statSync } from "node:fs";
+import { join } from "node:path";
 import type { BoatOAuthManager } from "../boat-oauth.ts";
-import type { SentinelConfig } from "../config.ts";
+import { boatApiProviderConfig, type SentinelConfig } from "../config.ts";
 import { BoatApiProvider } from "./boat-api.ts";
 import { BoatProvider } from "./boat.ts";
 import { CELESTO_MISSING_KEY_MESSAGE, CelestoProvider } from "./celesto.ts";
 import { INSTABOX_MISSING_KEY_MESSAGE, InstaBoxProvider } from "./instabox.ts";
+import { parsePooledId, PoolProvider } from "./pool.ts";
 import { SandboxSdkProvider } from "./sandbox-sdk.ts";
 import type { SandboxProvider } from "./types.ts";
 
@@ -18,12 +20,14 @@ export {
   type InstaBoxSizeMapEntry,
   type InstaBoxSizeSpec,
 } from "./instabox.ts";
+export { PoolProvider, type PoolBackend, type PoolProviderOptions } from "./pool.ts";
 export { SandboxSdkProvider, type ExternalSdkProviderLike, type SandboxSdkProviderConfig } from "./sandbox-sdk.ts";
 export {
   asSandboxProvider,
   hasCapability,
   isLiveSandboxState,
   isSandboxProvider,
+  listSandboxes,
   LIVE_SANDBOX_STATES,
   type CreateSandboxOptions,
   type ExecResult,
@@ -34,7 +38,11 @@ export {
   ResumeRejectedError,
   type ResumeResult,
   type SandboxInfo,
+  type SandboxListing,
+  type SandboxPool,
   type SandboxProvider,
+  sandboxTraits,
+  type SandboxTraits,
 } from "./types.ts";
 
 /** True when `path` is an existing regular file the current user can execute. */
@@ -49,9 +57,15 @@ function isExecutableFile(path: string | undefined): path is string {
   }
 }
 
-export function defaultPreviewAllowedHosts(config: SentinelConfig): string | null {
+/** The preview domain dev servers in `sandboxId` must accept; a pooled sandbox gets its own backend's. */
+export function defaultPreviewAllowedHosts(config: SentinelConfig, sandboxId?: string): string | null {
   if (config.hub?.preview?.mode !== "desktop-proxy") return null;
   const provider = config.provider;
+  if (provider?.type === "pool") {
+    const backendId = sandboxId === undefined ? undefined : parsePooledId(sandboxId)?.backendId;
+    const backend = provider.backends.find((b) => b.id === backendId);
+    return backend ? defaultPreviewAllowedHosts({ ...config, provider: backend.provider }) : null;
+  }
   if (!provider || provider.type === "boat" || provider.type === "boat-api") return ".on.boat.dev";
   if (provider.type === "celesto") return ".celesto.ai";
   if (provider.type === "instabox") return ".instabox.tech";
@@ -73,6 +87,16 @@ export function defaultPreviewAllowedHosts(config: SentinelConfig): string | nul
 export function assertRequiredProviderApiKey(provider: SentinelConfig["provider"]): void {
   if (provider?.type === "celesto" && !provider.apiKey) throw new Error(CELESTO_MISSING_KEY_MESSAGE);
   if (provider?.type === "instabox" && !provider.apiKey) throw new Error(INSTABOX_MISSING_KEY_MESSAGE);
+  if (provider?.type === "pool") {
+    for (const backend of provider.backends) {
+      if (!backend.enabled) continue;
+      try {
+        assertRequiredProviderApiKey(backend.provider);
+      } catch (err) {
+        throw new Error(`Pool backend "${backend.id}": ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
 }
 
 /**
@@ -127,6 +151,22 @@ export function createSandboxProvider(
       portAccess: prov.portAccess ?? config.boat.hostVisibility,
       sizeMap: prov.sizeMap,
       idleSuspendMinutes: prov.idleSuspendMinutes,
+    });
+  }
+  if (prov.type === "pool") {
+    const oauthBackend = boatApiProviderConfig(prov);
+    return new PoolProvider({
+      strategy: prov.strategy,
+      cooldownSecs: prov.cooldownSecs,
+      backends: prov.backends.map(({ provider, ...backend }) => ({
+        ...backend,
+        provider: createSandboxProvider(
+          // Celesto keeps its registry of owned computers in stateDir: one per backend
+          { ...config, provider, stateDir: join(config.stateDir, "pool", backend.id) },
+          provider === oauthBackend ? opts : {},
+        ),
+        ...(provider.type === "instabox" && provider.portAccess ? { portVisibility: provider.portAccess } : {}),
+      })),
     });
   }
   throw new Error(`Unsupported sandbox provider type: "${String((prov as { type?: unknown }).type)}"`);

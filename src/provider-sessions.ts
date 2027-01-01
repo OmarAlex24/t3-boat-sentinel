@@ -18,7 +18,7 @@ import { join } from "node:path";
 import type { SentinelConfig } from "./config.ts";
 import { redactForLog } from "./hub-wake.ts";
 import { shellQuote } from "./providers/boat-api.ts";
-import type { SandboxProvider } from "./providers/types.ts";
+import { sandboxTraits, type SandboxProvider } from "./providers/types.ts";
 
 /**
  * Persists provider sign-ins (Antigravity's Google OAuth token, Devin's CLI credentials, Codex's auth.json) across disposable chat VMs.
@@ -579,12 +579,13 @@ export class ProviderSessionStore {
   }
 
   /** False (with a one-time warning) when the provider cannot copy files out without exec output. */
-  private canDownload(): boolean {
-    if (typeof this.boat.download === "function") return true;
+  private canDownload(sandboxId: string): boolean {
+    const traits = sandboxTraits(this.boat, sandboxId);
+    if (traits.canDownload) return true;
     if (!this.warnedNoDownload) {
       this.warnedNoDownload = true;
       console.warn(
-        `[sessions] provider ${this.boat.name} has no file download; provider sign-ins will not be captured from its VMs`,
+        `[sessions] provider ${traits.name} has no file download; provider sign-ins will not be captured from its VMs`,
       );
     }
     return false;
@@ -816,7 +817,7 @@ export class ProviderSessionStore {
     opts: { relink?: boolean; explicitSignIn?: boolean } = {},
   ): Promise<void> {
     const spec = this.specFor(instanceId);
-    if (!spec || this.suppressed.has(this.statusKey(sandboxId, instanceId)) || !this.canDownload()) return;
+    if (!spec || this.suppressed.has(this.statusKey(sandboxId, instanceId)) || !this.canDownload(sandboxId)) return;
     const gen = this.generation.get(instanceId) ?? 0;
     const files = this.filesFor(instanceId, spec);
     if (!files) return;
@@ -995,7 +996,7 @@ export class ProviderSessionStore {
       const k = this.statusKey(sandboxId, id);
       return this.lastStatus.get(k) === "authenticated" && !this.suppressed.has(k);
     });
-    if (ids.length === 0 || !this.canDownload()) return;
+    if (ids.length === 0 || !this.canDownload(sandboxId)) return;
     for (const id of ids) {
       const t = this.timers.get(this.statusKey(sandboxId, id));
       if (t) {
