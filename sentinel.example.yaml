@@ -122,6 +122,33 @@ hub:
 #   #   huge: { vcpus: 16, memMiB: 32768 }
 #   #   medium: "4cpu-8gb"           # aliases to built-in Boat-size mappings also work
 #
+# Or run Hub chats as containers on your own Linux host with Docker: the local daemon, or a remote
+# host (a spare VPS) over SSH. No /dev/kvm needed. Snapshots, pause/resume and resizing work.
+# Containers share the host's kernel, so this isolates less than a VM. See README "Docker".
+# provider:
+#   type: docker
+#   baseImage: ubuntu:24.04            # Debian/Ubuntu based; used until `bake base` has run
+#   snapshotPrefix: t3-sentinel-snap   # local image repository for golden snapshots
+#   # containerPrefix: t3s-            # name prefix and ownership scope; defaults to boat.sandboxPrefix
+#   # user: user                       # non-root user for T3 and agents; created when missing
+#   # network: t3-chats                # an existing Docker network (default: Docker's bridge)
+#   # pidsLimit: 512                   # processes and threads per chat
+#   # shmSize: 1g                      # /dev/shm, used by Chromium
+#   # sizeMap:                         # hard limits per chat; these are the defaults
+#   #   default: { cpus: 2, memory: 4g }
+#   #   medium: { cpus: 4, memory: 8g }
+#   #   large: { cpus: 6, memory: 16g }
+#   #   xlarge: { cpus: 8, memory: 24g }
+#   # ssh:                             # omit to use the local Docker daemon
+#   #   host: 198.51.100.10
+#   #   port: 22
+#   #   user: root                     # must be allowed to run `docker`
+#   #   identityFile: /root/.ssh/id_ed25519
+#   #   knownHostsFile: /root/.ssh/known_hosts
+#   #   strictHostKeyChecking: accept-new  # "yes", "accept-new" (default) or "no"
+#   #   portForwardMode: ssh-tunnel    # default: no open ports on the host. "direct" uses publishHost
+#   #   publishHost: 127.0.0.1         # "direct" needs a private IPv4 Sentinel can reach; never 0.0.0.0
+#
 # Or spread ONE environment over several backends: fill your own machine first, then burst or fail over to
 # the cloud. Adding a compute node is adding one `backends:` entry. Read README "Provider pool" before
 # switching an environment that already has chats.
@@ -135,8 +162,8 @@ hub:
 #       # enabled: false           # no new chats here; the ones it has keep working (default true)
 #       # roles: [primary, subagent]  # default: all. Also "burst" (takes what the others cannot) and "fallback" (last)
 #       provider:                  # any provider block above, except another pool
-#         type: sandbox-sdk
-#         adapter: docker
+#         type: docker           # two docker backends need different hosts or containerPrefix values
+#         ssh: { host: 198.51.100.10, identityFile: /root/.ssh/id_ed25519 }
 #     - id: instabox
 #       roles: [burst]
 #       provider:

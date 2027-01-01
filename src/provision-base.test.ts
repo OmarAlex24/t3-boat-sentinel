@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
@@ -1205,6 +1205,8 @@ describe("provision-base.sh pinned Node", () => {
     pinnedSha?: string;
     arch?: string;
     shadowNode?: string;
+    /** No Node anywhere on PATH, like a bare container image. */
+    missing?: boolean;
     env?: Record<string, string>;
   }) {
     const home = mkdtempSync(join(tmpdir(), "t3-provision-node-"));
@@ -1239,6 +1241,14 @@ describe("provision-base.sh pinned Node", () => {
       writeFileSync(join(shadowDir, "node"), `#!/bin/sh\necho ${opts.shadowNode}\n`);
       chmodSync(join(shadowDir, "node"), 0o755);
       pathParts.unshift(shadowDir);
+    }
+
+    if (opts.missing) {
+      rmSync(join(binDir, "node"));
+      const toolDir = join(home, "tools");
+      mkdirSync(toolDir);
+      for (const tool of ["awk", "bash", "cp", "ln", "mkdir", "rm", "sh", "sha256sum", "tar", "xz"]) symlinkSync(Bun.which(tool)!, join(toolDir, tool));
+      pathParts.splice(2, 2, toolDir);
     }
 
     const expectedSha = opts.pinnedSha ?? sha;
@@ -1303,6 +1313,17 @@ describe("provision-base.sh pinned Node", () => {
     expect(arm.downloads).toEqual([]);
     expect(arm.stderr).toContain("warning: no pinned Node build for aarch64; keeping Node v22.14.0");
     expect(arm.installedNode).toBe("v22.14.0");
+  });
+
+  test("installs Node at boot only on images that ask for it and have none", () => {
+    const boot = { BAKE_CLEAN: "0", BAKE_PIN_NODE: "0" };
+    const bare = runPinNode({ found: "", missing: true, env: { ...boot, T3_SENTINEL_INSTALL_NODE: "1" } });
+    expect(bare.stderr).toContain(`Node v${pinned} SHA-256 verified`);
+    expect(bare.exitCode).toBe(0);
+    expect(bare.installedNode).toBe(`v${pinned}`);
+
+    expect(runPinNode({ found: "v22.14.0", env: { ...boot, T3_SENTINEL_INSTALL_NODE: "1" } }).downloads).toEqual([]);
+    expect(runPinNode({ found: "v22.14.0", env: boot }).downloads).toEqual([]);
   });
 
   test("refuses SHA-256 mismatch and refuses snapshot when another node shadows PATH", () => {

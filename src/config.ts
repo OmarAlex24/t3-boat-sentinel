@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import YAML from "yaml";
+import { parseDockerProviderConfig, type DockerProviderConfig } from "./providers/docker-config.ts";
 import { PROVIDER_INSTANCE_ID_RE } from "./provider-sessions.ts";
 import { POOL_BACKEND_ID_RE, POOL_ROLES, POOL_STRATEGIES, type PoolRole, type PoolStrategy } from "./providers/pool.ts";
 import type { SyncDirConfig } from "./sync-dirs.ts";
@@ -1099,6 +1100,7 @@ export type SandboxProviderConfig =
       /** Idle auto-suspend in whole minutes: 5-30, or 0 where the InstaBox plan allows always-on. */
       idleSuspendMinutes?: number;
     }
+  | DockerProviderConfig
   | PoolProviderConfig;
 
 /** Several ordered backends behind one environment, with spillover and failover between them. */
@@ -1272,7 +1274,7 @@ export interface EnvironmentEntryConfig {
   label?: string;
   /** Optional explicit state directory. Other environments use environments/<id> under the root. */
   stateDir?: string;
-  /** Sandbox provider backend for this environment (boat, boat-api, instabox, celesto, sandbox-sdk, or a pool of them). */
+  /** Sandbox provider backend for this environment (boat, boat-api, instabox, celesto, sandbox-sdk, docker, or a pool of them). */
   provider: SandboxProviderConfig;
   /** Optional overrides for Hub settings (inherits top-level `hub` defaults when omitted). */
   maxSandboxes?: number;
@@ -1524,12 +1526,13 @@ export function parseProviderConfig(rawProvider: unknown, pathPrefix = "provider
     throw new Error(`Config "${pathPrefix}" must be an object`);
   }
   const raw = rawProvider as Record<string, unknown>;
-  const validTypes = ["boat", "boat-api", "instabox", "celesto", "sandbox-sdk", "pool"] as const;
+  const validTypes = ["boat", "boat-api", "instabox", "celesto", "sandbox-sdk", "docker", "pool"] as const;
   if (raw.type !== undefined && !validTypes.includes(raw.type as (typeof validTypes)[number])) {
     throw new Error(
       `Config invalid: ${pathPrefix}.type ${JSON.stringify(raw.type)} is not a supported sandbox provider. Valid provider types: ${validTypes.join(", ")}`,
     );
   }
+  if (raw.type === "docker") return parseDockerProviderConfig(raw, pathPrefix);
   if (raw.type === "pool") return parsePoolProviderConfig(raw, pathPrefix);
   if (raw.type === "sandbox-sdk") {
     return {
@@ -1703,7 +1706,9 @@ function parsePoolProviderConfig(raw: Record<string, unknown>, pathPrefix: strin
     if (sameAccount !== undefined) {
       throw invalid(
         `${at}.provider`,
-        `uses the same ${provider.type} account as backend "${sameAccount}" (an unset key falls back to the provider's environment variable). Each backend needs its own account or host: two views of one account would list every sandbox twice.`,
+        provider.type === "docker"
+          ? sharedContainersProblem(sameAccount)
+          : `uses the same ${provider.type} account as backend "${sameAccount}" (an unset key falls back to the provider's environment variable). Each backend needs its own account or host: two views of one account would list every sandbox twice.`,
       );
     }
     if (account !== null) accounts.set(account, id);
@@ -1723,8 +1728,16 @@ function parsePoolProviderConfig(raw: Record<string, unknown>, pathPrefix: strin
   return { type: "pool", strategy: strategy as PoolStrategy, cooldownSecs, backends };
 }
 
-/** Equal for two backends that would manage the same account; null when the credentials are not known yet. */
-function poolAccountKey(provider: PoolBackendConfig["provider"]): string | null {
+/**
+ * Equal for two backends that would manage the same account; null when the credentials are not known yet.
+ * `sandboxPrefix` is what a docker backend without `containerPrefix` uses, once the environment's is known.
+ */
+function poolAccountKey(provider: PoolBackendConfig["provider"], sandboxPrefix?: string): string | null {
+  if (provider.type === "docker") {
+    // The SSH user is left out: whoever logs in reaches the same daemon
+    const daemon = provider.ssh ? [provider.ssh.host.toLowerCase(), provider.ssh.port ?? 22] : "local";
+    return JSON.stringify([provider.type, daemon, provider.containerPrefix ?? sandboxPrefix]);
+  }
   if (provider.type === "boat-api") {
     const credential = provider.apiKey ?? provider.clientId;
     return credential ? JSON.stringify([provider.type, credential, provider.org, provider.baseUrl]) : null;
@@ -1736,6 +1749,25 @@ function poolAccountKey(provider: PoolBackendConfig["provider"]): string | null 
     return JSON.stringify([provider.type, provider.adapter, provider.options, provider.sentinelLabel]);
   }
   return JSON.stringify(provider);
+}
+
+function sharedContainersProblem(otherBackend: string): string {
+  return `manages the same containers as docker backend "${otherBackend}". Use another Docker host, or give each backend its own containerPrefix.`;
+}
+
+/** Catches a docker backend whose explicit `containerPrefix` is the one another backend gets by default. */
+function validatePoolContainerPrefixes(provider: SandboxProviderConfig | undefined, sandboxPrefix: string, pathPrefix: string): void {
+  if (provider?.type !== "pool") return;
+  const seen = new Map<string, string>();
+  provider.backends.forEach((backend, i) => {
+    if (backend.provider.type !== "docker") return;
+    const key = poolAccountKey(backend.provider, sandboxPrefix)!;
+    const other = seen.get(key);
+    if (other !== undefined) {
+      throw new Error(`Config invalid: ${pathPrefix}.backends[${i}].provider ${sharedContainersProblem(other)}`);
+    }
+    seen.set(key, backend.id);
+  });
 }
 
 /** The boat-api block that Sign in with Boat serves: the provider itself, or the one pool backend that uses it. */
@@ -2502,6 +2534,9 @@ export function resolveEnvironmentConfigs(config: SentinelConfig, opts: { initia
   });
   disambiguateAutoSandboxPrefixes(resolved, entries);
   validateEnvironmentAccountIsolation(resolved);
+  for (const { id, config: env } of resolved) {
+    validatePoolContainerPrefixes(env.provider, env.boat.sandboxPrefix, `environments.${id}.provider`);
+  }
   // Config validation and CLI reads stay read-only. Bind only after every
   // environment is validated, before any StateStore can open another Hub.
   if (opts.initializeState) {
@@ -2905,6 +2940,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
   };
   // Resolving applies per-environment isolation defaults and rejects shared-account prefix/snapshot collisions.
   if (environments) resolveEnvironmentConfigs(resolvedConfig);
+  else validatePoolContainerPrefixes(provider, resolvedConfig.boat.sandboxPrefix, "provider");
   return resolvedConfig;
 }
 

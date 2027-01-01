@@ -346,6 +346,24 @@ describe("pool routing", () => {
   });
 });
 
+test("dispose reaches every backend, disabled ones included, even when one fails", async () => {
+  const { a, b, c, pool } = setup({ b: { enabled: false }, c: {} });
+  const disposed: string[] = [];
+  Object.assign(a, {
+    dispose() {
+      disposed.push("a");
+      throw new Error("stuck");
+    },
+  });
+  Object.assign(b, { dispose: async () => void disposed.push("b") });
+  expect("dispose" in c).toBe(false);
+  const done = pool.dispose();
+  // Sentinel does not wait for it while stopping
+  expect(disposed).toEqual(["a", "b"]);
+  await done;
+  expect(warnings.join()).toContain('could not shut down backend "a": stuck');
+});
+
 describe("pool config", () => {
   const backend = (id: string, extra: Record<string, unknown> = {}) => ({
     id,
@@ -484,5 +502,63 @@ environments:
     expect(envs.map((e) => e.config.provider?.type)).toEqual(["pool", "boat"]);
     write("t3s-other-");
     expect(() => resolveEnvironmentConfigs(loadConfig(path))).toThrow(/share the boat provider account family/);
+  });
+
+  const docker = (id: string, extra: Record<string, unknown> = {}) => ({ id, provider: { type: "docker", ...extra } });
+
+  test("docker backends: distinct hosts, ports or container prefixes are separate", () => {
+    const backends = [
+      docker("local"),
+      docker("local-b", { containerPrefix: "b-" }),
+      docker("vps", { ssh: { host: "vps.test" } }),
+      docker("vps-b", { containerPrefix: "b-", ssh: { host: "vps.test" } }),
+      docker("vps-port", { ssh: { host: "vps.test", port: 2222 } }),
+      docker("other", { ssh: { host: "other.test" } }),
+    ];
+    expect(poolOf({ backends }).backends.map((b) => b.provider)).toEqual(backends.map((b) => b.provider) as never);
+  });
+
+  test.each([
+    ["the local daemon", {}, { baseImage: "debian:13" }],
+    ["one SSH host", { ssh: { host: "vps.test" } }, { ssh: { host: "VPS.test", port: 22, user: "deploy" }, sizeMap: { big: { cpus: 1, memory: "1g" } } }],
+    ["one prefix", { containerPrefix: "x-" }, { containerPrefix: "x-", network: "chats" }],
+  ])("docker backends: two on %s are refused", (_name, first, second) => {
+    expect(() => parse({ backends: [docker("a", first), docker("b", second)] })).toThrow(
+      /backends\[1\]\.provider manages the same containers as docker backend "a"/,
+    );
+  });
+
+  test("docker backends: an explicit prefix may not repeat the default one, at the root or in an environment", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pool-docker-"));
+    dirs.push(dir);
+    const path = join(dir, "sentinel.yaml");
+    const load = (body: string) => {
+      writeFileSync(path, `domain: example.com\ncontrolSecret: s\nstateDir: ${dir}\n${body}`);
+      return loadConfig(path);
+    };
+    const pool = (prefix: string) =>
+      `{ type: pool, backends: [{ id: a, provider: { type: docker } }, { id: b, provider: { type: docker, containerPrefix: ${prefix} } }] }`;
+    const root = (prefix: string) => `slots: [{ name: one }]\nboat: { sandboxPrefix: mine- }\nprovider: ${pool(prefix)}\n`;
+    const env = (prefix: string) =>
+      `slots: []\nenvironments:\n  main: { default: true, host: main.example.com, boat: { sandboxPrefix: mine- }, provider: ${pool(prefix)} }\n`;
+    for (const [body, where] of [[root, "provider"], [env, "environments.main.provider"]] as const) {
+      expect(() => load(body("mine-"))).toThrow(`${where}.backends[1].provider manages the same containers as docker backend "a"`);
+      expect(() => load(body("other-"))).not.toThrow();
+    }
+  });
+
+  test("docker backends: the factory gives each its own state directory and prefix; previews use the Sentinel domain", async () => {
+    const provider = poolOf({ backends: [docker("vps", { ssh: { host: "vps.test" } }), docker("home", { containerPrefix: "home-" }), backend("ib")] });
+    const config = { ...withProvider(provider), stateDir: "/nonexistent/state" };
+    const pool = createSandboxProvider(config);
+    const inner = (pool as unknown as { backends: Array<{ provider: Record<string, any> }> }).backends.map((b) => b.provider);
+    expect(inner[0].tunnels.opts.registryPath).toBe("/nonexistent/state/pool/vps/docker-tunnels.json");
+    expect(inner.slice(0, 2).map((p) => p.prefix)).toEqual([config.boat.sandboxPrefix, "home-"]);
+    expect(sandboxTraits(pool, "vps__1")).toMatchObject({ name: "docker", appliesSizeOnResume: true, canDownload: true });
+    expect(defaultPreviewAllowedHosts(config, "vps__1")).toBe(`.${config.domain}`);
+    expect(defaultPreviewAllowedHosts(config, "ib__1")).toBe(".instabox.tech");
+    expect(() => assertRequiredProviderApiKey(provider)).not.toThrow();
+    await pool.dispose?.();
+    await expect(inner[0].tunnels.open("c", 3773, "127.0.0.1:1")).rejects.toThrow("shut down");
   });
 });

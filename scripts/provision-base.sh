@@ -95,8 +95,11 @@ install_bun_for_bake
 # Match CI's Node 24.x toolchain byte-for-byte in base-t3 without clobbering /usr/local/bin/pnpm or /opt/npm/bin/pnpm.
 node_version="24.24.0"
 node_tar_sha256="e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17" # node-v24.24.0-linux-x64.tar.xz
+# Bare container images (T3_SENTINEL_INSTALL_NODE=1, set by the docker provider) also get it at boot when they have no Node.
 install_node_for_bake() {
-  [ "$BAKE_CLEAN" = "1" ] && [ "${BAKE_PIN_NODE:-0}" = "1" ] || return 0
+  if [ "$BAKE_CLEAN" != "1" ] || [ "${BAKE_PIN_NODE:-0}" != "1" ]; then
+    [ "${T3_SENTINEL_INSTALL_NODE:-0}" = "1" ] && ! command -v node >/dev/null 2>&1 || return 0
+  fi
   local found
   found="$(node --version 2>/dev/null || echo none)"
   [ "$found" != "v$node_version" ] || return 0

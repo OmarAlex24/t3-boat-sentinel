@@ -164,6 +164,9 @@ export interface SandboxProvider {
   saveSnapshot?(id: string, name: string, opts?: { signal?: AbortSignal; diskOnly?: boolean }): Promise<void>;
   /** Present when `capabilities.has("snapshots")`. */
   listSnapshots?(): Promise<string[]>;
+
+  /** Ends host-side helpers of this process (e.g. SSH tunnels) when Sentinel stops. Sandboxes keep running. */
+  dispose?(): void | Promise<void>;
 }
 
 export function hasCapability(provider: Pick<SandboxProvider, "capabilities">, cap: ProviderCapability): boolean {

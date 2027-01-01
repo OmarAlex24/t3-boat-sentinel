@@ -424,6 +424,14 @@ export class PoolProvider implements SandboxProvider {
     if (!hasCapability(backend.provider, "snapshots") || !backend.provider.saveSnapshot) throw this.unsupported(backend, "snapshots");
     return backend.provider.saveSnapshot(rawId, name, opts);
   }
+
+  /** Disabled backends too: they still serve the sandboxes they have. Every backend is asked before the first await. */
+  async dispose(): Promise<void> {
+    const results = await Promise.allSettled(this.backends.map(async (backend) => await backend.provider.dispose?.()));
+    results.forEach((result, i) => {
+      if (result.status === "rejected") console.warn(`[pool] could not shut down backend "${this.backends[i].id}": ${errorText(result.reason)}`);
+    });
+  }
 }
 
 /** Drops a provider's cached snapshot list; false when it keeps none. */
