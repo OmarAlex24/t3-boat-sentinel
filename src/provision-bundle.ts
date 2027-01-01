@@ -35,6 +35,8 @@ export interface ProvisionBundle {
   placeScript: string;
   /** Where the archive must be uploaded. */
   remoteArchive: string;
+  /** Directory (0700) that holds the archive and its extraction dir. */
+  stageDir: string;
   /** Groups the place script reports as failed print `T3S_BUNDLE_FAILED <group>` on stdout. */
   optionalGroups: string[];
   /** Files held back in VM staging for a later `placeDeferredScript` (e.g. `.env` after the repo sync). */
@@ -43,19 +45,42 @@ export interface ProvisionBundle {
 
 export const BUNDLE_DIR = "~/.t3-sentinel";
 const FAILED_MARKER = "T3S_BUNDLE_FAILED";
+const TMPFS_STAGE_MARKER = "T3S_TMPFS_STAGE";
+
+/**
+ * Creates an empty 0700 staging dir for secrets in the VM's tmpfs and prints where it is; prints nothing
+ * when the VM has no writable one. `provision-base.sh` reads the same dir and removes it. It must run before
+ * the upload: providers create missing parent directories, which would put a missing `/dev/shm` on disk.
+ */
+export const PREPARE_TMPFS_STAGE_SCRIPT = [
+  'shm="${T3_SENTINEL_SHM_DIR:-/dev/shm}"',
+  '[ -d "$shm" ] && [ -w "$shm" ] || exit 0',
+  // Leftovers of an interrupted boot go first. Without -p, mkdir refuses a dir or link it could not remove
+  'rm -rf "$shm/.t3-sentinel-stage" 2>/dev/null',
+  `mkdir -m 700 "$shm/.t3-sentinel-stage" 2>/dev/null && echo "${TMPFS_STAGE_MARKER} $shm/.t3-sentinel-stage"`,
+  "exit 0",
+].join("\n");
+
+/** The staging dir `PREPARE_TMPFS_STAGE_SCRIPT` printed, or null. Only plain absolute paths are accepted. */
+export function parseTmpfsStageDir(stdout: string): string | null {
+  const m = stdout.match(new RegExp(`^${TMPFS_STAGE_MARKER} ((?:/[A-Za-z0-9._-]+)+/\\.t3-sentinel-stage)\\r?$`, "m"));
+  return m && !m[1]!.split("/").includes("..") ? m[1]! : null;
+}
 
 /**
  * Builds the single archive and place script that replace one `boat scp` per provisioning file.
  *
  * `deferred` files are extracted into VM staging (0600 under the 0700 `~/.t3-sentinel`) and placed by
  * `placeDeferredScript` later, for ordering constraints such as the `.env` landing after the repo sync.
+ * `stageDir` moves the archive and its extraction dir elsewhere (the VM's tmpfs, for secrets).
  */
 export function buildProvisionBundle(
   files: BundleFile[],
-  opts: { deferred?: BundleFile[]; groups?: Record<string, BundleGroupSpec> } = {},
+  opts: { deferred?: BundleFile[]; groups?: Record<string, BundleGroupSpec>; stageDir?: string } = {},
 ): ProvisionBundle {
   const id = randomBytes(6).toString("hex");
-  const remoteArchive = `${BUNDLE_DIR}/bundle-${id}.tar`;
+  const stageDir = opts.stageDir ?? BUNDLE_DIR;
+  const remoteArchive = `${stageDir}/bundle-${id}.tar`;
   const entries: Array<{ name: string; data: Uint8Array }> = [];
   const placed: Array<{ name: string; file: BundleFile; mode: string }> = [];
   const deferred: ProvisionBundle["deferred"] = [];
@@ -75,7 +100,7 @@ export function buildProvisionBundle(
   }
   for (const file of opts.deferred ?? []) {
     const { name, mode } = add(file);
-    const staged = `${BUNDLE_DIR}/deferred-${id}-${name}`;
+    const staged = `${stageDir}/deferred-${id}-${name}`;
     // Extracted into staging only; placed by `placeDeferredScript`
     placed.push({ name, file: { source: "", dest: staged, mode: "600", group: "__deferred" }, mode: "600" });
     deferred.push({ staged, dest: file.dest, mode, ...(file.forceMode ? { forceMode: file.forceMode } : {}) });
@@ -85,8 +110,8 @@ export function buildProvisionBundle(
   const optionalGroups = Object.keys(groups);
   const lines: string[] = [
     "set -eu",
-    `mkdir -p ${remotePath(BUNDLE_DIR)} && chmod 700 ${remotePath(BUNDLE_DIR)}`,
-    `t3s_x="$(mktemp -d ${remotePath(`${BUNDLE_DIR}/bundle-${id}.XXXXXX`)})"`,
+    `mkdir -p ${remotePath(stageDir)} && chmod 700 ${remotePath(stageDir)}`,
+    `t3s_x="$(mktemp -d ${remotePath(`${stageDir}/bundle-${id}.XXXXXX`)})"`,
     't3s_secure_remove() { if [ -d "$1" ]; then find "$1" -type f -exec shred -u -- {} + 2>/dev/null || true; elif [ -f "$1" ]; then shred -u "$1" 2>/dev/null || true; fi; rm -rf "$1"; }',
     `trap 't3s_secure_remove "$t3s_x"; t3s_secure_remove ${remotePath(remoteArchive)}' EXIT`,
     `tar -xf ${remotePath(remoteArchive)} -C "$t3s_x"`,
@@ -107,7 +132,7 @@ export function buildProvisionBundle(
     );
   }
 
-  return { archive: ustar(entries), placeScript: lines.join("\n"), remoteArchive, optionalGroups, deferred };
+  return { archive: ustar(entries), placeScript: lines.join("\n"), remoteArchive, stageDir, optionalGroups, deferred };
 }
 
 /** Places the bundle's deferred files (staged 0600 under `~/.t3-sentinel`) at their destinations. */
