@@ -34,6 +34,29 @@ export function isKlavSandboxId(value: unknown): value is string {
   return typeof value === "string" && KLAV_SANDBOX_ID_RE.test(value);
 }
 
+/** Klav's credential proxy accepts sandbox labels of 1 to 64 characters. */
+const KLAV_NAME_MAX_CHARS = 64;
+const KLAV_NAME_DIGEST_CHARS = 8;
+
+/**
+ * `<prefix><sandboxId>` within Klav's limits: no control or invisible characters, no spaces around it, at most 64
+ * characters. Names that already fit are unchanged. Longer ones (Docker container IDs, pooled `<backend>__<id>`) keep
+ * their start and end in a digest of the full ID, so two IDs that share that start stay distinct.
+ */
+function boundedKlavName(prefix: string, sandboxId: string): string {
+  const cleaned = sandboxId.replace(/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu, "").trim();
+  const name = `${prefix}${cleaned || "sandbox"}`;
+  const chars = Array.from(name);
+  if (chars.length <= KLAV_NAME_MAX_CHARS) return name;
+  const digest = createHash("sha256").update(sandboxId).digest("hex").slice(0, KLAV_NAME_DIGEST_CHARS);
+  return `${chars.slice(0, KLAV_NAME_MAX_CHARS - KLAV_NAME_DIGEST_CHARS - 1).join("")}-${digest}`;
+}
+
+/** The `--label` of a VM's Klav proxy sandbox: `t3-<sandboxId>`, shortened when Klav would refuse it. */
+export function formatKlavSandboxLabel(sandboxId: string): string {
+  return boundedKlavName("t3-", sandboxId);
+}
+
 interface KlavGitScope {
   repo?: string;
   githubGitProfiles?: SentinelConfig["githubGitProfiles"];
@@ -710,7 +733,7 @@ export class KlavCliProvider implements KlavClient {
         "sandbox",
         "start",
         "--label",
-        `t3-${sandboxId}`,
+        formatKlavSandboxLabel(sandboxId),
         "--ttl",
         ttl,
         "--package-file",
@@ -827,7 +850,7 @@ export class KlavCliProvider implements KlavClient {
     if (!projectKlav.project) {
       throw new Error("Klav agent mode requires `project.klav.project`");
     }
-    const agentName = `boat-${sandboxId}`;
+    const agentName = boundedKlavName("boat-", sandboxId);
     const tempHome = mkdtempSync(join(tmpdir(), "t3-sentinel-klav-"));
 
     try {

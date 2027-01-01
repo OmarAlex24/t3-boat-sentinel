@@ -14,6 +14,7 @@ import {
   buildKlavSystemdEnvCommand,
   buildKlavT3McpMergeCommand,
   formatKlavCommandFailure,
+  formatKlavSandboxLabel,
   KlavCliProvider,
   klavCliBindingWarnings,
   klavT3McpServersFromSetup,
@@ -656,7 +657,59 @@ const globalKlav = {
   defaultExpires: "24h",
 };
 
+describe("Klav sandbox label", () => {
+  const containerId = "0123456789abcdef".repeat(4);
+
+  test("keeps IDs that fit unchanged, up to exactly 64 characters", () => {
+    for (const id of ["vm1", "sbx_0a1b2c3d4e5f", "aaaaaaaa-0000-4000-8000-000000000001", "x".repeat(61)]) {
+      expect(formatKlavSandboxLabel(id)).toBe(`t3-${id}`);
+    }
+    expect(formatKlavSandboxLabel("x".repeat(62))).not.toBe(`t3-${"x".repeat(62)}`);
+  });
+
+  test("shortens a 64-character Docker container ID deterministically and keeps shared prefixes distinct", () => {
+    const sibling = `${containerId.slice(0, 63)}0`;
+    const label = formatKlavSandboxLabel(containerId);
+    const digest = createHash("sha256").update(containerId).digest("hex").slice(0, 8);
+    expect(label).toBe(`t3-${containerId.slice(0, 52)}-${digest}`);
+    expect(label).toHaveLength(64);
+    expect(formatKlavSandboxLabel(containerId)).toBe(label);
+    expect(formatKlavSandboxLabel(sibling).slice(0, 55)).toBe(label.slice(0, 55));
+    expect(formatKlavSandboxLabel(sibling)).not.toBe(label);
+  });
+
+  test("shortens a pooled Docker ID and keeps its backend readable", () => {
+    const label = formatKlavSandboxLabel(`remote-vps__${containerId}`);
+    expect(label).toHaveLength(64);
+    expect(label).toMatch(/^t3-remote-vps__[0-9a-f]+-[0-9a-f]{8}$/);
+    expect(formatKlavSandboxLabel(`other-vps__${containerId}`)).not.toBe(label);
+  });
+
+  test("strips control and invisible characters and surrounding whitespace", () => {
+    expect(formatKlavSandboxLabel(" \t\u200bvm\u0000-\u202e1\u2028\ufeff\n ")).toBe("t3-vm-1");
+    for (const empty of ["", "  ", "\u0007\u200b\n"]) expect(formatKlavSandboxLabel(empty)).toBe("t3-sandbox");
+  });
+});
+
 describe("KlavCliProvider proxy sandbox delivery", () => {
+  test("passes klav sandbox start a label within 64 characters for a pooled Docker ID", async () => {
+    const dir = tempDir("t3-klav-label-");
+    try {
+      const { bin, argsFile } = writeFakeKlav(dir);
+      const provider = new KlavCliProvider({ ...globalKlav, bin });
+      const boat = new RecordingTransport() as RecordingTransport & KlavSandboxTransport;
+      const sandboxId = `remote-vps__${"0123456789abcdef".repeat(4)}`;
+      await provider.provisionForSandbox(boat, sandboxId, { profiles: ["github"] });
+
+      const args = readFileSync(argsFile, "utf8").trim().split("\n");
+      const label = args[args.indexOf("--label") + 1]!;
+      expect(label).toBe(formatKlavSandboxLabel(sandboxId));
+      expect(label.length).toBeLessThanOrEqual(64);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("omits --proxy-port by default, auto-includes LLM profiles, writes OpenAI placeholder env, and never puts the package in shell", async () => {
     const dir = tempDir("t3-klav-cli-");
     try {
