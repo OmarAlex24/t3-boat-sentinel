@@ -7,8 +7,11 @@ import { defaultPreviewAllowedHosts } from "./providers/index.ts";
 import {
   asSandboxProvider,
   hasCapability,
+  listSandboxes,
+  sandboxTraits,
   type CreateSandboxOptions,
   type LegacyBoatClient,
+  type SandboxListing,
   type SandboxProvider,
 } from "./providers/types.ts";
 import {
@@ -274,9 +277,10 @@ export class LifecycleManager {
    * baked image already carries T3). Providers without them install T3 on every VM, so `latest`
    * becomes an exact version looked up here once, keeping the VM off the rate-limited GitHub API.
    */
-  async provisionT3Version(): Promise<string> {
+  async provisionT3Version(
+    supportsSnapshots = hasCapability(this.boat, "snapshots") && typeof this.boat.listSnapshots === "function",
+  ): Promise<string> {
     const version = this.config.t3.version;
-    const supportsSnapshots = hasCapability(this.boat, "snapshots") && typeof this.boat.listSnapshots === "function";
     if (supportsSnapshots || version !== "latest") return version;
     return this.t3Releases.resolve(version, this.config.t3.channel);
   }
@@ -451,7 +455,8 @@ export class LifecycleManager {
           (this.boat as { invalidateSnapshotCache: () => void }).invalidateSnapshotCache();
           snapshots = await this.boat.listSnapshots!();
         }
-        if (!snapshots.includes(project.snapshot)) {
+        // A pool boots without the snapshot where it is missing (its backend may just be down)
+        if (!snapshots.includes(project.snapshot) && !this.boat.pool) {
           const bakeTarget = project.snapshot === this.config.boat.baseSnapshot ? "base" : projectName;
           throw new Error(
             `Golden snapshot "${project.snapshot}" does not exist yet. Run \`sentinel bake ${bakeTarget}\` (or POST /api/bake) first.`,
@@ -501,6 +506,16 @@ export class LifecycleManager {
             projectName,
             createSandboxOptionsForProject(sandboxName, size, snapshotToUse, effectiveProject),
           );
+          const coldPoolBoot = this.boat.pool?.bootedWithoutSnapshot(sandboxId) === true;
+          if (coldPoolBoot) {
+            this.state.updateSlot(slotName, (s) => {
+              s.snapshot = null;
+            });
+            if (project.bakeCmd) {
+              coldBakeBoot = true;
+              effectiveProject = { ...project, bootCmd: projectBakeCommand(project, project.bakeCmd, true) };
+            }
+          }
           await this.materializeSyncCacheInSandbox(sandboxId);
 
           const klavProject = effectiveProjectKlav(this.config.klav, effectiveProject);
@@ -522,7 +537,7 @@ export class LifecycleManager {
             perSandboxLlmToken,
             true,
             true,
-            !supportsSnapshots,
+            !supportsSnapshots || coldPoolBoot,
             klavTask ?? undefined,
             perSandboxMcpToken,
             { coldBakeBoot },
@@ -657,8 +672,9 @@ export class LifecycleManager {
       });
 
       try {
-        if (!hasCapability(this.boat, "pause") || !this.boat.resume) {
-          throw new Error(`Provider "${this.boat.name}" does not support pause/resume`);
+        const traits = sandboxTraits(this.boat, sandboxId);
+        if (!hasCapability(traits, "pause") || !this.boat.resume) {
+          throw new Error(`Provider "${traits.name}" does not support pause/resume`);
         }
         console.log(`[lifecycle] waking ${slotName} (sandbox=${sandboxId})`);
         const res = await this.boat.resume(sandboxId, current.size);
@@ -764,8 +780,9 @@ export class LifecycleManager {
       if (!slot) throw new Error(`Unknown slot "${slotName}"`);
       if (!slot.sandboxId) return slot;
 
-      if (!hasCapability(this.boat, "pause") || !this.boat.pause) {
-        console.warn(`[lifecycle] provider "${this.boat.name}" does not support pause; leaving ${slotName} running`);
+      const traits = sandboxTraits(this.boat, slot.sandboxId);
+      if (!hasCapability(traits, "pause") || !this.boat.pause) {
+        console.warn(`[lifecycle] provider "${traits.name}" does not support pause; leaving ${slotName} running`);
         return slot;
       }
 
@@ -1099,7 +1116,7 @@ export class LifecycleManager {
     let tempId: string;
     try {
       // Never raced against the signal: losing the id would leak the VM. A cancel lands right after.
-      tempId = await this.boat.create({ name: tempName, size, fromSnapshot });
+      tempId = await this.boat.create({ name: tempName, size, fromSnapshot, ...(this.boat.pool ? { forBake: true } : {}) });
     } catch (err) {
       endStep("failed");
       throw err;
@@ -1368,7 +1385,7 @@ export class LifecycleManager {
 
       // Flush every write of the bake to the VM's disk before it stops and the snapshot is taken
       await execOk("sync", 120);
-      if (hasCapability(this.boat, "pause") && this.boat.pause) {
+      if (hasCapability(sandboxTraits(this.boat, tempId), "pause") && this.boat.pause) {
         beginStep("stop");
         // The snapshot is disk-only (below): no memory image to save, so stop rather than suspend
         await abortable(this.boat.pause(tempId, { discardMemory: true }), signal);
@@ -1405,22 +1422,25 @@ export class LifecycleManager {
   }
 
   async reaperTick(): Promise<void> {
-    let liveList;
+    let listing: SandboxListing;
     // A Hub VM recorded after this moment may be missing from the list below without being gone
     const listedAt = Date.now();
     try {
-      liveList = await this.boat.list();
+      listing = await listSandboxes(this.boat);
     } catch (err) {
       console.warn("[reaper] boat list failed:", err);
       return;
     }
 
+    const liveList = listing.sandboxes;
     const liveIds = new Set(liveList.map((s) => s.id));
     const liveById = new Map(liveList.map((s) => [s.id, s]));
 
     // 1. Drain pending delete queue (skip anything still actively baking!)
     for (const pending of this.state.listPendingDeletes()) {
       if (this.inFlightBakes.has(pending.sandboxId)) continue;
+      // Its pool backend did not answer: still there for all we know
+      if (!liveIds.has(pending.sandboxId) && !listing.covers(pending.sandboxId)) continue;
       if (!liveIds.has(pending.sandboxId)) {
         this.state.removePendingDelete(pending.sandboxId);
         console.log(`[reaper] confirmed gone: ${pending.sandboxId}`);
@@ -1438,6 +1458,7 @@ export class LifecycleManager {
     for (const hubSb of this.state.listHubSandboxes()) {
       activeIds.add(hubSb.sandboxId);
       const remote = liveById.get(hubSb.sandboxId);
+      if (!remote && !listing.covers(hubSb.sandboxId)) continue;
       if (!remote && hubSb.phase === "sleeping" && hubSb.parkedAt && this.onParkedHubSandboxGone) {
         // A parked VM Boat no longer lists (its disk expired): its settled chat stays, read only
         console.warn(`[reaper] parked hub sandbox ${hubSb.sandboxId} disappeared remotely -> its chat stays read only`);
@@ -1484,6 +1505,7 @@ export class LifecycleManager {
       activeIds.add(slot.sandboxId);
 
       const remote = liveById.get(slot.sandboxId);
+      if (!remote && !listing.covers(slot.sandboxId)) continue;
       if (!remote && slot.phase !== "provisioning") {
         console.warn(`[reaper] slot ${slot.name} sandbox ${slot.sandboxId} disappeared remotely -> resetting to empty`);
         if (slot.klavAgentName && this.klav) {
@@ -1533,6 +1555,9 @@ export class LifecycleManager {
     for (const sb of liveList) {
       if (!sb.name?.startsWith(this.config.boat.sandboxPrefix)) continue;
       if (this.isExternalSandboxOwner?.({ id: sb.id, ...(sb.name ? { name: sb.name } : {}) })) continue;
+      // Created before `provider` became a pool: a chat still points at it by its backend's own ID
+      const rawId = this.boat.pool?.rawIdOf(sb.id);
+      if (rawId !== undefined && activeIds.has(rawId)) continue;
       if (activeIds.has(sb.id) || this.inFlightBakes.has(sb.id) || this.inFlightSpawns.has(sb.id)) continue;
       if (this.state.listPendingDeletes().some((d) => d.sandboxId === sb.id)) continue;
       if (this.locks.size > 0 || this.reservedSlots.size > 0 || this.inFlightSpawns.size > 0) continue;
@@ -1654,12 +1679,13 @@ export class LifecycleManager {
     const { sandboxId, watchdogSlotKey, environmentId, label, projectName, project, watchdogSecret, llmToken, mcpToken, mintToken } = opts;
     // Stored sign-ins are only staged on providers with a file transfer (`download`): elsewhere the
     // upload would carry the token inside the provider's exec request bodies
-    const canStageSessions = typeof this.boat.download === "function";
+    const traits = sandboxTraits(this.boat, sandboxId);
+    const canStageSessions = traits.canDownload;
     if (opts.injectProviderSessions && !canStageSessions && this.providerSessions.enabledInstances().length > 0) {
       if (!this.warnedNoSessionInject) {
         this.warnedNoSessionInject = true;
         console.warn(
-          `[sessions] provider ${this.boat.name} has no file download; stored provider sign-ins are not copied into its VMs`,
+          `[sessions] provider ${traits.name} has no file download; stored provider sign-ins are not copied into its VMs`,
         );
       }
     }
@@ -1862,9 +1888,11 @@ export class LifecycleManager {
       });
     }
 
-    const resolvedT3Version = await this.provisionT3Version();
-    const supportsSnapshots = hasCapability(this.boat, "snapshots") && typeof this.boat.listSnapshots === "function";
-    const canDownload = typeof this.boat.download === "function";
+    // A pool sandbox that booted without its snapshot has no T3 yet, as on a provider without snapshots
+    const coldPoolBoot = opts.installProviderRuntimes === true && this.boat.pool?.bootedWithoutSnapshot(sandboxId) === true;
+    const supportsSnapshots = hasCapability(traits, "snapshots") && typeof this.boat.listSnapshots === "function" && !coldPoolBoot;
+    const resolvedT3Version = await this.provisionT3Version(supportsSnapshots);
+    const canDownload = traits.canDownload;
     const envVars = [
       `T3_VERSION=${shellQuote(resolvedT3Version)}`,
       `T3_CHANNEL=${shellQuote(this.config.t3.channel)}`,
@@ -1891,7 +1919,7 @@ export class LifecycleManager {
     if (resolvedCiCache) {
       envVars.push(`T3_CI_CACHE_REF=${shellQuote(resolvedCiCache.ref)}`);
     }
-    const previewAllowedHosts = defaultPreviewAllowedHosts(this.config);
+    const previewAllowedHosts = defaultPreviewAllowedHosts(this.config, sandboxId);
     if (previewAllowedHosts) {
       envVars.push(`T3_PREVIEW_ALLOWED_HOSTS=${shellQuote(previewAllowedHosts)}`);
     }
@@ -1915,7 +1943,7 @@ export class LifecycleManager {
     if (canDownload && parsed.upstreamToken) {
       // Boat/InstaBox keep exec output in command history; treat stdout token delivery there as a
       // provisioning bug rather than accepting and persisting the leaked value.
-      throw new Error(`provision-base.sh exposed upstreamToken on stdout for file-transfer provider ${this.boat.name}`);
+      throw new Error(`provision-base.sh exposed upstreamToken on stdout for file-transfer provider ${traits.name}`);
     }
     if (parsed.upstreamTokenFile) {
       parsed.upstreamToken = await this.downloadUpstreamToken(sandboxId, parsed.upstreamTokenFile);

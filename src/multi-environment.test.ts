@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { loadConfig, namespacedProjectSnapshotName, resolveEnvironmentConfigs, type SentinelConfig } from "./config.ts";
 import { createSentinelServer, controlPathWithEnv, hubT3VersionWarning, parseControlCliArgs, type SentinelServerHandle } from "./index.ts";
 import { INSTABOX_MISSING_KEY_MESSAGE } from "./providers/instabox.ts";
+import { PoolProvider } from "./providers/pool.ts";
 import type { CreateSandboxOptions, ExecResult, SandboxInfo, SandboxProvider } from "./providers/types.ts";
 import { REPO_SYNC_MARKER } from "./repo-sync.ts";
 import { multiConfig } from "./testing/multi-env-config.ts";
@@ -1652,4 +1653,77 @@ describe("multi-environment runtime adversarial regressions", () => {
     expect(instaProvider.creates.at(-1)?.fromSnapshot).toBe("base-t3-instabox");
   });
 
+});
+
+describe("one environment over a pool of backends", () => {
+  function poolSetup() {
+    const vm = startFakeVm("pool");
+    const primary = new MiniProvider("primary-mock", vm.url);
+    const burst = new MiniProvider("burst-mock", vm.url);
+    // The burst backend never got a bake
+    burst.listSnapshots = async () => [];
+    const pool = new PoolProvider({
+      backends: [
+        { id: "vps", provider: primary },
+        { id: "cloud", provider: burst },
+      ],
+    });
+    const cfg = multiConfig(tempDir());
+    delete cfg.environments;
+    cfg.hub = { host: "hub.test.local", label: "Pool", maxSandboxes: 5 } as SentinelConfig["hub"];
+    cfg.t3.installProviders = ["antigravity"];
+    cfg.projects["my-app"]!.bakeCmd = "echo cold-setup";
+    const handle = createSentinelServer(cfg, pool, { startBackgroundLoops: false });
+    cleanups.push(() => handle.stop());
+    return { primary, burst, handle, hub: handle.hub!, lifecycle: handle.lifecycle, state: handle.state };
+  }
+  const down = async (): Promise<never> => {
+    throw new Error("ECONNREFUSED");
+  };
+
+  test("with the primary down, a chat starts on the next backend without its snapshot, and the primary's chats survive the reaper", async () => {
+    const { primary, burst, hub, lifecycle, state } = poolSetup();
+    const first = await hub.spawnSandboxForThread("my-app", "thread-one");
+    expect(first.sandboxId).toBe("vps__primary-mock-sb-1");
+    expect(first.snapshot).toBe("env-my-app");
+    expect(primary.execScripts.join("\n")).not.toContain("cold-setup");
+    expect(primary.execScripts.join("\n")).not.toContain("T3_INSTALL_PROVIDERS");
+
+    Object.assign(primary, { create: down, list: down, listSnapshots: down });
+    const second = await hub.spawnSandboxForThread("my-app", "thread-two");
+    expect(second.sandboxId).toBe("cloud__burst-mock-sb-1");
+    expect(second.snapshot).toBe("base-image");
+    expect(burst.creates[0].fromSnapshot).toBeUndefined();
+    expect(burst.execScripts.join("\n")).toContain("cold-setup");
+    expect(burst.execScripts.join("\n")).toContain("T3_INSTALL_PROVIDERS='antigravity'");
+
+    state.queueDelete("vps__pending", "test");
+    await lifecycle.reaperTick();
+    expect(state.listHubSandboxes().map((s) => s.sandboxId).sort()).toEqual([second.sandboxId, first.sandboxId]);
+    expect(state.listPendingDeletes().map((d) => d.sandboxId)).toEqual(["vps__pending"]);
+
+    // A reachable backend that no longer lists a VM still means it is gone
+    await burst.delete("burst-mock-sb-1");
+    await lifecycle.reaperTick();
+    expect(state.listHubSandboxes().map((s) => s.sandboxId)).toEqual([first.sandboxId]);
+  });
+
+  test("the reaper deletes orphans on any backend, but not the VM of a chat from before the pool", async () => {
+    const { primary, burst, hub, lifecycle, state } = poolSetup();
+    const record = await hub.spawnSandboxForThread("my-app", "thread-old");
+    state.removeHubSandbox(record.sandboxId);
+    state.setHubSandbox({ ...record, sandboxId: "primary-mock-sb-1" });
+    const orphan = await burst.create({ name: "t3s-orphan", size: "default" });
+    await lifecycle.reaperTick();
+    expect(burst.deleted).toEqual([orphan]);
+    expect(primary.deleted).toEqual([]);
+    expect(state.getHubSandbox("primary-mock-sb-1")).toBeDefined();
+  });
+
+  test("bakes run on the backend that has the base snapshot", async () => {
+    const { primary, burst, lifecycle } = poolSetup();
+    await lifecycle.bake("my-app");
+    expect(primary.savedSnapshots).toEqual([{ id: "primary-mock-sb-1", name: "env-my-app" }]);
+    expect(burst.creates).toEqual([]);
+  });
 });

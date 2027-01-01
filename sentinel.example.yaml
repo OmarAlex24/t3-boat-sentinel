@@ -148,6 +148,32 @@ hub:
 #   #   strictHostKeyChecking: accept-new  # "yes", "accept-new" (default) or "no"
 #   #   portForwardMode: ssh-tunnel    # default: no open ports on the host. "direct" uses publishHost
 #   #   publishHost: 127.0.0.1         # "direct" needs a private IPv4 Sentinel can reach; never 0.0.0.0
+#
+# Or spread ONE environment over several backends: fill your own machine first, then burst or fail over to
+# the cloud. Adding a compute node is adding one `backends:` entry. Read README "Provider pool" before
+# switching an environment that already has chats.
+# provider:
+#   type: pool
+#   strategy: priority-fill        # "priority-fill" (default: config order) or "round-robin"
+#   cooldownSecs: 60               # how long a backend that failed to create a VM is skipped (default 60)
+#   backends:
+#     - id: vps                    # ^[a-z0-9][a-z0-9-]{0,23}$, unique. Part of its VMs' IDs: never rename it
+#       maxActive: 6               # running VMs before new chats go to the next backend (default: no cap)
+#       # enabled: false           # no new chats here; the ones it has keep working (default true)
+#       # roles: [primary, subagent]  # default: all. Also "burst" (takes what the others cannot) and "fallback" (last)
+#       provider:                  # any provider block above, except another pool
+#         type: docker           # two docker backends need different hosts or containerPrefix values
+#         ssh: { host: 198.51.100.10, identityFile: /root/.ssh/id_ed25519 }
+#     - id: instabox
+#       roles: [burst]
+#       provider:
+#         type: instabox
+#         apiKey: ${INSTABOX_API_KEY}
+#     - id: boat
+#       roles: [fallback]
+#       provider:
+#         type: boat-api
+#         apiKey: ${BOAT_API_KEY}
 
 # Optional: MULTI-ENVIRONMENT HUB — one Sentinel process, one wildcard tunnel and one control plane
 # hosting isolated T3 environments backed by different sandbox providers. Each key is an environment id.

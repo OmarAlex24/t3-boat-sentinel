@@ -11,7 +11,7 @@ import {
   type SandboxProvider,
 } from "./providers/index.ts";
 import { createBoatOAuthManagerFromConfig, type BoatOAuthManager } from "./boat-oauth.ts";
-import { effectiveSecretsMode, loadConfig, resolveEnvironmentConfigs, type SentinelConfig } from "./config.ts";
+import { boatApiProviderConfig, effectiveSecretsMode, loadConfig, resolveEnvironmentConfigs, type SentinelConfig } from "./config.ts";
 import { ControlPlane } from "./control.ts";
 import { DashboardAuth } from "./dashboard-auth.ts";
 import type { EnvironmentRuntime } from "./environment.ts";
@@ -103,7 +103,7 @@ export function createSentinelServer(
   } = {},
 ): SentinelServerHandle {
   const resolved = resolveEnvironmentConfigs(config, { initializeState: true });
-  const boatApiEnvs = resolved.filter((env) => env.config.provider?.type === "boat-api");
+  const boatApiEnvs = resolved.filter((env) => boatApiProviderConfig(env.config.provider));
   const primaryBoatApiEnv = boatApiEnvs.find((env) => env.isDefault) ?? boatApiEnvs[0];
   const boatOAuthByEnv = new Map<string, BoatOAuthManager>();
   if (opts.boatOAuth && primaryBoatApiEnv) {
@@ -117,7 +117,7 @@ export function createSentinelServer(
   const boatOAuth = primaryBoatApiEnv ? boatOAuthByEnv.get(primaryBoatApiEnv.id) : undefined;
   // Dashboard auth storage stays at the root stateDir; only the boat-api provider descriptor is
   // borrowed from the preferred resolved environment so multi-environment layouts enable Boat OAuth.
-  const dashboardAuthConfig = primaryBoatApiEnv ? { ...config, provider: primaryBoatApiEnv.config.provider } : config;
+  const dashboardAuthConfig = primaryBoatApiEnv ? { ...config, provider: boatApiProviderConfig(primaryBoatApiEnv.config.provider) } : config;
   const dashboardAuth =
     opts.dashboardAuth ??
     (config.security?.dashboardAuth?.enabled !== false ? new DashboardAuth(dashboardAuthConfig, { boatOAuth }) : undefined);
@@ -370,7 +370,7 @@ export function createSentinelServer(
     for (const env of environments.values()) {
       env.hub?.stop();
       env.lifecycle.stopBackgroundLoops();
-      env.provider.dispose?.();
+      void env.provider.dispose?.();
     }
     dashboardAuth?.close();
     server.stop(true);

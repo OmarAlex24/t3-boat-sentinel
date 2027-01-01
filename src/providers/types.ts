@@ -67,6 +67,37 @@ export interface CreateSandboxOptions {
   /** Optional named Boat environment for a brand-new sandbox; providers without environments ignore it. */
   environment?: string;
   labels?: Record<string, string>;
+  /**
+   * Only read by providers with a `pool`: this sandbox is about to be saved as a snapshot, so it must go to a
+   * backend that supports them and has `fromSnapshot`, whatever its role or `maxActive`.
+   */
+  forBake?: boolean;
+}
+
+/** What the backend behind one sandbox can do. */
+export interface SandboxTraits {
+  name: string;
+  capabilities: ReadonlySet<ProviderCapability>;
+  appliesSizeOnResume: boolean;
+  canDownload: boolean;
+}
+
+/** One listing of a provider's sandboxes, and how far it can be trusted about the ones it lacks. */
+export interface SandboxListing {
+  sandboxes: SandboxInfo[];
+  /** False when this listing could not see `id`'s backend, so its absence does not mean the sandbox is gone. */
+  covers(id: string): boolean;
+}
+
+/** What Sentinel needs to know beyond `SandboxProvider` when one provider spans several backends. */
+export interface SandboxPool {
+  /** The traits of `id`'s own backend; undefined when no configured backend owns it. */
+  traitsOf(id: string): SandboxTraits | undefined;
+  listWithCoverage(): Promise<SandboxListing>;
+  /** True when `create` was asked for a snapshot its chosen backend does not have, and booted without it. */
+  bootedWithoutSnapshot(id: string): boolean;
+  /** The backend's own ID for `id`: how state saved before the pool was configured names the same sandbox. */
+  rawIdOf(id: string): string | undefined;
 }
 
 /**
@@ -85,6 +116,8 @@ export interface SandboxProvider {
   readonly capabilities: ReadonlySet<ProviderCapability>;
   /** True when `resume(id, size)` applies `size` to the sandbox instead of ignoring it. */
   readonly appliesSizeOnResume?: boolean;
+  /** Set only by providers that spread sandboxes over several backends; read it through the helpers below. */
+  readonly pool?: SandboxPool;
 
   create(opts: CreateSandboxOptions): Promise<string>;
   info(id: string): Promise<SandboxInfo>;
@@ -133,11 +166,29 @@ export interface SandboxProvider {
   listSnapshots?(): Promise<string[]>;
 
   /** Ends host-side helpers of this process (e.g. SSH tunnels) when Sentinel stops. Sandboxes keep running. */
-  dispose?(): void;
+  dispose?(): void | Promise<void>;
 }
 
-export function hasCapability(provider: SandboxProvider, cap: ProviderCapability): boolean {
+export function hasCapability(provider: Pick<SandboxProvider, "capabilities">, cap: ProviderCapability): boolean {
   return provider.capabilities.has(cap);
+}
+
+/** What `id`'s backend can do. Single-backend providers answer the same for every sandbox. */
+export function sandboxTraits(provider: SandboxProvider, id: string): SandboxTraits {
+  return (
+    provider.pool?.traitsOf(id) ?? {
+      name: provider.name,
+      capabilities: provider.capabilities,
+      appliesSizeOnResume: provider.appliesSizeOnResume === true,
+      canDownload: typeof provider.download === "function",
+    }
+  );
+}
+
+/** Lists sandboxes for callers that act on the missing ones. A single-backend listing is complete or throws. */
+export async function listSandboxes(provider: SandboxProvider): Promise<SandboxListing> {
+  if (provider.pool) return provider.pool.listWithCoverage();
+  return { sandboxes: await provider.list(), covers: () => true };
 }
 
 /**
