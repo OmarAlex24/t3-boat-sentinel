@@ -384,6 +384,22 @@ boat:
 #   # A configured host with no known owner keeps its host-wide rewrite.
 #   # gitProfile: github-git
 #   # gitHosts: [github.com]         # bare hostnames only; add other Git hosts here when needed
+#   # Optional: sign installed CLIs in to their Klav profile on every boot, without prompts or real tokens.
+#   # Each profile is automatically included in `klav sandbox start`. Install the CLIs in boat.baseBakeCmd.
+#   # projects.<name>.klav.cliBindings overrides an entry field by field; `enabled: false` turns it off.
+#   # cliBindings:
+#   #   northflank:
+#   #     preset: northflank         # profile defaults to the entry's name
+#   #   infisical:
+#   #     preset: infisical
+#   #   my-cli:
+#   #     profile: my-service
+#   #     whenBin: my-cli            # skip initCmd when this binary is not installed
+#   #     env:                       # never put real secrets here
+#   #       MY_CLI_API_URL: "{{url}}"            # http://127.0.0.1:8790/my-service
+#   #       MY_CLI_TOKEN: "{{placeholder}}"      # klav-placeholder
+#   #     initCmd: 'my-cli config set-url "$KLAV_PROFILE_URL"'
+#   #     optional: true             # default: warn on failure; false fails the boot
 #   # Self-hosted klav-proxy only: keep proxyPort set. Omitting it lets the klav CLI use its default/routing.
 #   # proxyPort: 8790
 #   # Legacy self-hosted Tailscale transport (not needed for Klav Cloud):

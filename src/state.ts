@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AuthMcpClientAccess, ClientCredentialRecord } from "./auth.ts";
-import { namespacedProjectSnapshotName, parseGitIdentityConfig, validateKlavGitRemote, validateKlavProfileName, type ProjectConfig, type ResolvedAutoKillRunawayConfig, type SentinelConfig } from "./config.ts";
+import { namespacedProjectSnapshotName, parseGitIdentityConfig, parseKlavCliBindings, validateKlavGitRemote, validateKlavProfileName, type ProjectConfig, type ResolvedAutoKillRunawayConfig, type SentinelConfig } from "./config.ts";
 import type { HubQueuedCommand } from "./hub-asleep-commands.ts";
 import { normalizeSettingsOverlay, type HubSettingsOverlay } from "./hub-settings.ts";
 import { isKlavSandboxId } from "./klav.ts";
@@ -1044,6 +1044,8 @@ export interface AutoProjectInput {
   klavAnthropicProfile?: string;
   klavOpenaiProfile?: string;
   klavGitProfile?: unknown;
+  /** Per-project CLI bindings (`projects.<name>.klav.cliBindings`); validated like the config file's. */
+  klavCliBindings?: unknown;
   /** Per-project git identity (`projects.<name>.git`); validated like the config file's. */
   git?: unknown;
   defaultProvider?: string;
@@ -1182,7 +1184,8 @@ export function buildAutoProjectConfig(
   const klavOpenaiProfile = input.klavOpenaiProfile ? validateKlavProfileName(input.klavOpenaiProfile, "klavOpenaiProfile") : undefined;
   const gitProfile = input.klavGitProfile === undefined ? undefined : validateKlavProfileName(input.klavGitProfile, "klavGitProfile");
   if (gitProfile) validateKlavGitRemote(klav, remoteUrl);
-  const hasKlavConfig = !!gitProfile || klavProfiles.length > 0 || !!input.klavTtl || !!klavAnthropicProfile || !!klavOpenaiProfile;
+  const cliBindings = parseKlavCliBindings(input.klavCliBindings, "klavCliBindings", klav?.mode);
+  const hasKlavConfig = !!gitProfile || !!cliBindings || klavProfiles.length > 0 || !!input.klavTtl || !!klavAnthropicProfile || !!klavOpenaiProfile;
   const project: ProjectConfig = {
     snapshot: `env-${name}`,
     repo: remoteUrl,
@@ -1200,6 +1203,7 @@ export function buildAutoProjectConfig(
             ...(input.klavTtl ? { ttl: input.klavTtl } : {}),
             ...(klavAnthropicProfile ? { anthropicProfile: klavAnthropicProfile } : {}),
             ...(klavOpenaiProfile ? { openaiProfile: klavOpenaiProfile } : {}),
+            ...(cliBindings ? { cliBindings } : {}),
           },
         }
       : {}),

@@ -3,7 +3,10 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
-import { effectiveProjectKlav, loadConfig, resolveKlavRouting, validateKlavGitHost } from "./config.ts";
+import {
+  effectiveProjectKlav, loadConfig, parseKlavCliBindings, resolveKlavRouting, validateKlavGitHost,
+  type KlavGlobalConfig, type ProjectKlavConfig,
+} from "./config.ts";
 import {
   buildKlavGitInsteadOfCleanupScript,
   buildKlavGitInsteadOfCommands,
@@ -12,6 +15,7 @@ import {
   buildKlavT3McpMergeCommand,
   formatKlavCommandFailure,
   KlavCliProvider,
+  klavCliBindingWarnings,
   klavT3McpServersFromSetup,
   redactKlavSecrets,
   type KlavSandboxTransport,
@@ -1021,5 +1025,268 @@ describe("KlavCliProvider proxy sandbox delivery", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("klav.cliBindings", () => {
+  const url = (profile: string) => `http://127.0.0.1:8790/${profile}`;
+
+  function load(globalYaml: string, projectYaml = "") {
+    const dir = tempDir("t3-klav-bindings-");
+    try {
+      return loadConfig(writeConfig(dir, `${baseKlav}${globalYaml}`, projectYaml));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  const binding = (fields: string) => `  cliBindings:\n    my-cli: ${fields}\n`;
+
+  /** Provisions for real: fake klav on the host, the generated script run by bash, `clis` installed in the VM. */
+  async function provision(
+    cfg: Partial<KlavGlobalConfig>,
+    opts: { clis?: Record<string, string>; project?: ProjectKlavConfig; exclusiveProfiles?: string[] } = {},
+  ) {
+    const dir = tempDir("t3-klav-bindings-");
+    const warn = console.warn;
+    const warnings: string[] = [];
+    console.warn = (...args: unknown[]) => { warnings.push(args.join(" ")); };
+    try {
+      const { bin, argsFile } = writeFakeKlav(dir);
+      const forwardBin = writeFakeKlavForward(dir);
+      const home = join(dir, "home");
+      mkdirSync(home);
+      for (const [name, body] of Object.entries(opts.clis ?? {})) {
+        writeFileSync(join(forwardBin, name), `#!/bin/bash\n${body}\n`);
+        chmodSync(join(forwardBin, name), 0o755);
+      }
+      const full = { ...globalKlav, bin, ...cfg };
+      const boat = new LocalExecutingTransport(home, forwardBin) as LocalExecutingTransport & KlavSandboxTransport;
+      const error = await new KlavCliProvider(full)
+        .provisionForSandbox(boat, "vm1", opts.project ?? effectiveProjectKlav(full, undefined)!, home, { exclusiveProfiles: opts.exclusiveProfiles })
+        .then(() => null, (err: Error) => err);
+      const args = readFileSync(argsFile, "utf8").trim().split("\n");
+      const read = (path: string) => (existsSync(join(home, path)) ? readFileSync(join(home, path), "utf8") : "");
+      // Both readers of the variables: a login shell and the supervisor loop sourcing the systemd file.
+      const sourced = (file: string, name: string) =>
+        Bun.spawnSync(["bash", "-c", `set -a; . "$1"; printenv "$2"`, "_", join(home, ".klav-forward", file), name]).stdout.toString().replace(/\n$/, "");
+      const vars = (name: string) => [sourced("env.sh", name), sourced("env.systemd", name)];
+      return {
+        error, warnings,
+        files: Object.fromEntries(["login", "seen", "last", "limit", ".klav-forward/env.sh"].map((path) => [path, read(path)])),
+        stopped: args[1] === "stop",
+        profiles: args.filter((_, i) => args[i - 1] === "--profile"),
+        script: boat.scripts.join("\n"),
+        envSystemd: read(".klav-forward/env.systemd"),
+        values: Object.fromEntries(
+          ["KLAV_NORTHFLANK_URL", "INFISICAL_API_URL", "INFISICAL_TOKEN", "MY_URL", "MY_TOKEN", "MY_TEXT"].map((name) => [name, vars(name)]),
+        ),
+      };
+    } finally {
+      console.warn = warn;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("parses presets and custom bindings; the binding name is the default profile", () => {
+    const cfg = load(`  cliBindings:
+    northflank:
+      preset: northflank
+    infisical:
+      preset: infisical
+      profile: infisical-eu
+    my-cli:
+      profile: my-service
+      whenBin: my-cli
+      env:
+        MY_URL: "{{url}}"
+      initCmd: 'my-cli config set-url "$KLAV_PROFILE_URL"'
+      optional: false
+`);
+    const routing = resolveKlavRouting(cfg.klav, undefined);
+    expect(routing.profiles).toEqual(["northflank", "infisical-eu", "my-service"]);
+    expect(routing.cliBindings).toMatchObject([
+      { name: "northflank", profile: "northflank", whenBin: "northflank", env: { KLAV_NORTHFLANK_URL: "{{url}}" }, optional: true },
+      { name: "infisical", profile: "infisical-eu", env: { INFISICAL_API_URL: "{{url}}", INFISICAL_TOKEN: "{{placeholder}}" }, optional: true },
+      { name: "my-cli", profile: "my-service", whenBin: "my-cli", initCmd: 'my-cli config set-url "$KLAV_PROFILE_URL"', optional: false },
+    ]);
+  });
+
+  test("rejects invalid bindings, globally and per project", () => {
+    for (const [fields, message] of [
+      ["{ env: { 1BAD: x } }", /invalid variable name/],
+      ['{ env: { "A;id": x } }', /invalid variable name/],
+      ["{ env: { PATH: /opt/bin } }", /env\.PATH" is not allowed/],
+      ["{ env: { PORT: 8080 } }", /env\.PORT" must be a string/],
+      ['{ env: { A: "x\\ny" } }', /newlines or control characters/],
+      ["{ env: [A] }", /env" must be a map/],
+      ['{ whenBin: "my-cli; id" }', /whenBin" must be a bare binary name/],
+      ["{ whenBin: /usr/bin/my-cli }", /whenBin" must be a bare binary name/],
+      ["{ profile: My_Service }", /profile" must be a valid Klav profile name/],
+      ["{ preset: unknown }", /preset" must be one of: northflank, infisical/],
+      ["{ preset: constructor }", /preset" must be one of/],
+      ['{ enabled: "no" }', /enabled" must be true or false/],
+      ["{ initCmd: '' }", /initCmd/],
+      ["{ token: abc }", /token" is not a known setting/],
+      ["true", /must be an object/],
+    ] as [string, RegExp][]) {
+      expect(() => load(binding(fields))).toThrow(message);
+      expect(() => load("", `    klav:\n      cliBindings:\n        my-cli: ${fields}\n`)).toThrow(/projects\.app\.klav\.cliBindings\.my-cli/);
+    }
+    expect(() => load("  cliBindings:\n    My_Cli: { preset: northflank }\n")).toThrow(/valid Klav profile name/);
+    expect(() => load("  cliBindings: [northflank]\n")).toThrow(/must be a map keyed by binding name/);
+  });
+
+  test("requires proxy mode", () => {
+    expect(() => parseKlavCliBindings({ northflank: { preset: "northflank" } }, "klav.cliBindings", "agent")).toThrow(/requires klav\.mode: "proxy"/);
+  });
+
+  test("a project overrides a global binding field by field, adds its own and disables others", () => {
+    const cfg = load(
+      `  profiles: [my-service]
+  cliBindings:
+    northflank: { preset: northflank }
+    infisical: { preset: infisical }
+    my-cli: { profile: my-service, env: { A: global, B: global } }
+`,
+      `    klav:
+      cliBindings:
+        northflank: { enabled: false }
+        my-cli: { env: { B: project } }
+        extra: { enabled: true, profile: infisical }
+`,
+    );
+    const routing = resolveKlavRouting(cfg.klav, cfg.projects.app?.klav);
+    expect(routing.cliBindings).toEqual([
+      { name: "infisical", profile: "infisical", env: { INFISICAL_API_URL: "{{url}}", INFISICAL_TOKEN: "{{placeholder}}" }, optional: true },
+      { name: "my-cli", profile: "my-service", env: { A: "global", B: "project" }, optional: true },
+      { name: "extra", profile: "infisical", env: {}, optional: true },
+    ]);
+    expect(routing.profiles).toEqual(["my-service", "infisical"]);
+    // The global binding is untouched, and a project can turn a disabled one on
+    expect(cfg.klav?.cliBindings?.["my-cli"]?.env).toEqual({ A: "global", B: "global" });
+    const offByDefault = { cliBindings: { northflank: { preset: "northflank" as const, enabled: false } } };
+    expect(resolveKlavRouting(offByDefault, {})).toEqual({ profiles: [] });
+    expect(resolveKlavRouting(offByDefault, { cliBindings: { northflank: { enabled: true } } }).profiles).toEqual(["northflank"]);
+  });
+
+  test("an enabled global binding alone gives projects without a klav block a sandbox", () => {
+    expect(effectiveProjectKlav({ mode: "proxy", cliBindings: { infisical: { preset: "infisical" } } }, {})).toEqual({});
+    expect(effectiveProjectKlav({ mode: "proxy", cliBindings: { infisical: { preset: "infisical", enabled: false } } }, {})).toBeNull();
+  });
+
+  test("the projects API accepts and validates bindings", () => {
+    const proxy = { mode: "proxy" as const };
+    const input = { repo: "o/r", klavCliBindings: { northflank: { enabled: false } } };
+    expect(buildAutoProjectConfig(input, proxy).project.klav).toEqual({ cliBindings: { northflank: { enabled: false } } });
+    expect(() => buildAutoProjectConfig(input)).toThrow(/requires klav\.mode: "proxy"/);
+    expect(() => buildAutoProjectConfig({ repo: "o/r", klavCliBindings: { a: { env: { "B-C": "x" } } } }, proxy)).toThrow(/invalid variable name/);
+    expect(buildAutoProjectConfig({ repo: "o/r", klavCliBindings: {} }, proxy).project.klav).toBeUndefined();
+  });
+
+  test("omitting cliBindings changes neither the config, the routing nor the provisioning script", async () => {
+    for (const yaml of ["", "  cliBindings:\n", "  cliBindings: {}\n"]) {
+      const cfg = load(yaml, `    klav:\n      profiles: [github]\n${yaml.replace(/^ {2}/, "      ")}`);
+      expect(cfg.klav).not.toHaveProperty("cliBindings");
+      expect(cfg.projects.app?.klav).toEqual({ profiles: ["github"] });
+      expect(resolveKlavRouting(cfg.klav, cfg.projects.app?.klav)).toEqual({ profiles: ["github"] });
+    }
+    const r = await provision({ profiles: ["github"], openaiProfile: "openai" });
+    expect(r.error).toBeNull();
+    expect(r.script).not.toContain("klav_cli");
+    expect(r.script.trimEnd().split("\n").at(-1)).toContain("/.bashrc");
+    expect(r.files[".klav-forward/env.sh"]).toBe(
+      "export KLAV_FORWARD_URL='http://127.0.0.1:8790'\nexport OPENAI_BASE_URL='http://127.0.0.1:8790/openai'\nexport OPENAI_API_KEY='klav-placeholder'\n",
+    );
+  });
+
+  test("presets log the CLI in, export the variables for shells and systemd, and add each profile once", async () => {
+    const r = await provision(
+      { profiles: ["northflank"], cliBindings: { northflank: { preset: "northflank" }, infisical: { preset: "infisical" } } },
+      { clis: { northflank: `printf '%s\\n' "$@" > "$HOME/login"` } },
+    );
+    expect(r.error).toBeNull();
+    expect(r.warnings).toEqual([]);
+    expect(r.profiles).toEqual(["northflank", "infisical"]);
+    expect(r.files["login"]!.trim().split("\n")).toEqual(
+      ["login", "--name", "klav", "--host", url("northflank"), "--token", "klav-placeholder", "--override"],
+    );
+    expect(r.values.KLAV_NORTHFLANK_URL).toEqual([url("northflank"), url("northflank")]);
+    expect(r.values.INFISICAL_API_URL).toEqual([url("infisical"), url("infisical")]);
+    expect(r.values.INFISICAL_TOKEN).toEqual(["klav-placeholder", "klav-placeholder"]);
+  });
+
+  test("custom values survive quoting in both files and reach initCmd, which never sees the sandbox package", async () => {
+    const text = `it's "$HOME" \`id\` \\ {{url}}/x #1`;
+    const expected = text.replace("{{url}}", url("my-service"));
+    const r = await provision({
+      cliBindings: {
+        "my-cli": {
+          profile: "my-service",
+          env: { MY_TEXT: text, MY_TOKEN: "{{placeholder}}" },
+          initCmd: `printf '%s|' "$KLAV_PROFILE_URL" "$KLAV_PLACEHOLDER" "$MY_TEXT" "\${KLAV_SANDBOX-unset}" > "$HOME/seen"`,
+        },
+      },
+    });
+    expect(r.error).toBeNull();
+    expect(r.values.MY_TEXT).toEqual([expected, expected]);
+    expect(r.values.MY_TOKEN).toEqual(["klav-placeholder", "klav-placeholder"]);
+    expect(r.envSystemd).toContain(`MY_TEXT="it's \\"\\$HOME\\" \\\`id\\\` \\\\ ${url("my-service")}/x #1"\n`);
+    expect(r.files["seen"]).toBe(`${url("my-service")}|klav-placeholder|${expected}|unset|`);
+  });
+
+  test("an optional binding that cannot run warns, and the boot and the next binding continue", async () => {
+    const r = await provision(
+      {
+        cliBindings: {
+          missing: { whenBin: "t3-no-such-cli", initCmd: 'touch "$HOME/ran"', env: { MY_URL: "{{url}}" } },
+          northflank: { preset: "northflank" },
+          broken: { initCmd: "echo noise; exit 7" },
+          last: { initCmd: 'touch "$HOME/last"; echo ok > "$HOME/last"' },
+        },
+      },
+      // The real CLI reports a refused login with exit 0
+      { clis: { northflank: "echo 'Failed: Failed to login with the provided token'" } },
+    );
+    expect(r.error).toBeNull();
+    expect(r.files["last"]).toBe("ok\n");
+    expect(r.values.MY_URL).toEqual([url("missing"), url("missing")]);
+    expect(r.warnings).toEqual([
+      "[klav-proxy] CLI binding for Boat vm1: missing: t3-no-such-cli is not installed (add it to boat.baseBakeCmd and re-bake)",
+      "[klav-proxy] CLI binding for Boat vm1: northflank: initCmd failed (exit 1)",
+      "[klav-proxy] CLI binding for Boat vm1: broken: initCmd failed (exit 7)",
+    ]);
+  });
+
+  test("a required binding that cannot run fails the boot with its reason and stops the Klav sandbox", async () => {
+    const missing = await provision({ cliBindings: { a: { whenBin: "t3-no-such-cli", optional: false } } });
+    expect(missing.error?.message).toContain("klav.cliBindings.a: t3-no-such-cli is not installed");
+    expect(missing.stopped).toBe(true);
+    const failed = await provision({ cliBindings: { b: { initCmd: "echo bad host; exit 7", optional: false } } });
+    expect(failed.error?.message).toContain("bad host");
+    expect(failed.error?.message).toContain("klav.cliBindings.b: initCmd failed (exit 7)");
+    expect(failed.stopped).toBe(true);
+  });
+
+  test("initCmd gets no stdin and a time limit", async () => {
+    const r = await provision(
+      { cliBindings: { prompts: { initCmd: "read -r answer" } } },
+      { clis: { timeout: `echo "$*" > "$HOME/limit"; shift 3; exec "$@"` } },
+    );
+    expect(r.error).toBeNull();
+    expect(r.files["limit"]).toStartWith("-k 5 20 bash -c");
+    expect(r.warnings).toEqual(["[klav-proxy] CLI binding for Boat vm1: prompts: initCmd failed (exit 1)"]);
+    const [hung] = resolveKlavRouting({ cliBindings: { slow: { initCmd: "x" } } }, {}).cliBindings!;
+    expect(klavCliBindingWarnings([hung!], "t3-klav-cli-binding-warning slow exit-124\n")).toEqual(["slow: initCmd timed out"]);
+  });
+
+  test("a bake's Git-only sandbox ignores bindings", async () => {
+    const r = await provision(
+      { gitProfile: "github-git", cliBindings: { northflank: { preset: "northflank" } } },
+      { project: { gitProfile: "github-git" }, exclusiveProfiles: ["github-git"] },
+    );
+    expect(r.error).toBeNull();
+    expect(r.profiles).toEqual(["github-git"]);
+    expect(r.script).not.toContain("northflank");
   });
 });
