@@ -370,6 +370,7 @@ export function createSentinelServer(
     for (const env of environments.values()) {
       env.hub?.stop();
       env.lifecycle.stopBackgroundLoops();
+      env.provider.dispose?.();
     }
     dashboardAuth?.close();
     server.stop(true);

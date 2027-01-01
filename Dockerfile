@@ -1,7 +1,7 @@
 FROM oven/bun:1-slim
 
 RUN apt-get update -y && \
-    apt-get install -y --no-install-recommends curl ca-certificates unzip && \
+    apt-get install -y --no-install-recommends curl ca-certificates unzip openssh-client && \
     rm -rf /var/lib/apt/lists/*
 
 # Install official Boat CLI into /root/.ascii/bin/boat

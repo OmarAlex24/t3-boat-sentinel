@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import YAML from "yaml";
+import { parseDockerProviderConfig, type DockerProviderConfig } from "./providers/docker-config.ts";
 import { PROVIDER_INSTANCE_ID_RE } from "./provider-sessions.ts";
 import type { SyncDirConfig } from "./sync-dirs.ts";
 import { normalizeAutoKillRunawayConfig, type AutoKillRunawayConfig, type ResolvedAutoKillRunawayConfig } from "./watchdog-runaway.ts";
@@ -1097,7 +1098,8 @@ export type SandboxProviderConfig =
       sizeMap?: Record<string, string | { vcpus: number; memMiB: number }>;
       /** Idle auto-suspend in whole minutes: 5-30, or 0 where the InstaBox plan allows always-on. */
       idleSuspendMinutes?: number;
-    };
+    }
+  | DockerProviderConfig;
 
 export interface CloudflareAccessConfig {
   /** Your Cloudflare Zero Trust team domain (e.g. "your-team.cloudflareaccess.com"). */
@@ -1249,7 +1251,7 @@ export interface EnvironmentEntryConfig {
   label?: string;
   /** Optional explicit state directory. Other environments use environments/<id> under the root. */
   stateDir?: string;
-  /** Sandbox provider backend for this environment (boat, boat-api, instabox, celesto, sandbox-sdk). */
+  /** Sandbox provider backend for this environment (boat, boat-api, instabox, celesto, sandbox-sdk, docker). */
   provider: SandboxProviderConfig;
   /** Optional overrides for Hub settings (inherits top-level `hub` defaults when omitted). */
   maxSandboxes?: number;
@@ -1501,12 +1503,13 @@ export function parseProviderConfig(rawProvider: unknown, pathPrefix = "provider
     throw new Error(`Config "${pathPrefix}" must be an object`);
   }
   const raw = rawProvider as Record<string, unknown>;
-  const validTypes = ["boat", "boat-api", "instabox", "celesto", "sandbox-sdk"] as const;
+  const validTypes = ["boat", "boat-api", "instabox", "celesto", "sandbox-sdk", "docker"] as const;
   if (raw.type !== undefined && !validTypes.includes(raw.type as (typeof validTypes)[number])) {
     throw new Error(
       `Config invalid: ${pathPrefix}.type ${JSON.stringify(raw.type)} is not a supported sandbox provider. Valid provider types: ${validTypes.join(", ")}`,
     );
   }
+  if (raw.type === "docker") return parseDockerProviderConfig(raw, pathPrefix);
   if (raw.type === "sandbox-sdk") {
     return {
       type: "sandbox-sdk",

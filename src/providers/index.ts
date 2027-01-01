@@ -4,6 +4,7 @@ import type { SentinelConfig } from "../config.ts";
 import { BoatApiProvider } from "./boat-api.ts";
 import { BoatProvider } from "./boat.ts";
 import { CELESTO_MISSING_KEY_MESSAGE, CelestoProvider } from "./celesto.ts";
+import { DockerProvider } from "./docker.ts";
 import { INSTABOX_MISSING_KEY_MESSAGE, InstaBoxProvider } from "./instabox.ts";
 import { SandboxSdkProvider } from "./sandbox-sdk.ts";
 import type { SandboxProvider } from "./types.ts";
@@ -11,6 +12,7 @@ import type { SandboxProvider } from "./types.ts";
 export { BoatApiProvider, type BoatApiProviderOptions } from "./boat-api.ts";
 export { BoatProvider } from "./boat.ts";
 export { CELESTO_MISSING_KEY_MESSAGE, CelestoProvider, type CelestoProviderOptions } from "./celesto.ts";
+export { DockerProvider, type DockerProviderOptions } from "./docker.ts";
 export {
   INSTABOX_MISSING_KEY_MESSAGE,
   InstaBoxProvider,
@@ -55,6 +57,8 @@ export function defaultPreviewAllowedHosts(config: SentinelConfig): string | nul
   if (!provider || provider.type === "boat" || provider.type === "boat-api") return ".on.boat.dev";
   if (provider.type === "celesto") return ".celesto.ai";
   if (provider.type === "instabox") return ".instabox.tech";
+  // Endpoints are plain IP addresses; only the preview hostnames under `domain` can need allowing
+  if (provider.type === "docker") return `.${config.domain}`;
   if (provider.type === "sandbox-sdk") {
     const known: Record<string, string> = {
       e2b: ".e2b.app",
@@ -128,6 +132,9 @@ export function createSandboxProvider(
       sizeMap: prov.sizeMap,
       idleSuspendMinutes: prov.idleSuspendMinutes,
     });
+  }
+  if (prov.type === "docker") {
+    return new DockerProvider({ ...prov, stateDir: config.stateDir, sandboxPrefix: config.boat.sandboxPrefix });
   }
   throw new Error(`Unsupported sandbox provider type: "${String((prov as { type?: unknown }).type)}"`);
 }
