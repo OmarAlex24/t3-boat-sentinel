@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SandboxProvider } from "./providers/types.ts";
 import {
-  KLAV_DEFAULT_GIT_HOSTS, resolveKlavRouting, validateKlavGitHost, validateKlavProfileName,
-  type KlavGlobalConfig, type ProjectConfig, type ProjectKlavConfig, type SentinelConfig,
+  KLAV_DEFAULT_GIT_HOSTS, KLAV_PLACEHOLDER_TOKEN, resolveKlavRouting, validateKlavGitHost, validateKlavProfileName,
+  type KlavGlobalConfig, type ProjectConfig, type ProjectKlavConfig, type ResolvedKlavCliBinding, type SentinelConfig,
 } from "./config.ts";
 import { repositoryPathFromRemoteUrl } from "./repository-identity.ts";
 
@@ -118,6 +118,90 @@ export function buildKlavSystemdEnvCommand(envShPath: string, envSystemdPath: st
     `klav_base_path="$(systemctl --user show-environment 2>/dev/null | sed -n 's/^PATH=//p' || true)"`,
     `sed -E "s/^export //; s/'//g" ${envShPath} | KLAV_BASE_PATH="\${klav_base_path:-$PATH}" awk ${shellQuote(awkScript)} > ${envSystemdPath}`,
   ].join("\n");
+}
+
+const KLAV_CLI_WARNING_MARKER = "t3-klav-cli-binding-warning";
+/** Limit for one binding's `initCmd`, so a CLI that waits for input cannot use up the boot. */
+const KLAV_CLI_INIT_TIMEOUT_SECS = 20;
+const KLAV_CLI_KILL_GRACE_SECS = 5;
+
+function klavCliBindingUrl(binding: ResolvedKlavCliBinding): string {
+  return `http://127.0.0.1:${KLAV_FORWARD_PORT}/${binding.profile}`;
+}
+
+function klavCliBindingEnv(binding: ResolvedKlavCliBinding): [string, string][] {
+  return Object.entries(binding.env).map(([key, value]) => [
+    key,
+    value.replaceAll("{{url}}", klavCliBindingUrl(binding)).replaceAll("{{placeholder}}", KLAV_PLACEHOLDER_TOKEN),
+  ]);
+}
+
+/**
+ * Appends the bindings' variables to env.sh (bash) and env.systemd. The second file is read by systemd and
+ * sourced by bash, and only double quotes with backslash escapes mean the same to both, so these lines are
+ * written directly instead of going through {@link buildKlavSystemdEnvCommand}, which drops quotes.
+ */
+export function buildKlavCliEnvCommands(bindings: readonly ResolvedKlavCliBinding[], envShPath: string, envSystemdPath: string): string[] {
+  const vars = bindings.flatMap(klavCliBindingEnv);
+  if (vars.length === 0) return [];
+  const append = (lines: string[], path: string) => `printf '%s\\n' ${lines.map(shellQuote).join(" ")} >> ${path}`;
+  return [
+    append(vars.map(([key, value]) => `export ${key}=${shellQuote(value)}`), envShPath),
+    append(vars.map(([key, value]) => `${key}="${value.replace(/[\\"$`]/g, "\\$&")}"`), envSystemdPath),
+  ];
+}
+
+/**
+ * Runs each binding's `initCmd` in its own shell, without stdin and under a time limit. An optional binding
+ * that cannot run prints a marker line ({@link klavCliBindingWarnings}); a required one ends the script.
+ */
+export function buildKlavCliInitCommands(bindings: readonly ResolvedKlavCliBinding[]): string[] {
+  const active = bindings.filter((binding) => binding.initCmd || binding.whenBin);
+  if (active.length === 0) return [];
+  return [
+    `klav_cli_timeout=""; if command -v timeout >/dev/null 2>&1; then klav_cli_timeout="timeout -k ${KLAV_CLI_KILL_GRACE_SECS} ${KLAV_CLI_INIT_TIMEOUT_SECS}"; fi`,
+    ...active.map((binding) => {
+      const fail = (reason: string, detail: string) =>
+        binding.optional
+          ? `printf '%s\\n' "${KLAV_CLI_WARNING_MARKER} ${binding.name} ${reason}"`
+          : `echo "klav.cliBindings.${binding.name}: ${detail}" >&2; exit 1`;
+      const exports = [
+        ...klavCliBindingEnv(binding),
+        ["KLAV_PROFILE_URL", klavCliBindingUrl(binding)],
+        ["KLAV_PLACEHOLDER", KLAV_PLACEHOLDER_TOKEN],
+      ].map(([key, value]) => `${key}=${shellQuote(value!)}`);
+      // ~/.local/bin: on the agents' PATH, not always on this script's.
+      const path = `export PATH="$PATH:$HOME/.local/bin"`;
+      const run = binding.initCmd
+        ? [
+            `klav_cli_status=0`,
+            `( ${path}; export ${exports.join(" ")}; exec $klav_cli_timeout bash -c ${shellQuote(binding.initCmd)} ) </dev/null ${binding.optional ? ">/dev/null 2>&1" : ">&2"} || klav_cli_status=$?`,
+            `if [ "$klav_cli_status" -ne 0 ]; then ${fail("exit-$klav_cli_status", "initCmd failed (exit $klav_cli_status)")}; fi`,
+          ]
+        : [":"];
+      if (!binding.whenBin) return run.join("\n");
+      return [
+        `if ( ${path}; command -v -- ${shellQuote(binding.whenBin)} ) >/dev/null 2>&1; then`,
+        ...run,
+        `else`,
+        fail("missing", `${binding.whenBin} is not installed`),
+        `fi`,
+      ].join("\n");
+    }),
+  ];
+}
+
+/** Readable warnings from the marker lines {@link buildKlavCliInitCommands} printed. */
+export function klavCliBindingWarnings(bindings: readonly ResolvedKlavCliBinding[], output: string): string[] {
+  const lines = output.split(/\r?\n/).map((line) => line.trim());
+  return bindings.flatMap((binding) => {
+    const prefix = `${KLAV_CLI_WARNING_MARKER} ${binding.name} `;
+    const reason = lines.find((line) => line.startsWith(prefix))?.slice(prefix.length);
+    if (!reason) return [];
+    if (reason === "missing") return [`${binding.name}: ${binding.whenBin} is not installed (add it to boat.baseBakeCmd and re-bake)`];
+    const code = reason.replace(/^exit-/, "");
+    return [`${binding.name}: initCmd ${code === "124" || code === "137" ? "timed out" : `failed (exit ${code})`}`];
+  });
 }
 
 /** Restrict each host to known owners, retaining host-wide authentication when none are known. */
@@ -547,7 +631,7 @@ export class KlavCliProvider implements KlavClient {
     const profiles = opts.exclusiveProfiles ? [...new Set(opts.exclusiveProfiles)] : routing.profiles;
     if (profiles.length === 0) {
       throw new Error(
-        "Klav proxy mode requires at least one profile in `klav.profiles`/`project.klav.profiles` or an effective `anthropicProfile`/`openaiProfile`/`gitProfile`",
+        "Klav proxy mode requires at least one profile in `klav.profiles`/`project.klav.profiles` or an effective `anthropicProfile`/`openaiProfile`/`gitProfile`/`cliBindings`",
       );
     }
     const ttl = projectKlav.ttl ?? this.cfg.defaultTtl;
@@ -610,6 +694,9 @@ export class KlavCliProvider implements KlavClient {
         servers: klavT3McpServersFromSetup(setupLines),
       });
       const exactMatchProof = isKlavSandboxId(klavSandboxId);
+      const cliBindings = routing.cliBindings ?? [];
+      const envShPath = `${remoteHome}/.klav-forward/env.sh`;
+      const envSystemdPath = `${remoteHome}/.klav-forward/env.systemd`;
       const provisionOutput = await boat.execOk(
         sandboxId,
         [
@@ -632,12 +719,17 @@ export class KlavCliProvider implements KlavClient {
               ]
             : []),
           `chmod 600 ${remoteHome}/.klav-forward/env.sh`,
-          buildKlavSystemdEnvCommand(`${remoteHome}/.klav-forward/env.sh`, `${remoteHome}/.klav-forward/env.systemd`),
+          buildKlavSystemdEnvCommand(envShPath, envSystemdPath),
+          ...buildKlavCliEnvCommands(cliBindings, envShPath, envSystemdPath),
           `chmod 600 ${remoteHome}/.klav-forward/env.systemd`,
           `grep -q 'klav-forward/env.sh' ${remoteHome}/.bashrc 2>/dev/null || echo '[ -f "$HOME/.klav-forward/env.sh" ] && source "$HOME/.klav-forward/env.sh"' >> ${remoteHome}/.bashrc`,
+          ...buildKlavCliInitCommands(cliBindings),
         ].join("\n"),
-        90,
+        90 + cliBindings.filter((binding) => binding.initCmd).length * (KLAV_CLI_INIT_TIMEOUT_SECS + KLAV_CLI_KILL_GRACE_SECS),
       );
+      for (const warning of klavCliBindingWarnings(cliBindings, typeof provisionOutput === "string" ? provisionOutput : "")) {
+        console.warn(`[klav-proxy] CLI binding for Boat ${sandboxId}: ${warning}`);
+      }
 
       console.log(`[klav-proxy] started sandbox (profiles=${profiles.join(",")}) for Boat ${sandboxId}`);
       const forwarderExactMatch =
