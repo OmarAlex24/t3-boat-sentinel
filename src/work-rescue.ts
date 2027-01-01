@@ -3,7 +3,7 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, re
 import { join } from "node:path";
 import { redactForLog } from "./hub-wake.ts";
 import { shellQuote } from "./providers/boat-api.ts";
-import type { SandboxProvider } from "./providers/types.ts";
+import { sandboxTraits, type SandboxProvider } from "./providers/types.ts";
 
 /**
  * Keeps a copy of the Git work a chat VM has not pushed, so deleting that VM to free a slot loses none of it.
@@ -186,7 +186,7 @@ export class WorkRescue {
 
   /** Checks a running VM and copies its unpushed work out. Never throws. Null when the check is off. */
   async capture(sb: { sandboxId: string; project: string; threadIds: string[] }, workdir: string): Promise<UnsavedWork | null> {
-    if (!this.enabled || !this.provider.download || !SAFE_ID_RE.test(sb.sandboxId)) return null;
+    if (!this.enabled || !this.provider.download || !sandboxTraits(this.provider, sb.sandboxId).canDownload || !SAFE_ID_RE.test(sb.sandboxId)) return null;
     const result = (state: UnsavedWorkState): UnsavedWork => ({ state, checkedAt: new Date().toISOString() });
     const fileName = `${sb.sandboxId}.bundle`;
     let found: ScriptResult | null = null;

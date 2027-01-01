@@ -23,11 +23,13 @@ import {
   hasCapability,
   isLiveSandboxState,
   ResumeRejectedError,
+  sandboxTraits,
   type LegacyBoatClient,
   type ResizeDiskResult,
   type ResumeResult,
   type SandboxProvider,
 } from "./providers/types.ts";
+import { POOL_ROLE_LABEL } from "./providers/pool.ts";
 import {
   ROBOTS_TXT,
   applySecurityHeaders,
@@ -7791,7 +7793,8 @@ export class HubServer {
             ...effectiveProject,
             bootCmd: projectBakeCommand(project, project.bakeCmd, true),
           };
-        } else {
+        } else if (!this.boat.pool) {
+          // A pool boots without the snapshot where it is missing (its backend may just be down)
           throw new Error(`Golden snapshot "${project.snapshot}" does not exist yet. Run \`sentinel bake ${projectKey}\` first.`);
         }
       }
@@ -7955,12 +7958,25 @@ export class HubServer {
         sandboxId = await createProjectSandbox(
           this.boat,
           projectKey,
-          createSandboxOptionsForProject(sandboxName, size, snapshotToUse, effectiveProject),
+          {
+            ...createSandboxOptionsForProject(sandboxName, size, snapshotToUse, effectiveProject),
+            // Chats another environment delegated here over a peer link
+            ...(this.boat.pool && this.delegatedFromOf(threadId) ? { labels: { [POOL_ROLE_LABEL]: "subagent" } } : {}),
+          },
         );
       } finally {
         this.lifecycle.untrackInFlightSandbox(pendingCreate);
       }
       this.lifecycle.trackInFlightSandbox(sandboxId);
+      const traits = sandboxTraits(this.boat, sandboxId);
+      const coldPoolBoot = this.boat.pool?.bootedWithoutSnapshot(sandboxId) === true;
+      if (coldPoolBoot) {
+        snapshotToUse = undefined;
+        if (project.bakeCmd) {
+          fallbackCloning = true;
+          effectiveProject = { ...effectiveProject, bootCmd: projectBakeCommand(project, project.bakeCmd, true) };
+        }
+      }
       lap("create");
       await this.lifecycle.materializeSyncCacheInSandbox(sandboxId);
 
@@ -8005,7 +8021,7 @@ export class HubServer {
           : `Starting T3 Code server & watchdog inside ${sandboxId}...`,
       );
       const autoKillRunaway = resolveAutoKillRunawayConfig(this.config, effectiveProject) ?? false;
-      const autoGrowDisk = resolveAutoGrowDiskConfig(this.config, effectiveProject, this.boat);
+      const autoGrowDisk = resolveAutoGrowDiskConfig(this.config, effectiveProject, traits);
       const provisioned = await this.lifecycle.provisionStandaloneVm({
         sandboxId,
         watchdogSlotKey: `hub:${sandboxId}`,
@@ -8018,7 +8034,7 @@ export class HubServer {
         mcpToken,
         mintToken: true,
         injectProviderSessions: true,
-        installProviderRuntimes: !supportsSnapshots,
+        installProviderRuntimes: !supportsSnapshots || coldPoolBoot,
         // A fallback clone is already fresh; a project snapshot is as old as its bake
         syncRepoToRemote:
           !fallbackCloning &&
@@ -8283,7 +8299,7 @@ export class HubServer {
 
   /** The original size to restore on wake, when this record is an automatic upsize and the provider sizes on resume. */
   private autoUpsizeRevertSize(sb: HubSandboxRecord, project: ProjectConfig | undefined): string | null {
-    if (!this.boat.appliesSizeOnResume || this.upsizeProgress.has(sb.sandboxId) || !sb.upsizedFrom) return null;
+    if (!sandboxTraits(this.boat, sb.sandboxId).appliesSizeOnResume || this.upsizeProgress.has(sb.sandboxId) || !sb.upsizedFrom) return null;
     if (sb.upsizedBy) return sb.upsizedBy === "auto" ? sb.upsizedFrom : null;
     const upsize = resolveAutoUpsizeConfig(this.config, project);
     return upsize?.to === sb.size ? sb.upsizedFrom : null;
@@ -8309,8 +8325,9 @@ export class HubServer {
     if (!sb) throw new Error(`Unknown hub sandbox "${sandboxId}"`);
     if (sb.phase === "running") return sb;
 
-    if (!hasCapability(this.boat, "pause") || !this.boat.resume) {
-      throw new Error(`Provider "${this.boat.name}" does not support pause/resume`);
+    const traits = sandboxTraits(this.boat, sandboxId);
+    if (!hasCapability(traits, "pause") || !this.boat.resume) {
+      throw new Error(`Provider "${traits.name}" does not support pause/resume`);
     }
 
     this.clearPauseRetry(sandboxId);
@@ -8412,7 +8429,7 @@ export class HubServer {
       const mcpToken = this.config.mcpProxy ? `t3mcp_${randomToken(24)}` : null;
       const resolvedAutoUpsize = resolveAutoUpsizeConfig(this.config, project);
       const resolvedAutoKillRunaway = resolveAutoKillRunawayConfig(this.config, project) ?? false;
-      const resolvedAutoGrowDisk = resolveAutoGrowDiskConfig(this.config, project, this.boat);
+      const resolvedAutoGrowDisk = resolveAutoGrowDiskConfig(this.config, project, traits);
       const previousAutoKillRunaway = sb.autoKillRunaway ?? DEFAULT_AUTO_KILL_RUNAWAY;
       const autoKillRunawayChanged = JSON.stringify(previousAutoKillRunaway) !== JSON.stringify(resolvedAutoKillRunaway);
       // Sleep wipes the VM's tmpfs credential targets. Whenever the host has stored sessions or
@@ -8675,6 +8692,7 @@ export class HubServer {
       .listHubSandboxes()
       .filter((sb) => {
         if (sb.sandboxId === sourceSandboxId) return false;
+        if (!sandboxTraits(this.boat, sb.sandboxId).canDownload) return false;
         if (sb.phase !== "running" || this.destroyingSandboxes.has(sb.sandboxId) || this.inFlightSleeps.has(sb.sandboxId)) {
           return false;
         }
@@ -8721,8 +8739,9 @@ export class HubServer {
       return this.retryPauseAfterFailedWake(sandboxId);
     }
     if (sb.phase !== "running") return;
-    if (!hasCapability(this.boat, "pause") || !this.boat.pause) {
-      console.warn(`[hub] provider "${this.boat.name}" does not support pause; skipping idle sleep for ${sandboxId}`);
+    const traits = sandboxTraits(this.boat, sandboxId);
+    if (!hasCapability(traits, "pause") || !this.boat.pause) {
+      console.warn(`[hub] provider "${traits.name}" does not support pause; skipping idle sleep for ${sandboxId}`);
       return;
     }
     if (this.inFlightWakes.has(sandboxId)) return;
@@ -9064,8 +9083,9 @@ export class HubServer {
     if (initial.phase === "destroying") {
       return { ok: false, skipped: "invalid-phase", error: `Sandbox ${sandboxId} is destroying` };
     }
-    if (!hasCapability(this.boat, "pause") || !this.boat.pause || !this.boat.resume) {
-      return { ok: false, skipped: "unsupported-provider", error: `Provider "${this.boat.name}" does not support pause/resume` };
+    const traits = sandboxTraits(this.boat, sandboxId);
+    if (!hasCapability(traits, "pause") || !this.boat.pause || !this.boat.resume) {
+      return { ok: false, skipped: "unsupported-provider", error: `Provider "${traits.name}" does not support pause/resume` };
     }
     if (initial.size === targetSize) return { ok: false, skipped: "already-target-size" };
     if (!opts.force && initial.upsizedAt) return { ok: false, skipped: "already-upsized" };
@@ -9309,9 +9329,13 @@ export class HubServer {
     return { continuedThreadIds, continueErrors };
   }
 
-  /** The effective disk auto-grow config of a project's VMs, or null (disabled, or a provider that cannot grow disks). */
-  private autoGrowDiskConfigFor(projectKey: string): ResolvedAutoGrowDiskConfig | null {
-    return resolveAutoGrowDiskConfig(this.config, this.state.getAllProjects(this.config)[projectKey], this.boat);
+  /** The effective disk auto-grow config of a VM, or null (disabled, or a provider that cannot grow disks). */
+  private autoGrowDiskConfigFor(sb: HubSandboxRecord): ResolvedAutoGrowDiskConfig | null {
+    return resolveAutoGrowDiskConfig(
+      this.config,
+      this.state.getAllProjects(this.config)[sb.project],
+      sandboxTraits(this.boat, sb.sandboxId),
+    );
   }
 
   /** The failed or refused disk growth automatic growths of this VM still wait on; null if none. */
@@ -9360,10 +9384,11 @@ export class HubServer {
   ): Promise<DiskGrowResult> {
     const sb = this.state.getHubSandbox(sandboxId);
     if (!sb) return { ok: false, skipped: "not-found" };
-    if (!hasCapability(this.boat, "resize-disk") || typeof this.boat.resizeDisk !== "function") {
-      return { ok: false, skipped: "unsupported-provider", error: `Provider "${this.boat.name}" cannot grow sandbox disks` };
+    const traits = sandboxTraits(this.boat, sandboxId);
+    if (!hasCapability(traits, "resize-disk") || typeof this.boat.resizeDisk !== "function") {
+      return { ok: false, skipped: "unsupported-provider", error: `Provider "${traits.name}" cannot grow sandbox disks` };
     }
-    const resolved = this.autoGrowDiskConfigFor(sb.project);
+    const resolved = this.autoGrowDiskConfigFor(sb);
     if (!resolved && !opts.force) return { ok: false, skipped: "disabled" };
     // A Control API growth of a VM whose project disabled auto-grow still has defaults for its step and cap
     const cfg = resolved ?? DEFAULT_AUTO_GROW_DISK;
@@ -9581,8 +9606,9 @@ export class HubServer {
     cfg: ResolvedAutoGrowDiskConfig,
     ctx: { fromGiB: number; targetDiskGiB: number; trigger: string },
   ): Promise<DiskGrowResult> {
-    if (!hasCapability(this.boat, "pause") || !this.boat.pause || !this.boat.resume) {
-      return { ok: false, skipped: "unsupported-provider", error: `Provider "${this.boat.name}" cannot stop and start VMs` };
+    const traits = sandboxTraits(this.boat, sandboxId);
+    if (!hasCapability(traits, "pause") || !this.boat.pause || !this.boat.resume) {
+      return { ok: false, skipped: "unsupported-provider", error: `Provider "${traits.name}" cannot stop and start VMs` };
     }
     const initial = this.state.getHubSandbox(sandboxId);
     if (!initial || initial.phase !== "running") {
@@ -9681,7 +9707,7 @@ export class HubServer {
   private diskPressureAck(payload: WatchdogEventPayload): { stopDiskGrow?: boolean } {
     const sb = this.state.getHubSandbox(payload.sandboxId);
     if (!sb) return {};
-    const cfg = this.autoGrowDiskConfigFor(sb.project);
+    const cfg = this.autoGrowDiskConfigFor(sb);
     if (!cfg) return { stopDiskGrow: true };
     if (this.failedDiskGrows.get(sb.sandboxId)?.permanent) return { stopDiskGrow: true };
     const reported = typeof payload.detail?.totalGiB === "number" ? payload.detail.totalGiB : null;
@@ -9775,7 +9801,7 @@ export class HubServer {
       }
 
       case "disk-pressure": {
-        if (!this.autoGrowDiskConfigFor(sb.project)) break;
+        if (!this.autoGrowDiskConfigFor(sb)) break;
         // Refused or failed before: the watchdog keeps reporting until then, quietly ignored
         if (this.diskGrowHeldBack(sb.sandboxId) || this.inFlightDiskGrows.has(sb.sandboxId)) break;
         const d = payload.detail ?? {};
@@ -10931,7 +10957,8 @@ export class HubServer {
   }
 
   private async persistUsageCaches(sandboxId: string, summary: UsageSummary | null): Promise<boolean> {
-    if (!summary && !this.boat.download) return false;
+    const canDownload = sandboxTraits(this.boat, sandboxId).canDownload;
+    if (!summary && !canDownload) return false;
     const sharedRatesBefore = this.usageStore.loadRates();
     const scanRatesAtMs = Date.parse(summary?.pricing.fetchedAt ?? "");
     // The rate document is several MB and prices history identically across VMs. Download it only
@@ -10950,7 +10977,7 @@ export class HubServer {
     const deadline = Date.now() + budget;
     const download = async (remote: string): Promise<string | null> => {
       const remaining = deadline - Date.now();
-      if (!this.boat.download || remaining <= 0) return null;
+      if (!canDownload || !this.boat.download || remaining <= 0) return null;
       const local = join(tmp, basename(remote));
       try {
         const copy = this.boat.download(sandboxId, remote, local, Math.ceil(remaining / 1000));
@@ -10966,7 +10993,7 @@ export class HubServer {
         .then((res) => (res.exitCode === 0 ? res.stdout.trim() || null : null))
         .catch(() => null);
       // T3 writes scan-cache updates on a short debounce after the scan completes.
-      if (summary && this.boat.download) await Bun.sleep(this.usageHarvestPersistWaitMs);
+      if (summary && canDownload) await Bun.sleep(this.usageHarvestPersistWaitMs);
       const readJson = async (remotePath: string): Promise<unknown> => {
         const data = await download(remotePath);
         if (!data) return null;

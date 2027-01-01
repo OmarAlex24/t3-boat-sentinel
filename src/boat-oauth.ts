@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { SentinelConfig } from "./config.ts";
+import { boatApiProviderConfig, type SentinelConfig } from "./config.ts";
 
 export const BOAT_DEFAULT_API_BASE = "https://boat.dev/api/v1";
 export const BOAT_DEFAULT_OAUTH_BASE = "https://boat.dev/api/boat/oauth2";
@@ -70,12 +70,12 @@ export interface BoatOAuthConfig {
 }
 
 /**
- * The Sign in with Boat manager `serve` uses: built only for `provider.type: boat-api` with a `clientId`,
+ * The Sign in with Boat manager `serve` uses: built only for a `boat-api` provider (or pool backend) with a `clientId`,
  * reading and refreshing `<stateDir>/boat-oauth.json`. Returns undefined otherwise (static API key or other provider).
  */
 export function createBoatOAuthManagerFromConfig(config: SentinelConfig): BoatOAuthManager | undefined {
-  const prov = config.provider;
-  if (prov?.type !== "boat-api" || !prov.clientId) return undefined;
+  const prov = boatApiProviderConfig(config.provider);
+  if (!prov?.clientId) return undefined;
   return new BoatOAuthManager(config.stateDir, {
     clientId: prov.clientId,
     clientSecret: prov.clientSecret,

@@ -89,7 +89,7 @@ Disposable Boat VMs (`boat new --type large --from env-<project>`)
 - **Auto-Delete on Settle or Archive:** Configure `deleteWhen: archived-or-settled` (or `archived`) and `archiveAction: delete` (or `stop`). After `archiveGraceSecs` (default 20s), the VM is permanently deleted ($0/hr idle, no standby pool required). In the Hub, `settleAction: park` (default) keeps a VM whose chats are all settled (none archived or deleted) stopped instead. Before stopping it the Hub reads what the VM lists now and refuses the park (logged as `not parking <id>: chat <tid> is running` / `is not settled`) while any chat on it, delegated children included, still runs, or an open top-level chat is not settled; settling a delegated chat (e.g. through the MCP `t3_thread_organize` tool) never parks its parent's VM. Each park is logged with who asked (`— trigger: watchdog all-archived` or `— trigger: MCP t3_thread_organize settle of <thread> by "<client>"`). The same holds when the MCP `t3_thread_organize` tool archives (or, with `settleAction: delete`, settles) a chat: it deletes or stops the chat's VM only when the chat is one of the VM's top-level chats, the VM took the command, and afterwards the VM lists no open top-level chat and nothing running (otherwise only that chat is archived, logged as `not destroying <id>: …`, and the watchdog's `all-archived` closes the VM once its chats are done). If the VM's chats cannot be read, nothing is deleted. For a chat whose VM is asleep (idle or parked, or still going to sleep) the tool settles or archives it without a wake, as the app does (see below), and applies the policy at once: a settle parks the VM when `settleAction: park` (refused, logged as `not parking <id>: …`, while another open chat on it is not settled), and once no open or running chat is left an archive deletes the sleeping VM immediately (`archiveAction: stop` keeps it stopped; settled chats still on it are parked instead). A chat T3 could refuse to close while asleep (a live run, a pending request, background work, a delegated chat, or a message waiting for its VM) fails with `sandbox_not_running` and leaves the chat and its VM as they are; so do the other organize actions (pin, unsettle, unarchive…) on a VM that is not running. A parked VM: reading the chat never wakes it, it does not count toward `hub.maxSandboxes`, and once `boat.parkedTtlHours` (default `48` hours / 2 days) or `hub.maxParkedSandboxes` (default `8`, oldest first; `0` disables the cap) is exceeded, its Boat sandbox is deleted to free its snapshot and the chat stays listed read only. Hub MCP clients can read that retained history with `t3_thread_read` only by passing `includeExpired: true`; the result is marked `readOnly` with `sandbox: null`. Omitting the option or passing any value other than `true` keeps the existing `thread_not_found`/`sandbox_destroyed` error; `true` also falls back to that error when the expired record or its matching non-empty cache is missing. `settleAction: delete` deletes it as before.
 - **Unpushed Work Survives a Deleted VM (`hub.rescueUnsavedWork`, default `true`):** Right before a chat VM stops, or is deleted because its chat was closed, sentinel copies the Git work it has not pushed to `<stateDir>/rescues/` as one Git bundle: commits on any local branch, detached worktrees, stashes, and uncommitted or new files (ignored files such as `.env` are never copied). The checkout is left as it was. When the Hub needs a slot, VMs whose work is pushed or copied go first, and one whose work could not be copied is never deleted to make room. See [Recover unpushed work](#recover-unpushed-work).
 - **Archiving or Settling a Sleeping Chat Never Wakes Its VM:** When the app archives or settles a chat whose VM is asleep (idle or parked) and the chat has no live run, pending request or background work, the Hub updates the chat in every client at once, answers the app, and queues the command on the sandbox record (kept across Sentinel restarts). The VM gets the queued commands in order, before anything else, on its next wake; if every chat on it is then done, the same `deleteWhen` / `archiveAction` / `settleAction` policy applies without a wake (a delete waits `archiveGraceSecs`, and the queue goes with the VM). Logged as `[hub] chat <id> archived while <sandbox> sleeps: recorded without waking (N commands queued)`. The MCP `t3_thread_organize` settle and archive go through the same recording. Unarchive, unsettle and messages wake the VM as before.
-- **Multi-Environment, Modular Sandbox Providers (`src/providers/`):** Built around a capability-gated `SandboxProvider` contract inspired by [`@opencoredev/sandbox-sdk`](https://sandbox-sdk.app/docs) (`pause`, `snapshots`, `private-preview` with `{ url, headers }`). Ships with native Boat and InstaBox providers, Celesto support, and a drop-in `SandboxSdkProvider` adapter so E2B, Daytona, Docker, Vercel Sandbox, Upstash Box, Railway, Freestyle, or `boxd` can plug in via `provider:` in `sentinel.yaml`. With `environments:`, one Sentinel can host isolated Boat, InstaBox, and other provider-backed T3 environments side by side behind one control plane.
+- **Multi-Environment, Modular Sandbox Providers (`src/providers/`):** Built around a capability-gated `SandboxProvider` contract inspired by [`@opencoredev/sandbox-sdk`](https://sandbox-sdk.app/docs) (`pause`, `snapshots`, `private-preview` with `{ url, headers }`). Ships with native Boat and InstaBox providers, Celesto support, and a drop-in `SandboxSdkProvider` adapter so E2B, Daytona, Docker, Vercel Sandbox, Upstash Box, Railway, Freestyle, or `boxd` can plug in via `provider:` in `sentinel.yaml`. With `provider.type: pool`, one environment can [spread its chats over several backends](#provider-pool-several-backends-in-one-environment) with spillover and failover. With `environments:`, one Sentinel can host isolated Boat, InstaBox, and other provider-backed T3 environments side by side behind one control plane.
 - **Link Security Hardening (`src/security.ts`):** Built-in sliding-window auth rate limiting (`429` on `/oauth/token` and API brute force), optional zero-dependency origin-side **Cloudflare Access RS256 JWT verification** (`security.cloudflareAccess`), `robots.txt` + `X-Robots-Tag: noindex`, strict CSP & `X-Frame-Options: DENY` on the Dashboard, and `boat.hostVisibility: private` support for cookie/token-gated upstream VM URLs.
 - **Built-in stdio MCP Server + Agent Skill:** Run `bun run sentinel mcp` and install [`skills/t3-sentinel/SKILL.md`](skills/t3-sentinel/SKILL.md) so personal assistants and coding agents can check status, add repos, bake snapshots, and manage sandboxes.
 
@@ -589,6 +589,52 @@ boat:
 ```
 
 InstaBox sizes are explicit `{ vcpus, memMiB }` machine specs; `provider.sizeMap` can add aliases or override the built-in mappings. Boat's size names keep Boat's specs (`default` 4 vCPU / 8 GiB, `large` 8 / 16, `xlarge` 16 / 32). InstaBox creates a size-locked snapshot restore at its source machine's spec; when that differs from the requested size, Sentinel stops the new machine once and starts it at the requested spec before first use (a spec the plan refuses keeps the snapshot's spec). Project bakes run at the project's size, so their snapshots, and the chats restored from them, already have it. Set `INSTABOX_API_KEY` in Sentinel's environment (or `provider.apiKey`) before starting the daemon.
+
+---
+
+## Provider pool (several backends in one environment)
+
+With `provider.type: pool`, one T3 Environment runs its chats on several backends. New chats fill your own VPS or homelab first and go to a cloud provider when it is full or down. You pair T3 once and see every chat in the same sidebar. It is opt-in: any other `provider:` works as before. It also works inside `environments.<id>.provider`.
+
+```yaml
+provider:
+  type: pool
+  strategy: priority-fill          # default; or round-robin
+  cooldownSecs: 60                 # skip a backend this long after it fails to create a VM
+  backends:
+    - id: vps                      # lowercase letters, digits and hyphens, up to 24
+      maxActive: 6                 # running VMs before new chats go to the next backend
+      provider:
+        type: sandbox-sdk          # bun add @opencoredev/sandbox-sdk
+        adapter: docker
+    - id: instabox
+      roles: [burst]
+      provider:
+        type: instabox
+        apiKey: ${INSTABOX_API_KEY}
+    - id: boat
+      roles: [fallback]
+      provider:
+        type: boat-api
+        apiKey: ${BOAT_API_KEY}
+```
+
+To add a compute node, add one `backends:` entry and restart Sentinel. Each backend accepts any provider block except another pool, and needs its own account or host.
+
+| Setting | What it does |
+|---|---|
+| `strategy` | `priority-fill` tries backends in order. `round-robin` takes turns. Both move on to the next backend when one is full, unreachable or fails to create the VM. |
+| `maxActive` | Cap on running VMs. Sleeping ones do not count. Waking a chat and bakes may go over it, because neither can move to another backend. `hub.maxSandboxes` still caps the whole environment. |
+| `enabled: false` | Sends no new chats to that backend. Its existing chats keep working, but Sentinel stops checking for VMs that disappeared there. |
+| `roles` | Which chats the backend takes; all when omitted. Chats are `primary`, except those another environment delegates here over a T3 peer link, which are `subagent`. Backends with the chat's role go first, then `burst` ones, then `fallback` ones. |
+
+**Good to know**
+
+- **A VM stays on its backend.** Its ID is `<backend id>__<provider's ID>`. Sleep, wake, resize and delete go to that backend, with that backend's features.
+- **If a backend goes down**, its chats stay in the sidebar and cannot be used until it is back. Sentinel never takes an unreachable backend's VMs for deleted ones.
+- **Snapshots are not copied between backends.** A bake runs on the first backend that has `base-t3` (or, for the first bake, the first that supports snapshots). On a backend without the project's snapshot, a chat starts from the base image: it clones the repo, runs `bakeCmd` and installs T3, so it takes longer.
+- **Keep IDs stable.** To remove a backend, set `enabled: false`, archive its chats, and then delete the entry. Renaming or removing it earlier leaves its VMs running with nothing managing them.
+- **Switching an existing environment to a pool, or back:** archive its chats first. Chats created before the pool cannot be opened while it is configured. Going back to a single provider while pooled chats exist deletes their VMs. To keep current chats, add the pool as a new entry under `environments:` instead, on other accounts or with its own `boat.sandboxPrefix`.
 
 ---
 

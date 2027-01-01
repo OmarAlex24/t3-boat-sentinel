@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import YAML from "yaml";
 import { PROVIDER_INSTANCE_ID_RE } from "./provider-sessions.ts";
+import { POOL_BACKEND_ID_RE, POOL_ROLES, POOL_STRATEGIES, type PoolRole, type PoolStrategy } from "./providers/pool.ts";
 import type { SyncDirConfig } from "./sync-dirs.ts";
 import { normalizeAutoKillRunawayConfig, type AutoKillRunawayConfig, type ResolvedAutoKillRunawayConfig } from "./watchdog-runaway.ts";
 
@@ -1097,7 +1098,29 @@ export type SandboxProviderConfig =
       sizeMap?: Record<string, string | { vcpus: number; memMiB: number }>;
       /** Idle auto-suspend in whole minutes: 5-30, or 0 where the InstaBox plan allows always-on. */
       idleSuspendMinutes?: number;
-    };
+    }
+  | PoolProviderConfig;
+
+/** Several ordered backends behind one environment, with spillover and failover between them. */
+export interface PoolProviderConfig {
+  type: "pool";
+  strategy: PoolStrategy;
+  /** Seconds a backend that failed to create a sandbox is skipped (0: never skipped). */
+  cooldownSecs: number;
+  backends: PoolBackendConfig[];
+}
+
+export interface PoolBackendConfig {
+  /** Prefix of its sandbox IDs (`<id>__<backend sandbox id>`): renaming it orphans its sandboxes. */
+  id: string;
+  /** Live sandboxes it may hold before new ones go to the next backend (no cap when omitted). */
+  maxActive?: number;
+  /** False: no new sandboxes; the ones it already has keep working. */
+  enabled: boolean;
+  /** Roles it accepts; all when omitted. */
+  roles?: PoolRole[];
+  provider: Exclude<SandboxProviderConfig, PoolProviderConfig>;
+}
 
 export interface CloudflareAccessConfig {
   /** Your Cloudflare Zero Trust team domain (e.g. "your-team.cloudflareaccess.com"). */
@@ -1249,7 +1272,7 @@ export interface EnvironmentEntryConfig {
   label?: string;
   /** Optional explicit state directory. Other environments use environments/<id> under the root. */
   stateDir?: string;
-  /** Sandbox provider backend for this environment (boat, boat-api, instabox, celesto, sandbox-sdk). */
+  /** Sandbox provider backend for this environment (boat, boat-api, instabox, celesto, sandbox-sdk, or a pool of them). */
   provider: SandboxProviderConfig;
   /** Optional overrides for Hub settings (inherits top-level `hub` defaults when omitted). */
   maxSandboxes?: number;
@@ -1501,12 +1524,13 @@ export function parseProviderConfig(rawProvider: unknown, pathPrefix = "provider
     throw new Error(`Config "${pathPrefix}" must be an object`);
   }
   const raw = rawProvider as Record<string, unknown>;
-  const validTypes = ["boat", "boat-api", "instabox", "celesto", "sandbox-sdk"] as const;
+  const validTypes = ["boat", "boat-api", "instabox", "celesto", "sandbox-sdk", "pool"] as const;
   if (raw.type !== undefined && !validTypes.includes(raw.type as (typeof validTypes)[number])) {
     throw new Error(
       `Config invalid: ${pathPrefix}.type ${JSON.stringify(raw.type)} is not a supported sandbox provider. Valid provider types: ${validTypes.join(", ")}`,
     );
   }
+  if (raw.type === "pool") return parsePoolProviderConfig(raw, pathPrefix);
   if (raw.type === "sandbox-sdk") {
     return {
       type: "sandbox-sdk",
@@ -1635,6 +1659,93 @@ export function parseProviderConfig(rawProvider: unknown, pathPrefix = "provider
     };
   }
   return { type: "boat" };
+}
+
+function parsePoolProviderConfig(raw: Record<string, unknown>, pathPrefix: string): PoolProviderConfig {
+  const invalid = (path: string, problem: string) => new Error(`Config invalid: ${pathPrefix}${path} ${problem}`);
+  const strategy = raw.strategy ?? "priority-fill";
+  if (!POOL_STRATEGIES.includes(strategy as PoolStrategy)) {
+    throw invalid(".strategy", `must be one of: ${POOL_STRATEGIES.join(", ")} (got ${JSON.stringify(strategy)})`);
+  }
+  const cooldownSecs = raw.cooldownSecs ?? 60;
+  if (typeof cooldownSecs !== "number" || !Number.isFinite(cooldownSecs) || cooldownSecs < 0) {
+    throw invalid(".cooldownSecs", `must be a number >= 0 (got ${JSON.stringify(cooldownSecs)})`);
+  }
+  if (!Array.isArray(raw.backends) || raw.backends.length === 0) {
+    throw invalid(".backends", "must list at least one backend");
+  }
+
+  const ids = new Set<string>();
+  const accounts = new Map<string, string>();
+  const backends = raw.backends.map((entry: unknown, i): PoolBackendConfig => {
+    const at = `.backends[${i}]`;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw invalid(at, "must be an object");
+    const { id, maxActive, enabled = true, roles, provider: rawProvider } = entry as Record<string, unknown>;
+    if (typeof id !== "string" || !POOL_BACKEND_ID_RE.test(id)) {
+      throw invalid(`${at}.id`, `must match ${POOL_BACKEND_ID_RE.source} (got ${JSON.stringify(id)})`);
+    }
+    if (ids.has(id)) throw invalid(`${at}.id`, `"${id}" is used by another backend; ids must be unique`);
+    ids.add(id);
+    if (maxActive !== undefined && (!Number.isInteger(maxActive) || (maxActive as number) < 1)) {
+      throw invalid(`${at}.maxActive`, `must be a positive integer (got ${JSON.stringify(maxActive)})`);
+    }
+    if (typeof enabled !== "boolean") throw invalid(`${at}.enabled`, `must be true or false (got ${JSON.stringify(enabled)})`);
+    if (roles !== undefined && (!Array.isArray(roles) || roles.length === 0 || !roles.every((r) => POOL_ROLES.includes(r)))) {
+      throw invalid(`${at}.roles`, `must be a non-empty list of: ${POOL_ROLES.join(", ")} (got ${JSON.stringify(roles)})`);
+    }
+    if ((rawProvider as { type?: unknown } | null | undefined)?.type === "pool") {
+      throw invalid(`${at}.provider.type`, 'cannot be "pool": pools do not nest');
+    }
+    const provider = parseProviderConfig(rawProvider, `${pathPrefix}${at}.provider`);
+    if (!provider || provider.type === "pool") throw invalid(`${at}.provider`, "is required");
+    const account = poolAccountKey(provider);
+    const sameAccount = account === null ? undefined : accounts.get(account);
+    if (sameAccount !== undefined) {
+      throw invalid(
+        `${at}.provider`,
+        `uses the same ${provider.type} account as backend "${sameAccount}" (an unset key falls back to the provider's environment variable). Each backend needs its own account or host: two views of one account would list every sandbox twice.`,
+      );
+    }
+    if (account !== null) accounts.set(account, id);
+    return {
+      id,
+      ...(maxActive !== undefined ? { maxActive: maxActive as number } : {}),
+      enabled,
+      ...(roles !== undefined ? { roles: roles as PoolRole[] } : {}),
+      provider,
+    };
+  });
+  if (!backends.some((b) => b.enabled)) throw invalid(".backends", "must have at least one enabled backend");
+  // An environment holds one Sign in with Boat connection
+  if (backends.filter((b) => b.provider.type === "boat-api" && b.provider.clientId && !b.provider.apiKey).length > 1) {
+    throw invalid(".backends", "can have only one boat-api backend using Sign in with Boat; give the others an apiKey");
+  }
+  return { type: "pool", strategy: strategy as PoolStrategy, cooldownSecs, backends };
+}
+
+/** Equal for two backends that would manage the same account; null when the credentials are not known yet. */
+function poolAccountKey(provider: PoolBackendConfig["provider"]): string | null {
+  if (provider.type === "boat-api") {
+    const credential = provider.apiKey ?? provider.clientId;
+    return credential ? JSON.stringify([provider.type, credential, provider.org, provider.baseUrl]) : null;
+  }
+  if (provider.type === "instabox" || provider.type === "celesto") {
+    return provider.apiKey ? JSON.stringify([provider.type, provider.apiKey, provider.baseUrl]) : null;
+  }
+  if (provider.type === "sandbox-sdk") {
+    return JSON.stringify([provider.type, provider.adapter, provider.options, provider.sentinelLabel]);
+  }
+  return JSON.stringify(provider);
+}
+
+/** The boat-api block that Sign in with Boat serves: the provider itself, or the one pool backend that uses it. */
+export function boatApiProviderConfig(
+  provider: SandboxProviderConfig | undefined,
+): Extract<SandboxProviderConfig, { type: "boat-api" }> | undefined {
+  if (provider?.type === "boat-api") return provider;
+  if (provider?.type !== "pool") return undefined;
+  const candidates = provider.backends.flatMap((b) => (b.provider.type === "boat-api" ? [b.provider] : []));
+  return candidates.find((p) => p.clientId && !p.apiKey) ?? candidates.find((p) => p.clientId) ?? candidates[0];
 }
 
 function normalizeHostName(raw: unknown, pathPrefix: string): string {
@@ -2082,6 +2193,11 @@ function providerFamily(provider: SandboxProviderConfig | undefined): string {
   return provider.type;
 }
 
+/** Every provider account family an environment can hold sandboxes in. */
+function providerFamilies(provider: SandboxProviderConfig | undefined): Set<string> {
+  return new Set(provider?.type === "pool" ? provider.backends.map((b) => providerFamily(b.provider)) : [providerFamily(provider)]);
+}
+
 function shortHexHash(input: string, length: number): string {
   return createHash("sha256").update(input).digest("hex").slice(0, length);
 }
@@ -2159,10 +2275,11 @@ function projectSnapshotNames(env: ResolvedEnvironmentConfig): Map<string, strin
 function validateEnvironmentAccountIsolation(resolved: ResolvedEnvironmentConfig[]): void {
   const byFamily = new Map<string, ResolvedEnvironmentConfig[]>();
   for (const env of resolved) {
-    const family = providerFamily(env.config.provider);
-    const list = byFamily.get(family) ?? [];
-    list.push(env);
-    byFamily.set(family, list);
+    for (const family of providerFamilies(env.config.provider)) {
+      const list = byFamily.get(family) ?? [];
+      list.push(env);
+      byFamily.set(family, list);
+    }
   }
   for (const [family, envs] of byFamily) {
     if (envs.length < 2) continue;
@@ -2226,10 +2343,11 @@ function disambiguateAutoSandboxPrefixes(
 
   const byFamily = new Map<string, ResolvedEnvironmentConfig[]>();
   for (const env of resolved) {
-    const family = providerFamily(env.config.provider);
-    const list = byFamily.get(family) ?? [];
-    list.push(env);
-    byFamily.set(family, list);
+    for (const family of providerFamilies(env.config.provider)) {
+      const list = byFamily.get(family) ?? [];
+      list.push(env);
+      byFamily.set(family, list);
+    }
   }
   const needsHash = new Set<string>();
   for (const envs of byFamily.values()) {
