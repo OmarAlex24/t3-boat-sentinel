@@ -80,6 +80,12 @@ id -u "$u" >/dev/null 2>&1 || useradd -m -s /bin/bash "$u"
 [ "$(id -u "$u")" != 0 ] || { echo "user $u is root in this image" >&2; exit 1; }
 # Sentinel's default workdirs live under /home/user, whatever the run user is called
 if [ ! -d /home/user ]; then mkdir -p /home/user; chown "$u:" /home/user; fi
+# Mirror InstaBox's /home/user -> /data/home alignment so pooled environments mixing Docker and
+# InstaBox share portable home paths. Never create /data/tmp: provision-base.sh reads it as InstaBox's data disk.
+if [ ! -e /data/home ] && [ ! -L /data/home ]; then
+  mkdir -p /data
+  ln -s /home/user /data/home
+fi
 printf '%s ALL=(ALL) NOPASSWD:ALL\\n' "$u" >/etc/sudoers.d/90-t3-sentinel
 chmod 440 /etc/sudoers.d/90-t3-sentinel`;
 

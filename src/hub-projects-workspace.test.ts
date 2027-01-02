@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashToken } from "./auth.ts";
@@ -8,7 +8,7 @@ import { HubServer, rewriteSandboxProjectIds } from "./hub.ts";
 import type { TerminalBridge, TerminalClientSocket, TerminalRpcExit } from "./hub-terminals.ts";
 import { LifecycleManager } from "./lifecycle.ts";
 import type { ExposedEndpoint, ExecResult, ResumeResult, SandboxInfo, SandboxProvider } from "./providers/types.ts";
-import { StateStore, type HubSandboxRecord } from "./state.ts";
+import { StateStore, normalizeProjectWorkdir, portableHomePath, type HubSandboxRecord } from "./state.ts";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => void> = [];
@@ -411,6 +411,135 @@ describe("scratch and local projects", () => {
     const reloaded = new StateStore(cfg.stateDir, cfg);
     expect(reloaded.getAllProjects(cfg)["my-local-project"]?.title).toBe("My Local Project!");
     expect(reloaded.getHub()?.projectIds["my-local-project"]).toBe(created.projectId);
+  });
+});
+
+/** What an InstaBox VM reports: its login home is /data/home, which no other backend has. */
+function dataHomeServerConfig(): Record<string, unknown> {
+  return {
+    cwd: "/data/home",
+    keybindingsConfigPath: "/data/home/.t3/userdata/keybindings.json",
+    observability: { logsDirectoryPath: "/data/home/.t3/userdata/logs", localTracingEnabled: false },
+    scratchWorkspaceRoot: "/data/home/.t3/scratch",
+    newProjectsRoot: "/data/home/.t3/projects",
+  };
+}
+
+const PORTABLE_SERVER_CONFIG = {
+  cwd: "/home/user",
+  keybindingsConfigPath: "/home/user/.t3/userdata/keybindings.json",
+  observability: { logsDirectoryPath: "/home/user/.t3/userdata/logs", localTracingEnabled: false },
+  scratchWorkspaceRoot: "/home/user/.t3/scratch",
+  newProjectsRoot: "/home/user/.t3/projects",
+};
+
+describe("portable home paths across pooled backends", () => {
+  test("portableHomePath only rewrites the /data/home prefix", () => {
+    expect(portableHomePath("/data/home")).toBe("/home/user");
+    expect(portableHomePath("/data/home/.t3/scratch")).toBe("/home/user/.t3/scratch");
+    for (const path of ["/data/homes/x", "/data", "/data/tmp", "/home/user/app", "/srv/data/home/x"]) {
+      expect(portableHomePath(path)).toBe(path);
+    }
+    expect(normalizeProjectWorkdir("/data/home//app/")).toBe("/home/user/app");
+  });
+
+  test("a harvested /data/home server config is stored, served and used as /home/user", async () => {
+    const { hub, state, cfg } = makeHub();
+    const { record } = seedRunningSandbox(hub, state);
+    (
+      hub as unknown as { handleTemplatesHarvested(sb: HubSandboxRecord, t: { serverConfig: Record<string, unknown> }): void }
+    ).handleTemplatesHarvested(record, { serverConfig: dataHomeServerConfig() });
+    expect(state.getHub()?.serverConfig).toMatchObject(PORTABLE_SERVER_CONFIG);
+
+    const client = makeClient(hub);
+    client.request("config", "server.getConfig", {});
+    expect((await client.waitExit("config")).value).toMatchObject(PORTABLE_SERVER_CONFIG);
+
+    client.request("scratch", "projects.ensureScratch", {});
+    expect((await client.waitExit("scratch"))._tag).toBe("Success");
+    expect(state.getAllProjects(cfg).scratch?.workdir).toBe("/home/user/.t3/scratch");
+
+    client.request("new", "projects.createNew", { name: "Notes" });
+    expect(((await client.waitExit("new")).value as { workspaceRoot: string }).workspaceRoot).toBe("/home/user/.t3/projects/notes");
+    expect(state.getAllProjects(cfg).notes?.workdir).toBe("/home/user/.t3/projects/notes");
+  });
+
+  test("a base bake's /data/home server config seeds the Hub as /home/user", () => {
+    const { lifecycle, state } = makeHub();
+    const seed = (serverConfig: Record<string, unknown>) =>
+      (lifecycle as unknown as { seedBakedServerConfig(c: Record<string, unknown>): boolean }).seedBakedServerConfig(serverConfig);
+    expect(seed(dataHomeServerConfig())).toBe(true);
+    expect(state.getHub()?.serverConfig).toMatchObject(PORTABLE_SERVER_CONFIG);
+  });
+
+  test("a cached /data/home server config is served as /home/user without a restart", async () => {
+    const { hub, state, cfg } = makeHub();
+    state.updateHub((h) => {
+      h.serverConfig = dataHomeServerConfig();
+    });
+    const client = makeClient(hub);
+    client.request("config", "server.getConfig", {});
+    expect((await client.waitExit("config")).value).toMatchObject(PORTABLE_SERVER_CONFIG);
+    client.request("scratch", "projects.ensureScratch", {});
+    await client.waitExit("scratch");
+    expect(state.getAllProjects(cfg).scratch?.workdir).toBe("/home/user/.t3/scratch");
+  });
+
+  test("a restart heals persisted /data/home state, keeps project ids, and leaves repo projects alone", async () => {
+    const cfg = makeConfig(tempDir("t3-hub-projects-state-"));
+    const before = new StateStore(cfg.stateDir, cfg);
+    before.addDynamicProject("scratch-local", { snapshot: "base-t3", kind: "scratch", title: "No project", workdir: "/home/user/.t3/scratch" });
+    before.addDynamicProject("notes", { snapshot: "base-t3", kind: "local", title: "Notes", workdir: "/home/user/.t3/projects/notes" });
+    const repoProject = { snapshot: "env-tool", repo: "https://github.com/acme/tool.git", workdir: "/data/home/tool", bakeCmd: "cd '/data/home/tool'" };
+    before.addDynamicProject("tool", repoProject);
+    const scratchId = before.getHub()!.projectIds["scratch-local"]!;
+    const file = join(cfg.stateDir, "state.json");
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    raw.hub.serverConfig = dataHomeServerConfig();
+    raw.dynamicProjects["scratch-local"].workdir = "/data/home/.t3/scratch";
+    raw.dynamicProjects.notes.workdir = "/data/home/.t3/projects/notes";
+    raw.hub.projectOverrides = { notes: { title: "Notes", workspaceRoot: "/data/home/.t3/projects/notes" } };
+    writeFileSync(file, JSON.stringify(raw));
+
+    const { hub, state } = makeHub(cfg);
+    const client = makeClient(hub);
+    client.request("scratch", "projects.ensureScratch", {});
+    expect(((await client.waitExit("scratch")).value as { projectId: string }).projectId).toBe(scratchId);
+    expect(state.getAllProjects(cfg)["scratch-local"]?.workdir).toBe("/home/user/.t3/scratch");
+
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    expect(saved.hub.serverConfig).toMatchObject(PORTABLE_SERVER_CONFIG);
+    expect(saved.dynamicProjects["scratch-local"].workdir).toBe("/home/user/.t3/scratch");
+    expect(saved.dynamicProjects.notes.workdir).toBe("/home/user/.t3/projects/notes");
+    expect(saved.hub.projectOverrides.notes.workspaceRoot).toBe("/home/user/.t3/projects/notes");
+    // Its generated commands name the same folder, so the workdir must not change on its own
+    expect(saved.dynamicProjects.tool).toMatchObject(repoProject);
+  });
+
+  test("VM-reported /data/home folders are adopted as /home/user and still resolve by either path", async () => {
+    const { hub, state, cfg } = makeHub();
+    const { record } = seedRunningSandbox(hub, state);
+    const internals = hub as unknown as {
+      projectsWorkspace: { handleVmProjectShell(sb: HubSandboxRecord, project: unknown): void };
+      projectKeyFromWorkdir(cwd: string): string | null;
+    };
+    const report = (id: string, title: string, workspaceRoot: string) =>
+      internals.projectsWorkspace.handleVmProjectShell(record, { id, title, workspaceRoot });
+
+    report("vm-promoted", "Promoted", "/data/home/.t3/projects/promoted");
+    expect(state.getAllProjects(cfg).promoted?.workdir).toBe("/home/user/.t3/projects/promoted");
+    report("vm-promoted", "Promoted", "/data/home/.t3/projects/renamed");
+    expect(state.getAllProjects(cfg).promoted?.workdir).toBe("/home/user/.t3/projects/renamed");
+
+    // The same folder under its other name is the project the Hub already has, not a second one
+    const count = Object.keys(state.getAllProjects(cfg)).length;
+    report("vm-app-again", "App", "/data/home/app");
+    expect(Object.keys(state.getAllProjects(cfg))).toHaveLength(count);
+    expect(state.getHubSandbox(record.sandboxId)?.projectIdAliases?.["vm-app-again"]).toBe(state.getHub()!.projectIds.app);
+
+    for (const home of ["/data/home", "/home/user"]) {
+      expect(internals.projectKeyFromWorkdir(`${home}/.t3/projects/renamed/src`)).toBe("promoted");
+    }
   });
 });
 

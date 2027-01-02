@@ -274,6 +274,8 @@ import {
 import { PROJECT_CLONE_DETAIL_MAX, bakeProgress, type BakeStep } from "./bake-progress.ts";
 import {
   buildAutoProjectConfig,
+  portableHomePath,
+  portableServerConfig,
   projectBakeCommand,
   countsTowardHubLimit,
   type HubExpiredThreadRecord,
@@ -2891,8 +2893,8 @@ export class HubServer {
     const effectiveFallbackSettings = isEmptySettingsOverlay(hub.settingsOverlay)
       ? fallbackSettings
       : applySettingsOverlay(fallbackSettings, hub.settingsOverlay);
-    const cached = hub.serverConfig;
-    if (cached && typeof cached === "object") {
+    const cached = hub.serverConfig && typeof hub.serverConfig === "object" ? portableServerConfig(hub.serverConfig) : null;
+    if (cached) {
       // A bake can seed providers before its settings capture is usable.
       const settings = isFullServerSettings(cached.settings) ? cached.settings : effectiveFallbackSettings;
       const cachedAuth =
@@ -10467,7 +10469,7 @@ export class HubServer {
       sandbox = { ...sandbox, t3Version: reportedVersion };
     }
     // The harvested list is this VM's report: merged like any other, so it does not erase another VM's
-    let serverConfig = templates.serverConfig;
+    let serverConfig = templates.serverConfig && portableServerConfig(templates.serverConfig);
     const reportedCatalogVersion = reportedVersion ?? normalizeT3Version(sandbox.t3Version);
     if (serverConfig && Array.isArray(serverConfig.providers)) {
       const merged = this.mergeVmProviders(sandbox.sandboxId, serverConfig.providers, reportedCatalogVersion);
@@ -11505,10 +11507,12 @@ export class HubServer {
 
   private projectKeyFromWorkdir(cwd: string): string | null {
     const hub = this.state.getHub();
+    // An InstaBox VM reports its folders under /data/home, and the Hub keeps them under /home/user
+    const folder = portableHomePath(cwd);
     for (const [k, p] of Object.entries(this.state.getAllProjects(this.config))) {
       if (hub?.removedProjects?.[k]) continue;
-      const workdir = effectiveProjectConfig(p, hub?.projectOverrides?.[k]).workdir;
-      if (cwd === workdir || cwd.startsWith(`${workdir}/`)) return k;
+      const workdir = portableHomePath(effectiveProjectConfig(p, hub?.projectOverrides?.[k]).workdir);
+      if (folder === workdir || folder.startsWith(`${workdir}/`)) return k;
     }
     return null;
   }

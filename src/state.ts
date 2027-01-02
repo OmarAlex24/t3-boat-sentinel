@@ -627,7 +627,11 @@ export class StateStore {
         clients: Array.isArray(prevHub?.clients) ? prevHub.clients : [],
         projectIds,
         ...(prevHub?.projectOverrides && typeof prevHub.projectOverrides === "object"
-          ? { projectOverrides: prevHub.projectOverrides }
+          ? {
+              projectOverrides: Object.fromEntries(
+                Object.entries(prevHub.projectOverrides).map(([key, override]) => [key, portableProjectOverride(override)]),
+              ),
+            }
           : {}),
         ...(prevHub?.removedProjects && typeof prevHub.removedProjects === "object"
           ? { removedProjects: prevHub.removedProjects }
@@ -636,7 +640,7 @@ export class StateStore {
         ...(Object.keys(projectGitCheckoutAttempts).length > 0 ? { projectGitCheckoutAttempts } : {}),
         ...(Object.keys(projectGitCheckouts).length > 0 ? { projectGitCheckouts } : {}),
         sandboxes,
-        serverConfig: prevHub?.serverConfig ?? null,
+        serverConfig: prevHub?.serverConfig ? portableServerConfig(prevHub.serverConfig) : null,
         lifecycleEvents: Array.isArray(prevHub?.lifecycleEvents) ? prevHub.lifecycleEvents : null,
         projectTemplates: prevHub?.projectTemplates ?? {},
         selfUpdate: prevHub?.selfUpdate ?? null,
@@ -668,7 +672,11 @@ export class StateStore {
     }
 
     const dynamicProjects = Object.fromEntries(
-      Object.entries(existing.dynamicProjects ?? {}).map(([name, project]) => [name, this.resolveDynamicProjectSnapshot(name, project)]),
+      Object.entries(existing.dynamicProjects ?? {}).map(([name, project]) => {
+        const resolved = this.resolveDynamicProjectSnapshot(name, project);
+        // A repo project keeps its folder: its stored bake and boot commands name it too
+        return [name, project.repo ? resolved : { ...resolved, workdir: portableHomePath(resolved.workdir) }];
+      }),
     );
     return {
       version: 2,
@@ -1074,6 +1082,37 @@ export function normalizeGitRepo(input: string): { remoteUrl: string; derivedNam
 /** Home of the `user` account every Boat VM runs T3 as. */
 export const BOAT_VM_HOME = "/home/user";
 
+/** InstaBox's login home. Only InstaBox is sure to have it, and there `/home/user` is a symlink to it. */
+const INSTABOX_VM_HOME = "/data/home";
+
+/** Rewrites a path under InstaBox's own home to `/home/user`, the one home path every provider has. */
+export function portableHomePath(path: string): string {
+  return path === INSTABOX_VM_HOME || path.startsWith(`${INSTABOX_VM_HOME}/`)
+    ? `${BOAT_VM_HOME}${path.slice(INSTABOX_VM_HOME.length)}`
+    : path;
+}
+
+/** A VM's ServerConfig with its own paths made portable: in a pool, another backend's VMs use them too. */
+export function portableServerConfig(serverConfig: Record<string, unknown>): Record<string, unknown> {
+  const next = { ...serverConfig };
+  for (const key of ["cwd", "keybindingsConfigPath", "scratchWorkspaceRoot", "newProjectsRoot"]) {
+    const value = next[key];
+    if (typeof value === "string") next[key] = portableHomePath(value);
+  }
+  const observability = next.observability as Record<string, unknown> | null | undefined;
+  if (typeof observability?.logsDirectoryPath === "string") {
+    next.observability = { ...observability, logsDirectoryPath: portableHomePath(observability.logsDirectoryPath) };
+  }
+  return next;
+}
+
+/** A stored folder edit with a portable path. */
+function portableProjectOverride(override: HubProjectOverride): HubProjectOverride {
+  return typeof override?.workspaceRoot === "string"
+    ? { ...override, workspaceRoot: portableHomePath(override.workspaceRoot) }
+    : override;
+}
+
 /**
  * The absolute path a project lives at inside its Boat VMs. Clients such as T3's "Add to another machine"
  * send `~/repo`; the workdir is single-quoted into shell commands, where `~` would not expand, so it is
@@ -1091,7 +1130,7 @@ export function normalizeProjectWorkdir(input: string): string {
   } else {
     throw new Error(`Invalid project folder "${raw}": use an absolute path or one under ~/`);
   }
-  path = path.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
+  path = portableHomePath(path.replace(/\/{2,}/g, "/").replace(/\/+$/, ""));
   if (!path) throw new Error(`Invalid project folder "${raw}": the filesystem root cannot be a project folder`);
   if (path.split("/").some((seg) => seg === "." || seg === "..")) {
     throw new Error(`Invalid project folder "${raw}": "." and ".." are not allowed`);
