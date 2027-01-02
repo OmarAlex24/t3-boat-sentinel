@@ -107,6 +107,9 @@ async function freePort(): Promise<number> {
   });
 }
 
+/** Linux ends a server with the test run: one cut short (`--bail`, Ctrl-C) skips the tests' own cleanup. */
+const DIES_WITH_US = process.platform === "linux" && Bun.which("setpriv") ? ["setpriv", "--pdeathsig", "KILL", "--"] : [];
+
 export class LiveT3 {
   rpc!: RpcClient;
   token!: string;
@@ -150,7 +153,8 @@ export class LiveT3 {
   /** Starts (again) on the same data and port, as a VM that wakes or a computer that is turned on. */
   async boot(): Promise<void> {
     const args = ["serve", "--host", "127.0.0.1", "--port", new URL(this.url).port, "--no-browser", "--base-dir", join(this.dir, "data"), join(this.dir, "work")];
-    this.process = Bun.spawn({ ...this.cli(args), stdout: "ignore", stderr: "ignore" });
+    const { cmd, ...where } = this.cli(args);
+    this.process = Bun.spawn({ ...where, cmd: [...DIES_WITH_US, ...cmd], stdout: "ignore", stderr: "ignore" });
     await eventually(`t3 at ${this.url}`, () => fetch(`${this.url}/.well-known/t3/environment`).then((r) => r.ok, () => false), START_TIMEOUT_MS);
     const issued = Bun.spawnSync({ ...this.cli(["auth", "session", "issue", "--base-dir", join(this.dir, "data"), "--token-only"]) });
     this.token = issued.stdout.toString().trim();
