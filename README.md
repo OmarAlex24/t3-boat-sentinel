@@ -72,6 +72,7 @@ Disposable Boat VMs (`boat new --type large --from env-<project>`)
 - **Disk Auto-Grow on InstaBox (`boat.autoGrowDisk:`, enabled by default where the provider can grow disks):** Chat VMs start with InstaBox's default `/data` disk (billed per allocated GiB even while stopped) and grow only when they need to: the in-VM watchdog reads `/data` with `statfs` (no subprocess, works on a full disk) and reports when it passes `thresholdPct` (85%) or `minFreeGiB` (2 GiB) for `sustainSecs` (at once from 95% or 1 GiB free). Sentinel grows it by `stepGiB` (20 GiB) up to `maxGiB` (100 GiB) online through `PATCH /v1/machines/{id}` with no restart, makes sure the guest's ext4 took the new size, and steers a short notice into the chats running on that VM. Hosts that can only grow a stopped disk (`grow_needs_stop`) get a stop, grow and start, with interrupted chats continued; plan or quota refusals are never retried. `[vm-health]` and `sentinel_status` show `disk=…%` and the grown size; `POST /api/hub/sandboxes/:id/grow-disk` (optional `{ "diskGiB": N }`) grows one by hand.
 - **Runaway Command Auto-Kill (`boat.autoKillRunaway:`, enabled by default):** On a saturated VM that cannot upsize, the in-VM watchdog confirms sustained IO/memory/load pressure, selects the heaviest non-progressing chat command tree only when it is not waiting on input/another thread and its `/proc` mapping is unambiguous, then SIGTERMs it deepest-first and SIGKILLs survivors after a grace period. Agent/watchdog ancestors, system processes and PID-reused targets are never signaled; the Hub logs redacted command lines and exposes the latest kill in `sentinel_status`.
 - **Whole-Hub view from any chat (`hub.selfLink:`, off by default):** A chat's agent normally sees only its own project. With this on, it can list, read and delegate to every project of the same Hub with T3's own tools, using a token that belongs to that one VM and stops working when the VM sleeps or is deleted. See [Reach the whole Hub from a chat](#reach-the-whole-hub-from-a-chat).
+- **Your own computer, linked once for every chat (`hub.sharedPeerLinks:`, off by default):** Link another T3 Code environment, such as your Mac, to the Hub once and every chat you start can list, read, message and delegate to it. Only Sentinel's host holds its token; each VM gets one of its own that stops with the VM. See [Share a linked computer with every chat](#share-a-linked-computer-with-every-chat).
 - **VM Health Log (`hub.vmHealth:`, observational only):** Each chat VM's watchdog heartbeat carries VM pressure (IO and memory PSI, available memory, load) and, per live chat, its row's progress, background tasks and the commands its agent runs with their CPU over the last minute (read from `/proc`, redacted). The Hub classes each chat (`advancing`, `waiting`, `long-command`, `quiet-command`, `saturated`, `ghost`, `stale`, `unknown`) and each VM (`ok`, `saturated`, `shell-unavailable`, `silent`, `unknown`), logs one `[vm-health]` line per change plus an hourly reminder for those that stay non-OK, and shows it in the Hub MCP tool `sentinel_status`. It never parks, stops or notifies; facts stay in memory, never in `state.json`.
 - **1-Environment Hub Multiplexer (`hub:`):** Pair `https://boat.example.com` **once** on T3 Desktop and **once** on T3 Mobile. Every new chat automatically spawns its own isolated Boat VM (`defaultSize: large` / `default` / `medium`, configurable globally or per-project), runs completely in parallel (up to `hub.maxSandboxes`), and is destroyed independently when you **Archive** the thread. A **Settled** thread's VM is parked instead: stopped, the chat stays in the sidebar, and it wakes as it was when you unsettle it or send a message. Opening a sleeping or parked chat never wakes its VM: the Hub shows its history, git panel, review diff, refs and images as they were when the VM went to sleep. A turn the VM was in the middle of when it stopped is shown ended (`interrupted`), as the VM shows it once it wakes (the stop restarts T3), so you can just send the next message; a turn waiting on your answer is shown as it was. A message sent to a sleeping or parked chat is shown queued while its VM wakes and sent once it is up; it survives a Hub restart, its uploaded images and files included (kept under `<stateDir>/hub-staged-attachments/` until it is sent). If an upload is lost anyway, the message is shown failed with the reason instead of reaching the VM without it.
 - **Zero-YAML Repo Onboarding:** Add new repositories without touching `sentinel.yaml`:
@@ -319,7 +320,7 @@ environments:
       mode: desktop-proxy
 ```
 
-Each key is an environment id. The initial default keeps the existing root `stateDir`. Secondary environments automatically use `<stateDir>/environments/<id>` plus isolated sandbox/snapshot namespaces (`t3-<env>-`, `base-t3-<env>`) so one environment's reaper cannot touch another environment's VMs. When `environments:` is enabled, root `provider:` and root `hub.host` are rejected; root `hub:` may still carry shared defaults such as `maxSandboxes`, `preview` and `selfLink`.
+Each key is an environment id. The initial default keeps the existing root `stateDir`. Secondary environments automatically use `<stateDir>/environments/<id>` plus isolated sandbox/snapshot namespaces (`t3-<env>-`, `base-t3-<env>`) so one environment's reaper cannot touch another environment's VMs. When `environments:` is enabled, root `provider:` and root `hub.host` are rejected; root `hub:` may still carry shared defaults such as `maxSandboxes`, `preview`, `selfLink` and `sharedPeerLinks`.
 
 **Changing the default.** On upgrade, start once with the original default and state directories. Multi-environment startup records the original environment ID in a small `environment-owner` file in the root and each environment directory. Keep these files with your server backup. Changing `default: true` later changes the control target while each Hub keeps its pairings, usage, VM prefix and snapshot names. Keep custom paths explicit. If the original default must change during the upgrade, explicitly set the old owner's `stateDir` to its original root before starting. A conflicting directory assignment stops startup before any Hub opens. Classic slots belong to the default environment, so installations with classic slots must retain their original default to preserve their pairings.
 
@@ -362,9 +363,42 @@ Under `environments:`, set `selfLink` in an environment's entry to override the 
 - **The token belongs to one VM.** It is made on each boot and wake, never saved in a snapshot, and Sentinel stores only its hash. It stops working the moment the VM sleeps, parks or is deleted. It cannot pair devices, make links or open a client session, and it works nowhere else on the Hub.
 - **You will not see it in Linked environments.** It is not listed there, among your paired devices, or as a place to move a chat to.
 - **Chats that already exist** get it on their next wake. Turning it off stops every token as soon as Sentinel restarts.
-- **Links to your other machines are separate.** Each one still belongs to the chat VM where it was made.
+- **Links to your other machines are separate.** Each one belongs to the chat VM where it was made, unless you [share them with every chat](#share-a-linked-computer-with-every-chat).
 
 How it works: a chat VM has the same environment id as its Hub, and T3 does not link an environment to itself. The VM's watchdog therefore listens on `127.0.0.1:3779` and passes only T3's link routes on to `hub.host`, where the Hub answers under a second, fixed id.
+
+---
+
+## Share a linked computer with every chat
+
+Normally a link to another T3 Code environment, such as the one on your Mac, belongs to the one chat VM where it was made: other chats cannot use it, and the VM keeps a 30-day token for your computer on its disk. Turn on `hub.sharedPeerLinks` and the Hub holds the link instead. You link once, and any chat you start can read and message the chats on your computer or delegate work to it (an iOS build, say) with T3's usual tools.
+
+```yaml
+hub:
+  sharedPeerLinks: true       # off by default
+  # sharedPeerLinks:
+  #   allowLoopback: true     # only to link a T3 that runs on Sentinel's own machine
+```
+
+Under `environments:`, set `sharedPeerLinks` in an environment's entry to override the shared one field by field. Each environment's Hub has its own links.
+
+**Link it.** On the computer, create a pairing code for a linked environment. Then, in T3 Code connected to your Hub, add it under linked environments with the computer's address, the code and the access you want. The address must be reachable from the machine Sentinel runs on. Approving an agent's request to link an environment does the same. In both cases running chats get it within seconds, no VM has to be awake, and it appears once in the list.
+
+**Before you turn it on.** Every chat you start gets the access you choose when you link, so with full access any of them can run work on your computer. Choose `read-only`, or a supervised level, if some of your chats handle content you do not trust. The computer sees the whole Hub as one linked environment: a limit such as "only threads this link started" applies to the Hub, not to each chat.
+
+**Good to know**
+
+- **The computer's token never leaves Sentinel's host.** It is in a file only Sentinel's user can read (`<stateDir>/peer-tokens/`), not in `state.json`, a snapshot or a VM. Include that folder in backups only if you would include a password.
+- **Each VM has a token of its own.** It is made on each boot and wake and ends the moment the VM sleeps, parks or is deleted, without touching other chats. Away from its VM it opens nothing, on the Hub or on the computer.
+- **Unlinking once ends it everywhere.** Every chat loses access first, then the computer is told to end the session. If it is off, T3 Code says so: revoke the session on the computer under its linked clients.
+- **Only chats you start get it.** A chat an agent delegated, from this Hub or from your computer, does not, so work cannot bounce back and forth in an endless chain.
+- **What a chat cannot do through it:** pair devices or make links on the computer, use the computer's own links, move itself there, or take over work other chats delegated. With full access it can still start an agent on the computer, and that agent can do whatever any chat there can.
+- **The computer may be off.** The chat shows it as unreachable and can use it again once it is back. T3 extends the link's 30 days whenever it is used.
+- **A link a chat already had** to the same computer is replaced by the shared one. Other links made before you turned this on stay with their VM.
+- **Chats that already exist** get it on their next wake. A Hub shares up to 8 environments. Turning it off cuts every chat off when Sentinel restarts; the links stay in the list so you can unlink them.
+- **Addresses** follow T3 Code's own rules: `https`, or plain `http` only to a Tailscale or private LAN address. Link-local addresses and redirects are refused, and so is Sentinel's own machine unless you set `allowLoopback`.
+
+How it works: each VM's watchdog listens on `127.0.0.1:13780` to `13787`, one port per shared environment, and passes only T3's link routes on to `hub.host`. The Hub checks the VM and its token, puts the computer's own token in its place and relays the request. The computer never calls back: T3 asks it how delegated work is going.
 
 ---
 

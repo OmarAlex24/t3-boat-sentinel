@@ -56,6 +56,12 @@ hub:
   # selfLink:
   #   access: read-only            # read-only | full-access
   #   label: Cloud (all projects)  # name agents see (default "<hub label> (all projects)")
+  # Link another T3 Code environment (your own computer, say) once, for every chat you start, instead of for the
+  # one chat VM where the link is made (default false). Its token stays on this host; each VM gets its own, which
+  # ends with the VM. Every chat gets the access chosen when linking. Chats that agents start never get it.
+  # sharedPeerLinks: true
+  # sharedPeerLinks:
+  #   allowLoopback: true          # also allow linking a T3 that runs on Sentinel's own machine (default false)
   # VM health log (observational only: `[vm-health]` lines and `sentinel_status.health`, never parks or stops).
   # Each live chat is classed advancing, waiting, long-command, quiet-command, saturated, ghost, stale or unknown.
   # vmHealth:
@@ -235,6 +241,8 @@ hub:
 #       mode: desktop-proxy
 #     # Overrides hub.selfLink field by field (also accepted as `hub: { selfLink: ... }` here).
 #     # selfLink: { access: read-only }
+#     # Overrides hub.sharedPeerLinks the same way.
+#     # sharedPeerLinks: false
 
 # Optional: Origin-side link security hardening (in addition to Cloudflare Zero Trust edge policies).
 # Verifies `Cf-Access-Jwt-Assertion` (RS256 JWKS) on `controlHost` (exempts `/internal/watchdog`, `/health`, and loopback CLI).
