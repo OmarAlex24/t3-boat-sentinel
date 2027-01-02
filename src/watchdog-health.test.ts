@@ -555,6 +555,13 @@ describe.skipIf(process.platform !== "linux")("watchdog reads the real /proc (Li
         "redactCommand",
         "readProcs",
         "readCommandLine",
+        "CGROUP_ROOT",
+        "readTextOrNull",
+        "readHostMemInfo",
+        "readCgroupLimits",
+        "isContained",
+        "effectiveCpuCount",
+        "pressurePath",
         "readMemInfo",
         "readLoadAvg",
         "diskStatsFromStatfs",
@@ -571,6 +578,9 @@ describe.skipIf(process.platform !== "linux")("watchdog reads the real /proc (Li
         HOME: process.cwd(),
         autoGrowDiskConfig: null,
         CPU_COUNT: 2,
+        // No limit is below these, so this reads /proc even when the tests run in a limited container
+        HOST_CPU_COUNT: 0,
+        containerLoad: null,
       },
     );
     const { uptimeSecs, procs } = await fns.readProcs();

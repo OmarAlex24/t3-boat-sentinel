@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { asSandboxProvider } from "./providers/types.ts";
-import { WorkRescue, parseRescueResult, type WorkRescueOptions } from "./work-rescue.ts";
+import { WorkRescue, parseRescueResult, parseUnsavedWorkReport, reconcileUnsavedWork, type WorkRescueOptions } from "./work-rescue.ts";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -233,7 +233,44 @@ describe.skipIf(process.platform !== "linux")("work rescue script", () => {
   });
 });
 
+describe("the watchdog's report next to the check before a stop", () => {
+  const work = (state: "clean" | "saved" | "at-risk" | "unknown") => ({ state, checkedAt: "2026-12-12T00:00:00.000Z" });
+  const after = (state: Parameters<typeof work>[0], detail: Record<string, unknown>) =>
+    reconcileUnsavedWork(work(state), parseUnsavedWorkReport(detail))?.state;
+
+  test("an event without unsaved work is no report", () => {
+    expect(parseUnsavedWorkReport(undefined)).toBeNull();
+    expect(parseUnsavedWorkReport({ dirty: false, unpushed: false, unknown: false, nested: true })).toBeNull();
+    expect(parseUnsavedWorkReport({ dirty: true, unpushed: false })).toMatchObject({ dirty: true, unknown: false });
+  });
+
+  test("it only corrects a check that looked at less", () => {
+    expect(after("clean", { unpushed: true })).toBe("clean"); // the check asked the remote: it was pushed
+    expect(after("clean", { unpushed: true, nested: true })).toBe("at-risk");
+    expect(after("clean", { unknown: true })).toBe("unknown");
+    expect(after("unknown", { stashed: true })).toBe("at-risk");
+    expect(after("saved", { dirty: true, unknown: true })).toBe("saved");
+    expect(after("clean", {})).toBe("clean");
+    expect(reconcileUnsavedWork(null, parseUnsavedWorkReport({ dirty: true }))).toBeNull();
+  });
+});
+
 describe("work rescue store", () => {
+  test("a repository Git cannot read is unknown, a folder without one is clean", async () => {
+    const home = tempRoot();
+    mkdirSync(join(home, "broken", ".git"), { recursive: true });
+    mkdirSync(join(home, "plain"));
+    const provider = asSandboxProvider({
+      name: "fake",
+      capabilities: new Set(["pause"] as const),
+      exec: async (_id: string, script: string) => run(["bash", "-c", script], home, { HOME: home }),
+      download: async () => {},
+    } as never);
+    const rescue = new WorkRescue(join(tempRoot(), "state"), provider);
+    expect((await rescue.capture(sb, join(home, "broken")))?.state).toBe("unknown");
+    expect((await rescue.capture(sb, join(home, "plain")))?.state).toBe("clean");
+  });
+
   const saved = (bytes: number) =>
     `T3_RESCUE {"state":"saved","commits":1,"dirtyWorktrees":0,"untrackedOmitted":false,"bytes":${bytes}}\n`;
 

@@ -359,7 +359,8 @@ describe("watchdog overload evaluator", () => {
 
   test("checkOverload feeds /proc/pressure/memory full avg60/avg300 into the evaluator", () => {
     const script = readFileSync(join(import.meta.dir, "..", "scripts", "watchdog.mjs"), "utf8");
-    expect(script).toContain('parsePressure(readFileSync("/proc/pressure/memory", "utf8"))');
+    expect(script).toContain('return parsePressure(readTextOrNull(pressurePath("memory")) ?? "");');
+    expect(script).toContain("`/proc/pressure/${kind}`");
     const check = script.slice(script.indexOf("async function checkOverload("), script.indexOf("function waitsOnPerson("));
     expect(check).toContain("const memPsi = readMemoryPressure();");
     expect(check).toContain("memFullAvg60: memPsi?.fullAvg60 ?? null,");

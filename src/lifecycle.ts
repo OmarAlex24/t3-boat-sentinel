@@ -84,6 +84,7 @@ import { portableServerConfig, projectBakeCommand, projectBootCommand, type Bake
 import { T3ReleaseResolver, compareT3Versions, normalizeT3Version, sameT3Version } from "./t3-release.ts";
 import { ensureT3Project, launchT3Thread, type LaunchThreadOptions } from "./t3rpc.ts";
 import { templateVcsRefs } from "./vcs-refs.ts";
+import { describeUnsavedWorkReport, parseUnsavedWorkReport } from "./work-rescue.ts";
 import { BAKE_STEPS, formatElapsed, type BakeStep } from "./bake-progress.ts";
 
 const SCRIPTS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "scripts");
@@ -958,12 +959,8 @@ export class LifecycleManager {
         break;
 
       case "all-archived": {
-        const dirty = Boolean(payload.detail?.dirty);
-        const unpushed = Boolean(payload.detail?.unpushed);
-        const gitWarning =
-          dirty || unpushed
-            ? ` (Warning: ${[dirty && "uncommitted changes", unpushed && "unpushed commits"].filter(Boolean).join(" & ")})`
-            : "";
+        const report = parseUnsavedWorkReport(payload.detail);
+        const gitWarning = report ? ` (Warning: ${describeUnsavedWorkReport(report)})` : "";
 
         if (this.config.boat.archiveAction === "stop") {
           console.log(`[watchdog-cb] all chats archived in ${payload.slot} -> pausing VM ${payload.sandboxId}`);
@@ -977,10 +974,15 @@ export class LifecycleManager {
         break;
       }
 
-      case "idle":
-        console.log(`[watchdog-cb] ${payload.slot} reported idle -> sentinel stopping VM ${payload.sandboxId}`);
+      case "idle": {
+        const report = parseUnsavedWorkReport(payload.detail);
+        console.log(
+          `[watchdog-cb] ${payload.slot} reported idle -> sentinel stopping VM ${payload.sandboxId}` +
+            (report ? ` (keeps ${describeUnsavedWorkReport(report)})` : ""),
+        );
         await this.sleep(payload.slot);
         break;
+      }
 
       case "agent-done":
         await this.sendNotify(`T3 Boat: ${slot.label}`, `Agent finished turn in ${slot.project ?? slot.name}.`);
@@ -2561,7 +2563,7 @@ export class LifecycleManager {
     throw new Error(`Timed out waiting for sandbox ${sandboxId} to finish stopping before snapshot`);
   }
 
-  private async sendNotify(title: string, message: string): Promise<void> {
+  async sendNotify(title: string, message: string): Promise<void> {
     if (!this.config.notifyUrl) return;
     try {
       await fetch(this.config.notifyUrl, {

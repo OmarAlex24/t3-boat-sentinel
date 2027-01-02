@@ -348,7 +348,15 @@ interface SelfUpdateRun {
 }
 import { ensureT3Project } from "./t3rpc.ts";
 import { compareT3Versions, normalizeT3Version, sameT3Version } from "./t3-release.ts";
-import { AT_RISK_KEEP_MS, WorkRescue, type UnsavedWork } from "./work-rescue.ts";
+import {
+  AT_RISK_KEEP_MS,
+  WorkRescue,
+  describeUnsavedWorkReport,
+  parseUnsavedWorkReport,
+  reconcileUnsavedWork,
+  type UnsavedWork,
+  type UnsavedWorkReport,
+} from "./work-rescue.ts";
 
 export interface HubWsData {
   /** Owning environment id in a multi-environment Sentinel process. */
@@ -1234,6 +1242,8 @@ const DELIVERY_FAILED_NOTICE =
 const MAX_HELD_BOOKKEEPING = 50;
 const PARKED_RPC_DETAIL =
   "This chat is settled and its VM is parked, so it cannot answer this. Unsettle the chat or send a message to wake it.";
+/** How long a watchdog's report of unsaved work describes its VM; copying a large bundle takes minutes. */
+const UNSAVED_REPORT_FRESH_MS = 5 * 60_000;
 const IDLE_SLEEP_REASON = "Paused after inactivity (idle timeout)";
 const SETTLED_PARK_SLEEP_REASON = "Settled (all chats settled; VM parked)";
 const MCP_SETTLED_PARK_SLEEP_REASON = "Settled via MCP (VM parked)";
@@ -1379,6 +1389,8 @@ export class HubServer {
   autoArchiveOnLimit = false;
   /** Copies of the unpushed Git work of chat VMs, taken before each stop (`hub.rescueUnsavedWork`). */
   readonly workRescue: WorkRescue;
+  /** The unsaved work each running VM's watchdog reported with its last request to stop, by sandbox ID. */
+  private readonly unsavedWorkReports = new Map<string, { at: number; report: UnsavedWorkReport }>();
   /** After a parked VM wakes, `all-archived` does not park it again for this long (its watchdog's stale grace). */
   unparkHoldMs = 120_000;
   /** Parks that found a chat with no cached history; the park is retried this many times before going ahead. */
@@ -4813,7 +4825,23 @@ export class HubServer {
       this.workRescue.capture(sb, effective.workdir),
       this.lifecycle.kontext.save(sb.sandboxId, effective),
     ]);
-    return unsavedWork;
+    return reconcileUnsavedWork(unsavedWork, this.recentUnsavedWorkReport(sb.sandboxId));
+  }
+
+  /** An older report says nothing: the chat went on since (the watchdog repeats its request until the VM stops). */
+  private recentUnsavedWorkReport(sandboxId: string): UnsavedWorkReport | null {
+    const entry = this.unsavedWorkReports.get(sandboxId);
+    return entry && Date.now() - entry.at < UNSAVED_REPORT_FRESH_MS ? entry.report : null;
+  }
+
+  /** A VM is about to be deleted with Git work nobody has a copy of: say so in the log and to `notifyUrl`. */
+  private async warnUnsavedWorkLost(sb: HubSandboxRecord, work: UnsavedWork | null): Promise<void> {
+    if (work?.state === "saved" || work?.state === "clean") return;
+    const report = this.recentUnsavedWorkReport(sb.sandboxId);
+    if (!report && work?.state !== "at-risk") return;
+    const what = report ? describeUnsavedWorkReport(report) : "unpushed work";
+    console.warn(`[hub] deleting ${sb.sandboxId} (${sb.project}) without a copy of its ${what}`);
+    await this.lifecycle.sendNotify(`T3 Boat: ${sb.project}`, `Chat closed — sandbox deleted (Warning: ${what}, not copied).`);
   }
 
   /** Boots the chat's VM, creates the thread there, then hands the client's streams over to it. */
@@ -8504,6 +8532,7 @@ export class HubServer {
       })!;
       // A woken VM has fresh processes: no CPU window or class from before it slept
       this.vmHealth.forget(sandboxId);
+      this.unsavedWorkReports.delete(sandboxId);
 
       step = "bridge";
       this.attachBridge(updated);
@@ -8917,7 +8946,7 @@ export class HubServer {
     if (pull && sb.phase === "running") {
       await this.lifecycle.providerSessions.pullBeforeDestroy(sandboxId).catch(() => {});
     }
-    if (saveWork && sb.phase === "running") await this.captureUnsavedWork(sb);
+    if (saveWork && sb.phase === "running") await this.warnUnsavedWorkLost(sb, await this.captureUnsavedWork(sb));
     await Promise.all([usageHarvested, wrappedHarvested]);
     const { klavAgent } = this.forgetHubSandboxLocally(sb, reason);
 
@@ -8957,6 +8986,7 @@ export class HubServer {
     this.clearPauseRetry(sandboxId);
     this.clearAsleepDelete(sandboxId);
     this.parkCacheMisses.delete(sandboxId);
+    this.unsavedWorkReports.delete(sandboxId);
     this.unparkedAt.delete(sandboxId);
     this.lastRelayRepairAt.delete(sandboxId);
     this.failedUpsizes.delete(sandboxId);
@@ -9723,6 +9753,11 @@ export class HubServer {
   async handleWatchdogEvent(payload: WatchdogEventPayload): Promise<void> {
     const sb = this.state.getHubSandbox(payload.sandboxId);
     if (!sb) return;
+    if (payload.event === "all-archived" || payload.event === "idle") {
+      const report = parseUnsavedWorkReport(payload.detail);
+      if (report) this.unsavedWorkReports.set(sb.sandboxId, { at: Date.now(), report });
+      else this.unsavedWorkReports.delete(sb.sandboxId);
+    }
 
     switch (payload.event) {
       case "provider-auth-url": {
