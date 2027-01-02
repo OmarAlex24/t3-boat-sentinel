@@ -6,6 +6,8 @@ import { createBoatOAuthManagerFromConfig } from "../boat-oauth.ts";
 import { boatApiProviderConfig, loadConfig, parseProviderConfig, resolveEnvironmentConfigs, type SentinelConfig } from "../config.ts";
 import { qualifiedMcpServerAlias } from "../hub-mcp-gateway.ts";
 import { parseGatewayHost, sandboxSlug } from "../hub-port-gateway.ts";
+import { LifecycleManager } from "../lifecycle.ts";
+import type { StateStore } from "../state.ts";
 import { multiConfig } from "../testing/multi-env-config.ts";
 import { assertRequiredProviderApiKey, createSandboxProvider, defaultPreviewAllowedHosts } from "./index.ts";
 import { parsePooledId, POOL_ROLE_LABEL, PoolProvider, type PoolBackend, type PoolProviderOptions } from "./pool.ts";
@@ -443,7 +445,7 @@ describe("pool config", () => {
       cooldownSecs: 60,
       backends: [{ id: "vps", enabled: true, provider: { type: "instabox", apiKey: "key-vps" } }],
     });
-    const full = backend("vps", { maxActive: 6, enabled: true, roles: ["primary", "subagent"] });
+    const full = backend("vps", { maxActive: 6, enabled: true, roles: ["primary", "subagent"], sleepAfterSecs: 0 });
     expect(poolOf({ strategy: "round-robin", cooldownSecs: 0, backends: [full] }).backends[0]).toEqual(full as never);
   });
 
@@ -459,6 +461,9 @@ describe("pool config", () => {
     ["missing id", { backends: [{ provider: { type: "boat" } }] }, /\.id must match/],
     ["maxActive 0", { backends: [backend("a", { maxActive: 0 })] }, /maxActive must be a positive integer/],
     ["maxActive 1.5", { backends: [backend("a", { maxActive: 1.5 })] }, /maxActive must be a positive integer/],
+    ...[-1, NaN, Infinity, "180", null].map(
+      (bad) => [`sleepAfterSecs ${JSON.stringify(bad)} (${typeof bad})`, { backends: [backend("a", { sleepAfterSecs: bad })] }, /backends\[0\]\.sleepAfterSecs must be a number >= 0/] as [string, unknown, RegExp],
+    ),
     ["cooldown", { cooldownSecs: -1, backends: [backend("a")] }, /cooldownSecs must be a number >= 0/],
     ["strategy", { strategy: "random", backends: [backend("a")] }, /strategy must be one of/],
     ["role", { backends: [backend("a", { roles: ["boss"] })] }, /roles must be a non-empty list/],
@@ -474,6 +479,27 @@ describe("pool config", () => {
     ],
   ])("rejects %s", (_name, raw, message) => {
     expect(() => parse(raw as Record<string, unknown>)).toThrow(message);
+  });
+
+  test("sleepAfterSecs reaches the sandboxes of its own backend; the others keep the environment's", () => {
+    const provider = poolOf({ backends: [backend("vps", { sleepAfterSecs: 0 }), backend("cloud", { sleepAfterSecs: 180 }), backend("other")] });
+    const config = withProvider(provider);
+    const pool = createSandboxProvider(config);
+    const lifecycle = new LifecycleManager(config, {} as StateStore, pool);
+    expect(["vps__1", "cloud__1", "other__1", "gone__1"].map((id) => lifecycle.sleepAfterSecsFor(id))).toEqual([0, 180, 600, 600]);
+  });
+
+  test("boat.sleepAfterSecs takes 0 (never sleep on idle) and refuses what is not a number >= 0", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pool-sleep-"));
+    dirs.push(dir);
+    const path = join(dir, "sentinel.yaml");
+    const load = (value: string) => {
+      writeFileSync(path, `domain: example.com\ncontrolSecret: s\nstateDir: ${dir}\nslots: [{ name: one }]\nboat: { sleepAfterSecs: ${value} }\n`);
+      return loadConfig(path).boat.sleepAfterSecs;
+    };
+    expect(load("0")).toBe(0);
+    expect(load("180")).toBe(180);
+    for (const bad of ["-1", ".nan", "never", "true"]) expect(() => load(bad)).toThrow(/boat\.sleepAfterSecs" must be/);
   });
 
   test("serve requires the keys of enabled backends only", () => {

@@ -39,6 +39,8 @@ export interface SlotRecord {
   t3ProjectId: string | null;
   /** Content-hash manifest of `boat.syncDirs` already present in this exact sandbox. */
   syncManifest?: SyncedFilesManifest;
+  /** `sleepAfterSecs` last written to this VM's watchdog. Missing on records from before it was kept. */
+  sleepAfterSecs?: number;
   phase: SlotPhase;
   lastError: string | null;
   createdAt: string | null;
@@ -113,6 +115,8 @@ export interface HubSandboxRecord {
   upsizedBy?: "auto" | "manual" | null;
   /** Runaway auto-kill config last injected into this VM (`false` when explicitly disabled). */
   autoKillRunaway?: ResolvedAutoKillRunawayConfig | false;
+  /** `sleepAfterSecs` last written to this VM's watchdog. Missing on records from before it was kept. */
+  sleepAfterSecs?: number;
   /** Persistent disk (`/data`) size in GiB as last grown or reported; null/absent when unknown. */
   diskGiB?: number | null;
   /** Disk size before the latest automatic (or manual) growth of this sandbox. */

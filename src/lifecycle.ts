@@ -699,6 +699,19 @@ export class LifecycleManager {
     }
   }
 
+  /** Idle seconds before `sandboxId` sleeps (0: never): its pool backend's setting, else the environment's. */
+  sleepAfterSecsFor(sandboxId: string): number {
+    return sandboxTraits(this.boat, sandboxId).sleepAfterSecs ?? this.config.boat.sleepAfterSecs;
+  }
+
+  /**
+   * True when a waking VM's watchdog must be rewritten to get its current `sleepAfterSecs`. A VM from before
+   * the written value was kept has the environment's, which could not be 0 then.
+   */
+  sleepAfterSecsChanged(sandboxId: string, written: number | undefined): boolean {
+    return (written ?? (this.config.boat.sleepAfterSecs || null)) !== this.sleepAfterSecsFor(sandboxId);
+  }
+
   /** Wake a sleeping slot VM (`boat resume`) and refresh its public URL. */
   async wake(slotName: string): Promise<SlotRecord> {
     const slot = this.state.getSlot(slotName);
@@ -774,7 +787,12 @@ export class LifecycleManager {
 
         const resolvedWakeCiCache = resolveProjectCiCache(this.config, project, current.project ?? "");
         const needsCiCacheRestore = !!(resolvedWakeCiCache?.url && resolvedWakeCiCache?.key);
-        if (this.config.t3.autoUpdateOnWake || !current.upstreamToken || needsCiCacheRestore) {
+        if (
+          this.config.t3.autoUpdateOnWake ||
+          !current.upstreamToken ||
+          needsCiCacheRestore ||
+          this.sleepAfterSecsChanged(sandboxId, current.sleepAfterSecs)
+        ) {
           const wdSecret = current.watchdogSecret ?? randomToken(32);
           await this.provisionRunningVm(
             slotName,
@@ -1851,7 +1869,7 @@ export class LifecycleManager {
         sandboxId,
         callbackUrl: `https://${this.config.controlHost}/internal/watchdog`,
         watchdogSecret,
-        sleepAfterSecs: this.config.boat.sleepAfterSecs,
+        sleepAfterSecs: this.sleepAfterSecsFor(sandboxId),
         archiveGraceSecs: this.config.boat.archiveGraceSecs,
         deleteWhen: this.config.boat.deleteWhen,
         projectWorkdir: project?.workdir ?? null,
@@ -2553,6 +2571,7 @@ export class LifecycleManager {
         s.authSession = parsed.authSession;
       }
       if (parsed.syncManifest) s.syncManifest = parsed.syncManifest;
+      s.sleepAfterSecs = this.sleepAfterSecsFor(sandboxId);
     });
   }
 

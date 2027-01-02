@@ -1147,6 +1147,8 @@ export interface PoolBackendConfig {
   enabled: boolean;
   /** Roles it accepts; all when omitted. */
   roles?: PoolRole[];
+  /** Idle seconds before its sandboxes sleep (0: never); `boat.sleepAfterSecs` when omitted. */
+  sleepAfterSecs?: number;
   provider: Exclude<SandboxProviderConfig, PoolProviderConfig>;
 }
 
@@ -1244,6 +1246,7 @@ export interface BoatConfig {
   /** Optional shell command run during `bake base` (e.g. install dormant `tailscale`, `northflank` CLI, etc.). */
   baseBakeCmd?: string;
   baseBakeHourUtc?: number;
+  /** Idle seconds before a sandbox sleeps; 0 never sleeps on idle (archive and settle cleanup still applies). */
   sleepAfterSecs: number;
   archiveGraceSecs: number;
   /** Trigger cleanup when chats are `archived` or `archived-or-settled`. */
@@ -1711,7 +1714,7 @@ function parsePoolProviderConfig(raw: Record<string, unknown>, pathPrefix: strin
   const backends = raw.backends.map((entry: unknown, i): PoolBackendConfig => {
     const at = `.backends[${i}]`;
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw invalid(at, "must be an object");
-    const { id, maxActive, enabled = true, roles, provider: rawProvider } = entry as Record<string, unknown>;
+    const { id, maxActive, enabled = true, roles, sleepAfterSecs, provider: rawProvider } = entry as Record<string, unknown>;
     if (typeof id !== "string" || !POOL_BACKEND_ID_RE.test(id)) {
       throw invalid(`${at}.id`, `must match ${POOL_BACKEND_ID_RE.source} (got ${JSON.stringify(id)})`);
     }
@@ -1723,6 +1726,9 @@ function parsePoolProviderConfig(raw: Record<string, unknown>, pathPrefix: strin
     if (typeof enabled !== "boolean") throw invalid(`${at}.enabled`, `must be true or false (got ${JSON.stringify(enabled)})`);
     if (roles !== undefined && (!Array.isArray(roles) || roles.length === 0 || !roles.every((r) => POOL_ROLES.includes(r)))) {
       throw invalid(`${at}.roles`, `must be a non-empty list of: ${POOL_ROLES.join(", ")} (got ${JSON.stringify(roles)})`);
+    }
+    if (sleepAfterSecs !== undefined && (typeof sleepAfterSecs !== "number" || !Number.isFinite(sleepAfterSecs) || sleepAfterSecs < 0)) {
+      throw invalid(`${at}.sleepAfterSecs`, `must be a number >= 0 (got ${JSON.stringify(sleepAfterSecs)})`);
     }
     if ((rawProvider as { type?: unknown } | null | undefined)?.type === "pool") {
       throw invalid(`${at}.provider.type`, 'cannot be "pool": pools do not nest');
@@ -1745,6 +1751,7 @@ function parsePoolProviderConfig(raw: Record<string, unknown>, pathPrefix: strin
       ...(maxActive !== undefined ? { maxActive: maxActive as number } : {}),
       enabled,
       ...(roles !== undefined ? { roles: roles as PoolRole[] } : {}),
+      ...(sleepAfterSecs !== undefined ? { sleepAfterSecs } : {}),
       provider,
     };
   });
@@ -2038,7 +2045,7 @@ function parseBoatConfig(rawValue: unknown, pathPrefix: string, base?: BoatConfi
         : ({ ...(raw.autoGrowDisk as Record<string, unknown>) } as AutoGrowDiskConfig)
       : base?.autoGrowDisk;
 
-  const sleepAfterSecs = numericField(raw.sleepAfterSecs, `${pathPrefix}.sleepAfterSecs`, base?.sleepAfterSecs ?? 600, { min: 1 });
+  const sleepAfterSecs = numericField(raw.sleepAfterSecs, `${pathPrefix}.sleepAfterSecs`, base?.sleepAfterSecs ?? 600, { min: 0 });
   const archiveGraceSecs = numericField(raw.archiveGraceSecs, `${pathPrefix}.archiveGraceSecs`, base?.archiveGraceSecs ?? 20, { min: 0 });
   const reaperIntervalSecs = numericField(raw.reaperIntervalSecs, `${pathPrefix}.reaperIntervalSecs`, base?.reaperIntervalSecs ?? 300, { min: 1 });
   const maxSleepingHours = numericField(raw.maxSleepingHours, `${pathPrefix}.maxSleepingHours`, base?.maxSleepingHours ?? 0, { min: 0 });

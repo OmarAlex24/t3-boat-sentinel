@@ -44,6 +44,8 @@ export interface PoolBackend {
   roles?: readonly PoolRole[];
   /** Preview access this backend always uses, whatever the caller asks for. */
   portVisibility?: "private" | "public";
+  /** Overrides `boat.sleepAfterSecs` for its sandboxes (0: never sleep on idle). */
+  sleepAfterSecs?: number;
 }
 
 export interface PoolProviderOptions {
@@ -368,15 +370,16 @@ export class PoolProvider implements SandboxProvider {
 
   private traitsOf(id: string): SandboxTraits | undefined {
     const parsed = parsePooledId(id);
-    const provider = this.backends.find((b) => b.id === parsed?.backendId)?.provider;
-    return (
-      provider && {
-        name: provider.name,
-        capabilities: provider.capabilities,
-        appliesSizeOnResume: provider.appliesSizeOnResume === true,
-        canDownload: typeof provider.download === "function",
-      }
-    );
+    const backend = this.backends.find((b) => b.id === parsed?.backendId);
+    if (!backend) return undefined;
+    const { provider, sleepAfterSecs } = backend;
+    return {
+      name: provider.name,
+      capabilities: provider.capabilities,
+      appliesSizeOnResume: provider.appliesSizeOnResume === true,
+      canDownload: typeof provider.download === "function",
+      ...(sleepAfterSecs !== undefined ? { sleepAfterSecs } : {}),
+    };
   }
 
   async info(id: string): Promise<SandboxInfo> {

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { loadConfig, namespacedProjectSnapshotName, resolveEnvironmentConfigs, type SentinelConfig } from "./config.ts";
 import { createSentinelServer, controlPathWithEnv, hubT3VersionWarning, parseControlCliArgs, type SentinelServerHandle } from "./index.ts";
 import { INSTABOX_MISSING_KEY_MESSAGE } from "./providers/instabox.ts";
-import { PoolProvider } from "./providers/pool.ts";
+import { PoolProvider, type PoolBackend } from "./providers/pool.ts";
 import type { CreateSandboxOptions, ExecResult, ProviderCapability, SandboxInfo, SandboxProvider } from "./providers/types.ts";
 import type { KlavClient, KlavProvisionOptions } from "./klav.ts";
 import { REPO_SYNC_MARKER } from "./repo-sync.ts";
@@ -1664,7 +1664,7 @@ describe("multi-environment runtime adversarial regressions", () => {
 });
 
 describe("one environment over a pool of backends", () => {
-  function poolSetup(klav?: KlavClient) {
+  function poolSetup(klav?: KlavClient, backends: { vps?: Partial<PoolBackend>; cloud?: Partial<PoolBackend> } = {}) {
     const vm = startFakeVm("pool");
     const primary = new MiniProvider("primary-mock", vm.url);
     const burst = new MiniProvider("burst-mock", vm.url);
@@ -1672,8 +1672,8 @@ describe("one environment over a pool of backends", () => {
     burst.listSnapshots = async () => [];
     const pool = new PoolProvider({
       backends: [
-        { id: "vps", provider: primary },
-        { id: "cloud", provider: burst },
+        { id: "vps", provider: primary, ...backends.vps },
+        { id: "cloud", provider: burst, ...backends.cloud },
       ],
     });
     const cfg = multiConfig(tempDir());
@@ -1687,7 +1687,7 @@ describe("one environment over a pool of backends", () => {
     }
     const handle = createSentinelServer(cfg, pool, { startBackgroundLoops: false, ...(klav ? { klav } : {}) });
     cleanups.push(() => handle.stop());
-    return { primary, burst, cfg, handle, hub: handle.hub!, lifecycle: handle.lifecycle, state: handle.state };
+    return { primary, burst, pool, cfg, handle, hub: handle.hub!, lifecycle: handle.lifecycle, state: handle.state };
   }
   const down = async (): Promise<never> => {
     throw new Error("ECONNREFUSED");
@@ -1805,6 +1805,71 @@ describe("one environment over a pool of backends", () => {
     expect(res.status).toBe(400);
     expect(((await res.json()) as { error: string }).error).toContain('provider "single" is not a pool');
     expect(provider.creates).toEqual([]);
+  });
+
+  /** `sleepAfterSecs` of each watchdog config put in a VM, in order (the files travel in an uncompressed tar). */
+  function watchdogSleeps(...providers: MiniProvider[]): number[] {
+    const written: number[] = [];
+    for (const provider of providers) {
+      provider.upload = async (_id, localPath) => {
+        const match = readFileSync(localPath, "latin1").match(/"watchdogSecret": "[^"]+",\s+"sleepAfterSecs": ([^,\s]+),/);
+        if (match) written.push(Number(match[1]));
+      };
+    }
+    return written;
+  }
+  const setBackendSleep = (pool: PoolProvider, id: string, secs: number) => {
+    (pool as unknown as { backends: PoolBackend[] }).backends.find((b) => b.id === id)!.sleepAfterSecs = secs;
+  };
+
+  test("each chat VM's watchdog gets its own backend's sleepAfterSecs, and a wake rewrites it only when it changed", async () => {
+    const { primary, burst, pool, cfg, hub, state } = poolSetup(undefined, { vps: { sleepAfterSecs: 0, maxActive: 1 }, cloud: { sleepAfterSecs: 180 } });
+    const written = watchdogSleeps(primary, burst);
+    const own = (await hub.spawnSandboxForThread("my-app", "thread-own")).sandboxId;
+    const rented = (await hub.spawnSandboxForThread("my-app", "thread-rented")).sandboxId;
+    expect([own, rented].map((id) => id.split("__")[0])).toEqual(["vps", "cloud"]);
+    expect(written.splice(0)).toEqual([0, 180]);
+
+    const rewake = async (id: string) => {
+      state.updateHubSandbox(id, (s) => void (s.phase = "sleeping"));
+      await hub.wakeHubSandbox(id);
+      return written.splice(0);
+    };
+    expect(await rewake(own)).toEqual([]);
+    setBackendSleep(pool, "cloud", 0);
+    expect(await rewake(rented)).toEqual([0]);
+    expect(await rewake(rented)).toEqual([]);
+
+    // VMs from before the written value was kept: rewritten unless they can only have the environment's
+    const forget = (id: string) => state.updateHubSandbox(id, (s) => void delete s.sleepAfterSecs);
+    forget(own);
+    expect(await rewake(own)).toEqual([0]);
+    setBackendSleep(pool, "vps", cfg.boat.sleepAfterSecs);
+    forget(own);
+    expect(await rewake(own)).toEqual([]);
+    cfg.boat.sleepAfterSecs = 0;
+    setBackendSleep(pool, "vps", 0);
+    forget(own);
+    expect(await rewake(own)).toEqual([0]);
+  });
+
+  test("a slot VM's watchdog follows its backend's sleepAfterSecs on spawn and on wake", async () => {
+    const klav: KlavClient = {
+      async provisionForSandbox(_boat, sandboxId) {
+        return { agentName: `klav-${sandboxId}`, project: "" };
+      },
+      async revokeForSandbox() {},
+    };
+    const { primary, pool, lifecycle } = poolSetup(klav, { vps: { sleepAfterSecs: 180 } });
+    const written = watchdogSleeps(primary);
+    await lifecycle.spawn("my-app", { slot: "slot-1" });
+    expect(written.splice(0)).toEqual([180]);
+    for (const expected of [[0], []]) {
+      setBackendSleep(pool, "vps", 0);
+      await lifecycle.sleep("slot-1");
+      await lifecycle.wake("slot-1");
+      expect(written.splice(0)).toEqual(expected);
+    }
   });
 
   test("bakes skip a backend without the base snapshot while another has it", async () => {

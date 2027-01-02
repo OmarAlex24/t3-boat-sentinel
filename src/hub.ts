@@ -8181,6 +8181,7 @@ export class HubServer {
         mcpToken,
         klavAgentName,
         autoKillRunaway,
+        sleepAfterSecs: this.lifecycle.sleepAfterSecsFor(sandboxId),
         t3Version: provisioned.t3Version ?? null,
         ...(provisioned.syncManifest ? { syncManifest: provisioned.syncManifest } : {}),
         ...(selfLinked ? { selfLink: this.selfLink.newRecord() } : {}),
@@ -8519,6 +8520,7 @@ export class HubServer {
         resolvedAutoUpsize ||
         resolvedAutoGrowDisk ||
         autoKillRunawayChanged ||
+        this.lifecycle.sleepAfterSecsChanged(sandboxId, sb.sleepAfterSecs) ||
         needsProviderSessionRestore ||
         needsCiCacheRestore
       );
@@ -8565,6 +8567,7 @@ export class HubServer {
         s.mcpToken = mcpToken;
         s.klavAgentName = nextKlavAgent;
         s.autoKillRunaway = resolvedAutoKillRunaway;
+        if (needsVmProvision) s.sleepAfterSecs = this.lifecycle.sleepAfterSecsFor(sandboxId);
         if (nextSyncManifest) s.syncManifest = nextSyncManifest;
         if (selfLinked && !s.selfLink) s.selfLink = this.selfLink.newRecord();
         s.phase = "running";
