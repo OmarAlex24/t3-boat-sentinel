@@ -80,7 +80,7 @@ import {
   type SyncDiff,
   type SyncedFilesManifest,
 } from "./sync-dirs.ts";
-import { projectBakeCommand, projectBootCommand, type BakeRecord, type SlotRecord, type StateStore } from "./state.ts";
+import { portableServerConfig, projectBakeCommand, projectBootCommand, type BakeRecord, type SlotRecord, type StateStore } from "./state.ts";
 import { T3ReleaseResolver, compareT3Versions, normalizeT3Version, sameT3Version } from "./t3-release.ts";
 import { ensureT3Project, launchT3Thread, type LaunchThreadOptions } from "./t3rpc.ts";
 import { templateVcsRefs } from "./vcs-refs.ts";
@@ -1004,6 +1004,7 @@ export class LifecycleManager {
   private seedBakedServerConfig(serverConfig: Record<string, unknown>, bakedVersionHint?: string | null): boolean {
     if (!this.config.hub && !this.state.getHub()) return false;
 
+    serverConfig = portableServerConfig(serverConfig);
     let changed = false;
     this.state.updateHub((h) => {
       const existing = h.serverConfig && typeof h.serverConfig === "object" && !Array.isArray(h.serverConfig) ? h.serverConfig : null;

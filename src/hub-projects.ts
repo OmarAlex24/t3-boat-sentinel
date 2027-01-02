@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import type { ProjectConfig, SentinelConfig } from "./config.ts";
 import type { TerminalBridge, TerminalClientSocket, TerminalRpcExit } from "./hub-terminals.ts";
-import type { HubProjectOverride, HubSandboxRecord, StateStore } from "./state.ts";
+import { portableHomePath, type HubProjectOverride, type HubSandboxRecord, type StateStore } from "./state.ts";
 
 const SCRATCH_PROJECT_TITLE = "No project";
 const DEFAULT_SCRATCH_ROOT = "/home/user/.t3/scratch";
@@ -56,9 +56,10 @@ export interface HubProjectsDeps {
   sendExitFail: (socket: TerminalClientSocket, requestId: string | number, error: Record<string, unknown>) => void;
 }
 
+/** One spelling per folder, usable on every backend of a pool (see `portableHomePath`). */
 function normalizeRoot(path: string): string {
   const trimmed = posix.normalize(path.trim()).replace(/\/+$/g, "");
-  return trimmed || "/";
+  return portableHomePath(trimmed) || "/";
 }
 
 function samePath(a: string, b: string): boolean {

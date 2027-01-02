@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, parseProviderConfig, type SentinelConfig } from "../config.ts";
@@ -233,6 +233,26 @@ describe("DockerProvider containers", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  test("every new container, from a snapshot too, gets /data/home as an alias of /home/user and no /data/tmp", async () => {
+    const { docker, provider } = setup();
+    docker.images.add("t3-sentinel-snap:base-t3");
+    await provider.create({ name: "t3s-a", size: "default", fromSnapshot: "base-t3" });
+    const bootstrap = docker.find("docker", "exec")[0]!.find((arg) => arg.includes("/etc/sudoers.d/90-t3-sentinel"))!;
+    // provision-base.sh takes a writable /data/tmp for InstaBox's data disk
+    expect(bootstrap).not.toMatch(/^[^#\n]*\/data\/tmp/m);
+
+    // Run the real block against a throwaway root
+    const block = /^if \[ ! -e \/data\/home \][\s\S]*?^fi$/m.exec(bootstrap)?.[0];
+    expect(block).toBeDefined();
+    const root = tempDir();
+    const script = `set -eu\nmkdir -p ${root}/home/user\n${block!.replaceAll("/data", `${root}/data`).replaceAll("/home/user", `${root}/home/user`)}`;
+    for (let run = 0; run < 2; run++) expect(Bun.spawnSync(["sh", "-c", script]).exitCode).toBe(0);
+    expect(readlinkSync(join(root, "data/home"))).toBe(join(root, "home/user"));
+    expect(readdirSync(join(root, "data"))).toEqual(["home"]);
+    expect(Bun.spawnSync(["mkdir", "-p", join(root, "data/home/.t3/scratch")]).exitCode).toBe(0);
+    expect(existsSync(join(root, "home/user/.t3/scratch"))).toBe(true);
   });
 
   test("a failed setup removes the container, and an unknown size never creates one", async () => {
