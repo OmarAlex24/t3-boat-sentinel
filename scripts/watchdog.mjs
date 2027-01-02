@@ -6,13 +6,14 @@
 //    Once >=1 top-level thread existed and ALL top-level threads are archived/deleted
 //    (or settled) with no running agents for `archiveGraceSecs`, keeps posting
 //    `event: "all-archived"` (including dirty git check) on EVERY tick until sentinel
-//    stops/deletes this VM. If sentinel is unreachable past `sleepAfterSecs`, falls back
-//    to `boat stop self` so the VM never bills forever.
+//    stops/deletes this VM. If sentinel is unreachable past `sleepAfterSecs` (with idle sleep off:
+//    10 minutes after the grace), falls back to `boat stop self` so the VM never bills forever.
 // 3. Idle detection: reports `event: "idle"` to sentinel (which runs `boat stop`).
 //    If sentinel is unreachable or `inspectShell` fails for > `maxUnreachableSecs`,
 //    falls back to `boat stop self` as a billing backstop.
 //    Hosts without the `boat` CLI (Celesto) have no backstop: the VM keeps running until
 //    sentinel is reachable again and stops it. That is logged once, not on every tick.
+//    `sleepAfterSecs: 0` turns idle sleep off; archive detection and the unreachable-T3 backstop stay on.
 // 4. NEVER modifies or overwrites any saved snapshot!
 // 5. With `hub.selfLink`, forwards the VM's own T3 to its Hub from loopback (see src/hub-self-link.ts).
 
@@ -240,6 +241,9 @@ const config = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
 const autoKillRunawayConfig = config.autoKillRunaway === false ? null : normalizeAutoKillRunawayConfig(config.autoKillRunaway);
 // Present only when the Hub resolved disk auto-grow for this VM (a provider that can grow disks)
 const autoGrowDiskConfig = config.autoGrowDisk && typeof config.autoGrowDisk === "object" && !Array.isArray(config.autoGrowDisk) ? config.autoGrowDisk : null;
+const IDLE_SLEEP_ENABLED = config.sleepAfterSecs > 0;
+// Never 0: one failed notice must not stop a VM whose chats were just archived
+const ARCHIVED_BACKSTOP_SECS = IDLE_SLEEP_ENABLED ? config.sleepAfterSecs : config.archiveGraceSecs + 600;
 const log = (...args) => console.log(new Date().toISOString(), "[watchdog]", ...args);
 // Lines that would otherwise repeat every tick while sentinel or T3 is down: at most one per key per window
 const THROTTLE_MS = 5 * 60_000;
@@ -2232,8 +2236,8 @@ async function tick() {
     if (now - allArchivedSince >= config.archiveGraceSecs * 1000) {
       const git = await unsavedWorkReport(now);
       const ok = await notifySentinel("all-archived", git);
-      // If sentinel is unreachable past sleepAfterSecs, fall back to stopping self so VM never bills forever
-      if (!ok && now - allArchivedSince >= config.sleepAfterSecs * 1000) {
+      // If sentinel stays unreachable, fall back to stopping self so VM never bills forever
+      if (!ok && now - allArchivedSince >= ARCHIVED_BACKSTOP_SECS * 1000) {
         await stopSelfBackstop("all-archived-sentinel-unreachable");
       }
     }
@@ -2248,7 +2252,7 @@ async function tick() {
   }
 
   const idleSecs = (now - lastActivityAt) / 1000;
-  if (idleSecs >= config.sleepAfterSecs) {
+  if (IDLE_SLEEP_ENABLED && idleSecs >= config.sleepAfterSecs) {
     logThrottled("idle", `idle for ${Math.round(idleSecs)}s -> requesting sentinel to stop VM`);
     const answer = {};
     const ok = await notifySentinel(
@@ -2268,7 +2272,7 @@ async function tick() {
 }
 
 log(
-  `started for slot=${config.slot} sandbox=${config.sandboxId} sleep=${config.sleepAfterSecs}s archiveGrace=${config.archiveGraceSecs}s deleteWhen=${config.deleteWhen}` +
+  `started for slot=${config.slot} sandbox=${config.sandboxId} sleep=${IDLE_SLEEP_ENABLED ? `${config.sleepAfterSecs}s` : "off"} archiveGrace=${config.archiveGraceSecs}s deleteWhen=${config.deleteWhen}` +
     (autoGrowDiskConfig ? ` autoGrowDisk=${autoGrowDiskConfig.path || DEFAULT_DISK_PATH}@${autoGrowDiskConfig.thresholdPct ?? DEFAULT_DISK_THRESHOLD_PCT}%` : ""),
 );
 if (config.selfLink?.port && config.selfLink.origin) startSelfLinkForwarder(config.selfLink);

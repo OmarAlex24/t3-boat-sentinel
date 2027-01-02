@@ -82,6 +82,8 @@ export interface SandboxTraits {
   capabilities: ReadonlySet<ProviderCapability>;
   appliesSizeOnResume: boolean;
   canDownload: boolean;
+  /** Set when its pool backend overrides `boat.sleepAfterSecs`. */
+  sleepAfterSecs?: number;
 }
 
 /** One listing of a provider's sandboxes, and how far it can be trusted about the ones it lacks. */

@@ -166,6 +166,7 @@ hub:
 #   backends:
 #     - id: vps                    # ^[a-z0-9][a-z0-9-]{0,23}$, unique. Part of its VMs' IDs: never rename it
 #       maxActive: 6               # running VMs before new chats go to the next backend (default: no cap)
+#       # sleepAfterSecs: 0        # idle seconds before its VMs sleep, 0 = never (default: boat.sleepAfterSecs)
 #       # enabled: false           # no new chats here; the ones it has keep working (default true)
 #       # roles: [primary, subagent]  # default: all. Also "burst" (takes what the others cannot) and "fallback" (last)
 #       provider:                  # any provider block above, except another pool
@@ -173,6 +174,7 @@ hub:
 #         ssh: { host: 198.51.100.10, identityFile: /root/.ssh/id_ed25519 }
 #     - id: instabox
 #       roles: [burst]
+#       # sleepAfterSecs: 180      # e.g. sleep soon where you pay per minute
 #       provider:
 #         type: instabox
 #         apiKey: ${INSTABOX_API_KEY}
@@ -304,7 +306,10 @@ boat:
   # baseBakeCmd: |
   #   set -e
   #   npm install -g pnpm
-  # Pause an active sandbox after this many seconds of inactivity (no agents, no CPU build, no traffic)
+  # Pause an active sandbox after this many seconds of inactivity (no agents, no CPU build, no traffic).
+  # 0 = never sleep on idle; archive/settle cleanup still works. A `provider.type: pool` backend can set its own.
+  # With Klav proxy mode a VM's lease still ends after klav.defaultTtl (e.g. 8h) if it stays awake that long;
+  # the next wake starts a new one.
   sleepAfterSecs: 600
   # Grace period after a chat is settled/archived before acting
   archiveGraceSecs: 20
