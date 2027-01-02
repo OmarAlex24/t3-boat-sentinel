@@ -519,8 +519,8 @@ export class HubSharedPeers {
   }
 
   /** What the VM's watchdog needs to run the forwarder (no secret: it derives its key from its own). */
-  forwarderConfig(): { basePort: number; count: number; origin: string } {
-    return { basePort: SHARED_PEER_PORT_BASE, count: SHARED_PEER_SLOTS, origin: `https://${this.deps.config.hub!.host}` };
+  forwarderConfig(origin: string): { basePort: number; count: number; origin: string } {
+    return { basePort: SHARED_PEER_PORT_BASE, count: SHARED_PEER_SLOTS, origin };
   }
 
   /** The record of a VM that was given the forwarder and has no link yet. */

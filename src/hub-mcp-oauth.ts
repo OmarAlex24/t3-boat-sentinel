@@ -268,9 +268,9 @@ export class HubMcpOAuthHandler {
   }
 
   /** Returns a Response if the request matches an MCP OAuth / discovery path, else null. */
-  async handleHttp(req: Request, url: URL): Promise<Response | null> {
+  async handleHttp(req: Request, url: URL, relayOrigin?: string): Promise<Response | null> {
     const path = url.pathname;
-    const origin = this.vmLink?.origin ?? requestOrigin(req, this.config.hub?.host);
+    const origin = this.vmLink?.origin ?? relayOrigin ?? requestOrigin(req, this.config.hub?.host);
     const resource = `${origin}/mcp`;
 
     if (

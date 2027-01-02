@@ -1013,6 +1013,12 @@ export interface HubPreviewConfig {
   projectAgentTabs?: boolean;
 }
 
+export interface HubIngressConfig {
+  origins: readonly string[];
+  pairingOrigin: string;
+  forwardWatchdog?: boolean;
+}
+
 export interface HubConfig {
   /** Public hostname for the single unified T3 Environment multiplexer (e.g. "boat.example.com"). */
   host: string;
@@ -1041,6 +1047,7 @@ export interface HubConfig {
   preview?: HubPreviewConfig;
   /** Thresholds of the VM health log (observational only); each one falls back to its default. */
   vmHealth?: Partial<VmHealthThresholds>;
+  ingress?: HubIngressConfig;
   /** Lets chats reach the Hub's other projects and chats (off when omitted). Read it with `resolveHubSelfLink`. */
   selfLink?: HubSelfLinkConfig;
   /** Shares environments linked to the Hub with its chats (off when omitted). Read it with `resolveHubSharedPeerLinks`. */
@@ -1331,6 +1338,7 @@ export interface EnvironmentEntryConfig {
   autoArchiveAfterHours?: number;
   autoArchiveOnLimit?: boolean;
   rescueUnsavedWork?: boolean;
+  ingress?: HubIngressConfig;
   preview?: HubPreviewConfig;
   vmHealth?: VmHealthConfig;
   /** Overrides `hub.selfLink` field by field. */
@@ -2126,6 +2134,29 @@ function parseBoatOverride(raw: unknown, pathPrefix: string, base: BoatConfig): 
   return pickExplicitConfig(parseBoatConfig(raw, pathPrefix, base), raw, BOAT_CONFIG_KEYS);
 }
 
+function parseHubIngressConfig(rawValue: unknown, pathPrefix: string): HubIngressConfig {
+  const raw = configObject(rawValue, pathPrefix);
+  rejectUnknownConfigKeys(raw, ["origins", "pairingOrigin", "forwardWatchdog"], pathPrefix);
+  if (!Array.isArray(raw.origins)) throw new Error(`Config "${pathPrefix}.origins" must be an array of strings`);
+  const origins = raw.origins.map((origin: unknown, i) => {
+    if (typeof origin !== "string" || !origin.trim()) {
+      throw new Error(`Config "${pathPrefix}.origins[${i}]" must be a non-empty string`);
+    }
+    return origin;
+  });
+  const pairingOrigin = raw.pairingOrigin;
+  if (typeof pairingOrigin !== "string" || !pairingOrigin.trim()) {
+    throw new Error(`Config "${pathPrefix}.pairingOrigin" must be a non-empty string`);
+  }
+  return {
+    origins,
+    pairingOrigin,
+    ...(raw.forwardWatchdog !== undefined
+      ? { forwardWatchdog: booleanField(raw.forwardWatchdog, `${pathPrefix}.forwardWatchdog`, false) }
+      : {}),
+  };
+}
+
 function parseEnvironmentsConfig(
   rawValue: unknown,
   ctx: {
@@ -2270,6 +2301,7 @@ function parseEnvironmentsConfig(
       ...(autoArchiveAfterHours !== undefined ? { autoArchiveAfterHours } : {}),
       ...(raw.autoArchiveOnLimit !== undefined ? { autoArchiveOnLimit: raw.autoArchiveOnLimit === true } : {}),
       ...(typeof raw.rescueUnsavedWork === "boolean" ? { rescueUnsavedWork: raw.rescueUnsavedWork } : {}),
+      ...(raw.ingress !== undefined ? { ingress: parseHubIngressConfig(raw.ingress, `${path}.ingress`) } : {}),
       ...(raw.preview !== undefined ? { preview: parseHubPreviewConfig(raw.preview, `${path}.preview`)! } : {}),
       ...(raw.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(raw.vmHealth) } : {}),
       ...(entrySelfLink ? { selfLink: entrySelfLink } : {}),
@@ -2509,6 +2541,10 @@ export function resolveEnvironmentConfigs(config: SentinelConfig, opts: { initia
     ];
   }
 
+  if (config.hub?.ingress !== undefined) {
+    throw new Error('Config invalid: root "hub.ingress" is not allowed when "environments" is configured; set ingress under each environment that needs it.');
+  }
+
   const entries = Object.entries(config.environments);
   const defaultId = entries.find(([, entry]) => entry.default === true)?.[0] ?? entries[0]?.[0] ?? "default";
   const root = resolve(config.stateDir);
@@ -2551,6 +2587,7 @@ export function resolveEnvironmentConfigs(config: SentinelConfig, opts: { initia
       ...(autoArchiveAfterHours > 0 ? { autoArchiveAfterHours } : {}),
       ...(entry.autoArchiveOnLimit ?? rootHub?.autoArchiveOnLimit ? { autoArchiveOnLimit: true } : {}),
       ...((entry.rescueUnsavedWork ?? rootHub?.rescueUnsavedWork) === false ? { rescueUnsavedWork: false } : {}),
+      ...(entry.ingress !== undefined ? { ingress: entry.ingress } : {}),
       ...(entry.preview ?? rootHub?.preview ? { preview: entry.preview ?? rootHub!.preview! } : {}),
       ...(Object.keys(vmHealth).length > 0 ? { vmHealth } : {}),
       ...(Object.keys(selfLink).length > 0 ? { selfLink } : {}),
@@ -2786,6 +2823,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       ...(autoArchiveAfterHours > 0 ? { autoArchiveAfterHours } : {}),
       ...(parsed.hub.autoArchiveOnLimit === true ? { autoArchiveOnLimit: true } : {}),
       ...(parsed.hub.rescueUnsavedWork === false ? { rescueUnsavedWork: false } : {}),
+      ...(parsed.hub.ingress !== undefined ? { ingress: parseHubIngressConfig(parsed.hub.ingress, "hub.ingress") } : {}),
       ...(preview ? { preview } : {}),
       ...(parsed.hub.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(parsed.hub.vmHealth) } : {}),
       ...(selfLink ? { selfLink } : {}),

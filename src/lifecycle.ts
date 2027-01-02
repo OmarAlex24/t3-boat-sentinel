@@ -278,6 +278,7 @@ export class LifecycleManager {
 
   private readonly boat: SandboxProvider;
   private readonly isExternalSandboxOwner?: (sandbox: { id: string; name?: string }) => boolean;
+  private readonly watchdogCallbackOrigin?: string;
   /** Provider sign-ins synced across chat VMs (`t3.persistProviderSessions`). */
   readonly providerSessions: ProviderSessionStore;
   /** Project memory in chat VMs (`kontext`). */
@@ -296,9 +297,11 @@ export class LifecycleManager {
       isExternalSandboxOwner?: (sandbox: { id: string; name?: string }) => boolean;
       credentialsDir?: string;
       sharedState?: ProviderSessionSharedState;
+      watchdogCallbackOrigin?: string;
     } = {},
   ) {
     this.isExternalSandboxOwner = opts.isExternalSandboxOwner;
+    this.watchdogCallbackOrigin = opts.watchdogCallbackOrigin;
     this.boat = asSandboxProvider(provider);
     this.providerSessions = new ProviderSessionStore(config, this.boat, {
       credentialsDir: opts.credentialsDir,
@@ -1866,11 +1869,12 @@ export class LifecycleManager {
       resolvedCiCache?.url && resolvedCiCache?.key
         ? formatCiCacheBootEnv(resolvedCiCache.url, resolvedCiCache.key)
         : null;
+    const callbackOrigin = (watchdogSlotKey.startsWith("hub:") ? this.watchdogCallbackOrigin : undefined) ?? `https://${this.config.controlHost}`;
     const bootSecrets = JSON.stringify(
       {
         slot: watchdogSlotKey,
         sandboxId,
-        callbackUrl: `https://${this.config.controlHost}/internal/watchdog`,
+        callbackUrl: `${callbackOrigin}/internal/watchdog`,
         watchdogSecret,
         sleepAfterSecs: this.sleepAfterSecsFor(sandboxId),
         archiveGraceSecs: this.config.boat.archiveGraceSecs,
