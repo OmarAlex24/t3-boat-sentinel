@@ -740,6 +740,7 @@ export class StateStore {
         ...(Array.isArray(prevHub?.peerOwners) && prevHub.peerOwners.length > 0
           ? { peerOwners: prevHub.peerOwners.filter((o) => sandboxes[o.source]) }
           : {}),
+        ...(Array.isArray(prevHub?.sharedPeers) && prevHub.sharedPeers.length > 0 ? { sharedPeers: prevHub.sharedPeers } : {}),
         ...(prevHub?.threadHandoffs && Object.keys(prevHub.threadHandoffs).length > 0
           ? {
               threadHandoffs: Object.fromEntries(

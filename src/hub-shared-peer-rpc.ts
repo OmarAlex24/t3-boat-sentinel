@@ -45,7 +45,9 @@ export class HubSharedPeerRpc {
   ) {}
 
   async link(ws: TerminalClientSocket, reqId: string | number, payload: Record<string, unknown>): Promise<void> {
-    const linked = await this.tryLink(parseSharedPeerLinkInput(payload));
+    const op = this.deps.beginOperation(ws, String(reqId));
+    const linked = await this.tryLink(parseSharedPeerLinkInput(payload)).finally(op.end);
+    if (op.signal.aborted) return;
     if (linked instanceof PeerLinkFailure) this.deps.sendExitFail(ws, reqId, linkError(linked));
     else this.deps.sendExitSuccess(ws, reqId, linked);
   }
@@ -63,8 +65,10 @@ export class HubSharedPeerRpc {
   }
 
   async unlink(ws: TerminalClientSocket, reqId: string | number, environmentId: string): Promise<void> {
+    const op = this.deps.beginOperation(ws, String(reqId));
     try {
-      this.deps.sendExitSuccess(ws, reqId, await this.shared.unlink(environmentId));
+      const done = await this.shared.unlink(environmentId).finally(op.end);
+      if (!op.signal.aborted) this.deps.sendExitSuccess(ws, reqId, done);
     } catch (err) {
       console.error(`[hub] unlinking an environment failed: ${err instanceof Error ? err.message : String(err)}`);
       this.deps.sendExitFail(ws, reqId, linkError(new PeerLinkFailure("storage", "The link could not be removed. Sentinel's log has details.")));

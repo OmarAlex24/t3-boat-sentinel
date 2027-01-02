@@ -158,8 +158,8 @@ export class HubSharedPeers {
   /** Ends every request still open on a peer's session, whoever asked, once the Hub gives that session up. */
   private readonly sessions = new Map<string, AbortController>();
   private recheckTimer: ReturnType<typeof setInterval> | null = null;
-  /** Linking and unlinking, one at a time. */
-  private changes: Promise<unknown> = Promise.resolve();
+  /** Links under way, one at a time. Unlinking never waits for them: a slow peer must not hold up a cut-off. */
+  private linking: Promise<unknown> = Promise.resolve();
   private stopped = false;
 
   constructor(private readonly deps: HubSharedPeersDeps) {
@@ -223,7 +223,9 @@ export class HubSharedPeers {
 
   /** Links an environment for the whole Hub, or links it again (a new code, another access level). */
   link(input: SharedPeerLinkInput): Promise<SharedPeerView> {
-    return this.exclusively(() => this.doLink(input));
+    const work = this.linking.then(() => this.doLink(input));
+    this.linking = work.catch(() => {});
+    return work;
   }
 
   private async doLink(input: SharedPeerLinkInput): Promise<SharedPeerView> {
@@ -357,39 +359,31 @@ export class HubSharedPeers {
    * Forgets a peer: every VM's token for it is dead and every open relay cut before anything is asked of
    * the peer, whose own session is ended next. `endedThere` is false when it could not be told.
    */
-  unlink(environmentId: string): Promise<{ removed: boolean; endedThere: boolean }> {
-    return this.exclusively(async () => {
-      const peer = this.peer(environmentId);
-      if (!peer) return { removed: false, endedThere: false };
-      const token = this.tokens.read(peer.secretId);
-      this.deps.state.updateHub((h) => {
-        h.sharedPeers = (h.sharedPeers ?? []).filter((p) => p.environmentId !== environmentId);
-        if (h.sharedPeers.length === 0) delete h.sharedPeers;
-        for (const sb of Object.values(h.sandboxes)) {
-          // The entry stays, without any token, until that VM's T3 forgot its link
-          if (sb.sharedPeers) sb.sharedPeers.links = sb.sharedPeers.links.map((l) => (l.environmentId === environmentId ? { ...l, tokenHash: null, previousTokenHash: null } : l));
-        }
-      });
-      this.endSession(peer);
-      this.tokens.remove(peer.secretId);
-      const recent = this.reached.get(environmentId);
-      this.reached.delete(environmentId);
-      console.log(`[hub] unlinked environment "${peer.label}" for every chat`);
-      this.connectRunning();
-      let endedThere = false;
-      if (token) {
-        const origin = recent?.origin ?? (await this.probe(peer).then((r) => r.origin, () => undefined));
-        endedThere = origin !== undefined && (await this.client.revoke(origin, token));
+  async unlink(environmentId: string): Promise<{ removed: boolean; endedThere: boolean }> {
+    const peer = this.peer(environmentId);
+    if (!peer) return { removed: false, endedThere: false };
+    const token = this.tokens.read(peer.secretId);
+    this.deps.state.updateHub((h) => {
+      h.sharedPeers = (h.sharedPeers ?? []).filter((p) => p.environmentId !== environmentId);
+      if (h.sharedPeers.length === 0) delete h.sharedPeers;
+      for (const sb of Object.values(h.sandboxes)) {
+        // The entry stays, without any token, until that VM's T3 forgot its link
+        if (sb.sharedPeers) sb.sharedPeers.links = sb.sharedPeers.links.map((l) => (l.environmentId === environmentId ? { ...l, tokenHash: null, previousTokenHash: null } : l));
       }
-      if (!endedThere) console.warn(`[hub] "${peer.label}" could not be told to end this Hub's session; revoke it there`);
-      return { removed: true, endedThere };
     });
-  }
-
-  private exclusively<T>(change: () => Promise<T>): Promise<T> {
-    const work = this.changes.then(change);
-    this.changes = work.catch(() => {});
-    return work;
+    this.endSession(peer);
+    this.tokens.remove(peer.secretId);
+    const recent = this.recentlyReached(environmentId);
+    this.reached.delete(environmentId);
+    console.log(`[hub] unlinked environment "${peer.label}" for every chat`);
+    this.connectRunning();
+    let endedThere = false;
+    if (token) {
+      const origin = recent?.origin ?? (await this.probe(peer).then((r) => r.origin, () => undefined));
+      endedThere = origin !== undefined && (await this.client.revoke(origin, token));
+    }
+    if (!endedThere) console.warn(`[hub] "${peer.label}" could not be told to end this Hub's session; revoke it there`);
+    return { removed: true, endedThere };
   }
 
   private sessionOf(peer: HubSharedPeerRecord): AbortSignal {
@@ -408,8 +402,8 @@ export class HubSharedPeers {
 
   /** Where a peer answers now. The token only ever goes to an origin that just answered as that peer. */
   private reach(environmentId: string): Promise<Reached> {
-    const recent = this.reached.get(environmentId);
-    if (recent && Date.now() - recent.at < REACHED_TTL_MS) return Promise.resolve(recent);
+    const recent = this.recentlyReached(environmentId);
+    if (recent) return Promise.resolve(recent);
     const under = this.probing.get(environmentId);
     if (under) return under;
     const peer = this.peer(environmentId);
@@ -423,6 +417,11 @@ export class HubSharedPeers {
       .finally(() => this.probing.delete(environmentId));
     this.probing.set(environmentId, work);
     return work;
+  }
+
+  private recentlyReached(environmentId: string): Reached | undefined {
+    const last = this.reached.get(environmentId);
+    return last && Date.now() - last.at < REACHED_TTL_MS ? last : undefined;
   }
 
   private async probe(peer: HubSharedPeerRecord): Promise<Reached> {
