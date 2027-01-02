@@ -55,15 +55,17 @@ interface PendingAuthCode {
   codeChallenge: string;
   resource: string;
   access: AuthMcpClientAccess;
-  /** Set for a self-link: the chat VM its pairing code was minted for. */
+  /** Set for a chat VM's own link: the VM its pairing code was minted for. */
   sandboxId?: string;
   expiresAtMs: number;
 }
 
-/** A sign-in whose tokens are kept elsewhere than `hub.clients` (a chat VM's self-link). */
-export interface McpOAuthSelfLinkStore {
+/** A sign-in whose tokens are kept elsewhere than `hub.clients` (a chat VM's self-link, or its link to a shared peer). */
+export interface McpOAuthVmLinkStore {
   /** The origin the VM reaches the Hub at, whatever the request's own host says. */
   origin: string;
+  /** How long a new token lasts, when not as long as any peer link's. */
+  ttlSecs?(): number;
   /** Keeps a new token's hash for its VM; false refuses it (the VM stopped meanwhile). */
   issue(grant: { sandboxId: string; tokenHash: string; access: AuthMcpClientAccess; expiresAt: string }): boolean;
   revoke(tokenHash: string): void;
@@ -199,12 +201,12 @@ export class HubMcpOAuthHandler {
     private readonly auth: SlotAuth,
     private readonly rateLimiter?: AuthRateLimiter,
     private readonly onClientsChanged?: () => void,
-    private readonly selfLink?: McpOAuthSelfLinkStore,
+    private readonly vmLink?: McpOAuthVmLinkStore,
   ) {}
 
-  /** Failed self-link codes never count against a person pairing a device from the same address. */
+  /** Failed codes of a VM's link never count against a person pairing a device from the same address. */
   private get pairBucket(): string {
-    return this.selfLink ? "hub-self-link-pair" : "hub-pair";
+    return this.vmLink ? "hub-self-link-pair" : "hub-pair";
   }
 
   private signingSecret(): string {
@@ -268,7 +270,7 @@ export class HubMcpOAuthHandler {
   /** Returns a Response if the request matches an MCP OAuth / discovery path, else null. */
   async handleHttp(req: Request, url: URL): Promise<Response | null> {
     const path = url.pathname;
-    const origin = this.selfLink?.origin ?? requestOrigin(req, this.config.hub?.host);
+    const origin = this.vmLink?.origin ?? requestOrigin(req, this.config.hub?.host);
     const resource = `${origin}/mcp`;
 
     if (
@@ -569,11 +571,12 @@ export class HubMcpOAuthHandler {
     const token = randomToken(32);
     const clientRecordId = randomUUID();
     const pairedAt = new Date(now).toISOString();
-    const expiresAt = new Date(now + PEER_LINK_TOKEN_TTL_SECS * 1000).toISOString();
+    const ttlSecs = this.vmLink?.ttlSecs?.() ?? PEER_LINK_TOKEN_TTL_SECS;
+    const expiresAt = new Date(now + ttlSecs * 1000).toISOString();
 
-    if (this.selfLink) {
+    if (this.vmLink) {
       const { sandboxId, access } = pending;
-      if (!sandboxId || !this.selfLink.issue({ sandboxId, tokenHash: hashToken(token), access, expiresAt })) {
+      if (!sandboxId || !this.vmLink.issue({ sandboxId, tokenHash: hashToken(token), access, expiresAt })) {
         return tokenError("invalid_grant", "The authorization code is invalid or expired.");
       }
     } else {
@@ -600,7 +603,7 @@ export class HubMcpOAuthHandler {
     return jsonResponse({
       access_token: token,
       token_type: "Bearer",
-      expires_in: PEER_LINK_TOKEN_TTL_SECS,
+      expires_in: ttlSecs,
       scope: mcpClientScopes(pending.access).join(" "),
     });
   }
@@ -608,8 +611,8 @@ export class HubMcpOAuthHandler {
   private async handleRevoke(req: Request): Promise<Response> {
     const form = new URLSearchParams(await req.text());
     const token = form.get("token")?.trim();
-    if (token && this.selfLink) {
-      this.selfLink.revoke(hashToken(token));
+    if (token && this.vmLink) {
+      this.vmLink.revoke(hashToken(token));
     } else if (token) {
       const digest = hashToken(token);
       let removed = false;

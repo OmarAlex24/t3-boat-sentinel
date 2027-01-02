@@ -1790,6 +1790,8 @@ export class LifecycleManager {
     autoGrowDisk?: ResolvedAutoGrowDiskConfig | null;
     /** Hub chat VMs with a self-link: the loopback forwarder the watchdog runs for it (holds no secret). */
     selfLink?: { port: number; origin: string } | null;
+    /** Hub chat VMs that reach the Hub's shared peers: the loopback ports the watchdog forwards (holds no secret). */
+    sharedPeers?: { basePort: number; count: number; origin: string } | null;
     /**
      * Fresh VMs only: stage stored provider sign-ins (`t3.persistProviderSessions`) so T3 starts
      * signed in. Never set on wake, where the VM's own copy may be newer.
@@ -1878,6 +1880,7 @@ export class LifecycleManager {
         ...(opts.autoKillRunaway !== undefined && opts.autoKillRunaway !== null ? { autoKillRunaway: opts.autoKillRunaway } : {}),
         ...(opts.autoGrowDisk ? { autoGrowDisk: opts.autoGrowDisk } : {}),
         ...(opts.selfLink ? { selfLink: opts.selfLink } : {}),
+        ...(opts.sharedPeers ? { sharedPeers: opts.sharedPeers } : {}),
       },
       null,
       2,

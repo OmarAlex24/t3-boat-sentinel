@@ -38,6 +38,8 @@ export interface HubHandoffProject {
 export interface HubHandoffDeps {
   state: StateStore;
   peerLinks: Pick<HubPeerLinks, "destinationOf" | "beginOperation">;
+  /** True for an environment shared by the whole Hub: chats work on it, but are not moved to it. */
+  isSharedPeer?(environmentId: string): boolean;
   threadToSandbox(threadId: string): string | undefined;
   /** The chat's sidebar row as the Hub last saw it. */
   getThreadShell(threadId: string): Record<string, unknown> | undefined;
@@ -164,7 +166,8 @@ export class HubHandoffManager {
       if (tag === "threadHandoff.options" && exit._tag === "Success" && isRecord(exit.value) && Array.isArray(exit.value.options)) {
         // A chat is already on this Hub: its VM's self-link is no place to move it to
         const hubId = this.deps.state.getHub()?.environmentId;
-        exit.value = { ...exit.value, options: exit.value.options.filter((o) => !isRecord(o) || o.environmentId !== hubId) };
+        const offered = (id: unknown) => id !== hubId && !(typeof id === "string" && this.deps.isSharedPeer?.(id));
+        exit.value = { ...exit.value, options: exit.value.options.filter((o) => !isRecord(o) || offered(o.environmentId)) };
       }
       this.deps.sendExit(ws, reqId, exit);
     } finally {
@@ -232,6 +235,14 @@ export class HubHandoffManager {
   ): Promise<void> {
     const threadId = p.threadId as string;
     const destination = this.deps.peerLinks.destinationOf(typeof p.environmentId === "string" ? p.environmentId : "");
+    if (this.deps.isSharedPeer?.(destination)) {
+      this.deps.sendExitFail(ws, reqId, {
+        _tag: "ThreadHandoffError",
+        reason: "refused",
+        message: "Chats cannot be moved to an environment shared by the whole Hub. Ask the chat to delegate the work there instead.",
+      });
+      return;
+    }
     const recorded = this.deps.state.getHub()?.threadHandoffs?.[threadId];
     const suspect = recorded?.destinationEnvironmentId === destination && recorded.sourceSandboxId === sandbox.sandboxId;
     if (suspect || activeHandoffTo(this.deps.getThreadShell(threadId)?.handoff, destination)) {
