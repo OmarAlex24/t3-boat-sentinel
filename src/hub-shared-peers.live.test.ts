@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { hashToken } from "./auth.ts";
 import type { SentinelConfig } from "./config.ts";
 import { HubServer } from "./hub.ts";
-import { SHARED_PEER_SLOTS, type HubSharedPeers } from "./hub-shared-peers.ts";
+import { SHARED_PEER_HEADER, SHARED_PEER_SLOTS, type HubSharedPeers } from "./hub-shared-peers.ts";
 import { LifecycleManager } from "./lifecycle.ts";
 import type { ExecResult, ExposedEndpoint, ResumeResult, SandboxInfo, SandboxProvider } from "./providers/types.ts";
 import { AuthRateLimiter } from "./security.ts";
@@ -58,7 +58,7 @@ class ProcessProvider implements SandboxProvider {
     return { id, name: id, state: "running", stoppedAt: null };
   }
   async list(): Promise<SandboxInfo[]> {
-    return [];
+    return Promise.all([...this.vms.keys()].map((id) => this.info(id)));
   }
   async delete(id: string): Promise<void> {
     const vm = this.vms.get(id)!;
@@ -121,6 +121,7 @@ describe.skipIf(!LIVE_T3_BIN)("a computer shared with every chat of a Hub (live 
   let two: { sandboxId: string; threadId: string; t3: LiveT3 };
   /** Everything a T3 listed in `dir` or a VM could find the Hub's own token in is searched for it. */
   let hubToken: string;
+  let origin: string;
 
   const linkHash = (sandboxId: string) => state.getHubSandbox(sandboxId)?.sharedPeers?.links.find((l) => l.environmentId === mac.environmentId)?.tokenHash;
   const vmLinks = async (vm: { t3: LiveT3 }) => (await vm.t3.rpc.ok("peerLinks.names")).links.map((l: { environmentId: string }) => l.environmentId);
@@ -164,7 +165,7 @@ describe.skipIf(!LIVE_T3_BIN)("a computer shared with every chat of a Hub (live 
     state = new StateStore(stateDir, config);
     hubId = state.ensureHub("Cloud", ["app"]).environmentId;
     state.updateHub((h) => h.clients.push({ id: "device", tokenHash: hashToken(DEVICE_TOKEN), label: "Phone", pairedAt: new Date().toISOString(), lastSyncedSandboxId: null }));
-    const [computer, ...vms] = await Promise.all([LiveT3.start("Studio"), LiveT3.start("Cloud", hubId), LiveT3.start("Cloud", hubId)]);
+    const [computer, ...vms] = await Promise.all([LiveT3.start("Studio"), ...[1, 2, 3].map(() => LiveT3.start("Cloud", hubId))]);
     mac = computer;
     provider.ready = vms;
     hub = new HubServer(config, state, provider, new LifecycleManager(config, state, provider), undefined, new AuthRateLimiter());
@@ -178,7 +179,7 @@ describe.skipIf(!LIVE_T3_BIN)("a computer shared with every chat of a Hub (live 
     shared = (hub as unknown as { sharedPeers: HubSharedPeers }).sharedPeers;
     // All "VMs" share this machine's loopback, so each gets ports of its own
     let basePort = 0;
-    const origin = `http://127.0.0.1:${server.port}`;
+    origin = `http://127.0.0.1:${server.port}`;
     shared.forwarderConfig = () => ({ basePort: (basePort = basePort ? basePort + SHARED_PEER_SLOTS : 20_000 + Math.floor(Math.random() * 1_000) * 8), count: SHARED_PEER_SLOTS, origin });
     shared.newRecord = () => ({ basePort, links: [] });
     shared.retryDelaysMs = [200, 500, 1_000, 2_000];
@@ -197,12 +198,19 @@ describe.skipIf(!LIVE_T3_BIN)("a computer shared with every chat of a Hub (live 
 
   test("the app's own link call pairs once, and only the Hub keeps the token", async () => {
     one = await startChat("Chat one");
+    // A link this chat made itself before: the VM holds the computer's real token
+    await one.t3.rpc.ok("peerLinks.link", { url: mac.url, pairingCode: await mac.linkCode(), access: "full-access" });
+    expect(await mac.linkedSessions()).toHaveLength(1);
     const refused = await app.call("peerLinks.link", { url: mac.url, pairingCode: "ABCDEFGHJKLM", access: "full-access" });
     expect(refused.cause?.[0]?.error).toMatchObject({ _tag: "PeerLinkError", reason: "pairing_rejected" });
 
     const linked = await app.ok("peerLinks.link", { url: mac.url, pairingCode: await mac.linkCode(), access: "full-access" });
     expect(linked).toMatchObject({ environmentId: mac.environmentId, label: "Studio", urls: [mac.url], access: "full-access", lastError: null });
-    expect(await mac.linkedSessions()).toHaveLength(1);
+    // The Hub's takes its place, and T3 ends the old one's session
+    await eventually("the running VM's link", () => linkHash(one.sandboxId));
+    await eventually("only the Hub's session", async () => (await mac.linkedSessions()).length === 1);
+    const { links } = await one.t3.rpc.ok("peerLinks.list");
+    expect(links).toMatchObject([{ environmentId: mac.environmentId, urls: [`http://127.0.0.1:${state.getHubSandbox(one.sandboxId)!.sharedPeers!.basePort}`] }]);
 
     const files = readdirSync(join(stateDir, "peer-tokens"));
     expect(files).toHaveLength(1);
@@ -212,7 +220,6 @@ describe.skipIf(!LIVE_T3_BIN)("a computer shared with every chat of a Hub (live 
   }, 60_000);
 
   test("a VM already running and one started later are both linked, each with a token of its own", async () => {
-    await eventually("the running VM's link", () => linkHash(one.sandboxId));
     two = await startChat("Chat two");
     await eventually("the new VM's link", () => linkHash(two.sandboxId));
     expect(linkHash(one.sandboxId)).not.toBe(linkHash(two.sandboxId));
@@ -287,6 +294,24 @@ describe.skipIf(!LIVE_T3_BIN)("a computer shared with every chat of a Hub (live 
     expect(paired).toMatchObject({ type: "credential", environmentId: mac.environmentId, urls: [mac.url] });
   }, 40_000);
 
+  test("a VM's token, taken from its disk, opens nothing anywhere else", async () => {
+    const files = Bun.spawnSync(["find", one.t3.dir, "-type", "f", "-size", "-4k"]).stdout.toString().trim().split("\n");
+    const token = files.map((file) => readFileSync(file, "utf8")).find((text) => hashToken(text) === linkHash(one.sandboxId))!;
+    expect(token).toBeTruthy();
+    const call = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "t3_project_list", arguments: {} } });
+    const attempt = (url: string, headers: Record<string, string> = {}, init: RequestInit = { method: "POST", body: call }) =>
+      fetch(url, { ...init, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers } }).then((r) => r.status);
+    expect(await attempt(`${origin}/mcp`)).toBe(401);
+    expect(await attempt(`${origin}/mcp`, { [SHARED_PEER_HEADER]: `0.${"0".repeat(64)}.${one.sandboxId}` })).toBe(401);
+    expect(await attempt(`${origin}/api/orchestration/shell`, {}, {})).toBe(401);
+    expect(await attempt(`${origin}/api/links/thread/stream?thread=${one.threadId}`, {}, {})).toBe(401);
+    expect(await attempt(`${mac.url}/mcp`)).toBe(401);
+    // On the other VM's own port it is not that VM's token
+    const { basePort } = state.getHubSandbox(two.sandboxId)!.sharedPeers!;
+    expect(await attempt(`http://127.0.0.1:${basePort}/mcp`)).toBe(401);
+    expect(await attempt(`http://127.0.0.1:${state.getHubSandbox(one.sandboxId)!.sharedPeers!.basePort}/mcp`)).not.toBe(401);
+  });
+
   test("one chat asleep loses its access at once while the other keeps its own; waking brings a new token", async () => {
     const before = linkHash(one.sandboxId)!;
     await hub.sleepHubSandbox(one.sandboxId);
@@ -314,4 +339,42 @@ describe.skipIf(!LIVE_T3_BIN)("a computer shared with every chat of a Hub (live 
       expect(answer.error).toMatchObject({ code: "invalid_request" });
     }
   }, 60_000);
+
+  test("approving an agent's own request links it for every chat, and the agent hears of it", async () => {
+    const [asked] = await two.t3.agentCalls(two.threadId, [["t3_environment_link", { hint: "studio", reason: "to build there" }]]);
+    expect(asked).toMatchObject({ status: "pending" });
+    const answer = (pairingCode: string) =>
+      app.call("peerLinks.answerRequest", { threadId: two.threadId, turnItemId: asked.turnItemId, answer: { type: "link", urls: [mac.url], access: "full-access", pairingCode } });
+    expect((await answer("ABCDEFGHJKLM")).cause?.[0]?.error?.message).toContain("already used");
+    expect((await answer(await mac.linkCode()))._tag).toBe("Success");
+    await eventually("the agent to be told", async () => (await two.t3.messages(two.threadId)).some((m) => m.text.includes("The user linked Studio")));
+    await eventually("the other chat's link", () => linkHash(one.sandboxId));
+    expect(await mac.linkedSessions()).toHaveLength(1);
+    const files = readdirSync(join(stateDir, "peer-tokens"));
+    hubToken = readFileSync(join(stateDir, "peer-tokens", files[0]!), "utf8");
+    expect(Bun.spawnSync(["grep", "-rlaF", hubToken, one.t3.dir, two.t3.dir]).stdout.toString()).toBe("");
+  }, 60_000);
+
+  test("a chat the computer delegates to the Hub gets no way back to it", async () => {
+    const res = await fetch(`${origin}/api/auth/pairing-token`, { method: "POST", headers: { authorization: `Bearer ${DEVICE_TOKEN}`, "content-type": "application/json" }, body: JSON.stringify({ purpose: "peer-link", access: "full-access" }) });
+    const { credential } = (await res.json()) as { credential: string };
+    await mac.rpc.ok("peerLinks.link", { url: origin, pairingCode: credential, access: "full-access" });
+    const [task] = await mac.agentCalls(macThread, [
+      ["delegate_task", { task: "work in the cloud", mode: "async", target: { environmentId: hubId, projectId: state.getHub()!.projectIds.app, providerInstanceId: LIVE_MODEL.instanceId, model: LIVE_MODEL.model } }],
+    ]);
+    expect(task).not.toHaveProperty("error");
+    const child = await eventually("the delegated chat's VM", () => state.listHubSandboxes().find((sb) => ![one.sandboxId, two.sandboxId].includes(sb.sandboxId) && sb.phase === "running"));
+    const vm = provider.vms.get(child.sandboxId)!;
+    await eventually("the delegated chat's answer", async () => (await vm.t3.messages(child.threadIds[0]!)).some((m) => m.role === "assistant" && m.text.includes("work in the cloud")));
+    expect(child.sharedPeers).toBeUndefined();
+    expect(vm.boots.some((boot) => boot.sharedPeers)).toBe(false);
+    expect(await vmLinks(vm)).toEqual([]);
+  }, 60_000);
+
+  test("deleting one chat's VM ends its access and leaves the other's", async () => {
+    await hub.destroyHubSandbox(one.sandboxId, "test");
+    expect(state.getHubSandbox(one.sandboxId)).toBeUndefined();
+    const [threads] = await two.t3.agentCalls(two.threadId, [["t3_thread_list", { environmentId: mac.environmentId, allProjects: true }]]);
+    expect(JSON.stringify(threads)).toContain(macThread);
+  }, 40_000);
 });
