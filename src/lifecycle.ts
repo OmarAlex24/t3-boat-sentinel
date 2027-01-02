@@ -817,6 +817,7 @@ export class LifecycleManager {
           s.upstreamUrl = endpoint.url;
           s.upstreamHeaders = endpoint.headers ?? null;
           s.klavAgentName = nextKlavAgent;
+          s.sleepAfterSecs = this.sleepAfterSecsFor(sandboxId);
           s.phase = "running";
           s.lastActiveAt = now;
           s.lastHeartbeatAt = now;

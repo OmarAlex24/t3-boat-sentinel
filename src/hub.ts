@@ -8567,7 +8567,7 @@ export class HubServer {
         s.mcpToken = mcpToken;
         s.klavAgentName = nextKlavAgent;
         s.autoKillRunaway = resolvedAutoKillRunaway;
-        if (needsVmProvision) s.sleepAfterSecs = this.lifecycle.sleepAfterSecsFor(sandboxId);
+        s.sleepAfterSecs = this.lifecycle.sleepAfterSecsFor(sandboxId);
         if (nextSyncManifest) s.syncManifest = nextSyncManifest;
         if (selfLinked && !s.selfLink) s.selfLink = this.selfLink.newRecord();
         s.phase = "running";

@@ -1818,7 +1818,7 @@ describe("one environment over a pool of backends", () => {
     }
     return written;
   }
-  const setBackendSleep = (pool: PoolProvider, id: string, secs: number) => {
+  const setBackendSleep = (pool: PoolProvider, id: string, secs: number | undefined) => {
     (pool as unknown as { backends: PoolBackend[] }).backends.find((b) => b.id === id)!.sleepAfterSecs = secs;
   };
 
@@ -1847,6 +1847,9 @@ describe("one environment over a pool of backends", () => {
     setBackendSleep(pool, "vps", cfg.boat.sleepAfterSecs);
     forget(own);
     expect(await rewake(own)).toEqual([]);
+    setBackendSleep(pool, "vps", undefined);
+    cfg.boat.sleepAfterSecs = 900;
+    expect(await rewake(own)).toEqual([900]);
     cfg.boat.sleepAfterSecs = 0;
     setBackendSleep(pool, "vps", 0);
     forget(own);
