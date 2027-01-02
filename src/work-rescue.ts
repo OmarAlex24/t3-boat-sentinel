@@ -24,6 +24,47 @@ export interface UnsavedWork {
   checkedAt: string;
 }
 
+/** What the VM's watchdog found right before it asked for a stop (`checkGitDirty` in `scripts/watchdog.mjs`). */
+export interface UnsavedWorkReport {
+  dirty: boolean;
+  unpushed: boolean;
+  stashed: boolean;
+  /** Git failed or ran out of time somewhere: the rest is not proof of a clean VM. */
+  unknown: boolean;
+  /** Found in repositories below a project folder that is not one itself, which this copy does not cover. */
+  nested: boolean;
+}
+
+/** Null when the event reports nothing unsaved, or comes from a watchdog that does not say. */
+export function parseUnsavedWorkReport(detail: Record<string, unknown> | undefined): UnsavedWorkReport | null {
+  const is = (key: keyof UnsavedWorkReport) => detail?.[key] === true;
+  const report = { dirty: is("dirty"), unpushed: is("unpushed"), stashed: is("stashed"), unknown: is("unknown"), nested: is("nested") };
+  return report.dirty || report.unpushed || report.stashed || report.unknown ? report : null;
+}
+
+export function describeUnsavedWorkReport(report: UnsavedWorkReport): string {
+  return [
+    report.dirty && "uncommitted changes",
+    report.unpushed && "unpushed commits",
+    report.stashed && "stashed changes",
+    report.unknown && "Git work that could not be checked",
+  ]
+    .filter(Boolean)
+    .join(" & ");
+}
+
+/**
+ * The check before a stop, corrected by the watchdog's report where it looked at less. Otherwise the check
+ * wins: it also asks the remote, so it knows a branch was pushed when the clone does not.
+ */
+export function reconcileUnsavedWork(work: UnsavedWork | null, report: UnsavedWorkReport | null): UnsavedWork | null {
+  if (!work || !report) return work;
+  const found = report.dirty || report.unpushed || report.stashed;
+  if (found && (work.state === "unknown" || (work.state === "clean" && report.nested))) return { ...work, state: "at-risk" };
+  if (work.state === "clean" && report.unknown) return { ...work, state: "unknown" };
+  return work;
+}
+
 export interface RescueRecord {
   sandboxId: string;
   project: string;
@@ -72,7 +113,11 @@ export function buildRescueScript(opts: { workdir: string; fileName: string; max
 W=${shellQuote(opts.workdir)}
 OUT="$HOME/${REMOTE_DIR}/"${shellQuote(opts.fileName)}
 say() { printf '${RESULT_PREFIX}%s\\n' "$1"; }
-if ! git -C "$W" rev-parse --git-dir >/dev/null 2>&1; then say '{"state":"clean"}'; exit 0; fi
+if ! git -C "$W" rev-parse --git-dir >/dev/null 2>&1; then
+  # A repository Git cannot read is not a clean one: fail the check and keep the previous copy
+  [ -e "$W/.git" ] && exit 1
+  say '{"state":"clean"}'; exit 0
+fi
 export GIT_OPTIONAL_LOCKS=0 GIT_AUTHOR_NAME=t3-sentinel GIT_AUTHOR_EMAIL=t3-sentinel@localhost
 export GIT_COMMITTER_NAME=t3-sentinel GIT_COMMITTER_EMAIL=t3-sentinel@localhost
 TMP=$(mktemp -d) || exit 1

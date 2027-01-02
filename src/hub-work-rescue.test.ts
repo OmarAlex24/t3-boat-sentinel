@@ -165,6 +165,47 @@ describe("Hub keeps unpushed work when it frees a slot", () => {
     expect(events[2]).toBe("pause");
   });
 
+  test("what the VM's watchdog found in nested repositories keeps its VM from being deleted to make room", async () => {
+    const { hub, state, deleted, add } = setup();
+    add("scratch", "running", 0);
+    await hub.handleWatchdogEvent({ slot: "hub:scratch", sandboxId: "scratch", event: "idle", detail: { unpushed: true, nested: true } });
+    expect(state.getHubSandbox("scratch")).toMatchObject({ phase: "sleeping", unsavedWork: { state: "at-risk" } });
+    // Its usage could not be read here (no bridge), which would keep it on its own
+    state.updateHubSandbox("scratch", (s) => void delete s.usageCaptureFailed);
+    add("busy", "running", 0);
+    expect(await hub.ensureHubCapacityForLaunch()).toContain("1 sleeping chat(s) were kept");
+    expect(deleted).toEqual([]);
+  });
+
+  test("a later report without unsaved work replaces the earlier one", async () => {
+    const { hub, state, add } = setup();
+    add("chat", "running", 0);
+    const idle = (detail?: Record<string, unknown>) => hub.handleWatchdogEvent({ slot: "hub:chat", sandboxId: "chat", event: "idle", detail });
+    await idle({ unknown: true });
+    expect(state.getHubSandbox("chat")?.unsavedWork?.state).toBe("unknown");
+    add("chat", "running", 0);
+    await idle({ idleSecs: 180 }); // as an older watchdog reports it
+    expect(state.getHubSandbox("chat")?.unsavedWork?.state).toBe("clean");
+  });
+
+  test("deleting a closed chat's VM warns when its unsaved work has no copy", async () => {
+    const warned: string[] = [];
+    for (const [id, rescueOutput, detail] of [
+      ["lost", "", { dirty: true, stashed: true }],
+      ["copied", 'T3_RESCUE {"state":"saved","commits":1,"dirtyWorktrees":1,"untrackedOmitted":false,"bytes":5}\n', { dirty: true }],
+      ["pushed", 'T3_RESCUE {"state":"clean"}\n', { unpushed: true }],
+    ] as const) {
+      const { hub, lifecycle, deleted, add } = setup({ rescueOutput });
+      lifecycle.sendNotify = async (_title, message) => void warned.push(`${id}: ${message}`);
+      add(id, "running", 0);
+      // No VM to read usage from
+      Object.assign(hub, { harvestHubSandboxUsage: async () => false, harvestHubSandboxWrapped: async () => false });
+      await hub.handleWatchdogEvent({ slot: `hub:${id}`, sandboxId: id, event: "all-archived", detail });
+      expect(deleted).toEqual([id]);
+    }
+    expect(warned).toEqual(["lost: Chat closed — sandbox deleted (Warning: uncommitted changes & stashed changes, not copied)."]);
+  });
+
   test("hub.rescueUnsavedWork: false turns the check off", async () => {
     const { cfg, hub, state, events, add } = setup({ hub: "  rescueUnsavedWork: false" });
     expect(cfg.hub?.rescueUnsavedWork).toBe(false);
