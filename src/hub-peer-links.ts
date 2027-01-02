@@ -142,6 +142,8 @@ export interface HubPeerLinksDeps {
   state: StateStore;
   getSandbox(sandboxId: string): HubSandboxRecord | undefined;
   threadToSandbox(threadId: string): string | undefined;
+  /** True for the id a chat VM's link to this same Hub goes by: never listed, named or managed. */
+  isSelfLink?(environmentId: string): boolean;
   /** Running VMs with an open bridge, by sandbox id; a sleeping, parked or busy-sleeping VM is never one. */
   openBridges(): Array<{ sandbox: HubSandboxRecord; bridge: PeerBridge }>;
   /** Wakes an idle-sleeping VM; refuses a parked or gone one. */
@@ -324,10 +326,7 @@ export class HubPeerLinks {
       this.deps.openBridges().map(async ({ sandbox, bridge }) => {
         const exit = await bridge.callUnary(tag, {}, FANOUT_TIMEOUT_MS, signal).catch(() => null);
         if (exit?._tag !== "Success" || !isRecord(exit.value) || !Array.isArray(exit.value.links)) return null;
-        const links = exit.value.links.filter(
-          (l): l is Record<string, unknown> => isRecord(l) && typeof l.environmentId === "string" && l.environmentId !== "",
-        );
-        return { sandboxId: sandbox.sandboxId, links };
+        return { sandboxId: sandbox.sandboxId, links: this.userLinks(exit.value.links) };
       }),
     );
     return answers.filter((a): a is NonNullable<typeof a> => a !== null).sort((a, b) => a.sandboxId.localeCompare(b.sandboxId));
@@ -366,9 +365,14 @@ export class HubPeerLinks {
     if (!open) return;
     const exit = await open.bridge.callUnary("peerLinks.list", {}, FANOUT_TIMEOUT_MS).catch(() => null);
     if (exit?._tag !== "Success" || !isRecord(exit.value) || !Array.isArray(exit.value.links)) return;
-    this.rememberLinks(
-      sandboxId,
-      exit.value.links.filter((l): l is Record<string, unknown> => isRecord(l) && typeof l.environmentId === "string" && l.environmentId !== ""),
+    this.rememberLinks(sandboxId, this.userLinks(exit.value.links));
+  }
+
+  /** The links a VM listed that someone made, without the VM's link to this Hub. */
+  private userLinks(links: unknown[]): Array<Record<string, unknown>> {
+    return links.filter(
+      (l): l is Record<string, unknown> =>
+        isRecord(l) && typeof l.environmentId === "string" && l.environmentId !== "" && !this.deps.isSelfLink?.(l.environmentId),
     );
   }
 

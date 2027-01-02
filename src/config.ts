@@ -1041,6 +1041,32 @@ export interface HubConfig {
   preview?: HubPreviewConfig;
   /** Thresholds of the VM health log (observational only); each one falls back to its default. */
   vmHealth?: Partial<VmHealthThresholds>;
+  /** Lets chats reach the Hub's other projects and chats (off when omitted). Read it with `resolveHubSelfLink`. */
+  selfLink?: HubSelfLinkConfig;
+}
+
+/** Access a self-link may be given: reading chats, or also launching and messaging them. */
+export const HUB_SELF_LINK_ACCESS_LEVELS = ["read-only", "full-access"] as const;
+export type HubSelfLinkAccess = (typeof HUB_SELF_LINK_ACCESS_LEVELS)[number];
+
+/** `hub.selfLink` as written; `true` and `false` are `{ enabled }`. */
+export interface HubSelfLinkConfig {
+  enabled?: boolean;
+  access?: HubSelfLinkAccess;
+  label?: string;
+}
+
+export interface ResolvedHubSelfLink {
+  access: HubSelfLinkAccess;
+  /** Name agents see for the link (`t3_environment_links`). */
+  label: string;
+}
+
+/** The self-link in effect, or null while it is off (the default). A block without `enabled` turns it on. */
+export function resolveHubSelfLink(config: Pick<SentinelConfig, "hub">): ResolvedHubSelfLink | null {
+  const raw = config.hub?.selfLink;
+  if (!raw || raw.enabled === false) return null;
+  return { access: raw.access ?? "full-access", label: raw.label ?? `${config.hub!.label} (all projects)` };
 }
 
 export type SandboxProviderConfig =
@@ -1284,6 +1310,8 @@ export interface EnvironmentEntryConfig {
   rescueUnsavedWork?: boolean;
   preview?: HubPreviewConfig;
   vmHealth?: VmHealthConfig;
+  /** Overrides `hub.selfLink` field by field. */
+  selfLink?: HubSelfLinkConfig;
   /** Optional per-environment overrides for `boat` (e.g. baseSnapshot, defaultSize, hostVisibility) or `t3`. */
   boat?: Partial<BoatConfig>;
   t3?: Partial<T3Config>;
@@ -2184,6 +2212,14 @@ function parseEnvironmentsConfig(
       }
     }
     const entryCiCache = parseCiCacheGlobalConfig(raw.ciCache, `${path}.ciCache`);
+    const nestedSelfLink = (raw.hub as { selfLink?: unknown } | null | undefined)?.selfLink;
+    if (raw.selfLink !== undefined && nestedSelfLink !== undefined) {
+      throw new Error(`Config invalid: set "${path}.selfLink" or "${path}.hub.selfLink", not both`);
+    }
+    const entrySelfLink =
+      nestedSelfLink !== undefined
+        ? parseHubSelfLinkConfig(nestedSelfLink, `${path}.hub.selfLink`)
+        : parseHubSelfLinkConfig(raw.selfLink, `${path}.selfLink`);
     const entry: EnvironmentEntryConfig = {
       ...(Object.keys(githubGitProfiles).length ? { githubGitProfiles } : {}),
       ...(projectGitProfiles ? { projectGitProfiles } : {}),
@@ -2199,6 +2235,7 @@ function parseEnvironmentsConfig(
       ...(typeof raw.rescueUnsavedWork === "boolean" ? { rescueUnsavedWork: raw.rescueUnsavedWork } : {}),
       ...(raw.preview !== undefined ? { preview: parseHubPreviewConfig(raw.preview, `${path}.preview`)! } : {}),
       ...(raw.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(raw.vmHealth) } : {}),
+      ...(entrySelfLink ? { selfLink: entrySelfLink } : {}),
       ...(raw.boat !== undefined ? { boat: parseBoatOverride(raw.boat, `${path}.boat`, ctx.rootBoat)! } : {}),
       ...(raw.t3 !== undefined ? { t3: parseT3Override(raw.t3, `${path}.t3`, ctx.rootT3)! } : {}),
       ...(entryCiCache ? { ciCache: entryCiCache } : {}),
@@ -2466,6 +2503,7 @@ export function resolveEnvironmentConfigs(config: SentinelConfig, opts: { initia
       ...(rootHub?.vmHealth ?? {}),
       ...(entry.vmHealth ?? {}),
     };
+    const selfLink = { ...(rootHub?.selfLink ?? {}), ...(entry.selfLink ?? {}) };
     const hub: HubConfig = {
       host: entry.host,
       label: entry.label ?? id,
@@ -2476,6 +2514,7 @@ export function resolveEnvironmentConfigs(config: SentinelConfig, opts: { initia
       ...((entry.rescueUnsavedWork ?? rootHub?.rescueUnsavedWork) === false ? { rescueUnsavedWork: false } : {}),
       ...(entry.preview ?? rootHub?.preview ? { preview: entry.preview ?? rootHub!.preview! } : {}),
       ...(Object.keys(vmHealth).length > 0 ? { vmHealth } : {}),
+      ...(Object.keys(selfLink).length > 0 ? { selfLink } : {}),
     };
     const {
       environments: _environments,
@@ -2693,6 +2732,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     const autoArchiveAfterHours = parseAutoArchiveHours(parsed.hub.autoArchiveAfterHours, "hub.autoArchiveAfterHours");
     const host = parsed.hub.host !== undefined ? normalizeHostName(parsed.hub.host, "hub.host") : undefined;
     if (!hasEnvironments && !host) requireString(parsed.hub.host, "hub.host");
+    const selfLink = parseHubSelfLinkConfig(parsed.hub.selfLink, "hub.selfLink");
     hub = {
       ...(host ? { host } : {}),
       label: parsed.hub.label ? String(parsed.hub.label).trim() : "Boat",
@@ -2707,6 +2747,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       ...(parsed.hub.rescueUnsavedWork === false ? { rescueUnsavedWork: false } : {}),
       ...(preview ? { preview } : {}),
       ...(parsed.hub.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(parsed.hub.vmHealth) } : {}),
+      ...(selfLink ? { selfLink } : {}),
     } as HubConfig;
   }
 
@@ -3177,6 +3218,36 @@ function parseVmHealthThresholds(raw: unknown): Partial<VmHealthThresholds> {
     out[key as keyof VmHealthThresholds] = n;
   }
   return out;
+}
+
+const HUB_SELF_LINK_KEYS = new Set(["enabled", "access", "label"]);
+const HUB_SELF_LINK_LABEL_MAX = 80;
+
+/** Strict on purpose: a typo here must never open more than what was written. */
+function parseHubSelfLinkConfig(raw: unknown, name: string): HubSelfLinkConfig | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw === "boolean") return { enabled: raw };
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Config "${name}" must be true, false or an object with enabled, access and label`);
+  }
+  const value = raw as Record<string, unknown>;
+  const unknown = Object.keys(value).find((key) => !HUB_SELF_LINK_KEYS.has(key));
+  if (unknown) throw new Error(`Unknown config "${name}.${unknown}"`);
+  if (value.enabled !== undefined && typeof value.enabled !== "boolean") {
+    throw new Error(`Config "${name}.enabled" must be true or false`);
+  }
+  if (value.access !== undefined && !(HUB_SELF_LINK_ACCESS_LEVELS as readonly unknown[]).includes(value.access)) {
+    throw new Error(`Config "${name}.access" must be "read-only" or "full-access"`);
+  }
+  const label = value.label === undefined ? undefined : requireString(value.label, `${name}.label`).trim();
+  if (label !== undefined && (!label || label.length > HUB_SELF_LINK_LABEL_MAX)) {
+    throw new Error(`Config "${name}.label" must be 1 to ${HUB_SELF_LINK_LABEL_MAX} characters`);
+  }
+  return {
+    ...(value.enabled !== undefined ? { enabled: value.enabled as boolean } : {}),
+    ...(value.access !== undefined ? { access: value.access as HubSelfLinkAccess } : {}),
+    ...(label !== undefined ? { label } : {}),
+  };
 }
 
 function parsePositiveHours(val: unknown, name: string, fallback: number): number {

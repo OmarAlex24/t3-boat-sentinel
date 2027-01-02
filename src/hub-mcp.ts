@@ -18,6 +18,7 @@ import { isChildThreadRow, parkBlocker, vmCloseBlocker, type ParkBlocker } from 
 import { withStoppedRunProjection } from "./hub-placeholder.ts";
 import { AgentSends } from "./hub-agent-sends.ts";
 import { compareSearchMatches, dedupeSearchMatches, normalizeSearchQuery, type SavedThreadSearch } from "./hub-search.ts";
+import { isSelfLinkClient } from "./hub-self-link.ts";
 import { repositoryIdentityFor } from "./repository-identity.ts";
 import { clientIpFromRequest, rateLimitedResponse, type AuthRateLimiter } from "./security.ts";
 import {
@@ -902,7 +903,15 @@ export class HubMcpHandler {
       );
     }
     this.rateLimiter?.recordSuccess("hub-mcp", ip);
+    return this.serveClient(req, client, () => renewPeerLinkExpiry(this.state, client));
+  }
 
+  /** Serves `/mcp` to an admitted client; `renewExpiry` returns what to send as `t3-link-expires-at`. */
+  async serveClient(
+    req: Request,
+    client: ClientCredentialRecord,
+    renewExpiry: () => string | undefined,
+  ): Promise<Response> {
     const parsedCaller = this.buildCaller(client, req.headers);
     if (!parsedCaller.ok) {
       return withMcpCors(
@@ -916,7 +925,7 @@ export class HubMcpHandler {
       );
     }
     const caller = parsedCaller.caller;
-    const linkExpiresAt = renewPeerLinkExpiry(this.state, client);
+    const linkExpiresAt = renewExpiry();
 
     if (req.method === "DELETE") {
       const sid = req.headers.get("mcp-session-id");
@@ -4669,6 +4678,10 @@ export class HubMcpHandler {
   private toolAddProject(args: Record<string, unknown>, caller: HubMcpCaller): Record<string, unknown> {
     this.assertCanWrite(caller);
     this.assertNotFencedLink(caller, "change projects or environment settings");
+    if (isSelfLinkClient(caller.clientId)) {
+      // It picks a project's Klav profiles: a chat could hand itself credentials no project of its Hub has
+      throw new HubMcpToolError("capability_denied", "A chat cannot register a project with this tool. Use t3_project_clone.");
+    }
     const repo = requireString(args.repo, "repo");
     const { name, project } = buildAutoProjectConfig({
       repo,

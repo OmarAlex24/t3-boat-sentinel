@@ -143,6 +143,8 @@ export interface PairingEntry {
   purpose?: "peer-link";
   access?: AuthMcpClientAccess;
   scopes?: string[];
+  /** The chat VM a self-link code was minted for. */
+  sandboxId?: string;
   createdAt: number;
   expiresAt: number;
 }
@@ -152,6 +154,7 @@ export interface NewPairingCodeOptions {
   purpose?: "peer-link";
   access?: AuthMcpClientAccess;
   scopes?: string[];
+  sandboxId?: string;
   ttlMs?: number;
 }
 
@@ -255,6 +258,7 @@ export class SlotAuth {
       ...(opts?.purpose ? { purpose: opts.purpose } : {}),
       ...(opts?.access ? { access: opts.access } : {}),
       ...(opts?.scopes ? { scopes: opts.scopes } : {}),
+      ...(opts?.sandboxId ? { sandboxId: opts.sandboxId } : {}),
       createdAt: now,
       expiresAt,
     };

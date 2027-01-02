@@ -11,6 +11,7 @@ Use this skill to orchestrate isolated, disposable sandbox VMs managed by `t3-se
 - **Hub Mode:** T3 Desktop & Mobile pair to a Sentinel-hosted T3 environment. Every new chat automatically spawns one fresh isolated sandbox VM from that project's immutable golden snapshot (`env-<project>`) when the provider supports snapshots.
 - **Multi-environment:** one Sentinel process can host several isolated environments (for example `boat` and `instabox`), each with its own provider, host, label, capacity, state namespace, and projects. The default environment preserves existing single-environment Boat deployments.
 - **Provider pool (`provider.type: pool`):** one environment can spread chats over ordered backends, for example a VPS first and a cloud provider when it is full or down. Pooled sandbox IDs look like `<backendId>__<id>`; pass them whole to every tool. Snapshots are not shared between backends: a bake runs on every backend with snapshots in turn, succeeds if at least one worked, and lists each one under `backends` in the job result. Chats on a backend without the project's snapshot start from its base image and take longer.
+- **Self-link (`hub.selfLink`, off by default):** chats the user starts are also linked to their own Hub, so an agent inside one can work across its projects (see "Work across the Hub from inside a chat").
 - **Strictly immutable golden snapshots (`base-t3`, `env-<project>`):** chats never mutate snapshots. Only `sentinel_bake` (or `sentinel_add_project` with `bake: true`) updates them inside a throwaway VM. Providers without snapshots (notably Celesto) install at boot instead.
 - **Auto-cleanup ($0 idle):** settling or archiving a chat destroys or parks only that chat's sandbox according to policy, invalidates its per-VM tokens, and revokes its ephemeral Klav sandbox after `archiveGraceSecs` (default 20s).
 
@@ -57,6 +58,12 @@ Use this when a CLI (Northflank, Infisical or any other) asks for a login inside
 2. Add it to `klav.cliBindings` in `sentinel.yaml`, e.g. `northflank: { preset: northflank }`, or a custom entry with `profile`, `env`, `initCmd` and `whenBin`. The Klav issuer must be allowed to grant that profile. Override or disable it per project in `projects.<name>.klav.cliBindings`.
 3. Restart Sentinel, then bake `base` and each project. New chats, and existing ones on their next wake, get the binding. An existing chat's VM keeps the CLIs it was created with.
 4. If the CLI still asks for a login, look for `CLI binding for Boat` warnings in the Sentinel log.
+
+### Work across the Hub from inside a chat
+Needs `hub.selfLink` in `sentinel.yaml`; it is off by default and changes what every chat can reach, so ask the user before turning it on.
+1. Call `t3_environment_links`. The Hub is the entry labelled `<hub label> (all projects)` unless the config names it otherwise. Use its `environmentId`, not the top-level one: that is this VM, which knows only this chat.
+2. Pass that `environmentId` to `t3_project_list`, `t3_thread_list` or `t3_thread_read`, or as `target.environmentId` with a `target.projectId` to `delegate_task`.
+3. `capability_denied` on a launch means the link is `read-only`. No such entry means the setting is off, this chat was itself started by an agent, or the VM has not slept and woken since it was turned on.
 
 ### 5. CLI fallback (on the sentinel host — all commands talk to the running daemon)
 ```bash
