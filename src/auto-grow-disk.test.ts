@@ -269,7 +269,7 @@ describe("scripts/watchdog.mjs disk mirror", () => {
 
   test("the tick checks the disk before T3's SQLite; statfs only, and the heartbeat carries the disk", () => {
     const script = readFileSync(join(import.meta.dir, "..", "scripts", "watchdog.mjs"), "utf8");
-    expect(script).toContain('import { existsSync, readFileSync, statfsSync, writeFileSync } from "node:fs";');
+    expect(script).toContain('import { existsSync, readFileSync, realpathSync, statfsSync, writeFileSync } from "node:fs";');
     const tickStart = script.indexOf("lastTickAt = now;");
     const diskCheck = script.indexOf("await checkDisk(now);", tickStart);
     expect(diskCheck).toBeGreaterThan(tickStart);

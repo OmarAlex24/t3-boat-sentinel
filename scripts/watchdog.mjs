@@ -16,10 +16,10 @@
 // 4. NEVER modifies or overwrites any saved snapshot!
 
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, statfsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statfsSync, writeFileSync } from "node:fs";
 import { readdir, readFile, readlink, realpath } from "node:fs/promises";
-import { availableParallelism, homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { availableParallelism, cpus as osCpus, homedir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 const HOME = homedir();
@@ -79,6 +79,16 @@ const RUNTIME_FLAGS_WITH_VALUE = new Set(["--require", "-r", "--import", "--load
 // kernel throttles every agent in it (the agent CLI itself too) for hours and never OOM-kills anything.
 const T3_AGENTS_SLICE = "app-t3code-agents.slice";
 const AGENTS_MEMORY_HIGH_CHECK_MS = 60_000;
+// Inside a container this is its own cgroup; on a full VM it is the root, which has no memory.max or cpu.max
+const CGROUP_ROOT = "/sys/fs/cgroup";
+const LOAD_WINDOW_MS = 60_000;
+// Unsaved Git work: every command and the whole check are bounded, and running out of time means "unknown"
+const GIT_CMD_TIMEOUT_MS = 5_000;
+const GIT_CHECK_BUDGET_MS = 15_000;
+const GIT_REPORT_MAX_AGE_MS = 30_000;
+const GIT_MAX_CHECKOUTS = 50;
+const GIT_SCAN_MAX_DEPTH = 2;
+const GIT_SCAN_MAX_DIRS = 500;
 
 function validAutoKillRunawayValue(key, value) {
   switch (key) {
@@ -199,11 +209,13 @@ function isProviderAgentCli(comm, cmdline = null) {
 }
 
 const SELF_SETTLED = new Set(["auth_refresh", "dynamic_tool_call"]);
-const PERSON_EVENTS = [
+// T3 has written its events to either table; the other one can exist and stay empty.
+const EVENT_TABLES = ["orchestration_v2_events", "orchestration_events"];
+// Only an app that shows the chat emits these, and `thread.visit-recorded` carries no lineage: they count on any chat.
+const VISIT_EVENTS = ["thread.visit-recorded", "thread.visited", "thread.marked-unread"];
+// Agents and T3 itself emit these too (a delegated chat is created and settled, a chat auto-settles).
+const LIFECYCLE_EVENTS = [
   "thread.created",
-  "thread.visit-recorded",
-  "thread.visited",
-  "thread.marked-unread",
   "thread.archived",
   "thread.unarchived",
   "thread.deleted",
@@ -260,8 +272,12 @@ let lastDiskNotifyAttemptAt = 0;
 let diskNotifyInFlight = false;
 let prevEffectiveLiveIds = new Set();
 let procSample = null;
+let containerLoad = null;
+let containerTaskSample = null;
+let containerLoadInFlight = false;
+let gitCheck = null;
 let healthCollection = null;
-let eventCursor = null;
+let eventCursors = null;
 let orphanCommandScanState = null;
 let runawayKillState = null;
 let runawayKillInFlight = false;
@@ -277,6 +293,9 @@ const AGENTS_SLICE_DIR = (() => {
 })();
 
 const CPU_COUNT = availableParallelism();
+const HOST_CPU_COUNT = osCpus().length || CPU_COUNT;
+// Fixed at start: the two counters are unrelated, so the baseline must never move from one to the other
+const OOM_KILL_PATH = readCgroupLimits().memoryKb === null ? "/proc/vmstat" : `${CGROUP_ROOT}/memory.events`;
 let cpuPrev = readCpu();
 let cpuLoad = 0;
 let baselineOomKill = readOomKill();
@@ -292,49 +311,147 @@ function markSawThread() {
   }
 }
 
+function readTextOrNull(path) {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function readHostMemInfo() {
+  const text = readTextOrNull("/proc/meminfo") ?? "";
+  const total = /^MemTotal:\s+(\d+)\s+kB/m.exec(text);
+  const available = /^MemAvailable:\s+(\d+)\s+kB/m.exec(text);
+  if (!total || !available) return null;
+  return { totalKb: Number(total[1]), availableKb: Number(available[1]) };
+}
+
+// The cgroup v2 limits this sandbox runs under, each null when it is not below what the host has. In a
+// container /proc describes the whole host. Read every time: `docker update` changes them on a live container.
+function readCgroupLimits() {
+  const memoryMax = (readTextOrNull(`${CGROUP_ROOT}/memory.max`) ?? "").trim();
+  const memoryKb = /^\d+$/.test(memoryMax) ? Number(memoryMax) / 1024 : 0;
+  const hostKb = memoryKb > 0 ? (readHostMemInfo()?.totalKb ?? Infinity) : 0;
+  const cpuMax = /^(\d+) (\d+)$/.exec((readTextOrNull(`${CGROUP_ROOT}/cpu.max`) ?? "").trim());
+  const cpus = cpuMax && Number(cpuMax[2]) > 0 ? Number(cpuMax[1]) / Number(cpuMax[2]) : 0;
+  return {
+    memoryKb: memoryKb > 0 && memoryKb < hostKb ? memoryKb : null,
+    cpus: cpus > 0 && cpus < HOST_CPU_COUNT ? cpus : null,
+  };
+}
+
+// With either limit set, host-wide counters would count the neighbours: usage, load and PSI come from the cgroup.
+function isContained(limits = readCgroupLimits()) {
+  return limits.memoryKb !== null || limits.cpus !== null;
+}
+
+function effectiveCpuCount() {
+  return readCgroupLimits().cpus ?? CPU_COUNT;
+}
+
 function readCpu() {
+  if (isContained()) {
+    const usage = /^usage_usec\s+(\d+)$/m.exec(readTextOrNull(`${CGROUP_ROOT}/cpu.stat`) ?? "");
+    return { source: "cgroup", busy: usage ? Number(usage[1]) : 0, total: performance.now() * 1000 };
+  }
   const fields = readFileSync("/proc/stat", "utf8").split("\n")[0].trim().split(/\s+/).slice(1).map(Number);
   const idle = fields[3] + (fields[4] ?? 0);
   const total = fields.reduce((a, b) => a + b, 0);
-  return { busy: total - idle, total };
+  return { source: "proc", busy: total - idle, total };
+}
+
+// Cores in use between two samples. The cgroup counts CPU microseconds over wall microseconds, which is
+// cores already; /proc/stat counts a share of every host core.
+function cpuCoresUsed(prev, now) {
+  const total = now.total - prev.total;
+  if (prev.source !== now.source || total <= 0) return 0;
+  const share = Math.max(0, now.busy - prev.busy) / total;
+  return now.source === "cgroup" ? share : share * CPU_COUNT;
 }
 
 function sampleCpu() {
   const now = readCpu();
-  const total = now.total - cpuPrev.total;
-  const usage = total > 0 ? ((now.busy - cpuPrev.busy) / total) * CPU_COUNT : 0;
+  const usage = cpuCoresUsed(cpuPrev, now);
   cpuPrev = now;
   cpuLoad = cpuLoad * 0.8 + usage * 0.2;
 }
 
 function readMemInfo() {
-  try {
-    const text = readFileSync("/proc/meminfo", "utf8");
-    const total = /^MemTotal:\s+(\d+)\s+kB/m.exec(text);
-    const available = /^MemAvailable:\s+(\d+)\s+kB/m.exec(text);
-    if (!total || !available) return null;
-    return { totalKb: Number(total[1]), availableKb: Number(available[1]) };
-  } catch {
-    return null;
-  }
+  const limitKb = readCgroupLimits().memoryKb;
+  if (limitKb === null) return readHostMemInfo();
+  const currentText = (readTextOrNull(`${CGROUP_ROOT}/memory.current`) ?? "").trim();
+  if (!/^\d+$/.test(currentText)) return null;
+  const stat = readTextOrNull(`${CGROUP_ROOT}/memory.stat`) ?? "";
+  // What the kernel gives back under pressure, as MemAvailable counts it (tmpfs is never in the *_file lists)
+  const reclaimable = ["inactive_file", "active_file", "slab_reclaimable"].reduce(
+    (sum, key) => sum + Number(new RegExp(`^${key} (\\d+)$`, "m").exec(stat)?.[1] ?? 0),
+    0,
+  );
+  const usedKb = Math.max(0, Number(currentText) - reclaimable) / 1024;
+  return { totalKb: limitKb, availableKb: Math.max(0, limitKb - usedKb) };
 }
 
+// A container has no loadavg of its own: `sampleContainerLoad` keeps one (null until its first sample).
 function readLoadAvg() {
+  if (isContained()) return containerLoad;
+  const load1 = Number((readTextOrNull("/proc/loadavg") ?? "").trim().split(/\s+/)[0] || NaN);
+  return Number.isFinite(load1) ? load1 : null;
+}
+
+// Runnable or uninterruptible threads in this PID namespace, what the kernel's loadavg counts. Threads are
+// read only for processes that used CPU since the previous sample: the others have none running.
+async function countActiveThreads(prevTicks) {
+  const ticks = new Map();
+  let active = 0;
+  for (const name of await readdir("/proc")) {
+    if (!/^\d+$/.test(name) || Number(name) === process.pid) continue;
+    try {
+      const p = parseProcStat(await readFile(`/proc/${name}/stat`, "utf8"));
+      if (!p) continue;
+      const key = procKey(p);
+      ticks.set(key, p.cpuTicks);
+      if (p.state !== "R" && p.state !== "D" && prevTicks?.get(key) === p.cpuTicks) continue;
+      for (const tid of await readdir(`/proc/${name}/task`)) {
+        const state = parseProcStat(await readFile(`/proc/${name}/task/${tid}/stat`, "utf8"))?.state;
+        if (state === "R" || state === "D") active++;
+      }
+    } catch {
+      // exited
+    }
+  }
+  return { active, ticks };
+}
+
+function nextLoadAverage(prev, active, elapsedMs) {
+  const decay = Math.exp(-elapsedMs / LOAD_WINDOW_MS);
+  return (prev ?? 0) * decay + active * (1 - decay);
+}
+
+// Never awaited by the tick, and never two at once: a /proc read can hang under memory pressure.
+async function sampleContainerLoad(now) {
+  if (containerLoadInFlight || !isContained()) return;
+  containerLoadInFlight = true;
   try {
-    const load1 = Number(readFileSync("/proc/loadavg", "utf8").trim().split(/\s+/)[0]);
-    return Number.isFinite(load1) ? load1 : null;
-  } catch {
-    return null;
+    const prev = containerTaskSample;
+    const { active, ticks } = await countActiveThreads(prev?.ticks);
+    containerTaskSample = { atMs: now, ticks };
+    containerLoad = nextLoadAverage(containerLoad, active, prev ? Math.max(0, now - prev.atMs) : TICK_MS);
+  } catch (err) {
+    logThrottled("container-load", "container load unavailable:", err?.message ?? String(err));
+  } finally {
+    containerLoadInFlight = false;
   }
 }
 
-// `/proc/pressure/memory`, null without PSI. Same parser as `/proc/pressure/io` in the health facts.
+// PSI of this sandbox: /proc/pressure is host-wide even inside a container.
+function pressurePath(kind) {
+  return isContained() ? `${CGROUP_ROOT}/${kind}.pressure` : `/proc/pressure/${kind}`;
+}
+
+// Memory PSI, null without it. Same parser as the IO pressure in the health facts.
 function readMemoryPressure() {
-  try {
-    return parsePressure(readFileSync("/proc/pressure/memory", "utf8"));
-  } catch {
-    return null;
-  }
+  return parsePressure(readTextOrNull(pressurePath("memory")) ?? "");
 }
 
 // The agent slice's cgroup directory in the user manager's tree, from this process's own cgroup
@@ -398,13 +515,10 @@ async function liftAgentsMemoryHigh(state, nowMs, deps) {
   }
 }
 
+// OOM kills so far: the container's own (`memory.events`) under a memory limit, else the VM's (`/proc/vmstat`).
 function readOomKill() {
-  try {
-    const match = /^oom_kill\s+(\d+)$/m.exec(readFileSync("/proc/vmstat", "utf8"));
-    return match ? Number(match[1]) : null;
-  } catch {
-    return null;
-  }
+  const match = /^oom_kill\s+(\d+)$/m.exec(readTextOrNull(OOM_KILL_PATH) ?? "");
+  return match ? Number(match[1]) : null;
 }
 
 // Mirror of src/watchdog-overload.ts (this file must stay self-contained inside the VM).
@@ -635,7 +749,7 @@ async function checkOverload(now) {
   const memPsi = readMemoryPressure();
   const evaluation = evaluateOverload(auto, {
     now,
-    cpus: CPU_COUNT,
+    cpus: effectiveCpuCount(),
     memTotalKb: mem?.totalKb ?? null,
     memAvailableKb: mem?.availableKb ?? null,
     load1: readLoadAvg(),
@@ -669,52 +783,54 @@ function waitsOnPerson(thread) {
   return !(delegated && req.kind === "user_input");
 }
 
+// Counts what a person did in the events after the cursor. Commands T3 or a provider issued on their own have
+// a reserved command id prefix (`actor_kind` says "server" for a person's commands too).
+function personEventsSql(table) {
+  const list = (events) => events.map((e) => `'${e}'`).join(", ");
+  return `SELECT COUNT(*) AS person FROM ${table}
+    WHERE sequence > ? AND (
+      event_type IN (${list(VISIT_EVENTS)})
+      OR (
+        event_type IN (${list(LIFECYCLE_EVENTS)})
+        AND COALESCE(command_id, '') NOT GLOB 'server:*'
+        AND COALESCE(command_id, '') NOT GLOB 'provider:*'
+        AND COALESCE(command_id, '') NOT GLOB 'command:system:*'
+        AND CASE WHEN json_valid(payload_json) THEN
+          json_extract(payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
+          AND json_extract(payload_json, '$.delegatedFrom') IS NULL
+          AND (event_type <> 'thread.created' OR COALESCE(json_extract(payload_json, '$.createdBy'), 'user') = 'user')
+        ELSE 0 END
+      )
+    )`;
+}
+
+// Follows both event tables, each with its own cursor (their sequences are unrelated). A table first seen after
+// the start begins at its end: what a T3 migration copies into it is history, not activity.
 function readDbActivity() {
   if (!existsSync(DB_PATH)) return { personActed: false, sawCreatedEvent: false };
   const db = new DatabaseSync(DB_PATH, { readOnly: true });
   try {
-    let table = "orchestration_events";
-    try {
-      const hasV2 = db
-        .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'orchestration_v2_events'")
-        .get();
-      if (hasV2?.ok) table = "orchestration_v2_events";
-    } catch {
-      // fall back to v1 table name
-    }
-
+    const cursors = new Map(eventCursors ?? []);
+    let personActed = false;
     let sawCreatedEvent = false;
-    try {
-      const created = db
-        .prepare(`SELECT 1 AS ok FROM ${table} WHERE event_type = 'thread.created' LIMIT 1`)
-        .get();
-      sawCreatedEvent = Boolean(created?.ok);
-    } catch {
-      // table may not exist yet
-    }
-
-    if (eventCursor === null) {
+    for (const table of EVENT_TABLES) {
       try {
-        eventCursor = db.prepare(`SELECT MAX(sequence) AS s FROM ${table}`).get()?.s ?? 0;
-      } catch {
-        eventCursor = 0;
+        const last = db.prepare(`SELECT MAX(sequence) AS s FROM ${table}`).get()?.s ?? 0;
+        if (last > 0) {
+          sawCreatedEvent ||= Boolean(db.prepare(`SELECT 1 AS ok FROM ${table} WHERE event_type = 'thread.created' LIMIT 1`).get()?.ok);
+        }
+        const cursor = cursors.get(table);
+        if (cursor !== undefined && last > cursor) {
+          personActed ||= (db.prepare(personEventsSql(table)).get(cursor)?.person ?? 0) > 0;
+        }
+        cursors.set(table, last);
+      } catch (err) {
+        // A T3 build without this table is normal; anything else would hide the person's activity
+        if (!/no such table/i.test(String(err?.message))) logThrottled(`events:${table}`, `could not read ${table}:`, err?.message ?? String(err));
       }
-      return { personActed: false, sawCreatedEvent };
     }
-
-    try {
-      const placeholders = PERSON_EVENTS.map(() => "?").join(",");
-      const row = db
-        .prepare(
-          `SELECT MAX(sequence) AS last, SUM(event_type IN (${placeholders})) AS person
-           FROM ${table} WHERE sequence > ?`,
-        )
-        .get(...PERSON_EVENTS, eventCursor);
-      eventCursor = row?.last ?? eventCursor;
-      return { personActed: (row?.person ?? 0) > 0, sawCreatedEvent };
-    } catch {
-      return { personActed: false, sawCreatedEvent };
-    }
+    eventCursors = cursors;
+    return { personActed, sawCreatedEvent };
   } finally {
     db.close();
   }
@@ -1623,22 +1739,20 @@ async function readCommandLine(pid, comm) {
 async function readVmFacts() {
   const mem = readMemInfo();
   const load1 = readLoadAvg();
-  let io = null;
-  try {
-    io = parsePressure(await readFile("/proc/pressure/io", "utf8"));
-  } catch {
-    // no PSI on this kernel
-  }
-  let memPsi = null;
-  try {
-    memPsi = parsePressure(await readFile("/proc/pressure/memory", "utf8"));
-  } catch {
-    // no PSI on this kernel
-  }
+  const cpus = effectiveCpuCount();
+  const psi = async (kind) => {
+    try {
+      return parsePressure(await readFile(pressurePath(kind), "utf8"));
+    } catch {
+      return null; // no PSI on this kernel
+    }
+  };
+  const io = await psi("io");
+  const memPsi = await psi("memory");
   const disk = readHeartbeatDisk();
   return {
-    cpus: CPU_COUNT,
-    load1PerCpu: load1 === null || CPU_COUNT <= 0 ? null : Math.round((load1 / CPU_COUNT) * 100) / 100,
+    cpus,
+    load1PerCpu: load1 === null || cpus <= 0 ? null : Math.round((load1 / cpus) * 100) / 100,
     memAvailPct: mem && mem.totalKb > 0 ? Math.round((mem.availableKb / mem.totalKb) * 1000) / 10 : null,
     io,
     memPsi,
@@ -1773,18 +1887,137 @@ async function inspectShell(nowMs = Date.now()) {
   };
 }
 
-function checkGitDirty() {
+// A broken `.git` must fail here, not resolve to a repository further up: hence the ceiling. Git only warns
+// about refs it cannot read and goes on without them, so that counts as a failure too.
+function runGit(dir, args, deadline) {
   return new Promise((resolve) => {
-    const dir = config.projectWorkdir;
-    if (!dir || !existsSync(join(dir, ".git"))) return resolve({ dirty: false, unpushed: false });
-    execFile("git", ["-C", dir, "status", "--porcelain"], { timeout: 5_000 }, (err, stdout) => {
-      const dirty = !err && stdout.trim().length > 0;
-      execFile("git", ["-C", dir, "log", "@{u}..", "--oneline"], { timeout: 5_000 }, (err2, stdout2) => {
-        const unpushed = !err2 && stdout2.trim().length > 0;
-        resolve({ dirty, unpushed });
-      });
+    const timeout = Math.min(GIT_CMD_TIMEOUT_MS, deadline - Date.now());
+    if (timeout <= 0) return resolve({ ok: false, stdout: "" });
+    const env = { ...process.env, LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_CEILING_DIRECTORIES: dirname(dir) };
+    execFile("git", ["-C", dir, ...args], { timeout, killSignal: "SIGKILL", env }, (err, stdout, stderr) => {
+      resolve({ ok: !err && !/ignoring .*\bref\b/.test(String(stderr)), stdout: String(stdout ?? "") });
     });
   });
+}
+
+function parseGitWorktrees(text) {
+  return text
+    .split(/\n\n+/)
+    .map((block) => block.split("\n"))
+    .filter((lines) => lines[0].startsWith("worktree "))
+    .map((lines) => ({
+      path: lines[0].slice("worktree ".length),
+      head: lines.find((line) => line.startsWith("HEAD "))?.slice("HEAD ".length) ?? null,
+      onBranch: lines.some((line) => line.startsWith("branch ")),
+      bare: lines.includes("bare"),
+      prunable: lines.some((line) => /^prunable( |$)/.test(line)),
+    }));
+}
+
+// Adds to `check.report` what one repository and all its worktrees hold that no remote has.
+async function inspectGitRepo(path, check) {
+  const { report, deadline } = check;
+  let dir = path;
+  try {
+    dir = realpathSync(path);
+  } catch {
+    // the commands below fail and say so
+  }
+  const list = await runGit(dir, ["worktree", "list", "--porcelain"], deadline);
+  if (!list.ok) report.unknown = true;
+  const worktrees = parseGitWorktrees(list.stdout);
+
+  const checkouts = new Set([dir]);
+  worktrees.forEach((wt, i) => {
+    if (wt.bare || wt.path === dir) return;
+    // Git names the main checkout (the first) after its git dir, which is no checkout for a separate one
+    if (i === 0 && !existsSync(join(wt.path, ".git"))) return;
+    if (existsSync(wt.path)) checkouts.add(wt.path);
+    else if (!wt.prunable) report.unknown = true;
+  });
+  for (const checkout of checkouts) {
+    if (check.checkoutsLeft-- <= 0) {
+      report.unknown = true;
+      break;
+    }
+    const status = await runGit(checkout, ["status", "--porcelain", "--untracked-files=normal"], deadline);
+    if (status.stdout.trim()) report.dirty = true;
+    else if (!status.ok) report.unknown = true;
+  }
+
+  // One walk from every branch and every worktree's HEAD (so detached ones too). No HEAD commit is normal
+  // only on a branch without commits yet.
+  const unborn = (wt) => /^0*$/.test(wt.head ?? "");
+  if (worktrees.some((wt) => !wt.bare && unborn(wt) && !wt.onBranch)) report.unknown = true;
+  const heads = list.ok ? [...new Set(worktrees.filter((wt) => !wt.bare && !unborn(wt)).map((wt) => wt.head))] : ["HEAD"];
+  const log = await runGit(dir, ["log", ...heads, "--branches", "--not", "--remotes", "--oneline", "-n", "1"], deadline);
+  if (log.stdout.trim()) report.unpushed = true;
+  if (!log.ok) report.unknown = true;
+
+  const stash = await runGit(dir, ["stash", "list"], deadline);
+  if (stash.stdout.trim()) report.stashed = true;
+  if (!stash.ok) report.unknown = true;
+}
+
+// Repositories up to GIT_SCAN_MAX_DEPTH below a folder that is not one itself. Hidden folders hold tools, not work.
+async function findNestedGitRepos(root, report) {
+  const repos = [];
+  let level = [root];
+  let seen = 0;
+  for (let depth = 1; depth <= GIT_SCAN_MAX_DEPTH; depth++) {
+    const next = [];
+    for (const dir of level) {
+      let entries = [];
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch (err) {
+        if (err?.code !== "ENOENT") report.unknown = true;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith(".") || entry.name === "node_modules") continue;
+        if (++seen > GIT_SCAN_MAX_DIRS) {
+          report.unknown = true;
+          return repos;
+        }
+        const path = join(dir, entry.name);
+        if (existsSync(join(path, ".git"))) repos.push(path);
+        else next.push(path);
+      }
+    }
+    level = next;
+  }
+  return repos;
+}
+
+// Work that exists only on this VM. `unknown`: something could not be read, so the rest is not proof of a clean
+// VM. `nested`: it was looked for in repositories below a project folder that is not one (the Hub's own copy of
+// unsaved work, src/work-rescue.ts, only covers a repository at the project folder).
+async function checkGitDirty() {
+  const report = { dirty: false, unpushed: false, stashed: false, unknown: false, nested: false };
+  const dir = config.projectWorkdir;
+  if (!dir) return report;
+  const check = { report, deadline: Date.now() + GIT_CHECK_BUDGET_MS, checkoutsLeft: GIT_MAX_CHECKOUTS };
+  if (existsSync(join(dir, ".git"))) {
+    await inspectGitRepo(dir, check);
+    return report;
+  }
+  const repos = await findNestedGitRepos(dir, report);
+  report.nested = repos.length > 0 || report.unknown;
+  for (const repo of repos) await inspectGitRepo(repo, check);
+  return report;
+}
+
+// The check for a notice, shared by the ticks that repeat it. A Git process that cannot even be killed (a hung
+// disk) must not hold back the notice that stops the VM.
+function unsavedWorkReport(now) {
+  if (!gitCheck || now - gitCheck.at >= GIT_REPORT_MAX_AGE_MS) {
+    const promise = withTimeout(checkGitDirty(), GIT_CHECK_BUDGET_MS + GIT_CMD_TIMEOUT_MS).catch((err) => {
+      logThrottled("git-check", "unsaved work check failed:", err?.message ?? String(err));
+      return { dirty: false, unpushed: false, stashed: false, unknown: true, nested: false };
+    });
+    gitCheck = { at: now, promise };
+  }
+  return gitCheck.promise;
 }
 
 function agentWorkTransition(prevEffectiveLiveIds, liveRowIds, effectiveLiveIds, waitingOnPersonCount) {
@@ -1865,6 +2098,9 @@ async function tick() {
     overloadedSince = null;
     diskPressureSince = null;
     procSample = null;
+    containerLoad = null;
+    containerTaskSample = null;
+    gitCheck = null;
     orphanCommandScanState = createOrphanCommandScanState();
     runawayKillState = createRunawayKillState();
   }
@@ -1872,6 +2108,7 @@ async function tick() {
 
   // Never awaited: it must not hold the tick, and it is rate-limited to one check per minute.
   maybeLiftAgentsMemoryHigh(now);
+  void sampleContainerLoad(now);
 
   // Check before touching T3's SQLite: memory/CPU pressure can make even local DB reads stall.
   await checkOverload(now);
@@ -1899,7 +2136,7 @@ async function tick() {
     maybeSendHeartbeat(now, null);
     // Billing backstop: if T3 server stays unreachable/incompatible for 20m, stop self
     if (now - shellFailingSince >= MAX_SHELL_FAIL_MS) {
-      await notifySentinel("idle", { reason: "t3-unreachable" });
+      await notifySentinel("idle", { reason: "t3-unreachable", ...(await unsavedWorkReport(now)) });
       await stopSelfBackstop("t3-unreachable");
     }
     return;
@@ -1938,7 +2175,7 @@ async function tick() {
       log(`all chats archived/deleted; waiting ${config.archiveGraceSecs}s grace`);
     }
     if (now - allArchivedSince >= config.archiveGraceSecs * 1000) {
-      const git = await checkGitDirty();
+      const git = await unsavedWorkReport(now);
       const ok = await notifySentinel("all-archived", git);
       // If sentinel is unreachable past sleepAfterSecs, fall back to stopping self so VM never bills forever
       if (!ok && now - allArchivedSince >= config.sleepAfterSecs * 1000) {
@@ -1961,7 +2198,7 @@ async function tick() {
     const answer = {};
     const ok = await notifySentinel(
       "idle",
-      { idleSecs: Math.round(idleSecs), ...(ignoredOrphanThreads.length > 0 ? { ignoredOrphanThreads } : {}) },
+      { idleSecs: Math.round(idleSecs), ...(await unsavedWorkReport(now)), ...(ignoredOrphanThreads.length > 0 ? { ignoredOrphanThreads } : {}) },
       answer,
     );
     const decision = idleBackstopDecision(ok, answer.body, now, idleUnheldSince);
