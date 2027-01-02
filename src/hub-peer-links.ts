@@ -1,12 +1,18 @@
 import { isAuthMcpClientAccess, mcpClientScopes } from "./auth.ts";
 import { ATTACHMENT_UPLOAD_ROUTE_PREFIX } from "./hub-attachments.ts";
+import type { HubSharedPeerRpc } from "./hub-shared-peer-rpc.ts";
+import { parseSharedPeerLinkInput, type HubSharedPeers } from "./hub-shared-peers.ts";
 import type { TerminalBridge, TerminalClientSocket, TerminalRpcExit } from "./hub-terminals.ts";
+import { PeerLinkFailure } from "./peer-link-client.ts";
 import type { HubPeerOwnerRecord, HubSandboxRecord, StateStore } from "./state.ts";
 
 /**
  * `peerLinks.*` for a Hub of many chat VMs. Each VM is its own T3 environment with its own links to
  * other environments; the Hub lists them together, remembers which VM holds which link (also while
  * it sleeps), and sends every link action to that VM only.
+ *
+ * With `hub.sharedPeerLinks` a new link is the Hub's own instead (`HubSharedPeers`): listed once, and
+ * managed and read here without any VM. The links VMs hold through it are never shown as theirs.
  */
 
 const PEER_LINK_TAGS = new Set([
@@ -29,6 +35,8 @@ export const ORCHESTRATION_OPERATE_PERMISSION = "orchestration:operate";
 
 const FANOUT_TIMEOUT_MS = 10_000;
 const LINK_ACTION_TIMEOUT_MS = 60_000;
+/** How long an approved link request waits for its chat's VM to be linked through the Hub. */
+const SHARED_ANSWER_TIMEOUT_MS = 45_000;
 
 /** A Git bundle a thread handoff sends (T3's attachment limit). */
 export const PEER_HANDOFF_UPLOAD_MAX_BYTES = 50 * 1024 * 1024;
@@ -144,6 +152,8 @@ export interface HubPeerLinksDeps {
   threadToSandbox(threadId: string): string | undefined;
   /** True for the id a chat VM's link to this same Hub goes by: never listed, named or managed. */
   isSelfLink?(environmentId: string): boolean;
+  /** Environments linked once for the whole Hub, and `peerLinks.*` for them. */
+  shared?: { peers: HubSharedPeers; rpc: HubSharedPeerRpc };
   /** Running VMs with an open bridge, by sandbox id; a sleeping, parked or busy-sleeping VM is never one. */
   openBridges(): Array<{ sandbox: HubSandboxRecord; bridge: PeerBridge }>;
   /** Wakes an idle-sleeping VM; refuses a parked or gone one. */
@@ -237,8 +247,11 @@ export class HubPeerLinks {
       await this.serveListing(ws, reqId, tag);
       return;
     }
+    const shared = this.deps.shared;
+    const sharedId = typeof p.environmentId === "string" && shared?.peers.owns(p.environmentId) ? p.environmentId : undefined;
     if (THREAD_READ_TAGS.has(tag)) {
-      await this.routeThreadRead(ws, reqId, tag, p, headers);
+      if (shared && sharedId) await shared.rpc.readThread(ws, reqId, tag, sharedId, p);
+      else await this.routeThreadRead(ws, reqId, tag, p, headers);
       return;
     }
 
@@ -258,6 +271,7 @@ export class HubPeerLinks {
         return;
       }
       const answer = isRecord(p.answer) ? p.answer : null;
+      if (shared && answer && (await this.answerShared(ws, reqId, p, answer, headers, threadId))) return;
       const forwarded =
         answer && typeof answer.environmentId === "string"
           ? { ...p, answer: { ...answer, environmentId: this.destinationOf(answer.environmentId) } }
@@ -269,11 +283,81 @@ export class HubPeerLinks {
       return;
     }
     if (tag === "peerLinks.link") {
-      await this.createLink(ws, reqId, p);
+      if (shared?.peers.enabled) await shared.rpc.link(ws, reqId, p);
+      else await this.createLink(ws, reqId, p);
+      return;
+    }
+    if (shared && sharedId) {
+      if (tag === "peerLinks.unlink") await shared.rpc.unlink(ws, reqId, sharedId);
+      else await shared.rpc.pair(ws, reqId, sharedId, tag === "peerLinks.pairLink" && isAuthMcpClientAccess(p.access) ? p.access : undefined);
       return;
     }
     // `unlink`, `pairClient`, `pairLink`: the VM holding that link, never another VM's link to the same place
     await this.routeOwnedLinkAction(ws, reqId, tag, p);
+  }
+
+  /**
+   * A person's answer to an agent's `t3_environment_link`. With sharing on, approving one links the
+   * environment for the whole Hub, and the chat's T3 is told to use that link: no VM is ever sent the
+   * pairing code. False for an answer that is the VM's alone.
+   *
+   * A link that could not be made leaves the request open, so a new code can be tried on the same card.
+   * Its reason goes in an `EnvironmentAuthorizationError`, the only error of this call with a message of
+   * its own (`PeerLinkRequestError` has four fixed ones).
+   */
+  private async answerShared(
+    ws: TerminalClientSocket,
+    reqId: string | number,
+    p: Record<string, unknown>,
+    answer: Record<string, unknown>,
+    headers: unknown,
+    threadId: string,
+  ): Promise<boolean> {
+    const { peers, rpc } = this.deps.shared!;
+    const existing = answer.type === "use-existing" && typeof answer.environmentId === "string" && peers.owns(answer.environmentId) ? answer.environmentId : undefined;
+    if (!existing && !(answer.type === "link" && peers.enabled)) return false;
+    const refuse = (message: string) => this.deps.sendExitFail(ws, reqId, authorizationError(LINK_MANAGE_PERMISSION, message));
+    const sandboxId = this.deps.threadToSandbox(threadId);
+    const sb = sandboxId ? this.deps.getSandbox(sandboxId) : undefined;
+    // No VM for it, or a parked one: the ordinary path gives the typed answer
+    if (!sandboxId || !sb || sb.parkedAt) return false;
+    if (!peers.wantedFor(sb.threadIds)) {
+      refuse("Another agent started this chat, so it cannot use the environments shared by this Hub. Link it from a chat you started.");
+      return true;
+    }
+    if (sb.phase === "running" && !sb.sharedPeers) {
+      refuse("This chat's VM started before this Hub shared linked environments. Let it sleep once, then answer again.");
+      return true;
+    }
+    let environmentId = existing;
+    if (!environmentId) {
+      const [url, ...alternateUrls] = Array.isArray(answer.urls) ? answer.urls : [];
+      const linked = await rpc.tryLink(
+        parseSharedPeerLinkInput({ ...answer, url, alternateUrls, expectedEnvironmentId: answer.environmentId, expectedLabel: answer.label }),
+      );
+      if (linked instanceof PeerLinkFailure) {
+        refuse(linked.message);
+        return true;
+      }
+      environmentId = linked.environmentId;
+    }
+    if (!peers.isLinked(sandboxId, environmentId)) {
+      try {
+        if (!this.openBridgeFor(sandboxId)) await this.deps.ensureBridgeOpen(await this.deps.wakeSandbox(sandboxId));
+      } catch {
+        this.deps.sendExitFail(ws, reqId, { _tag: "PeerLinkRequestError", reason: "load_failed" });
+        return true;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([peers.connect(sandboxId), new Promise<void>((resolve) => (timer = setTimeout(resolve, SHARED_ANSWER_TIMEOUT_MS)))]);
+      clearTimeout(timer);
+      if (!peers.isLinked(sandboxId, environmentId)) {
+        refuse("The environment is linked to this Hub, but this chat's VM could not be given the link yet. Answer again in a moment.");
+        return true;
+      }
+    }
+    await this.deps.forwardToThreadVm(ws, reqId, "peerLinks.answerRequest", { ...p, answer: { type: "use-existing", environmentId } }, headers, threadId);
+    return true;
   }
 
   // ── list / names ──────────────────────────────────────────────────────────────────────────────
@@ -281,14 +365,17 @@ export class HubPeerLinks {
   private async serveListing(ws: TerminalClientSocket, reqId: string | number, tag: "peerLinks.list" | "peerLinks.names"): Promise<void> {
     const op = this.beginOperation(ws, String(reqId));
     try {
-      const answers = await this.fanOut(tag, op.signal);
+      const [answers, sharedLinks] = await Promise.all([
+        this.fanOut(tag, op.signal),
+        (tag === "peerLinks.list" ? this.deps.shared?.peers.list() : this.deps.shared?.peers.names()) ?? [],
+      ]);
       if (op.signal.aborted) return;
       for (const { sandboxId, links } of answers) this.rememberLinks(sandboxId, links);
       const owners = this.owners();
       const shared = (environmentId: string) => owners.filter((o) => o.environmentId === environmentId).length > 1;
       if (tag === "peerLinks.names") {
         // One name per destination; a sleeping VM's links still name theirs
-        const names = new Map<string, string>();
+        const names = new Map<string, string>(sharedLinks.map((link) => [link.environmentId, link.label]));
         for (const { links } of answers) {
           for (const link of links) if (!names.has(link.environmentId as string)) names.set(link.environmentId as string, String(link.label ?? ""));
         }
@@ -298,7 +385,7 @@ export class HubPeerLinks {
         this.deps.sendExitSuccess(ws, reqId, { links: [...names].map(([environmentId, label]) => ({ environmentId, label })) });
         return;
       }
-      const links: Array<Record<string, unknown>> = [];
+      const links: Array<Record<string, unknown>> = sharedLinks.map((link) => ({ ...link }));
       for (const { sandboxId, links: vmLinks } of answers) {
         for (const link of vmLinks) {
           const environmentId = link.environmentId as string;
@@ -326,7 +413,7 @@ export class HubPeerLinks {
       this.deps.openBridges().map(async ({ sandbox, bridge }) => {
         const exit = await bridge.callUnary(tag, {}, FANOUT_TIMEOUT_MS, signal).catch(() => null);
         if (exit?._tag !== "Success" || !isRecord(exit.value) || !Array.isArray(exit.value.links)) return null;
-        return { sandboxId: sandbox.sandboxId, links: this.userLinks(exit.value.links) };
+        return { sandboxId: sandbox.sandboxId, links: this.userLinks(sandbox.sandboxId, exit.value.links) };
       }),
     );
     return answers.filter((a): a is NonNullable<typeof a> => a !== null).sort((a, b) => a.sandboxId.localeCompare(b.sandboxId));
@@ -365,14 +452,18 @@ export class HubPeerLinks {
     if (!open) return;
     const exit = await open.bridge.callUnary("peerLinks.list", {}, FANOUT_TIMEOUT_MS).catch(() => null);
     if (exit?._tag !== "Success" || !isRecord(exit.value) || !Array.isArray(exit.value.links)) return;
-    this.rememberLinks(sandboxId, this.userLinks(exit.value.links));
+    this.rememberLinks(sandboxId, this.userLinks(sandboxId, exit.value.links));
   }
 
-  /** The links a VM listed that someone made, without the VM's link to this Hub. */
-  private userLinks(links: unknown[]): Array<Record<string, unknown>> {
+  /** The links a VM listed that someone made in it, without those the Hub gave it. */
+  private userLinks(sandboxId: string, links: unknown[]): Array<Record<string, unknown>> {
     return links.filter(
       (l): l is Record<string, unknown> =>
-        isRecord(l) && typeof l.environmentId === "string" && l.environmentId !== "" && !this.deps.isSelfLink?.(l.environmentId),
+        isRecord(l) &&
+        typeof l.environmentId === "string" &&
+        l.environmentId !== "" &&
+        !this.deps.isSelfLink?.(l.environmentId) &&
+        !this.deps.shared?.peers.covers(sandboxId, l.environmentId),
     );
   }
 

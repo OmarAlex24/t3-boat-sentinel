@@ -19,3 +19,9 @@ node --check scripts/watchdog.mjs
 node --check scripts/devin-auth-xdg-open.mjs
 bun test
 ```
+
+Linked environments also have a test against real `t3` servers, which CI skips. With a `t3` on your PATH (or its path in `T3_LIVE_BIN`) it takes about 15 seconds, starts its own servers in temporary folders and needs no account:
+
+```bash
+T3_LIVE_TESTS=1 bun test src/hub-shared-peers.live.test.ts
+```

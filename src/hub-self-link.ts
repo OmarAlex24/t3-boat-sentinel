@@ -36,7 +36,20 @@ const LINK_TIMEOUT_MS = 30_000;
 const RETRY_DELAYS_MS = [1_000, 3_000, 10_000, 30_000, 60_000];
 
 /** What the Hub serves other environments but not its own chats: pairing, moving chats in, and claims it does not keep. */
-const WITHHELD_CAPABILITIES = ["linkClientPairing", "linkPairingForLink", "peerLinkPairingCodes", "threadImport", "delegationClaims", "captainClaims"];
+export const WITHHELD_CAPABILITIES: readonly string[] = ["linkClientPairing", "linkPairingForLink", "peerLinkPairingCodes", "threadImport", "delegationClaims", "captainClaims"];
+
+/**
+ * Whether a VM with these chats only holds chats a person started. A chat another agent started
+ * (delegated over any link, or launched through a self-link) is not one: it gets no link of the Hub's,
+ * so work an agent hands out can never hand out more VMs in turn.
+ */
+export function holdsOnlyPrimaryChats(state: Pick<StateStore, "getHub">, threadIds: readonly string[]): boolean {
+  const origins = state.getHub()?.threadLinkOrigins ?? {};
+  return !threadIds.some((id) => {
+    const origin = origins[id];
+    return !!origin && (!!origin.delegatedFrom || isSelfLinkClient(origin.sessionId));
+  });
+}
 
 /** Whether a client id is a chat VM's self-link. */
 export function isSelfLinkClient(clientId: string): boolean {
@@ -127,18 +140,9 @@ export class HubSelfLink {
 
   // ── Which VMs get one ─────────────────────────────────────────────────────────────────────────
 
-  /**
-   * Whether a VM with these chats gets a self-link: primary chats only. A chat another agent started
-   * (delegated over any link, or launched through a self-link) gets none, so work an agent hands out
-   * can never hand out more VMs in turn.
-   */
+  /** Whether a VM with these chats gets a self-link: primary chats only. */
   wantedFor(threadIds: readonly string[]): boolean {
-    if (!resolveHubSelfLink(this.deps.config) || !this.deps.config.hub?.host) return false;
-    const origins = this.deps.state.getHub()?.threadLinkOrigins ?? {};
-    return !threadIds.some((id) => {
-      const origin = origins[id];
-      return !!origin && (!!origin.delegatedFrom || isSelfLinkClient(origin.sessionId));
-    });
+    return !!resolveHubSelfLink(this.deps.config) && !!this.deps.config.hub?.host && holdsOnlyPrimaryChats(this.deps.state, threadIds);
   }
 
   /** What the VM's watchdog needs to run the forwarder (no secret). */
@@ -353,7 +357,7 @@ function isPast(iso: string | null): boolean {
 }
 
 /** T3's own message for a typed failure; the payload itself (it held the code) is never quoted. */
-function failureReason(cause: unknown): string {
+export function failureReason(cause: unknown): string {
   for (const entry of Array.isArray(cause) ? cause : []) {
     const error = (entry as { error?: { message?: unknown } } | null)?.error;
     if (typeof error?.message === "string") return error.message.slice(0, 300);

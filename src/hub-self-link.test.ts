@@ -645,8 +645,8 @@ describe("with the setting off", () => {
 });
 
 describe("the VM's forwarder (scripts/watchdog.mjs)", () => {
-  const script = loadWatchdogDeclarations<{ SELF_LINK_HEADER: string; createSelfLinkForwarder(cfg: { origin: string }): Server }>(
-    ["SELF_LINK_HEADER", "SELF_LINK_ROUTES", "SELF_LINK_DROPPED_HEADERS", "createSelfLinkForwarder"],
+  const script = loadWatchdogDeclarations<{ SELF_LINK_HEADER: string; createLinkForwarder(cfg: { origin: string; mark: Record<string, string> }): Server }>(
+    ["SELF_LINK_HEADER", "SHARED_PEER_HEADER", "LINK_ROUTES", "LINK_DROPPED_HEADERS", "createLinkForwarder"],
     { createServer, httpRequest, httpsRequest },
   );
   const listen = async (server: Server) => {
@@ -668,7 +668,7 @@ describe("the VM's forwarder (scripts/watchdog.mjs)", () => {
         setTimeout(() => res.end("second"), 5);
       }),
     );
-    const base = await listen(script.createSelfLinkForwarder({ origin: hub }));
+    const base = await listen(script.createLinkForwarder({ origin: hub, mark: { [SELF_LINK_HEADER]: "1" } }));
     const res = await fetch(`${base}/mcp`, { method: "POST", body: "{}", headers: { authorization: "Bearer t", "x-forwarded-for": "spoofed", cookie: "a=b", [SELF_LINK_HEADER]: "spoofed" } });
     expect([res.status, res.headers.get("mcp-session-id"), await res.text()]).toEqual([200, "s1", "first second"]);
     expect(seen[0]).toMatchObject({ url: "POST /mcp", body: "{}", headers: { authorization: "Bearer t", [SELF_LINK_HEADER]: "1", host: new URL(hub).host } });
@@ -687,7 +687,7 @@ describe("the VM's forwarder (scripts/watchdog.mjs)", () => {
   });
 
   test("answers 502 while the Hub cannot be reached, which T3 tries again", async () => {
-    const base = await listen(script.createSelfLinkForwarder({ origin: "http://127.0.0.1:1" }));
+    const base = await listen(script.createLinkForwarder({ origin: "http://127.0.0.1:1", mark: {} }));
     const res = await fetch(`${base}/.well-known/t3/environment`);
     expect([res.status, await res.json()]).toEqual([502, { error: "hub_unreachable" }]);
   });

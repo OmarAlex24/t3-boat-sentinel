@@ -13,6 +13,7 @@ Use this skill to orchestrate isolated, disposable sandbox VMs managed by `t3-se
 - **Provider pool (`provider.type: pool`):** one environment can spread chats over ordered backends, for example a VPS first and a cloud provider when it is full or down. Pooled sandbox IDs look like `<backendId>__<id>`; pass them whole to every tool. Snapshots are not shared between backends: a bake runs on every backend with snapshots in turn, succeeds if at least one worked, and lists each one under `backends` in the job result. Chats on a backend without the project's snapshot start from its base image and take longer. `sleepAfterSecs` on a backend overrides `boat.sleepAfterSecs` for its VMs, for example `0` on a flat-rate server and `180` on pay-per-minute VMs.
 - **Idle sleep (`boat.sleepAfterSecs`):** idle seconds before a VM sleeps; `0` never sleeps on idle, while archive and settle cleanup still works. A changed value reaches existing VMs on their next wake. With Klav proxy mode, a VM kept awake longer than its lease (`klav.defaultTtl`, e.g. `8h`) loses Klav access until it sleeps and wakes, so raise the TTL too.
 - **Self-link (`hub.selfLink`, off by default):** chats the user starts are also linked to their own Hub, so an agent inside one can work across its projects (see "Work across the Hub from inside a chat").
+- **Shared linked environments (`hub.sharedPeerLinks`, off by default):** another T3 environment, such as the user's own computer, is linked once to the Hub and every chat the user starts can reach it (see "Use the user's computer from inside a chat"). The Hub alone holds its token, in `<stateDir>/peer-tokens/`: never read, print or copy those files.
 - **Strictly immutable golden snapshots (`base-t3`, `env-<project>`):** chats never mutate snapshots. Only `sentinel_bake` (or `sentinel_add_project` with `bake: true`) updates them inside a throwaway VM. Providers without snapshots (notably Celesto) install at boot instead.
 - **Auto-cleanup ($0 idle):** settling or archiving a chat destroys or parks only that chat's sandbox according to policy, invalidates its per-VM tokens, and revokes its ephemeral Klav sandbox after `archiveGraceSecs` (default 20s).
 
@@ -65,6 +66,14 @@ Needs `hub.selfLink` in `sentinel.yaml`; it is off by default and changes what e
 1. Call `t3_environment_links`. The Hub is the entry labelled `<hub label> (all projects)` unless the config names it otherwise. Use its `environmentId`, not the top-level one: that is this VM, which knows only this chat.
 2. Pass that `environmentId` to `t3_project_list`, `t3_thread_list` or `t3_thread_read`, or as `target.environmentId` with a `target.projectId` to `delegate_task`.
 3. `capability_denied` on a launch means the link is `read-only`. No such entry means the setting is off, this chat was itself started by an agent, or the VM has not slept and woken since it was turned on.
+
+### Use the user's computer from inside a chat
+Needs `hub.sharedPeerLinks` in `sentinel.yaml`; it is off by default and gives every chat access to whatever is linked, so ask the user before turning it on.
+1. Call `t3_environment_links`. Shared environments appear under their own name and `environmentId`.
+2. Pass that `environmentId` to `t3_project_list`, `t3_thread_list` (with `allProjects: true` or a `projectId`), `t3_thread_read` or `t3_thread_send`, or as `target.environmentId` with a `target.projectId` to `delegate_task`, for example for a build that needs macOS.
+3. `unreachable` means the computer is off or asleep: go on with other work and try later. `capability_denied` means the link's access does not allow it, or it is something no chat may do through a shared link (making links, moving a chat there).
+4. Not listed: the user has not linked it, the setting is off, this chat was itself started by an agent, or the VM has not slept and woken since the setting was turned on. To link it, call `t3_environment_link`; the user's approval links it for every chat.
+5. Unlinking is the user's to do, in T3 Code under linked environments. It ends the access of every chat. `t3_environment_unlink` in a chat only ends that chat's own access until its next wake.
 
 ### 5. CLI fallback (on the sentinel host — all commands talk to the running daemon)
 ```bash

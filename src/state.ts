@@ -137,6 +137,48 @@ export interface HubSandboxRecord {
   queuedCommands?: HubQueuedCommand[];
   /** The VM's link to its own Hub (`hub.selfLink`). Present once the VM was given the forwarder for it. */
   selfLink?: HubSelfLinkRecord;
+  /** The VM's links to the Hub's shared peers (`hub.sharedPeerLinks`). Present once it was given their forwarder. */
+  sharedPeers?: HubVmSharedPeersRecord;
+}
+
+/** A chat VM's side of the Hub's shared peers (see `hub-shared-peers.ts`). */
+export interface HubVmSharedPeersRecord {
+  /** First loopback port of the VM's forwarder; each peer is at this plus its slot. */
+  basePort: number;
+  /** One per peer this VM's T3 may list, also one the Hub unlinked meanwhile (until the VM forgets it). */
+  links: HubVmSharedPeerLinkRecord[];
+}
+
+/** A chat VM's token for one shared peer. It lives and dies with the running VM, like `HubSelfLinkRecord`'s. */
+export interface HubVmSharedPeerLinkRecord {
+  /** The peer's own id. */
+  environmentId: string;
+  /** SHA-256 of the live token; null while the VM has none. */
+  tokenHash: string | null;
+  /** The token the VM held before this one or its last stop: no access, only told to try again. */
+  previousTokenHash: string | null;
+  access: AuthMcpClientAccess;
+}
+
+/**
+ * An environment linked once for the whole Hub (`hub.sharedPeerLinks`). Its token is not here: it is in
+ * a file of its own on this host (`PeerTokenStore`), named by `secretId`.
+ */
+export interface HubSharedPeerRecord {
+  environmentId: string;
+  label: string;
+  /** Origins it answers at; the token only goes to one that answered as `environmentId`. */
+  urls: string[];
+  access: AuthMcpClientAccess;
+  linkedAt: string;
+  expiresAt: string;
+  lastReachedAt: string | null;
+  lastError: string | null;
+  /** Which of the VMs' loopback ports stands for it. */
+  slot: number;
+  secretId: string;
+  /** What it last said of itself, so a chat VM can be linked while it is offline. */
+  descriptor: Record<string, unknown>;
 }
 
 /**
@@ -155,10 +197,16 @@ export interface HubSelfLinkRecord {
   expiresAt: string | null;
 }
 
-/** No VM that is not running holds a live self-link token. */
-function endSelfLinkUnlessRunning(sb: HubSandboxRecord): void {
-  if (sb.phase === "running" || !sb.selfLink?.tokenHash) return;
-  sb.selfLink = { ...sb.selfLink, tokenHash: null, previousTokenHash: sb.selfLink.tokenHash, expiresAt: null };
+/** No VM that is not running holds a live token, of its self-link or of a shared peer. */
+function endVmLinksUnlessRunning(sb: HubSandboxRecord): void {
+  if (sb.phase === "running") return;
+  if (sb.selfLink?.tokenHash) {
+    sb.selfLink = { ...sb.selfLink, tokenHash: null, previousTokenHash: sb.selfLink.tokenHash, expiresAt: null };
+  }
+  if (sb.sharedPeers?.links.some((link) => link.tokenHash)) {
+    const links = sb.sharedPeers.links.map((link) => (link.tokenHash ? { ...link, tokenHash: null, previousTokenHash: link.tokenHash } : link));
+    sb.sharedPeers = { ...sb.sharedPeers, links };
+  }
 }
 
 /** Only fields shared by the dashboard and MCP. Never expose the whole stored record. */
@@ -467,6 +515,8 @@ export interface HubStateRecord {
   draftTerminals?: Record<string, HubDraftTerminalRecord>;
   /** Peer links held by chat VMs (see `HubPeerOwnerRecord`); dropped with their VM. */
   peerOwners?: HubPeerOwnerRecord[];
+  /** Environments linked once for the whole Hub (see `HubSharedPeerRecord`). */
+  sharedPeers?: HubSharedPeerRecord[];
   /** Handoffs started through the Hub, by source thread id (see `HubThreadHandoffRecord`); dropped with their VM. */
   threadHandoffs?: Record<string, HubThreadHandoffRecord>;
 }
@@ -586,7 +636,7 @@ export class StateStore {
           diskGrownAt: typeof sb.diskGrownAt === "string" && !Number.isNaN(Date.parse(sb.diskGrownAt)) ? sb.diskGrownAt : null,
           diskGrowCount: Number.isSafeInteger(sb.diskGrowCount) && sb.diskGrowCount! > 0 ? sb.diskGrowCount : 0,
         };
-        endSelfLinkUnlessRunning(sandboxes[id]!);
+        endVmLinksUnlessRunning(sandboxes[id]!);
       }
       const projectGitCheckoutAttempts: Record<string, number> = {};
       for (const [projectId, attempt] of Object.entries(prevHub?.projectGitCheckoutAttempts ?? {})) {
@@ -690,6 +740,7 @@ export class StateStore {
         ...(Array.isArray(prevHub?.peerOwners) && prevHub.peerOwners.length > 0
           ? { peerOwners: prevHub.peerOwners.filter((o) => sandboxes[o.source]) }
           : {}),
+        ...(Array.isArray(prevHub?.sharedPeers) && prevHub.sharedPeers.length > 0 ? { sharedPeers: prevHub.sharedPeers } : {}),
         ...(prevHub?.threadHandoffs && Object.keys(prevHub.threadHandoffs).length > 0
           ? {
               threadHandoffs: Object.fromEntries(
@@ -905,7 +956,7 @@ export class StateStore {
   setHubSandbox(record: HubSandboxRecord): void {
     const hub = this.ensureHub();
     hub.sandboxes[record.sandboxId] = record;
-    endSelfLinkUnlessRunning(record);
+    endVmLinksUnlessRunning(record);
     this.save();
   }
 
@@ -913,7 +964,7 @@ export class StateStore {
     const sb = this.data.hub?.sandboxes[sandboxId];
     if (!sb) return undefined;
     fn(sb);
-    endSelfLinkUnlessRunning(sb);
+    endVmLinksUnlessRunning(sb);
     this.save();
     return sb;
   }

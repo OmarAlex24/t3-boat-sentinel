@@ -15,9 +15,11 @@
 //    sentinel is reachable again and stops it. That is logged once, not on every tick.
 //    `sleepAfterSecs: 0` turns idle sleep off; archive detection and the unreachable-T3 backstop stay on.
 // 4. NEVER modifies or overwrites any saved snapshot!
-// 5. With `hub.selfLink`, forwards the VM's own T3 to its Hub from loopback (see src/hub-self-link.ts).
+// 5. With `hub.selfLink` or `hub.sharedPeerLinks`, forwards the VM's own T3 to its Hub from loopback (see
+//    src/hub-self-link.ts and src/hub-shared-peers.ts).
 
 import { execFile } from "node:child_process";
+import { createHmac } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statfsSync, writeFileSync } from "node:fs";
 import { readdir, readFile, readlink, realpath } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
@@ -212,11 +214,13 @@ function isProviderAgentCli(comm, cmdline = null) {
   return false;
 }
 
-// Hub self-link (mirror of `SELF_LINK_HEADER` in src/hub-self-link.ts)
+// Links through the Hub (mirrors of `SELF_LINK_HEADER` in src/hub-self-link.ts and `SHARED_PEER_HEADER` in
+// src/hub-shared-peers.ts)
 const SELF_LINK_HEADER = "t3-sentinel-self-link";
-const SELF_LINK_ROUTES = { "/.well-known/t3/environment": ["GET"], "/mcp": ["POST", "DELETE"], "/oauth/mcp/register": ["POST"], "/oauth/mcp/decision": ["POST"], "/oauth/mcp/token": ["POST"], "/oauth/mcp/revoke": ["POST"], "/api/links/thread/stream": ["GET"], "/api/links/thread/history": ["GET"], "/api/links/thread/item": ["GET"] };
-const SELF_LINK_DROPPED_HEADERS = new Set(["host", "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "expect", "proxy-authorization", "proxy-connection", "cookie", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"]);
-const SELF_LINK_RETRY_MS = 5_000;
+const SHARED_PEER_HEADER = "t3-sentinel-shared-peer";
+const LINK_ROUTES = { "/.well-known/t3/environment": ["GET"], "/mcp": ["POST", "DELETE"], "/oauth/mcp/register": ["POST"], "/oauth/mcp/decision": ["POST"], "/oauth/mcp/token": ["POST"], "/oauth/mcp/revoke": ["POST"], "/api/links/thread/stream": ["GET"], "/api/links/thread/history": ["GET"], "/api/links/thread/item": ["GET"] };
+const LINK_DROPPED_HEADERS = new Set([SELF_LINK_HEADER, SHARED_PEER_HEADER, "host", "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "expect", "proxy-authorization", "proxy-connection", "cookie", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"]);
+const LINK_LISTEN_RETRY_MS = 5_000;
 
 const SELF_SETTLED = new Set(["auth_refresh", "dynamic_tool_call"]);
 // T3 has written its events to either table; the other one can exist and stay empty.
@@ -313,10 +317,11 @@ let cpuPrev = readCpu();
 let cpuLoad = 0;
 let baselineOomKill = readOomKill();
 
-// The VM's T3 cannot link to its Hub directly (both go by one environment id), so it links to this
-// loopback address instead. Only T3's own routes for a linked environment pass, to one fixed origin. The
-// forwarder keeps and adds no credential: the Hub decides by the token T3 sends.
-function createSelfLinkForwarder(cfg) {
+// The VM's T3 links to these loopback addresses instead of to its Hub (both go by one environment id) or
+// to an environment the Hub shares (whose token only the Hub holds). Only T3's own routes for a linked
+// environment pass, to one fixed origin, with `mark` saying which link they are for: the Hub decides by
+// that and by the token T3 sends.
+function createLinkForwarder(cfg) {
   const target = new URL(cfg.origin);
   const send = target.protocol === "http:" ? httpRequest : httpsRequest;
   const refuse = (res, status, error) => {
@@ -329,10 +334,10 @@ function createSelfLinkForwarder(cfg) {
     // A page in this VM's browser, also one whose name was pointed at loopback, is never T3
     const host = String(req.headers.host ?? "").replace(/:\d+$/, "");
     if (req.headers.origin !== undefined || (host !== "127.0.0.1" && host !== "localhost")) return refuse(res, 403, "not_allowed");
-    if (!Object.hasOwn(SELF_LINK_ROUTES, url.pathname) || !SELF_LINK_ROUTES[url.pathname].includes(req.method)) return refuse(res, 404, "not_found");
-    const headers = { [SELF_LINK_HEADER]: "1" };
+    if (!Object.hasOwn(LINK_ROUTES, url.pathname) || !LINK_ROUTES[url.pathname].includes(req.method)) return refuse(res, 404, "not_found");
+    const headers = { ...cfg.mark };
     for (const [name, value] of Object.entries(req.headers)) {
-      if (!SELF_LINK_DROPPED_HEADERS.has(name) && name !== SELF_LINK_HEADER) headers[name] = value;
+      if (!LINK_DROPPED_HEADERS.has(name)) headers[name] = value;
     }
     const upstream = send(new URL(url.pathname + url.search, target), { method: req.method, headers }, (answer) => {
       const answerHeaders = { ...answer.headers };
@@ -348,15 +353,26 @@ function createSelfLinkForwarder(cfg) {
   });
 }
 
-function startSelfLinkForwarder(cfg) {
-  const server = createSelfLinkForwarder(cfg);
+function startLinkForwarder(cfg) {
+  const server = createLinkForwarder(cfg);
   const listen = () => server.listen(cfg.port, "127.0.0.1");
   // Never takes the watchdog down with it: an address still in use (its previous run) is tried again
   server.on("error", (err) => {
-    logThrottled("self-link", "self-link forwarder:", err.message);
-    if (!server.listening) setTimeout(listen, SELF_LINK_RETRY_MS).unref();
+    logThrottled(`link-${cfg.port}`, "link forwarder:", err.message);
+    if (!server.listening) setTimeout(listen, LINK_LISTEN_RETRY_MS).unref();
   });
   listen();
+}
+
+// One port per environment the Hub shares, all of them from the start: one linked later needs nothing here.
+// The key proves which VM asks, so a link's token is worth nothing away from it (see `sharedPeerVmKey`).
+function sharedPeerForwarders(cfg, sandboxId, watchdogSecret) {
+  const key = createHmac("sha256", watchdogSecret).update("t3-sentinel-shared-peers").digest("hex");
+  return Array.from({ length: cfg.count }, (_, slot) => ({
+    port: cfg.basePort + slot,
+    origin: cfg.origin,
+    mark: { [SHARED_PEER_HEADER]: `${slot}.${key}.${sandboxId}` },
+  }));
 }
 
 function markSawThread() {
@@ -2275,7 +2291,10 @@ log(
   `started for slot=${config.slot} sandbox=${config.sandboxId} sleep=${IDLE_SLEEP_ENABLED ? `${config.sleepAfterSecs}s` : "off"} archiveGrace=${config.archiveGraceSecs}s deleteWhen=${config.deleteWhen}` +
     (autoGrowDiskConfig ? ` autoGrowDisk=${autoGrowDiskConfig.path || DEFAULT_DISK_PATH}@${autoGrowDiskConfig.thresholdPct ?? DEFAULT_DISK_THRESHOLD_PCT}%` : ""),
 );
-if (config.selfLink?.port && config.selfLink.origin) startSelfLinkForwarder(config.selfLink);
+if (config.selfLink?.port && config.selfLink.origin) startLinkForwarder({ ...config.selfLink, mark: { [SELF_LINK_HEADER]: "1" } });
+if (config.sharedPeers?.basePort && config.sharedPeers.origin) {
+  for (const forwarder of sharedPeerForwarders(config.sharedPeers, config.sandboxId, config.watchdogSecret)) startLinkForwarder(forwarder);
+}
 setInterval(() => {
   void tick();
 }, TICK_MS);

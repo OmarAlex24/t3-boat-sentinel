@@ -1043,6 +1043,8 @@ export interface HubConfig {
   vmHealth?: Partial<VmHealthThresholds>;
   /** Lets chats reach the Hub's other projects and chats (off when omitted). Read it with `resolveHubSelfLink`. */
   selfLink?: HubSelfLinkConfig;
+  /** Shares environments linked to the Hub with its chats (off when omitted). Read it with `resolveHubSharedPeerLinks`. */
+  sharedPeerLinks?: HubSharedPeerLinksConfig;
 }
 
 /** Access a self-link may be given: reading chats, or also launching and messaging them. */
@@ -1067,6 +1069,24 @@ export function resolveHubSelfLink(config: Pick<SentinelConfig, "hub">): Resolve
   const raw = config.hub?.selfLink;
   if (!raw || raw.enabled === false) return null;
   return { access: raw.access ?? "full-access", label: raw.label ?? `${config.hub!.label} (all projects)` };
+}
+
+/** `hub.sharedPeerLinks` as written; `true` and `false` are `{ enabled }`. */
+export interface HubSharedPeerLinksConfig {
+  enabled?: boolean;
+  /** Lets the Hub link a T3 that runs on Sentinel's own host; its loopback addresses are refused otherwise. */
+  allowLoopback?: boolean;
+}
+
+export interface ResolvedHubSharedPeerLinks {
+  allowLoopback: boolean;
+}
+
+/** The sharing in effect, or null while it is off (the default). A block without `enabled` turns it on. */
+export function resolveHubSharedPeerLinks(config: Pick<SentinelConfig, "hub">): ResolvedHubSharedPeerLinks | null {
+  const raw = config.hub?.sharedPeerLinks;
+  if (!raw || raw.enabled === false) return null;
+  return { allowLoopback: raw.allowLoopback === true };
 }
 
 export type SandboxProviderConfig =
@@ -1315,6 +1335,8 @@ export interface EnvironmentEntryConfig {
   vmHealth?: VmHealthConfig;
   /** Overrides `hub.selfLink` field by field. */
   selfLink?: HubSelfLinkConfig;
+  /** Overrides `hub.sharedPeerLinks` field by field. */
+  sharedPeerLinks?: HubSharedPeerLinksConfig;
   /** Optional per-environment overrides for `boat` (e.g. baseSnapshot, defaultSize, hostVisibility) or `t3`. */
   boat?: Partial<BoatConfig>;
   t3?: Partial<T3Config>;
@@ -2227,6 +2249,14 @@ function parseEnvironmentsConfig(
       nestedSelfLink !== undefined
         ? parseHubSelfLinkConfig(nestedSelfLink, `${path}.hub.selfLink`)
         : parseHubSelfLinkConfig(raw.selfLink, `${path}.selfLink`);
+    const nestedSharedPeerLinks = (raw.hub as { sharedPeerLinks?: unknown } | null | undefined)?.sharedPeerLinks;
+    if (raw.sharedPeerLinks !== undefined && nestedSharedPeerLinks !== undefined) {
+      throw new Error(`Config invalid: set "${path}.sharedPeerLinks" or "${path}.hub.sharedPeerLinks", not both`);
+    }
+    const entrySharedPeerLinks =
+      nestedSharedPeerLinks !== undefined
+        ? parseHubSharedPeerLinksConfig(nestedSharedPeerLinks, `${path}.hub.sharedPeerLinks`)
+        : parseHubSharedPeerLinksConfig(raw.sharedPeerLinks, `${path}.sharedPeerLinks`);
     const entry: EnvironmentEntryConfig = {
       ...(Object.keys(githubGitProfiles).length ? { githubGitProfiles } : {}),
       ...(projectGitProfiles ? { projectGitProfiles } : {}),
@@ -2243,6 +2273,7 @@ function parseEnvironmentsConfig(
       ...(raw.preview !== undefined ? { preview: parseHubPreviewConfig(raw.preview, `${path}.preview`)! } : {}),
       ...(raw.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(raw.vmHealth) } : {}),
       ...(entrySelfLink ? { selfLink: entrySelfLink } : {}),
+      ...(entrySharedPeerLinks ? { sharedPeerLinks: entrySharedPeerLinks } : {}),
       ...(raw.boat !== undefined ? { boat: parseBoatOverride(raw.boat, `${path}.boat`, ctx.rootBoat)! } : {}),
       ...(raw.t3 !== undefined ? { t3: parseT3Override(raw.t3, `${path}.t3`, ctx.rootT3)! } : {}),
       ...(entryCiCache ? { ciCache: entryCiCache } : {}),
@@ -2511,6 +2542,7 @@ export function resolveEnvironmentConfigs(config: SentinelConfig, opts: { initia
       ...(entry.vmHealth ?? {}),
     };
     const selfLink = { ...(rootHub?.selfLink ?? {}), ...(entry.selfLink ?? {}) };
+    const sharedPeerLinks = { ...(rootHub?.sharedPeerLinks ?? {}), ...(entry.sharedPeerLinks ?? {}) };
     const hub: HubConfig = {
       host: entry.host,
       label: entry.label ?? id,
@@ -2522,6 +2554,7 @@ export function resolveEnvironmentConfigs(config: SentinelConfig, opts: { initia
       ...(entry.preview ?? rootHub?.preview ? { preview: entry.preview ?? rootHub!.preview! } : {}),
       ...(Object.keys(vmHealth).length > 0 ? { vmHealth } : {}),
       ...(Object.keys(selfLink).length > 0 ? { selfLink } : {}),
+      ...(Object.keys(sharedPeerLinks).length > 0 ? { sharedPeerLinks } : {}),
     };
     const {
       environments: _environments,
@@ -2740,6 +2773,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     const host = parsed.hub.host !== undefined ? normalizeHostName(parsed.hub.host, "hub.host") : undefined;
     if (!hasEnvironments && !host) requireString(parsed.hub.host, "hub.host");
     const selfLink = parseHubSelfLinkConfig(parsed.hub.selfLink, "hub.selfLink");
+    const sharedPeerLinks = parseHubSharedPeerLinksConfig(parsed.hub.sharedPeerLinks, "hub.sharedPeerLinks");
     hub = {
       ...(host ? { host } : {}),
       label: parsed.hub.label ? String(parsed.hub.label).trim() : "Boat",
@@ -2755,6 +2789,7 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
       ...(preview ? { preview } : {}),
       ...(parsed.hub.vmHealth !== undefined ? { vmHealth: parseVmHealthThresholds(parsed.hub.vmHealth) } : {}),
       ...(selfLink ? { selfLink } : {}),
+      ...(sharedPeerLinks ? { sharedPeerLinks } : {}),
     } as HubConfig;
   }
 
@@ -3255,6 +3290,22 @@ function parseHubSelfLinkConfig(raw: unknown, name: string): HubSelfLinkConfig |
     ...(value.access !== undefined ? { access: value.access as HubSelfLinkAccess } : {}),
     ...(label !== undefined ? { label } : {}),
   };
+}
+
+/** Strict like `parseHubSelfLinkConfig`: a typo never opens more than what was written. */
+function parseHubSharedPeerLinksConfig(raw: unknown, name: string): HubSharedPeerLinksConfig | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw === "boolean") return { enabled: raw };
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Config "${name}" must be true, false or an object with enabled and allowLoopback`);
+  }
+  const out: HubSharedPeerLinksConfig = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (key !== "enabled" && key !== "allowLoopback") throw new Error(`Unknown config "${name}.${key}"`);
+    if (typeof value !== "boolean") throw new Error(`Config "${name}.${key}" must be true or false`);
+    out[key] = value;
+  }
+  return out;
 }
 
 function parsePositiveHours(val: unknown, name: string, fallback: number): number {
