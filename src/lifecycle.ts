@@ -1769,6 +1769,8 @@ export class LifecycleManager {
     autoKillRunaway?: ResolvedAutoKillRunawayConfig | false | null;
     /** Resolved disk auto-grow thresholds for the in-VM watchdog; omitted when disabled (or the provider cannot grow disks). */
     autoGrowDisk?: ResolvedAutoGrowDiskConfig | null;
+    /** Hub chat VMs with a self-link: the loopback forwarder the watchdog runs for it (holds no secret). */
+    selfLink?: { port: number; origin: string } | null;
     /**
      * Fresh VMs only: stage stored provider sign-ins (`t3.persistProviderSessions`) so T3 starts
      * signed in. Never set on wake, where the VM's own copy may be newer.
@@ -1856,6 +1858,7 @@ export class LifecycleManager {
         ...(opts.autoUpsize ? { autoUpsize: opts.autoUpsize } : {}),
         ...(opts.autoKillRunaway !== undefined && opts.autoKillRunaway !== null ? { autoKillRunaway: opts.autoKillRunaway } : {}),
         ...(opts.autoGrowDisk ? { autoGrowDisk: opts.autoGrowDisk } : {}),
+        ...(opts.selfLink ? { selfLink: opts.selfLink } : {}),
       },
       null,
       2,

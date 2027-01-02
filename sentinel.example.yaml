@@ -49,6 +49,13 @@ hub:
   # Before a chat VM stops, copy the Git work it has not pushed (commits, stashes, uncommitted and new
   # files; never ignored ones) to <stateDir>/rescues/, so deleting it later loses none of it (default true).
   # rescueUnsavedWork: false
+  # Let chats see and use the rest of this Hub: agents in a chat can list every project and chat here, read
+  # them, and delegate to other projects (default false). `full-access` (default once on) lets a chat start and
+  # message chats in any project of this Hub; `read-only` only lists and reads. Chats that agents start never get it.
+  # selfLink: true
+  # selfLink:
+  #   access: read-only            # read-only | full-access
+  #   label: Cloud (all projects)  # name agents see (default "<hub label> (all projects)")
   # VM health log (observational only: `[vm-health]` lines and `sentinel_status.health`, never parks or stops).
   # Each live chat is classed advancing, waiting, long-command, quiet-command, saturated, ghost, stale or unknown.
   # vmHealth:
@@ -224,6 +231,8 @@ hub:
 #       # baseSnapshot: base-t3-instabox
 #     preview:
 #       mode: desktop-proxy
+#     # Overrides hub.selfLink field by field (also accepted as `hub: { selfLink: ... }` here).
+#     # selfLink: { access: read-only }
 
 # Optional: Origin-side link security hardening (in addition to Cloudflare Zero Trust edge policies).
 # Verifies `Cf-Access-Jwt-Assertion` (RS256 JWKS) on `controlHost` (exempts `/internal/watchdog`, `/health`, and loopback CLI).

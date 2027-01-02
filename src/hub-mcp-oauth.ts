@@ -55,7 +55,18 @@ interface PendingAuthCode {
   codeChallenge: string;
   resource: string;
   access: AuthMcpClientAccess;
+  /** Set for a self-link: the chat VM its pairing code was minted for. */
+  sandboxId?: string;
   expiresAtMs: number;
+}
+
+/** A sign-in whose tokens are kept elsewhere than `hub.clients` (a chat VM's self-link). */
+export interface McpOAuthSelfLinkStore {
+  /** The origin the VM reaches the Hub at, whatever the request's own host says. */
+  origin: string;
+  /** Keeps a new token's hash for its VM; false refuses it (the VM stopped meanwhile). */
+  issue(grant: { sandboxId: string; tokenHash: string; access: AuthMcpClientAccess; expiresAt: string }): boolean;
+  revoke(tokenHash: string): void;
 }
 
 interface AuthorizationDetails {
@@ -188,7 +199,13 @@ export class HubMcpOAuthHandler {
     private readonly auth: SlotAuth,
     private readonly rateLimiter?: AuthRateLimiter,
     private readonly onClientsChanged?: () => void,
+    private readonly selfLink?: McpOAuthSelfLinkStore,
   ) {}
+
+  /** Failed self-link codes never count against a person pairing a device from the same address. */
+  private get pairBucket(): string {
+    return this.selfLink ? "hub-self-link-pair" : "hub-pair";
+  }
 
   private signingSecret(): string {
     const hub = this.state.ensureHub(
@@ -251,7 +268,7 @@ export class HubMcpOAuthHandler {
   /** Returns a Response if the request matches an MCP OAuth / discovery path, else null. */
   async handleHttp(req: Request, url: URL): Promise<Response | null> {
     const path = url.pathname;
-    const origin = requestOrigin(req, this.config.hub?.host);
+    const origin = this.selfLink?.origin ?? requestOrigin(req, this.config.hub?.host);
     const resource = `${origin}/mcp`;
 
     if (
@@ -419,7 +436,7 @@ export class HubMcpOAuthHandler {
   private async handleDecision(req: Request, issuer: string, resource: string): Promise<Response> {
     const ip = clientIpFromRequest(req);
     if (this.rateLimiter) {
-      const limit = this.rateLimiter.check("hub-pair", ip, 10, 15 * 60_000);
+      const limit = this.rateLimiter.check(this.pairBucket, ip, 10, 15 * 60_000);
       if (!limit.allowed) return rateLimitedResponse(limit.retryAfterSecs);
     }
 
@@ -479,7 +496,7 @@ export class HubMcpOAuthHandler {
       requestedAccess: decision.access,
     });
     if (!redeemed.ok) {
-      this.rateLimiter?.recordFailure("hub-pair", ip, 15 * 60_000);
+      this.rateLimiter?.recordFailure(this.pairBucket, ip, 15 * 60_000);
       if (redeemed.reason === "insufficient_scope") {
         return approvalError(
           "That pairing code cannot grant this access. It has not been used, so choose an access level it grants, or create a code with broader access.",
@@ -487,7 +504,7 @@ export class HubMcpOAuthHandler {
       }
       return approvalError("That pairing code is unknown, expired, or already used.");
     }
-    this.rateLimiter?.recordSuccess("hub-pair", ip);
+    this.rateLimiter?.recordSuccess(this.pairBucket, ip);
 
     const now = Date.now();
     this.pruneCodes(now);
@@ -500,6 +517,7 @@ export class HubMcpOAuthHandler {
       codeChallenge: details.codeChallenge,
       resource: details.resource,
       access: redeemed.access ?? decision.access,
+      ...(redeemed.entry.sandboxId ? { sandboxId: redeemed.entry.sandboxId } : {}),
       expiresAtMs: now + AUTHORIZATION_CODE_TTL_MS,
     });
 
@@ -553,24 +571,31 @@ export class HubMcpOAuthHandler {
     const pairedAt = new Date(now).toISOString();
     const expiresAt = new Date(now + PEER_LINK_TOKEN_TTL_SECS * 1000).toISOString();
 
-    this.state.updateHub((h) => {
-      h.clients.push({
-        id: clientRecordId,
-        tokenHash: hashToken(token),
-        label: pending.clientName,
-        pairedAt,
-        lastSyncedSandboxId: null,
-        peerLink: pending.peerLink,
-        mcpOnly: true,
-        access: pending.access,
-        expiresAt,
+    if (this.selfLink) {
+      const { sandboxId, access } = pending;
+      if (!sandboxId || !this.selfLink.issue({ sandboxId, tokenHash: hashToken(token), access, expiresAt })) {
+        return tokenError("invalid_grant", "The authorization code is invalid or expired.");
+      }
+    } else {
+      this.state.updateHub((h) => {
+        h.clients.push({
+          id: clientRecordId,
+          tokenHash: hashToken(token),
+          label: pending.clientName,
+          pairedAt,
+          lastSyncedSandboxId: null,
+          peerLink: pending.peerLink,
+          mcpOnly: true,
+          access: pending.access,
+          expiresAt,
+        });
       });
-    });
-    this.onClientsChanged?.();
+      this.onClientsChanged?.();
 
-    console.log(
-      `[hub] paired ${pending.peerLink ? "peer link" : "MCP OAuth client"} "${pending.clientName}" (access=${pending.access}, clientId=${clientRecordId})`,
-    );
+      console.log(
+        `[hub] paired ${pending.peerLink ? "peer link" : "MCP OAuth client"} "${pending.clientName}" (access=${pending.access}, clientId=${clientRecordId})`,
+      );
+    }
 
     return jsonResponse({
       access_token: token,
@@ -583,7 +608,9 @@ export class HubMcpOAuthHandler {
   private async handleRevoke(req: Request): Promise<Response> {
     const form = new URLSearchParams(await req.text());
     const token = form.get("token")?.trim();
-    if (token) {
+    if (token && this.selfLink) {
+      this.selfLink.revoke(hashToken(token));
+    } else if (token) {
       const digest = hashToken(token);
       let removed = false;
       this.state.updateHub((h) => {

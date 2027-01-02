@@ -83,6 +83,8 @@ export interface HubPeerLinkHttpDeps {
   /** A VM's thread stream item as served (a chat delegated over a peer link names its parent). */
   decorateStreamItem(threadId: string, item: unknown): unknown;
   broadcastAuthAccess(): void;
+  /** Whether a chat VM's self-link still holds; undefined for any other client id. */
+  selfLinkLive?(clientId: string): boolean | undefined;
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
 }
 
@@ -103,7 +105,7 @@ interface LinkThreadStream {
 
 type FirstUpstreamEvent = { kind: "chunk" } | { kind: "end"; exit?: TerminalRpcExit } | { kind: "timeout" } | { kind: "aborted" };
 
-type Admitted = { client: ClientCredentialRecord; linkExpiresAt: string | undefined };
+export type Admitted = { client: ClientCredentialRecord; linkExpiresAt: string | undefined };
 
 export class HubPeerLinkHttpHandler {
   /** `: ping` comment interval of an open thread stream (T3: 20 s). */
@@ -128,6 +130,15 @@ export class HubPeerLinkHttpHandler {
     if (req.method === "GET" && path === LINK_THREAD_HISTORY_PATH) return this.handleThreadHistory(req, url);
     if (req.method === "GET" && path === LINK_THREAD_ITEM_PATH) return this.handleThreadItem(req, url);
     if (req.method === "POST" && path === PEER_LINK_CLIENT_PAIRING_PATH) return this.handleClientPairing(req);
+    return undefined;
+  }
+
+  /** Linked-thread reads for a self-link its own handler admitted; undefined for any other route (pairing included). */
+  async handleAdmittedRead(req: Request, url: URL, admitted: Admitted): Promise<Response | undefined> {
+    if (req.method !== "GET") return undefined;
+    if (url.pathname === LINK_THREAD_STREAM_PATH) return this.handleThreadStream(req, url, admitted);
+    if (url.pathname === LINK_THREAD_HISTORY_PATH) return this.handleThreadHistory(req, url, admitted);
+    if (url.pathname === LINK_THREAD_ITEM_PATH) return this.handleThreadItem(req, url, admitted);
     return undefined;
   }
 
@@ -241,8 +252,9 @@ export class HubPeerLinkHttpHandler {
     req: Request,
     url: URL,
     required: readonly string[] = [],
+    already?: Admitted,
   ): Response | (Admitted & { threadId: string; read: Exclude<PeerThreadRead, { kind: "missing" }> }) {
-    const admitted = this.admit(req, "thread");
+    const admitted = already ?? this.admit(req, "thread");
     if (admitted instanceof Response) return admitted;
     const threadId = url.searchParams.get("thread")?.trim();
     if (!threadId || required.some((name) => !url.searchParams.get(name)?.trim())) {
@@ -255,6 +267,8 @@ export class HubPeerLinkHttpHandler {
   }
 
   private stillLinked(clientId: string): boolean {
+    const selfLink = this.deps.selfLinkLive?.(clientId);
+    if (selfLink !== undefined) return selfLink;
     const client = this.deps.state.getHub()?.clients.find((c) => c.id === clientId);
     if (!client || client.peerLink !== true) return false;
     if (!client.expiresAt) return true;
@@ -264,8 +278,8 @@ export class HubPeerLinkHttpHandler {
 
   // ── GET /api/links/thread/stream ──────────────────────────────────────────────────────────────
 
-  private async handleThreadStream(req: Request, url: URL): Promise<Response> {
-    const admitted = this.admitThreadRead(req, url);
+  private async handleThreadStream(req: Request, url: URL, already?: Admitted): Promise<Response> {
+    const admitted = this.admitThreadRead(req, url, [], already);
     if (admitted instanceof Response) return admitted;
     const { client, linkExpiresAt, threadId, read } = admitted;
     const params = url.searchParams;
@@ -463,8 +477,8 @@ export class HubPeerLinkHttpHandler {
 
   // ── GET /api/links/thread/history ─────────────────────────────────────────────────────────────
 
-  private async handleThreadHistory(req: Request, url: URL): Promise<Response> {
-    const admitted = this.admitThreadRead(req, url, ["cursor"]);
+  private async handleThreadHistory(req: Request, url: URL, already?: Admitted): Promise<Response> {
+    const admitted = this.admitThreadRead(req, url, ["cursor"], already);
     if (admitted instanceof Response) return admitted;
     const { linkExpiresAt, threadId, read } = admitted;
     // Older history lives on the VM: a chat whose VM does not run cannot page it now (never a wake)
@@ -504,8 +518,8 @@ export class HubPeerLinkHttpHandler {
 
   // ── GET /api/links/thread/item ────────────────────────────────────────────────────────────────
 
-  private async handleThreadItem(req: Request, url: URL): Promise<Response> {
-    const admitted = this.admitThreadRead(req, url, ["item"]);
+  private async handleThreadItem(req: Request, url: URL, already?: Admitted): Promise<Response> {
+    const admitted = this.admitThreadRead(req, url, ["item"], already);
     if (admitted instanceof Response) return admitted;
     const { linkExpiresAt, threadId, read } = admitted;
     const itemId = url.searchParams.get("item")!.trim();

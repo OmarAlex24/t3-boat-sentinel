@@ -211,6 +211,7 @@ import {
   normalizeSearchQuery,
   type SearchMatch,
 } from "./hub-search.ts";
+import { HubSelfLink, rewriteSelfLinkId, SELF_LINK_HEADER, withoutSelfLinkForwarder } from "./hub-self-link.ts";
 import {
   buildPlaceholderThread,
   failPlaceholderThread,
@@ -1579,6 +1580,8 @@ export class HubServer {
   private readonly mcpOAuth: HubMcpOAuthHandler;
   /** The Hub as a peer link's destination: linked-thread reads and client/link pairing over HTTP. */
   private readonly peerLinkHttp: HubPeerLinkHttpHandler;
+  /** Chat VMs' links to this same Hub (`hub.selfLink`). */
+  private readonly selfLink: HubSelfLink;
   private authAccessRevision = 0;
 
   constructor(
@@ -1699,6 +1702,7 @@ export class HubServer {
       getSandbox: (sandboxId) => this.state.getHubSandbox(sandboxId),
       threadToSandbox: (threadId) => this.threadToSandbox.get(threadId),
       openBridges: () => this.openPeerBridges(),
+      isSelfLink: (environmentId) => this.selfLink.owns(environmentId),
       wakeSandbox: wakeSandboxForRpc,
       ensureBridgeOpen: (sandbox) => this.ensureBridgeOpen(sandbox),
       isDestroying: (sandboxId) => this.destroyingSandboxes.has(sandboxId),
@@ -1917,6 +1921,22 @@ export class HubServer {
         return delegatedFrom ? threadStreamItemWithDelegatedFrom(item, threadId, delegatedFrom) : item;
       },
       broadcastAuthAccess: () => this.broadcastAuthAccessSnapshot(),
+      selfLinkLive: (clientId) => this.selfLink.isLive(clientId),
+    });
+    this.selfLink = new HubSelfLink({
+      config,
+      state,
+      mcp: this.mcp,
+      threadReads: this.peerLinkHttp,
+      descriptor: () => this.buildDescriptor(),
+      isDestroying: (sandboxId) => this.destroyingSandboxes.has(sandboxId),
+      callVm: async (sandboxId, tag, payload, timeoutMs) => {
+        const bridge = this.bridges.get(sandboxId);
+        if (!bridge) throw new Error("the VM is not connected");
+        await bridge.waitUntilOpen(20_000);
+        return bridge.callUnary(tag, payload, timeoutMs);
+      },
+      rateLimiter,
     });
     // What sleeping chats show follows the wake transitions: waking, then handed to the VM or why it failed
     this.onWakeTransition((e) => {
@@ -2082,6 +2102,8 @@ export class HubServer {
     for (const sb of this.state.listHubSandboxes()) {
       if (sb.phase === "running") {
         this.attachBridge(sb);
+        // A link made before the restart still holds; one the settings changed since is made or taken away
+        if (sb.selfLink) void this.selfLink.connect(sb.sandboxId);
       }
     }
   }
@@ -2196,6 +2218,7 @@ export class HubServer {
     this.asleepDeleteTimers.clear();
     for (const run of this.projectCloneRuns.values()) this.stopProjectCloneTicker(run);
     this.peerLinkHttp.stop();
+    this.selfLink.stop();
     for (const bridge of this.bridges.values()) {
       bridge.stop();
     }
@@ -2669,13 +2692,22 @@ export class HubServer {
     headers: unknown,
   ): void {
     const lostSandboxId = bridge.sandbox.sandboxId;
-    bridge.forwardToClient(ws, reqId, tag, payload, headers, undefined, () => {
+    const onLost = () => {
       if (!this.clients.has(ws) || !ws.data.localStreams.has(String(reqId))) return;
       const next = Array.from(this.bridges.values()).find(
         (b) => b.sandbox.sandboxId !== lostSandboxId && b.sandbox.phase === "running" && b.isOpen(),
       );
       if (next) this.forwardKeepOpenStream(next, ws, reqId, tag, payload, headers);
-    });
+    };
+    const onValues =
+      tag === "subscribeDiscoveredLocalServers" && bridge.sandbox.selfLink
+        ? (values: unknown[]) => {
+            for (const value of values as Array<{ servers?: unknown } | null>) {
+              if (Array.isArray(value?.servers)) value.servers = withoutSelfLinkForwarder(value.servers);
+            }
+          }
+        : undefined;
+    bridge.forwardToClient(ws, reqId, tag, payload, headers, undefined, onLost, onValues);
   }
 
   /** Gives streams that were waiting for a VM to one whose bridge just opened. */
@@ -3095,6 +3127,7 @@ export class HubServer {
         }),
       );
     }
+    if (req.headers.has(SELF_LINK_HEADER)) return this.selfLink.handleHttp(req, url);
     if (path === "/mcp" || path === "/mcp/") {
       return this.mcp.handleHttp(req);
     }
@@ -8055,6 +8088,7 @@ export class HubServer {
       );
       const autoKillRunaway = resolveAutoKillRunawayConfig(this.config, effectiveProject) ?? false;
       const autoGrowDisk = resolveAutoGrowDiskConfig(this.config, effectiveProject, traits);
+      const selfLinked = this.selfLink.wantedFor([threadId]);
       const provisioned = await this.lifecycle.provisionStandaloneVm({
         sandboxId,
         watchdogSlotKey: `hub:${sandboxId}`,
@@ -8079,6 +8113,7 @@ export class HubServer {
         autoUpsize: this.autoUpsizeConfigForSize(projectKey, size),
         autoKillRunaway,
         autoGrowDisk,
+        ...(selfLinked ? { selfLink: this.selfLink.forwarderConfig() } : {}),
         installDevinAuthOpener: true,
         ...(klavTask ? { beforeBoot: klavTask } : {}),
       });
@@ -8148,6 +8183,7 @@ export class HubServer {
         autoKillRunaway,
         t3Version: provisioned.t3Version ?? null,
         ...(provisioned.syncManifest ? { syncManifest: provisioned.syncManifest } : {}),
+        ...(selfLinked ? { selfLink: this.selfLink.newRecord() } : {}),
         threadIds: [threadId],
         worktreePaths: [],
         phase: "running",
@@ -8170,6 +8206,8 @@ export class HubServer {
       await this.projectsWorkspace.replayProjectMutation(record, spawnBridge);
       await this.settingsReplayDone(sandboxId);
       lap("settings");
+      // Alongside the chat's first turn: never adds to its boot
+      if (selfLinked) void this.selfLink.connect(sandboxId);
       // T3 may still report the status it probed before the sign-in was placed; re-check in the background
       for (const instanceId of injected) this.refreshInjectedProvider(sandboxId, instanceId);
 
@@ -8471,7 +8509,11 @@ export class HubServer {
       const needsProviderSessionRestore = this.lifecycle.providerSessions.listStored().length > 0;
       const resolvedWakeCiCache = resolveProjectCiCache(this.config, project, sb.project);
       const needsCiCacheRestore = !!(resolvedWakeCiCache?.url && resolvedWakeCiCache?.key);
+      const selfLinked = this.selfLink.wantedFor(sb.threadIds);
       const needsVmProvision = !!(
+        // Brings the forwarder, or takes it away where the setting went off
+        selfLinked ||
+        sb.selfLink ||
         llmToken ||
         mcpToken ||
         resolvedAutoUpsize ||
@@ -8498,6 +8540,7 @@ export class HubServer {
           autoUpsize: !current.upsizedAt && resolvedAutoUpsize && resolvedAutoUpsize.to !== current.size ? resolvedAutoUpsize : null,
           autoKillRunaway: resolvedAutoKillRunaway,
           autoGrowDisk: resolvedAutoGrowDisk,
+          ...(selfLinked ? { selfLink: this.selfLink.forwarderConfig() } : {}),
           installDevinAuthOpener: true,
           skipSyncDirs: true,
           injectProviderSessions: true,
@@ -8523,6 +8566,7 @@ export class HubServer {
         s.klavAgentName = nextKlavAgent;
         s.autoKillRunaway = resolvedAutoKillRunaway;
         if (nextSyncManifest) s.syncManifest = nextSyncManifest;
+        if (selfLinked && !s.selfLink) s.selfLink = this.selfLink.newRecord();
         s.phase = "running";
         s.lastActiveAt = now;
         s.lastHeartbeatAt = now;
@@ -8547,6 +8591,7 @@ export class HubServer {
       await this.projectsWorkspace.replayProjectMutation(updated, wakeBridge);
       step = "settings-replay";
       await this.settingsReplayDone(sandboxId);
+      if (updated.selfLink) void this.selfLink.connect(sandboxId);
       // Before anything else reaches the VM (held visits, held messages): what was recorded while it slept
       step = "queued-commands";
       await this.deliverQueuedCommands(sandboxId);
@@ -8916,6 +8961,8 @@ export class HubServer {
       s.sleepReason = resolvedReason;
       s.parkedAt = restoreSleepState ? restoreSleepState.parkedAt : park ? now : null;
     });
+    // The record no longer holds its self-link token: streams it opened end now
+    this.peerLinkHttp.pruneRevokedClients();
     this.announceStoppedRuns(sandboxId);
     for (const tid of sb.threadIds) this.mcp.notifyThreadChanged(tid);
   }
@@ -9006,6 +9053,7 @@ export class HubServer {
     this.recoverCachedUsage(sandboxId, threadIds);
     this.recoverCachedWrapped(sandboxId, threadIds);
     this.state.removeHubSandbox(sandboxId);
+    this.peerLinkHttp.pruneRevokedClients();
     this.mcp.recordThreadsDestroyed(threadIds, reason);
     for (const tid of threadIds) {
       this.threadToSandbox.delete(tid);
@@ -12338,6 +12386,7 @@ export class HubServer {
       }
     }
     if (!latest) return;
+    if (this.state.getHubSandbox(sandboxId)?.selfLink) latest.servers = withoutSelfLinkForwarder(latest.servers);
     this.discoveredServersBySandbox.set(sandboxId, latest);
     this.broadcastDiscoveredServersSnapshot();
   }
@@ -12932,11 +12981,13 @@ export function rewriteProjectIds(val: unknown, fromId: string, toId: string): u
 /** Rewrites the sandbox's primary project id plus any projects created inside it after boot. */
 export function rewriteSandboxProjectIds(
   val: unknown,
-  sandbox: Pick<HubSandboxRecord, "hubProjectId" | "vmProjectId" | "projectIdAliases">,
+  sandbox: Pick<HubSandboxRecord, "hubProjectId" | "vmProjectId" | "projectIdAliases" | "selfLink">,
   direction: "to-hub" | "to-vm",
 ): unknown {
   let out = val;
   if (direction === "to-hub") {
+    // A child this chat delegated over its self-link is a chat of this same Hub: clients open it as one
+    if (sandbox.selfLink) out = rewriteSelfLinkId(out, sandbox.selfLink);
     for (const [vmId, hubId] of Object.entries(sandbox.projectIdAliases ?? {})) {
       out = rewriteProjectIds(out, vmId, hubId);
     }

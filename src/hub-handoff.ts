@@ -161,6 +161,11 @@ export class HubHandoffManager {
       const exit = await this.call(route, tag, p, HANDOFF_CALL_TIMEOUT_MS, op.signal);
       if (op.signal.aborted) return;
       if (tag === "threadHandoff.cancel" && exit._tag === "Success") this.forgetHandoff(threadId);
+      if (tag === "threadHandoff.options" && exit._tag === "Success" && isRecord(exit.value) && Array.isArray(exit.value.options)) {
+        // A chat is already on this Hub: its VM's self-link is no place to move it to
+        const hubId = this.deps.state.getHub()?.environmentId;
+        exit.value = { ...exit.value, options: exit.value.options.filter((o) => !isRecord(o) || o.environmentId !== hubId) };
+      }
       this.deps.sendExit(ws, reqId, exit);
     } finally {
       op.end();

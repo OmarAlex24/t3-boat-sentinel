@@ -131,6 +131,30 @@ export interface HubSandboxRecord {
    * it (see `hub-asleep-commands.ts`); delivered to it in order on its next wake. Dropped with the VM.
    */
   queuedCommands?: HubQueuedCommand[];
+  /** The VM's link to its own Hub (`hub.selfLink`). Present once the VM was given the forwarder for it. */
+  selfLink?: HubSelfLinkRecord;
+}
+
+/**
+ * A chat VM's self-link (see `hub-self-link.ts`). Its token lives and dies with the running VM: the
+ * store clears `tokenHash` whenever the VM stops running, whatever stopped it.
+ */
+export interface HubSelfLinkRecord {
+  /** The id the Hub goes by on this link; the VM's own id is the Hub's, and T3 refuses a link to itself. */
+  environmentId: string;
+  hubEnvironmentId: string;
+  /** SHA-256 of the live token; null while the VM has none. */
+  tokenHash: string | null;
+  /** The token the VM held before this one or its last stop: no access, only told apart from a made-up one. */
+  previousTokenHash?: string | null;
+  access: AuthMcpClientAccess;
+  expiresAt: string | null;
+}
+
+/** No VM that is not running holds a live self-link token. */
+function endSelfLinkUnlessRunning(sb: HubSandboxRecord): void {
+  if (sb.phase === "running" || !sb.selfLink?.tokenHash) return;
+  sb.selfLink = { ...sb.selfLink, tokenHash: null, previousTokenHash: sb.selfLink.tokenHash, expiresAt: null };
 }
 
 /** Only fields shared by the dashboard and MCP. Never expose the whole stored record. */
@@ -558,6 +582,7 @@ export class StateStore {
           diskGrownAt: typeof sb.diskGrownAt === "string" && !Number.isNaN(Date.parse(sb.diskGrownAt)) ? sb.diskGrownAt : null,
           diskGrowCount: Number.isSafeInteger(sb.diskGrowCount) && sb.diskGrowCount! > 0 ? sb.diskGrowCount : 0,
         };
+        endSelfLinkUnlessRunning(sandboxes[id]!);
       }
       const projectGitCheckoutAttempts: Record<string, number> = {};
       for (const [projectId, attempt] of Object.entries(prevHub?.projectGitCheckoutAttempts ?? {})) {
@@ -876,6 +901,7 @@ export class StateStore {
   setHubSandbox(record: HubSandboxRecord): void {
     const hub = this.ensureHub();
     hub.sandboxes[record.sandboxId] = record;
+    endSelfLinkUnlessRunning(record);
     this.save();
   }
 
@@ -883,6 +909,7 @@ export class StateStore {
     const sb = this.data.hub?.sandboxes[sandboxId];
     if (!sb) return undefined;
     fn(sb);
+    endSelfLinkUnlessRunning(sb);
     this.save();
     return sb;
   }

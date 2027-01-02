@@ -14,10 +14,13 @@
 //    Hosts without the `boat` CLI (Celesto) have no backstop: the VM keeps running until
 //    sentinel is reachable again and stops it. That is logged once, not on every tick.
 // 4. NEVER modifies or overwrites any saved snapshot!
+// 5. With `hub.selfLink`, forwards the VM's own T3 to its Hub from loopback (see src/hub-self-link.ts).
 
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statfsSync, writeFileSync } from "node:fs";
 import { readdir, readFile, readlink, realpath } from "node:fs/promises";
+import { createServer, request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { availableParallelism, cpus as osCpus, homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -208,6 +211,12 @@ function isProviderAgentCli(comm, cmdline = null) {
   return false;
 }
 
+// Hub self-link (mirror of `SELF_LINK_HEADER` in src/hub-self-link.ts)
+const SELF_LINK_HEADER = "t3-sentinel-self-link";
+const SELF_LINK_ROUTES = { "/.well-known/t3/environment": ["GET"], "/mcp": ["POST", "DELETE"], "/oauth/mcp/register": ["POST"], "/oauth/mcp/decision": ["POST"], "/oauth/mcp/token": ["POST"], "/oauth/mcp/revoke": ["POST"], "/api/links/thread/stream": ["GET"], "/api/links/thread/history": ["GET"], "/api/links/thread/item": ["GET"] };
+const SELF_LINK_DROPPED_HEADERS = new Set(["host", "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "expect", "proxy-authorization", "proxy-connection", "cookie", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"]);
+const SELF_LINK_RETRY_MS = 5_000;
+
 const SELF_SETTLED = new Set(["auth_refresh", "dynamic_tool_call"]);
 // T3 has written its events to either table; the other one can exist and stay empty.
 const EVENT_TABLES = ["orchestration_v2_events", "orchestration_events"];
@@ -299,6 +308,52 @@ const OOM_KILL_PATH = readCgroupLimits().memoryKb === null ? "/proc/vmstat" : `$
 let cpuPrev = readCpu();
 let cpuLoad = 0;
 let baselineOomKill = readOomKill();
+
+// The VM's T3 cannot link to its Hub directly (both go by one environment id), so it links to this
+// loopback address instead. Only T3's own routes for a linked environment pass, to one fixed origin. The
+// forwarder keeps and adds no credential: the Hub decides by the token T3 sends.
+function createSelfLinkForwarder(cfg) {
+  const target = new URL(cfg.origin);
+  const send = target.protocol === "http:" ? httpRequest : httpsRequest;
+  const refuse = (res, status, error) => {
+    if (res.headersSent) return void res.destroy();
+    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(JSON.stringify({ error }));
+  };
+  return createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    // A page in this VM's browser, also one whose name was pointed at loopback, is never T3
+    const host = String(req.headers.host ?? "").replace(/:\d+$/, "");
+    if (req.headers.origin !== undefined || (host !== "127.0.0.1" && host !== "localhost")) return refuse(res, 403, "not_allowed");
+    if (!Object.hasOwn(SELF_LINK_ROUTES, url.pathname) || !SELF_LINK_ROUTES[url.pathname].includes(req.method)) return refuse(res, 404, "not_found");
+    const headers = { [SELF_LINK_HEADER]: "1" };
+    for (const [name, value] of Object.entries(req.headers)) {
+      if (!SELF_LINK_DROPPED_HEADERS.has(name) && name !== SELF_LINK_HEADER) headers[name] = value;
+    }
+    const upstream = send(new URL(url.pathname + url.search, target), { method: req.method, headers }, (answer) => {
+      const answerHeaders = { ...answer.headers };
+      for (const name of ["connection", "keep-alive", "transfer-encoding"]) delete answerHeaders[name];
+      res.writeHead(answer.statusCode ?? 502, answerHeaders);
+      answer.on("error", () => res.destroy());
+      answer.pipe(res);
+    });
+    upstream.on("error", () => refuse(res, 502, "hub_unreachable"));
+    req.on("error", () => upstream.destroy());
+    res.on("close", () => upstream.destroy());
+    req.pipe(upstream);
+  });
+}
+
+function startSelfLinkForwarder(cfg) {
+  const server = createSelfLinkForwarder(cfg);
+  const listen = () => server.listen(cfg.port, "127.0.0.1");
+  // Never takes the watchdog down with it: an address still in use (its previous run) is tried again
+  server.on("error", (err) => {
+    logThrottled("self-link", "self-link forwarder:", err.message);
+    if (!server.listening) setTimeout(listen, SELF_LINK_RETRY_MS).unref();
+  });
+  listen();
+}
 
 function markSawThread() {
   if (!everHadTopLevelThread) {
@@ -2216,6 +2271,7 @@ log(
   `started for slot=${config.slot} sandbox=${config.sandboxId} sleep=${config.sleepAfterSecs}s archiveGrace=${config.archiveGraceSecs}s deleteWhen=${config.deleteWhen}` +
     (autoGrowDiskConfig ? ` autoGrowDisk=${autoGrowDiskConfig.path || DEFAULT_DISK_PATH}@${autoGrowDiskConfig.thresholdPct ?? DEFAULT_DISK_THRESHOLD_PCT}%` : ""),
 );
+if (config.selfLink?.port && config.selfLink.origin) startSelfLinkForwarder(config.selfLink);
 setInterval(() => {
   void tick();
 }, TICK_MS);

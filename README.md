@@ -71,6 +71,7 @@ Disposable Boat VMs (`boat new --type large --from env-<project>`)
 - **Auto-Upsize on Memory / CPU Overload (`boat.autoUpsize:`):** Automatically scales an overloaded chat VM in place (e.g. `large` → `xlarge`) on sustained RAM+CPU pressure, sustained memory stalls (`/proc/pressure/memory` `full`, which catches swap-full thrashing while RAM still looks available), high CPU/IO load, or OOM kill (in a container with cgroup v2 limits, all measured against the container's own limits and usage, not the host's) while preserving its disk, worktree, files, and chat history. At most one automatic upsize applies per wake; after a normal sleep, the next wake tries the original size again and re-arms the watchdog, while manual Control API resizes persist.
 - **Disk Auto-Grow on InstaBox (`boat.autoGrowDisk:`, enabled by default where the provider can grow disks):** Chat VMs start with InstaBox's default `/data` disk (billed per allocated GiB even while stopped) and grow only when they need to: the in-VM watchdog reads `/data` with `statfs` (no subprocess, works on a full disk) and reports when it passes `thresholdPct` (85%) or `minFreeGiB` (2 GiB) for `sustainSecs` (at once from 95% or 1 GiB free). Sentinel grows it by `stepGiB` (20 GiB) up to `maxGiB` (100 GiB) online through `PATCH /v1/machines/{id}` with no restart, makes sure the guest's ext4 took the new size, and steers a short notice into the chats running on that VM. Hosts that can only grow a stopped disk (`grow_needs_stop`) get a stop, grow and start, with interrupted chats continued; plan or quota refusals are never retried. `[vm-health]` and `sentinel_status` show `disk=…%` and the grown size; `POST /api/hub/sandboxes/:id/grow-disk` (optional `{ "diskGiB": N }`) grows one by hand.
 - **Runaway Command Auto-Kill (`boat.autoKillRunaway:`, enabled by default):** On a saturated VM that cannot upsize, the in-VM watchdog confirms sustained IO/memory/load pressure, selects the heaviest non-progressing chat command tree only when it is not waiting on input/another thread and its `/proc` mapping is unambiguous, then SIGTERMs it deepest-first and SIGKILLs survivors after a grace period. Agent/watchdog ancestors, system processes and PID-reused targets are never signaled; the Hub logs redacted command lines and exposes the latest kill in `sentinel_status`.
+- **Whole-Hub view from any chat (`hub.selfLink:`, off by default):** A chat's agent normally sees only its own project. With this on, it can list, read and delegate to every project of the same Hub with T3's own tools, using a token that belongs to that one VM and stops working when the VM sleeps or is deleted. See [Reach the whole Hub from a chat](#reach-the-whole-hub-from-a-chat).
 - **VM Health Log (`hub.vmHealth:`, observational only):** Each chat VM's watchdog heartbeat carries VM pressure (IO and memory PSI, available memory, load) and, per live chat, its row's progress, background tasks and the commands its agent runs with their CPU over the last minute (read from `/proc`, redacted). The Hub classes each chat (`advancing`, `waiting`, `long-command`, `quiet-command`, `saturated`, `ghost`, `stale`, `unknown`) and each VM (`ok`, `saturated`, `shell-unavailable`, `silent`, `unknown`), logs one `[vm-health]` line per change plus an hourly reminder for those that stay non-OK, and shows it in the Hub MCP tool `sentinel_status`. It never parks, stops or notifies; facts stay in memory, never in `state.json`.
 - **1-Environment Hub Multiplexer (`hub:`):** Pair `https://boat.example.com` **once** on T3 Desktop and **once** on T3 Mobile. Every new chat automatically spawns its own isolated Boat VM (`defaultSize: large` / `default` / `medium`, configurable globally or per-project), runs completely in parallel (up to `hub.maxSandboxes`), and is destroyed independently when you **Archive** the thread. A **Settled** thread's VM is parked instead: stopped, the chat stays in the sidebar, and it wakes as it was when you unsettle it or send a message. Opening a sleeping or parked chat never wakes its VM: the Hub shows its history, git panel, review diff, refs and images as they were when the VM went to sleep. A turn the VM was in the middle of when it stopped is shown ended (`interrupted`), as the VM shows it once it wakes (the stop restarts T3), so you can just send the next message; a turn waiting on your answer is shown as it was. A message sent to a sleeping or parked chat is shown queued while its VM wakes and sent once it is up; it survives a Hub restart, its uploaded images and files included (kept under `<stateDir>/hub-staged-attachments/` until it is sent). If an upload is lost anyway, the message is shown failed with the reason instead of reaching the VM without it.
 - **Zero-YAML Repo Onboarding:** Add new repositories without touching `sentinel.yaml`:
@@ -317,7 +318,7 @@ environments:
       mode: desktop-proxy
 ```
 
-Each key is an environment id. The initial default keeps the existing root `stateDir`. Secondary environments automatically use `<stateDir>/environments/<id>` plus isolated sandbox/snapshot namespaces (`t3-<env>-`, `base-t3-<env>`) so one environment's reaper cannot touch another environment's VMs. When `environments:` is enabled, root `provider:` and root `hub.host` are rejected; root `hub:` may still carry shared defaults such as `maxSandboxes` and `preview`.
+Each key is an environment id. The initial default keeps the existing root `stateDir`. Secondary environments automatically use `<stateDir>/environments/<id>` plus isolated sandbox/snapshot namespaces (`t3-<env>-`, `base-t3-<env>`) so one environment's reaper cannot touch another environment's VMs. When `environments:` is enabled, root `provider:` and root `hub.host` are rejected; root `hub:` may still carry shared defaults such as `maxSandboxes`, `preview` and `selfLink`.
 
 **Changing the default.** On upgrade, start once with the original default and state directories. Multi-environment startup records the original environment ID in a small `environment-owner` file in the root and each environment directory. Keep these files with your server backup. Changing `default: true` later changes the control target while each Hub keeps its pairings, usage, VM prefix and snapshot names. Keep custom paths explicit. If the original default must change during the upgrade, explicitly set the old owner's `stateDir` to its original root before starting. A conflicting directory assignment stops startup before any Hub opens. Classic slots belong to the default environment, so installations with classic slots must retain their original default to preserve their pairings.
 
@@ -329,6 +330,40 @@ bun run sentinel bake my-app --env boat
 ```
 
 Omitting `env` / `--env` selects the default environment. See the annotated multi-provider example in [`sentinel.example.yaml`](sentinel.example.yaml).
+
+---
+
+## Reach the whole Hub from a chat
+
+Each chat runs in its own VM, whose T3 knows only that chat and its project. Turn on `hub.selfLink` and every chat you start is also linked to its own Hub. You can then ask in any chat "list all my projects" or "have someone fix this in the api repo", and the agent uses T3's usual tools (`t3_environment_links`, `t3_project_list`, `t3_thread_read`, `delegate_task`) with the linked environment's id.
+
+```yaml
+hub:
+  selfLink: true              # off by default
+  # selfLink:
+  #   access: read-only       # list and read only; default full-access
+  #   label: Cloud (all projects)
+```
+
+Under `environments:`, set `selfLink` in an environment's entry to override the shared one field by field.
+
+| `access` | What a chat's agent may do on this Hub |
+|---|---|
+| `full-access` (default once on) | What a linked environment with full access may: list and read every chat, start and message chats in any project, and change projects and environment settings. It cannot choose which Klav credentials a project gets. |
+| `read-only` | List projects and chats and read them. It cannot start, message or change anything. |
+
+**Before you turn it on.** It removes the wall between your projects for agents: with either access, any chat you start can read every other chat on the Hub, and with `full-access` it can have work done in any project, with that project's credentials. If some of your chats handle content you do not trust, use `read-only` or leave it off.
+
+**Good to know**
+
+- **A delegated task is a normal chat of this Hub.** It runs in its own VM, counts toward `hub.maxSandboxes`, shows its parent, and in a [provider pool](#provider-pool-several-backends-in-one-environment) goes to the `subagent` backends first. The parent's VM stays awake until its tasks finish.
+- **Only chats you start get the link.** A chat an agent started, by delegating or by launching it over the link, does not get one, so agents cannot start VMs in an endless chain.
+- **The token belongs to one VM.** It is made on each boot and wake, never saved in a snapshot, and Sentinel stores only its hash. It stops working the moment the VM sleeps, parks or is deleted. It cannot pair devices, make links or open a client session, and it works nowhere else on the Hub.
+- **You will not see it in Linked environments.** It is not listed there, among your paired devices, or as a place to move a chat to.
+- **Chats that already exist** get it on their next wake. Turning it off stops every token as soon as Sentinel restarts.
+- **Links to your other machines are separate.** Each one still belongs to the chat VM where it was made.
+
+How it works: a chat VM has the same environment id as its Hub, and T3 does not link an environment to itself. The VM's watchdog therefore listens on `127.0.0.1:3779` and passes only T3's link routes on to `hub.host`, where the Hub answers under a second, fixed id.
 
 ---
 
@@ -677,7 +712,7 @@ To add a compute node, add one `backends:` entry and restart Sentinel. Each back
 | `strategy` | `priority-fill` tries backends in order. `round-robin` takes turns. Both move on to the next backend when one is full, unreachable or fails to create the VM. |
 | `maxActive` | Cap on running VMs. Sleeping ones do not count. Waking a chat and bakes may go over it, because neither can move to another backend. `hub.maxSandboxes` still caps the whole environment. |
 | `enabled: false` | Sends no new chats to that backend. Its existing chats keep working, but Sentinel stops checking for VMs that disappeared there. |
-| `roles` | Which chats the backend takes; all when omitted. Chats are `primary`, except those another environment delegates here over a T3 peer link, which are `subagent`. Backends with the chat's role go first, then `burst` ones, then `fallback` ones. |
+| `roles` | Which chats the backend takes; all when omitted. Chats are `primary`, except those delegated over a T3 peer link, from another environment or from a chat of this Hub with [`hub.selfLink`](#reach-the-whole-hub-from-a-chat), which are `subagent`. Backends with the chat's role go first, then `burst` ones, then `fallback` ones. |
 
 **Good to know**
 
